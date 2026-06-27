@@ -5,6 +5,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 use sha1::{Sha1, Digest};
 use serde::{Deserialize, Serialize};
 use hex;
+use urlencoding;
 
 use crate::bittorrent_value::BittorrentValue;
 
@@ -30,7 +31,7 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
                     _ => return Err("length must be an integer".into()),
                 };
 
-                let path = match value.remove("path").ok_or("path not found")? {
+                let path_raw = match value.remove("path").ok_or("path not found")? {
                     BittorrentValue::List(value) => {
                         let mut path = Vec::new();
                         for item in value {
@@ -45,9 +46,11 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
                     _ => return Err("path must be a list".into()),
                 };
 
-                if path.is_empty() {
+                if path_raw.is_empty() {
                     return Err("path must be a non-empty list".into());
                 }
+
+                let path = path_raw.into_iter().map(|s| urlencoding::decode(&s).map(|c| c.to_string())).collect::<Result<Vec<_>, _>>()?;
 
                 Ok(MetainfoDirectoryFileInfo {
                     length,
@@ -63,7 +66,9 @@ impl From<MetainfoDirectoryFileInfo> for BittorrentValue {
     fn from(value: MetainfoDirectoryFileInfo) -> Self {
         Self::Dict(BTreeMap::from([
                 ("length".to_string(), Self::Integer(value.length as i64)),
-                ("path".to_string(), Self::List(value.path.into_iter().map(|s| Self::String(s)).collect()))
+                ("path".to_string(), Self::List(value.path.into_iter().map(|s| {
+                    Self::String(urlencoding::encode(&s).to_string())
+                }).collect()))
         ]))
     }
 }
@@ -95,11 +100,13 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
     fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
         match value {
             BittorrentValue::Dict(mut value) => {
-                let name = match value.remove("name").ok_or("name not found")? {
+                let name_raw = match value.remove("name").ok_or("name not found")? {
                     BittorrentValue::String(value) => value,
                     BittorrentValue::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
                     _ => return Err("name must be a string".into()),
                 };
+
+                let name = urlencoding::decode(&name_raw).map(|c| c.to_string())?;
 
                 let piece_length = match value.remove("piece length").ok_or("piece_length not found")? {
                     BittorrentValue::Integer(value) => value,
@@ -150,7 +157,7 @@ impl From<MetainfoContent> for BittorrentValue {
         match value.file_info {
             MetainfoFile::File(info) => Self::Dict(
                 BTreeMap::from([
-                    ("name".to_string(), Self::String(value.name)),
+                    ("name".to_string(), Self::String(urlencoding::encode(&value.name).to_string())),
                     ("piece length".to_string(), Self::Integer(value.piece_length)),
                     ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
                     ("length".to_string(), Self::Integer(info.length as i64)),
@@ -158,7 +165,7 @@ impl From<MetainfoContent> for BittorrentValue {
             ),
             MetainfoFile::Directory(info) => Self::Dict(
                 BTreeMap::from([
-                    ("name".to_string(), Self::String(value.name)),
+                    ("name".to_string(), Self::String(urlencoding::encode(&value.name).to_string())),
                     ("piece length".to_string(), Self::Integer(value.piece_length)),
                     ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
                     ("files".to_string(), Self::List(
@@ -1103,6 +1110,261 @@ mod tests {
                 assert_eq!(info.length, file_size);
             }
             _ => panic!("Expected MetainfoFile::File"),
+        }
+    }
+
+    // ============= URL Encoding Tests =============
+
+    #[test]
+    fn test_url_encoded_filename_in_file_mode() {
+        // 测试包含特殊字符的文件名（单文件模式）
+        let pieces = vec![[0u8; 20]];
+        let mut dict = BTreeMap::new();
+        // 文件名包含空格和特殊字符，已 URL 编码
+        dict.insert("name".to_string(), BittorrentValue::String("my%20file%20name.txt".to_string()));
+        dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
+        dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        dict.insert("length".to_string(), BittorrentValue::Integer(1000));
+        let value = BittorrentValue::Dict(dict);
+        
+        let content: MetainfoContent = value.try_into().unwrap();
+        // 解码后应该得到原始文件名
+        assert_eq!(content.name, "my file name.txt");
+    }
+
+    #[test]
+    fn test_url_encoded_filename_in_directory_mode() {
+        // 测试包含特殊字符的目录名（目录模式）
+        let pieces = vec![[0u8; 20]];
+        let mut files_dict = BTreeMap::new();
+        files_dict.insert("length".to_string(), BittorrentValue::Integer(1024));
+        files_dict.insert("path".to_string(), BittorrentValue::List(vec![
+            BittorrentValue::String("file%2Btest.txt".to_string()),
+        ]));
+        
+        let mut dict = BTreeMap::new();
+        dict.insert("name".to_string(), BittorrentValue::String("my%23folder".to_string()));
+        dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
+        dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        dict.insert("files".to_string(), BittorrentValue::List(vec![
+            BittorrentValue::Dict(files_dict),
+        ]));
+        let value = BittorrentValue::Dict(dict);
+        
+        let content: MetainfoContent = value.try_into().unwrap();
+        assert_eq!(content.name, "my#folder"); // %23 解码为 #
+        match content.file_info {
+            MetainfoFile::Directory(info) => {
+                assert_eq!(info.files[0].path, vec!["file+test.txt"]); // %2B 解码为 +
+            }
+            _ => panic!("Expected Directory"),
+        }
+    }
+
+    #[test]
+    fn test_url_encoded_path_components() {
+        // 测试路径组件中的 URL 编码
+        let mut dict = BTreeMap::new();
+        dict.insert("length".to_string(), BittorrentValue::Integer(2048));
+        dict.insert("path".to_string(), BittorrentValue::List(vec![
+            BittorrentValue::String("dir%20with%20spaces".to_string()),
+            BittorrentValue::String("sub%2Fdir".to_string()),
+            BittorrentValue::String("file%3Fname%26test.dat".to_string()),
+        ]));
+        let value = BittorrentValue::Dict(dict);
+        
+        let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
+        assert_eq!(info.path, vec![
+            "dir with spaces",
+            "sub/dir",
+            "file?name&test.dat"
+        ]);
+    }
+
+    #[test]
+    fn test_url_encoding_roundtrip_file_mode() {
+        // 测试文件名的 URL 编码往返
+        let original_name = "test file (2024).txt";
+        let content = MetainfoContent {
+            name: original_name.to_string(),
+            piece_length: 16384,
+            pieces: vec![[0u8; 20]],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 1000 }),
+        };
+        
+        // 转换为 BittorrentValue 时应该编码
+        let value: BittorrentValue = content.clone().into();
+        match &value {
+            BittorrentValue::Dict(dict) => {
+                match dict.get("name") {
+                    Some(BittorrentValue::String(encoded_name)) => {
+                        // 验证已编码
+                        assert_eq!(encoded_name, "test%20file%20%282024%29.txt");
+                    }
+                    _ => panic!("Expected String for name"),
+                }
+            }
+            _ => panic!("Expected Dict"),
+        }
+        
+        // 转换回来时应该解码
+        let back: MetainfoContent = value.try_into().unwrap();
+        assert_eq!(back.name, original_name);
+    }
+
+    #[test]
+    fn test_url_encoding_roundtrip_directory_mode() {
+        // 测试目录名和路径的 URL 编码往返
+        let original_name = "my folder/test";
+        let original = MetainfoContent {
+            name: original_name.to_string(),
+            piece_length: 16384,
+            pieces: vec![[0u8; 20]],
+            file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                files: vec![
+                    MetainfoDirectoryFileInfo {
+                        length: 1024,
+                        path: vec!["file with spaces.txt".to_string()],
+                    },
+                    MetainfoDirectoryFileInfo {
+                        length: 2048,
+                        path: vec!["sub#dir".to_string(), "file?query=value.dat".to_string()],
+                    },
+                ],
+            }),
+        };
+        
+        // 转换为 BittorrentValue
+        let value: BittorrentValue = original.clone().into();
+        
+        // 验证 name 字段已编码
+        match &value {
+            BittorrentValue::Dict(dict) => {
+                match dict.get("name") {
+                    Some(BittorrentValue::String(encoded_name)) => {
+                        assert_eq!(encoded_name, "my%20folder%2Ftest");
+                    }
+                    _ => panic!("Expected String for name"),
+                }
+            }
+            _ => panic!("Expected Dict"),
+        }
+        
+        // 转换回来应该解码
+        let back: MetainfoContent = value.try_into().unwrap();
+        assert_eq!(back.name, original_name);
+        match back.file_info {
+            MetainfoFile::Directory(info) => {
+                assert_eq!(info.files.len(), 2);
+                assert_eq!(info.files[0].path, vec!["file with spaces.txt"]);
+                assert_eq!(info.files[1].path, vec!["sub#dir", "file?query=value.dat"]);
+            }
+            _ => panic!("Expected Directory"),
+        }
+    }
+
+    #[test]
+    fn test_special_characters_in_filename() {
+        // 测试各种特殊字符的编码和解码
+        let special_chars = vec![
+            ("file name.txt", "file%20name.txt"),
+            ("file%name.txt", "file%25name.txt"),
+            ("file&name.txt", "file%26name.txt"),
+            ("file=name.txt", "file%3Dname.txt"),
+            ("file+name.txt", "file%2Bname.txt"),
+            ("file#name.txt", "file%23name.txt"),
+        ];
+        
+        for (original, expected_encoded) in special_chars {
+            let mut dict = BTreeMap::new();
+            dict.insert("name".to_string(), BittorrentValue::String(expected_encoded.to_string()));
+            dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
+            dict.insert("pieces".to_string(), BittorrentValue::Bytes(vec![0u8; 20]));
+            dict.insert("length".to_string(), BittorrentValue::Integer(1000));
+            let value = BittorrentValue::Dict(dict);
+            
+            let content: MetainfoContent = value.try_into().unwrap();
+            assert_eq!(content.name, original, "Failed to decode: {}", expected_encoded);
+        }
+    }
+
+    #[test]
+    fn test_non_ascii_characters_in_path() {
+        // 测试非 ASCII 字符（UTF-8）
+        let mut dict = BTreeMap::new();
+        dict.insert("length".to_string(), BittorrentValue::Integer(1024));
+        dict.insert("path".to_string(), BittorrentValue::List(vec![
+            BittorrentValue::String("中文".to_string()),
+            BittorrentValue::String("文件名.txt".to_string()),
+        ]));
+        let value = BittorrentValue::Dict(dict);
+        
+        let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
+        assert_eq!(info.path, vec!["中文", "文件名.txt"]);
+    }
+
+    #[test]
+    fn test_directory_file_info_to_bittorrent_value_with_encoding() {
+        // 测试转换到 BittorrentValue 时的编码
+        let info = MetainfoDirectoryFileInfo {
+            length: 4096,
+            path: vec!["dir with spaces".to_string(), "file&name.bin".to_string()],
+        };
+        let value: BittorrentValue = info.into();
+        
+        match value {
+            BittorrentValue::Dict(dict) => {
+                assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(4096)));
+                match dict.get("path") {
+                    Some(BittorrentValue::List(path_list)) => {
+                        assert_eq!(path_list.len(), 2);
+                        assert_eq!(path_list[0], BittorrentValue::String("dir%20with%20spaces".to_string()));
+                        assert_eq!(path_list[1], BittorrentValue::String("file%26name.bin".to_string()));
+                    }
+                    _ => panic!("Expected List for path"),
+                }
+            }
+            _ => panic!("Expected Dict"),
+        }
+    }
+
+    #[test]
+    fn test_full_metainfo_url_encoding_roundtrip() {
+        // 测试完整的 Metainfo 往返，包含 URL 编码
+        let original = Metainfo {
+            announce: "http://tracker.example.com/announce".to_string(),
+            info: MetainfoContent {
+                name: "ubuntu 22.04 LTS".to_string(),
+                piece_length: 524288,
+                pieces: vec![[0xAA; 20], [0xBB; 20]],
+                file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                    files: vec![
+                        MetainfoDirectoryFileInfo {
+                            length: 1024,
+                            path: vec!["ubuntu-22.04-desktop.iso".to_string()],
+                        },
+                        MetainfoDirectoryFileInfo {
+                            length: 2048,
+                            path: vec!["docs".to_string(), "README & INSTALL.txt".to_string()],
+                        },
+                    ],
+                }),
+            },
+        };
+        
+        // 转换为 BittorrentValue 并验证编码
+        let value: BittorrentValue = original.clone().into();
+        
+        // 转换回来应该得到原始数据
+        let back: Metainfo = value.try_into().unwrap();
+        assert_eq!(back.info.name, "ubuntu 22.04 LTS");
+        match back.info.file_info {
+            MetainfoFile::Directory(info) => {
+                assert_eq!(info.files.len(), 2);
+                assert_eq!(info.files[0].path, vec!["ubuntu-22.04-desktop.iso"]);
+                assert_eq!(info.files[1].path, vec!["docs", "README & INSTALL.txt"]);
+            }
+            _ => panic!("Expected Directory"),
         }
     }
 }
