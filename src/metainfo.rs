@@ -1,4 +1,5 @@
 use hex;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -16,6 +17,30 @@ fn is_safe_path_component(component: &str) -> bool {
         && !component.contains('/')
         && !component.contains('\\')
         && !component.contains('\0')
+}
+
+pub fn parse_announce_list(
+    value: BittorrentValue,
+) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
+    let BittorrentValue::List(tiers) = value else {
+        return Err("announce-list must be a list".into());
+    };
+
+    tiers
+        .into_iter()
+        .map(|tier| {
+            let BittorrentValue::List(urls) = tier else {
+                return Err("each announce-list tier must be a list".into());
+            };
+            urls.into_iter()
+                .map(|url| match url {
+                    BittorrentValue::String(url) => Ok(url),
+                    BittorrentValue::Bytes(url) => Ok(String::from_utf8(url)?),
+                    _ => Err("announce-list URL must be a string".into()),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -275,6 +300,8 @@ impl std::fmt::Debug for MetainfoContent {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Metainfo {
     pub announce: String,
+    #[serde(default)]
+    pub announce_list: Option<Vec<Vec<String>>>,
     pub info: MetainfoContent,
 }
 
@@ -295,9 +322,18 @@ impl TryFrom<BittorrentValue> for Metainfo {
                     }
                 };
 
+                let announce_list = value
+                    .remove("announce-list")
+                    .map(parse_announce_list)
+                    .transpose()?;
+
                 let info = value.remove("info").ok_or("info not found")?.try_into()?;
 
-                Ok(Self { announce, info })
+                Ok(Self {
+                    announce,
+                    announce_list,
+                    info,
+                })
             }
             _ => return Err("not a dict".into()),
         }
@@ -306,14 +342,41 @@ impl TryFrom<BittorrentValue> for Metainfo {
 
 impl From<Metainfo> for BittorrentValue {
     fn from(value: Metainfo) -> Self {
-        Self::Dict(BTreeMap::from([
+        let mut dict = BTreeMap::from([
             ("announce".to_string(), Self::String(value.announce)),
             ("info".to_string(), value.info.into()),
-        ]))
+        ]);
+        if let Some(tiers) = value.announce_list {
+            dict.insert(
+                "announce-list".to_string(),
+                Self::List(
+                    tiers
+                        .into_iter()
+                        .map(|tier| Self::List(tier.into_iter().map(Self::String).collect()))
+                        .collect(),
+                ),
+            );
+        }
+        Self::Dict(dict)
     }
 }
 
 impl Metainfo {
+    pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
+        self.tracker_tiers_with_rng(&mut rand::rng())
+    }
+
+    fn tracker_tiers_with_rng<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Vec<Vec<String>> {
+        let mut tiers = match &self.announce_list {
+            Some(tiers) => tiers.clone(),
+            None => vec![vec![self.announce.clone()]],
+        };
+        for tier in &mut tiers {
+            tier.shuffle(rng);
+        }
+        tiers
+    }
+
     /// 对 torrent 文件中原始 bencode `info` 值计算 SHA-1。
     pub fn calculate_info_hash(encoded: &[u8]) -> Result<[u8; 20], Box<dyn std::error::Error>> {
         let (info_start, info_end) = BencodeValue::location_value(encoded, b"info")?;
@@ -357,7 +420,11 @@ impl Metainfo {
             pieces: pieces,
             file_info: MetainfoFile::File(MetainfoFileInfo { length: size }),
         };
-        Ok(Self { announce, info })
+        Ok(Self {
+            announce,
+            announce_list: None,
+            info,
+        })
     }
 
     async fn create_metainfo_from_directory(
@@ -419,7 +486,11 @@ impl Metainfo {
             pieces: pieces,
             file_info: MetainfoFile::Directory(MetainfoDirectoryInfo { files: file_values }),
         };
-        Ok(Self { announce, info })
+        Ok(Self {
+            announce,
+            announce_list: None,
+            info,
+        })
     }
 
     async fn calc_pieces(
@@ -1047,6 +1118,162 @@ mod tests {
     // ============= Metainfo Tests =============
 
     #[test]
+    fn parse_announce_list_preserves_tiers_and_url_order() {
+        let value = BittorrentValue::List(vec![
+            BittorrentValue::List(vec![
+                BittorrentValue::Bytes(b"http://tracker-a/announce".to_vec()),
+                BittorrentValue::String("http://tracker-b/announce".to_string()),
+            ]),
+            BittorrentValue::List(vec![BittorrentValue::Bytes(
+                b"http://backup/announce".to_vec(),
+            )]),
+        ]);
+
+        assert_eq!(
+            parse_announce_list(value).unwrap(),
+            vec![
+                vec![
+                    "http://tracker-a/announce".to_string(),
+                    "http://tracker-b/announce".to_string(),
+                ],
+                vec!["http://backup/announce".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_announce_list_rejects_invalid_nesting_or_url_bytes() {
+        assert!(parse_announce_list(BittorrentValue::String("not-a-list".into())).is_err());
+        assert!(
+            parse_announce_list(BittorrentValue::List(vec![BittorrentValue::String(
+                "not-a-tier".into()
+            )]))
+            .is_err()
+        );
+        assert!(
+            parse_announce_list(BittorrentValue::List(vec![BittorrentValue::List(vec![
+                BittorrentValue::Bytes(vec![0xff]),
+            ])]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn metainfo_parses_and_encodes_optional_announce_list() {
+        let announce_list = BittorrentValue::List(vec![
+            BittorrentValue::List(vec![BittorrentValue::Bytes(
+                b"http://primary/announce".to_vec(),
+            )]),
+            BittorrentValue::List(vec![BittorrentValue::Bytes(
+                b"http://backup/announce".to_vec(),
+            )]),
+        ]);
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(1)),
+        ]));
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "announce".to_string(),
+                BittorrentValue::String("http://fallback/announce".to_string()),
+            ),
+            ("announce-list".to_string(), announce_list),
+            ("info".to_string(), info),
+        ]));
+
+        let metainfo = Metainfo::try_from(value).unwrap();
+        assert_eq!(
+            metainfo.announce_list,
+            Some(vec![
+                vec!["http://primary/announce".to_string()],
+                vec!["http://backup/announce".to_string()],
+            ])
+        );
+
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(metainfo) else {
+            panic!("metainfo must encode as a dictionary");
+        };
+        assert!(matches!(
+            encoded.get("announce-list"),
+            Some(BittorrentValue::List(tiers)) if tiers.len() == 2
+        ));
+    }
+
+    #[test]
+    fn tracker_tiers_prefer_announce_list_and_fall_back_to_announce() {
+        let info = MetainfoContent {
+            name: "test.bin".to_string(),
+            piece_length: 1,
+            pieces: vec![[0; 20]],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+        };
+        let bep12 = Metainfo {
+            announce: "http://ignored/announce".to_string(),
+            announce_list: Some(vec![
+                vec!["http://primary/announce".to_string()],
+                vec!["http://backup/announce".to_string()],
+            ]),
+            info: info.clone(),
+        };
+        let bep03 = Metainfo {
+            announce: "http://only/announce".to_string(),
+            announce_list: None,
+            info,
+        };
+
+        assert_eq!(
+            bep12.tracker_tiers(),
+            vec![
+                vec!["http://primary/announce".to_string()],
+                vec!["http://backup/announce".to_string()],
+            ]
+        );
+        assert_eq!(
+            bep03.tracker_tiers(),
+            vec![vec!["http://only/announce".to_string()]]
+        );
+    }
+
+    #[test]
+    fn tracker_tiers_shuffle_each_tier_with_injected_random_source() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let metainfo = Metainfo {
+            announce: "http://ignored/announce".to_string(),
+            announce_list: Some(vec![
+                vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                vec!["d".to_string(), "e".to_string()],
+            ]),
+            info: MetainfoContent {
+                name: "test.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+        let mut first_rng = StdRng::seed_from_u64(12);
+        let mut second_rng = StdRng::seed_from_u64(12);
+
+        let shuffled = metainfo.tracker_tiers_with_rng(&mut first_rng);
+        assert_eq!(
+            shuffled,
+            metainfo.tracker_tiers_with_rng(&mut second_rng),
+            "the injected seed makes the test deterministic"
+        );
+        let mut first_tier = shuffled[0].clone();
+        first_tier.sort();
+        let mut second_tier = shuffled[1].clone();
+        second_tier.sort();
+        assert_eq!(first_tier, vec!["a", "b", "c"]);
+        assert_eq!(second_tier, vec!["d", "e"]);
+    }
+
+    #[test]
     fn test_metainfo_from_bittorrent_value_success() {
         let pieces = vec![[0u8; 20]];
         let mut info_dict = BTreeMap::new();
@@ -1071,6 +1298,7 @@ mod tests {
 
         let metainfo: Metainfo = value.try_into().unwrap();
         assert_eq!(metainfo.announce, "http://tracker.example.com");
+        assert_eq!(metainfo.announce_list, None);
         assert_eq!(metainfo.info.name, "test.torrent");
         assert_eq!(metainfo.info.piece_length, 16384);
     }
@@ -1193,6 +1421,7 @@ mod tests {
     fn test_metainfo_to_bittorrent_value() {
         let metainfo = Metainfo {
             announce: "http://tracker.test.com/announce".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "myfile.bin".to_string(),
                 piece_length: 8192,
@@ -1220,6 +1449,7 @@ mod tests {
     fn test_metainfo_roundtrip() {
         let original = Metainfo {
             announce: "udp://tracker.opentrackr.org:1337".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "ubuntu.iso".to_string(),
                 piece_length: 524288,
@@ -1237,6 +1467,7 @@ mod tests {
     fn test_metainfo_with_directory_roundtrip() {
         let original = Metainfo {
             announce: "http://tracker.example.com/announce".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "my_folder".to_string(),
                 piece_length: 262144,
@@ -1801,6 +2032,7 @@ mod tests {
         // 测试完整的 Metainfo 往返，包含 URL 编码
         let original = Metainfo {
             announce: "http://tracker.example.com/announce".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "ubuntu 22.04 LTS".to_string(),
                 piece_length: 524288,

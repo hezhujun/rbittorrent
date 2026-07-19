@@ -107,7 +107,7 @@ async fn run(
     let encoded = tokio::fs::read(&torrent_path).await?;
     let info_hash = Metainfo::calculate_info_hash(&encoded)?;
     let metainfo = Metainfo::try_from(BittorrentValue::try_from(BencodeValue::decode(&encoded)?)?)?;
-    let tracker_url = metainfo.announce.clone();
+    let mut tracker_tiers = metainfo.tracker_tiers();
     let file = create_file_item(&torrent_path, &download_directory, metainfo, info_hash);
 
     let listener = bind_peer_listener("0.0.0.0".parse()?, &[6881, 6882, 6883, 0]).await?;
@@ -135,10 +135,11 @@ async fn run(
     );
 
     let tracker = TrackerManager::new();
-    let initial_response = tracker.request(&tracker_url, &tracker_request).await?;
-    if let TrackerResponse::Failed(failure) = &initial_response {
-        return Err(format!("tracker rejected announce: {}", failure.fail_reason).into());
-    }
+    let mut started_trackers = std::collections::HashSet::new();
+    let (tracker_url, initial_response) = tracker
+        .request_tiers(&mut tracker_tiers, &tracker_request, &mut started_trackers)
+        .await?;
+    tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
     if let TrackerResponse::Success(success) = &initial_response {
         tracing::info!(
             interval = success.interval,
@@ -159,7 +160,8 @@ async fn run(
     let result = run_bep03_lifecycle(
         &tracker,
         &TokioTrackerSleeper,
-        &tracker_url,
+        tracker_tiers,
+        started_trackers,
         &tracker_request,
         initial_response,
         &listener,
@@ -238,6 +240,7 @@ mod tests {
     fn file_item_starts_with_all_pieces_unfinished() {
         let metainfo = Metainfo {
             announce: "http://tracker.example/announce".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "file.bin".to_string(),
                 piece_length: 4,

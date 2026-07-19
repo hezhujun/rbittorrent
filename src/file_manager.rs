@@ -463,6 +463,7 @@ mod tests {
             id: "test".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: name.to_string(),
                     piece_length,
@@ -498,6 +499,7 @@ mod tests {
             id: "test".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: "piece.bin".to_string(),
                     piece_length: 5,
@@ -588,6 +590,7 @@ mod tests {
             id: "multi-file".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: "bundle".to_string(),
                     piece_length: 5,

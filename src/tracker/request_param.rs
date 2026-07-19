@@ -8,6 +8,13 @@ pub enum TrackerAnnouncementEvent {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct TrackerTransferStats {
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub left: u64,
+}
+
 impl TrackerAnnouncementEvent {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -71,6 +78,12 @@ impl TrackerRequestParam {
     pub fn set_port_from_listener(&mut self, listener: &TcpListener) -> std::io::Result<()> {
         self.port = listener.local_addr()?.port();
         Ok(())
+    }
+
+    pub fn update_transfer_stats(&mut self, stats: TrackerTransferStats) {
+        self.downloaded = stats.downloaded;
+        self.uploaded = stats.uploaded;
+        self.left = stats.left;
     }
 }
 

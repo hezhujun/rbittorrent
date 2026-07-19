@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03 和 BEP 20 已完成，当前学习 BEP 23。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23 和 BEP 12 已完成，下一项为 BEP 15。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,9 +27,9 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 23 在独立的 `bep23` 分支开发。
+详细状态和路线见 `docs/learning-roadmap.md`。BEP 12 在独立的 `bep12` 分支完成，下一步从该提交创建 `bep15` 分支。
 
-BEP 23 协议实现、mock 集成和本地真实 tracker/seeder 实战已完成：announce 声明 advisory 的 `compact=1`，响应同时支持普通字典列表和 IPv4 compact 字节串；compact 出站连接从真实握手取得远端 id；1 MiB、64 pieces 下载及 SHA-256 校验通过。tracker 返回下载器自身时，入站握手错误现在只丢弃对应 socket，不再终止监听服务。公网 Ubuntu tracker 实战仍被当前网络的 TLS 握手失败阻塞。
+BEP 12 已将可选的顶层 `announce-list` 接入 `Metainfo`，首次、周期和事件 announce 共用 tier fallback，并按 URL 记录 `started`。peer 发布真实传输统计并触发 `completed`，关闭时发送 `stopped`。mock 集成和本地离线第一 tier → 活动第二 tier 的真实故障转移均通过，1 MiB/64 pieces 文件哈希一致；候选失败会持久化到日志。
 
 ## 完成一个小步骤的标准
 

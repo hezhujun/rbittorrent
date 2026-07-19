@@ -38,6 +38,7 @@ async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
     let temp_dir = tempfile::tempdir().unwrap();
     let metainfo = Metainfo {
         announce: "http://tracker.example/announce".to_string(),
+        announce_list: None,
         info: MetainfoContent {
             name: "complete.bin".to_string(),
             piece_length: piece.len() as i64,

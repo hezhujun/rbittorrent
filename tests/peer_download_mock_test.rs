@@ -20,6 +20,7 @@ async fn mock_peer_downloads_verifies_and_writes_one_piece() {
         id: "mock-download".to_string(),
         metainfo: Metainfo {
             announce: "http://tracker.example/announce".to_string(),
+            announce_list: None,
             info: MetainfoContent {
                 name: "download.bin".to_string(),
                 piece_length: piece.len() as i64,

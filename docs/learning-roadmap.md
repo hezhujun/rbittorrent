@@ -220,6 +220,23 @@
 - [x] 将入站握手错误限制在单个 socket 内：错误 peer 被记录并丢弃，监听循环继续接受后续连接；解决本地 tracker 返回下载器自身时全局 fatal 的问题。
 - [ ] 用公网 tracker 完成 BEP 23 实战；当前环境直连和本机代理访问 `torrent.ubuntu.com:443` 均在 TLS 握手阶段失败，独立 `curl` 复现 `SSL_ERROR_SYSCALL`，待在可访问网络中复测。
 
+## BEP 12：多 Tracker 元数据扩展
+
+- [x] 解析 `announce-list` 的 list-of-lists 字节布局，保留 tier 和 URL 顺序，并拒绝错误嵌套类型及非 UTF-8 URL。
+- [x] 将可选 `announce-list` 接入 `Metainfo` 的解析与编码，字段缺失时保持 BEP 03 torrent 的兼容性。
+- [x] 生成 tracker tiers：`announce-list` 存在时忽略顶层 `announce`，缺失时将 `announce` 包装为单 tracker、单 tier；下载入口暂取第一个候选。
+- [x] 生成候选 tiers 时独立随机打乱每个 tier，并通过注入固定种子随机源稳定测试 tracker 不丢失、不跨 tier。
+- [x] 首次 announce 按 tier 和 tier 内当前顺序依次尝试，网络错误或 failure response 后继续，首个成功响应停止 fallback。
+- [x] 首次 announce 成功后将对应 tracker 移到所在 tier 首位，同时保持其他 tracker 和 tier 的相对顺序。
+- [x] 将首次 announce 已提升的 tiers 移交周期循环；每次 reannounce 重新执行 fallback，并在后续周期优先使用最新成功 tracker。
+- [x] 按 tracker URL 分别记录成功的 `started` 状态；周期 fallback 切换到新 tracker 时发送一次 `started`，以后不重复。
+- [x] 关闭周期 tracker 服务时，仅向已成功 `started` 的 tracker 候选发送一次 `stopped` fallback；失败记录日志但不覆盖正常关闭结果。
+- [x] 提供 `completed` announce 入口：仅使用已成功 `started` 的 tracker tiers，并强制发送 `event=completed&left=0`。
+- [x] peer 在最后一个 piece 校验并持久化、`left` 变为 0 后通过 watch 信号即时唤醒 tracker；每个下载生命周期只发送一次 `completed`，初始完整文件跳过。
+- [x] watch 状态携带真实 `downloaded/uploaded/left`，普通周期、`completed` 和 `stopped` announce 使用最新统计；不假设 `downloaded + left` 等于 torrent 总大小。
+- [x] 用完整 bencode metainfo 和 mock HTTP 客户端集成覆盖跨 tier fallback、逐 URL `started`、compact 响应解析及成功 tracker 状态；同 tier 和提升细节由单元测试覆盖。
+- [x] 用本地离线第一 tier、真实 `bittorrent-tracker` 第二 tier 和 WebTorrent seeder 完成故障转移实战；1 MiB/64 pieces 下载、SHA-256、`started → completed → stopped` 均通过。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

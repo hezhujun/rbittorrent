@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::error::Error;
 use std::future::Future;
 use std::time::Duration;
@@ -8,7 +9,9 @@ use urlencoding;
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
-use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
+use crate::tracker::request_param::{
+    TrackerAnnouncementEvent, TrackerRequestParam, TrackerTransferStats,
+};
 use crate::tracker::response::TrackerResponse;
 
 pub fn next_announce_delay(
@@ -88,6 +91,64 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         Ok(resp)
     }
 
+    pub async fn request_tiers(
+        &self,
+        tiers: &mut [Vec<String>],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        let mut last_error = None;
+        for tier_index in 0..tiers.len() {
+            for tracker_index in 0..tiers[tier_index].len() {
+                let tracker = tiers[tier_index][tracker_index].clone();
+                let mut candidate_request = request.clone();
+                if matches!(
+                    request.event,
+                    None | Some(TrackerAnnouncementEvent::Started)
+                ) {
+                    candidate_request.event = if started_trackers.contains(&tracker) {
+                        None
+                    } else {
+                        Some(TrackerAnnouncementEvent::Started)
+                    };
+                }
+                match self.request(&tracker, &candidate_request).await {
+                    Ok(response @ TrackerResponse::Success(_)) => {
+                        if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
+                            started_trackers.insert(tracker.clone());
+                        }
+                        tiers[tier_index].remove(tracker_index);
+                        tiers[tier_index].insert(0, tracker.clone());
+                        return Ok((tracker, response));
+                    }
+                    Ok(TrackerResponse::Failed(failure)) => {
+                        tracing::warn!(
+                            tracker = %tracker,
+                            reason = %failure.fail_reason,
+                            "tracker candidate rejected announce"
+                        );
+                        last_error = Some(format!(
+                            "tracker {tracker} rejected announce: {}",
+                            failure.fail_reason
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            tracker = %tracker,
+                            %error,
+                            "tracker candidate request failed"
+                        );
+                        last_error = Some(format!("tracker {tracker} request failed: {error}"));
+                    }
+                }
+            }
+        }
+
+        Err(last_error
+            .unwrap_or_else(|| "torrent has no tracker URL".to_string())
+            .into())
+    }
+
     pub async fn request_after_interval<S: TrackerSleeper>(
         &self,
         tracker: &str,
@@ -99,6 +160,59 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let mut periodic_request = request.clone();
         periodic_request.event = None;
         self.request(tracker, &periodic_request).await
+    }
+
+    async fn request_event_to_started_trackers(
+        &self,
+        tiers: &mut [Vec<String>],
+        started_trackers: &mut HashSet<String>,
+        request: &TrackerRequestParam,
+        event: TrackerAnnouncementEvent,
+    ) -> Result<Option<(String, TrackerResponse)>, Box<dyn std::error::Error>> {
+        let mut eligible_tiers = tiers
+            .iter()
+            .map(|tier| {
+                tier.iter()
+                    .filter(|tracker| started_trackers.contains(*tracker))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        if eligible_tiers.iter().all(Vec::is_empty) {
+            return Ok(None);
+        }
+
+        let mut event_request = request.clone();
+        event_request.event = Some(event);
+        let (tracker, response) = self
+            .request_tiers(&mut eligible_tiers, &event_request, started_trackers)
+            .await?;
+        for tier in tiers {
+            if let Some(index) = tier.iter().position(|candidate| candidate == &tracker) {
+                let tracker = tier.remove(index);
+                tier.insert(0, tracker);
+                break;
+            }
+        }
+        Ok(Some((tracker, response)))
+    }
+
+    pub async fn request_completed(
+        &self,
+        tiers: &mut [Vec<String>],
+        started_trackers: &mut HashSet<String>,
+        request: &TrackerRequestParam,
+        stats: TrackerTransferStats,
+    ) -> Result<Option<(String, TrackerResponse)>, Box<dyn std::error::Error>> {
+        let mut completed_request = request.clone();
+        completed_request.update_transfer_stats(stats);
+        self.request_event_to_started_trackers(
+            tiers,
+            started_trackers,
+            &completed_request,
+            TrackerAnnouncementEvent::Completed,
+        )
+        .await
     }
 
     pub async fn request_with_event(
@@ -114,28 +228,91 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
 
     pub async fn run_periodic_announces<S: TrackerSleeper>(
         &self,
-        tracker: &str,
+        mut tracker_tiers: Vec<Vec<String>>,
+        mut started_trackers: HashSet<String>,
         request: &TrackerRequestParam,
         mut latest_response: TrackerResponse,
         sleeper: &S,
+        mut transfer_stats: tokio::sync::watch::Receiver<TrackerTransferStats>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
         let mut periodic_request = request.clone();
         periodic_request.event = None;
+        let mut completed_announced = request.left == 0;
+        let mut stats_open = true;
         loop {
+            periodic_request.update_transfer_stats(*transfer_stats.borrow());
             if *shutdown.borrow() {
+                if let Err(error) = self
+                    .request_event_to_started_trackers(
+                        &mut tracker_tiers,
+                        &mut started_trackers,
+                        &periodic_request,
+                        TrackerAnnouncementEvent::Stopped,
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "stopped tracker announce failed");
+                }
                 return Ok(latest_response);
             }
             let delay = next_announce_delay(&latest_response)?;
-            tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(latest_response);
+            let wait = sleeper.sleep(delay);
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            periodic_request.update_transfer_stats(*transfer_stats.borrow());
+                            if let Err(error) = self
+                                .request_event_to_started_trackers(
+                                    &mut tracker_tiers,
+                                    &mut started_trackers,
+                                    &periodic_request,
+                                    TrackerAnnouncementEvent::Stopped,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%error, "stopped tracker announce failed");
+                            }
+                            return Ok(latest_response);
+                        }
                     }
-                }
-                _ = sleeper.sleep(delay) => {
-                    latest_response = self.request(tracker, &periodic_request).await?;
+                    changed = transfer_stats.changed(), if stats_open => {
+                        if changed.is_err() {
+                            stats_open = false;
+                            continue;
+                        }
+                        let stats = *transfer_stats.borrow();
+                        periodic_request.update_transfer_stats(stats);
+                        if stats.left == 0 && !completed_announced {
+                            completed_announced = true;
+                            match self
+                                .request_completed(
+                                    &mut tracker_tiers,
+                                    &mut started_trackers,
+                                    &periodic_request,
+                                    stats,
+                                )
+                                .await
+                            {
+                                Ok(Some((_tracker, response))) => latest_response = response,
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(%error, "completed tracker announce failed"),
+                            }
+                        }
+                    }
+                    _ = &mut wait => {
+                        (_, latest_response) = self
+                            .request_tiers(
+                                &mut tracker_tiers,
+                                &periodic_request,
+                                &mut started_trackers,
+                            )
+                            .await?;
+                        break;
+                    }
                 }
             }
         }
@@ -182,6 +359,7 @@ impl TrackerRequestParam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     struct MockTrackerHttpClient {
@@ -210,6 +388,19 @@ mod tests {
         }
     }
 
+    struct TieredTrackerHttpClient {
+        responses: Mutex<VecDeque<Result<Vec<u8>, &'static str>>>,
+        urls: Arc<Mutex<Vec<Url>>>,
+    }
+
+    impl TrackerHttpClient for TieredTrackerHttpClient {
+        fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            self.urls.lock().unwrap().push(url);
+            let response = self.responses.lock().unwrap().pop_front().unwrap();
+            async move { response.map_err(|message| std::io::Error::other(message).into()) }
+        }
+    }
+
     struct RecordingTrackerSleeper {
         durations: Arc<Mutex<Vec<Duration>>>,
     }
@@ -227,6 +418,37 @@ mod tests {
         durations: Arc<Mutex<Vec<Duration>>>,
         stop_after: usize,
         shutdown: tokio::sync::watch::Sender<bool>,
+    }
+
+    struct CompletingTrackerSleeper {
+        calls: Arc<Mutex<u64>>,
+        transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl TrackerSleeper for CompletingTrackerSleeper {
+        fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> + Send {
+            let calls = Arc::clone(&self.calls);
+            let transfer_stats = self.transfer_stats.clone();
+            let shutdown = self.shutdown.clone();
+            async move {
+                let call = {
+                    let mut calls = calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if call == 1 {
+                    let _ = transfer_stats.send(TrackerTransferStats {
+                        downloaded: 5,
+                        uploaded: 2,
+                        left: 0,
+                    });
+                } else {
+                    let _ = shutdown.send(true);
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
     }
 
     impl TrackerSleeper for StoppingTrackerSleeper {
@@ -274,6 +496,127 @@ mod tests {
             TrackerResponse::Failed(crate::tracker::response::TrackerResponseFailInfo {
                 fail_reason: "mock error".to_string(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn request_tiers_tries_every_tracker_in_tier_order_until_success() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Err("offline"),
+                Ok(b"d14:failure reason8:rejectede".to_vec()),
+                Ok(b"d8:intervali30e5:peerslee".to_vec()),
+            ])),
+            urls: Arc::clone(&urls),
+        });
+        let mut tiers = vec![
+            vec![
+                "http://first/announce".to_string(),
+                "http://second/announce".to_string(),
+            ],
+            vec!["http://backup/announce".to_string()],
+        ];
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+
+        let (tracker, response) = manager
+            .request_tiers(&mut tiers, &request, &mut HashSet::new())
+            .await
+            .unwrap();
+
+        assert_eq!(tracker, "http://backup/announce");
+        assert!(matches!(response, TrackerResponse::Success(_)));
+        assert_eq!(
+            urls.lock()
+                .unwrap()
+                .iter()
+                .map(|url| url.host_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            vec!["first", "second", "backup"]
+        );
+        assert_eq!(
+            tiers[0],
+            vec!["http://first/announce", "http://second/announce"]
+        );
+        assert_eq!(tiers[1], vec!["http://backup/announce"]);
+    }
+
+    #[tokio::test]
+    async fn request_tiers_rejects_empty_tracker_candidates() {
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+
+        let error = manager
+            .request_tiers(&mut [], &request, &mut HashSet::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "torrent has no tracker URL");
+    }
+
+    #[tokio::test]
+    async fn request_tiers_moves_successful_tracker_to_front_of_its_tier() {
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Err("offline"),
+                Ok(b"d8:intervali30e5:peerslee".to_vec()),
+            ])),
+            urls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut tiers = vec![
+            vec![
+                "http://first/announce".to_string(),
+                "http://winner/announce".to_string(),
+                "http://untried/announce".to_string(),
+            ],
+            vec!["http://backup/announce".to_string()],
+        ];
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+
+        manager
+            .request_tiers(&mut tiers, &request, &mut HashSet::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tiers,
+            vec![
+                vec![
+                    "http://winner/announce".to_string(),
+                    "http://first/announce".to_string(),
+                    "http://untried/announce".to_string(),
+                ],
+                vec!["http://backup/announce".to_string()],
+            ]
         );
     }
 
@@ -471,10 +814,17 @@ mod tests {
 
         let latest = manager
             .run_periodic_announces(
-                "http://tracker.example/announce",
+                vec![vec!["http://tracker.example/announce".to_string()]],
+                HashSet::from(["http://tracker.example/announce".to_string()]),
                 &request,
                 initial_response,
                 &sleeper,
+                tokio::sync::watch::channel(TrackerTransferStats {
+                    downloaded: 0,
+                    uploaded: 0,
+                    left: 1,
+                })
+                .1,
                 shutdown_receiver,
             )
             .await
@@ -484,7 +834,13 @@ mod tests {
             *durations.lock().unwrap(),
             vec![Duration::from_secs(15), Duration::from_secs(30)]
         );
-        assert_eq!(urls.lock().unwrap().len(), 1);
+        let urls = urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(
+            urls[1]
+                .query_pairs()
+                .any(|(key, value)| key == "event" && value == "stopped")
+        );
         assert!(matches!(
             latest,
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
@@ -492,6 +848,261 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn periodic_announces_reuse_promoted_tracker_tier_order() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Err("first tracker offline"),
+                Ok(b"d8:intervali20e5:peerslee".to_vec()),
+                Ok(b"d8:intervali30e5:peerslee".to_vec()),
+                Ok(b"d8:intervali30e5:peerslee".to_vec()),
+            ])),
+            urls: Arc::clone(&urls),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let initial_response =
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 10,
+                peers: Vec::new(),
+            });
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let sleeper = StoppingTrackerSleeper {
+            durations: Arc::new(Mutex::new(Vec::new())),
+            stop_after: 3,
+            shutdown: shutdown_sender,
+        };
+
+        let latest = manager
+            .run_periodic_announces(
+                vec![vec![
+                    "http://first/announce".to_string(),
+                    "http://winner/announce".to_string(),
+                ]],
+                HashSet::from(["http://first/announce".to_string()]),
+                &request,
+                initial_response,
+                &sleeper,
+                tokio::sync::watch::channel(TrackerTransferStats {
+                    downloaded: 0,
+                    uploaded: 0,
+                    left: 1,
+                })
+                .1,
+                shutdown_receiver,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            urls.lock()
+                .unwrap()
+                .iter()
+                .map(|url| url.host_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            vec!["first", "winner", "winner", "winner"]
+        );
+        let urls = urls.lock().unwrap();
+        let events = urls
+            .iter()
+            .map(|url| {
+                url.query_pairs()
+                    .find(|(key, _)| key == "event")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![
+                None,
+                Some("started".to_string()),
+                None,
+                Some("stopped".to_string()),
+            ]
+        );
+        assert!(matches!(
+            latest,
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 30,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn periodic_tracker_sends_completed_once_when_completion_signal_changes() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingTrackerHttpClient {
+            response: b"d8:intervali30e5:peerslee".to_vec(),
+            urls: Arc::clone(&urls),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let initial_response =
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 10,
+                peers: Vec::new(),
+            });
+        let (transfer_stats_sender, transfer_stats_receiver) =
+            tokio::sync::watch::channel(TrackerTransferStats {
+                downloaded: 0,
+                uploaded: 0,
+                left: 5,
+            });
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let sleeper = CompletingTrackerSleeper {
+            calls: Arc::new(Mutex::new(0)),
+            transfer_stats: transfer_stats_sender,
+            shutdown: shutdown_sender,
+        };
+
+        manager
+            .run_periodic_announces(
+                vec![vec!["http://active/announce".to_string()]],
+                HashSet::from(["http://active/announce".to_string()]),
+                &request,
+                initial_response,
+                &sleeper,
+                transfer_stats_receiver,
+                shutdown_receiver,
+            )
+            .await
+            .unwrap();
+
+        let events = urls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|url| {
+                url.query_pairs()
+                    .find(|(key, _)| key == "event")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![
+                None,
+                Some("completed".to_string()),
+                Some("stopped".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_announce_skips_trackers_that_never_started_successfully() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingTrackerHttpClient {
+            response: b"d8:intervali30e5:peerslee".to_vec(),
+            urls: Arc::clone(&urls),
+        });
+        let mut tiers = vec![vec![
+            "http://never-started/announce".to_string(),
+            "http://active/announce".to_string(),
+        ]];
+        let mut started = HashSet::from(["http://active/announce".to_string()]);
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+
+        manager
+            .request_event_to_started_trackers(
+                &mut tiers,
+                &mut started,
+                &request,
+                TrackerAnnouncementEvent::Stopped,
+            )
+            .await
+            .unwrap();
+
+        let urls = urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("active"));
+        assert!(
+            urls[0]
+                .query_pairs()
+                .any(|(key, value)| key == "event" && value == "stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_announce_uses_started_tracker_with_zero_left() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingTrackerHttpClient {
+            response: b"d8:intervali30e5:peerslee".to_vec(),
+            urls: Arc::clone(&urls),
+        });
+        let mut tiers = vec![vec![
+            "http://never-started/announce".to_string(),
+            "http://active/announce".to_string(),
+        ]];
+        let mut started = HashSet::from(["http://active/announce".to_string()]);
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 10,
+            left: 5,
+            event: None,
+        };
+
+        manager
+            .request_completed(
+                &mut tiers,
+                &mut started,
+                &request,
+                TrackerTransferStats {
+                    downloaded: 10,
+                    uploaded: 0,
+                    left: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let urls = urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("active"));
+        let query = urls[0]
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            query.get("event").map(|value| value.as_ref()),
+            Some("completed")
+        );
+        assert_eq!(query.get("left").map(|value| value.as_ref()), Some("0"));
+        assert_eq!(
+            query.get("downloaded").map(|value| value.as_ref()),
+            Some("10")
+        );
     }
 
     #[test]

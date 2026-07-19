@@ -10,6 +10,7 @@ use crate::peer::session::{
     run_inbound_peer_service_with_channel,
 };
 use crate::tracker::request_param::TrackerRequestParam;
+use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, TrackerSleeper};
 
@@ -184,7 +185,8 @@ fn spawn_outbound_connect(
 pub async fn run_bep03_lifecycle<C, S>(
     tracker_manager: &TrackerManager<C>,
     sleeper: &S,
-    tracker_url: &str,
+    tracker_tiers: Vec<Vec<String>>,
+    started_trackers: std::collections::HashSet<String>,
     tracker_request: &TrackerRequestParam,
     initial_tracker_response: TrackerResponse,
     listener: &TcpListener,
@@ -214,6 +216,12 @@ where
         std::sync::Arc::new(tokio::sync::Semaphore::new(max_outbound_sessions));
     let inbound_session_slots =
         std::sync::Arc::new(tokio::sync::Semaphore::new(max_inbound_sessions));
+    let (transfer_stats_sender, transfer_stats_receiver) =
+        tokio::sync::watch::channel(TrackerTransferStats {
+            downloaded: tracker_request.downloaded,
+            uploaded: tracker_request.uploaded,
+            left: tracker_request.left,
+        });
     let connector = tokio::spawn(connect_tracker_peers(
         tracker_peers,
         info_hash,
@@ -229,10 +237,12 @@ where
         shutdown.subscribe(),
     ));
     let tracker = tracker_manager.run_periodic_announces(
-        tracker_url,
+        tracker_tiers,
+        started_trackers,
         tracker_request,
         initial_tracker_response,
         sleeper,
+        transfer_stats_receiver,
         shutdown.subscribe(),
     );
     let peers = run_inbound_peer_service_with_channel(
@@ -247,6 +257,7 @@ where
         accepted_sender,
         accepted_receiver,
         inbound_session_slots,
+        transfer_stats_sender,
         shutdown.subscribe(),
     );
     tokio::pin!(tracker);
@@ -280,16 +291,20 @@ mod tests {
     use crate::tracker::response::TrackerResponseSuccessInfo;
     use once_cell::sync::OnceCell;
     use sha1::{Digest, Sha1};
+    use std::sync::{Arc, Mutex};
     use url::Url;
 
-    struct NoRequestClient;
+    struct RecordingStoppedClient {
+        urls: Arc<Mutex<Vec<Url>>>,
+    }
 
-    impl TrackerHttpClient for NoRequestClient {
+    impl TrackerHttpClient for RecordingStoppedClient {
         fn get(
             &self,
-            _url: Url,
+            url: Url,
         ) -> impl std::future::Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-            async { panic!("stopped lifecycle must not request tracker") }
+            self.urls.lock().unwrap().push(url);
+            async { Ok(b"d8:intervali30e5:peerslee".to_vec()) }
         }
     }
 
@@ -308,6 +323,7 @@ mod tests {
             id: "lifecycle".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 1,
@@ -347,13 +363,17 @@ mod tests {
                 port: 6881,
             }],
         });
-        let manager = TrackerManager::with_client(NoRequestClient);
+        let tracker_urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingStoppedClient {
+            urls: Arc::clone(&tracker_urls),
+        });
         let (shutdown, _) = tokio::sync::watch::channel(true);
 
         let result = run_bep03_lifecycle(
             &manager,
             &PendingSleeper,
-            "http://tracker.example/announce",
+            vec![vec!["http://tracker.example/announce".to_string()]],
+            std::collections::HashSet::from(["http://tracker.example/announce".to_string()]),
             &request,
             initial,
             &listener,
@@ -377,6 +397,13 @@ mod tests {
         ));
         assert_eq!(result.peer_service.accepted_count, 0);
         assert!(result.peer_service.sessions.is_empty());
+        let tracker_urls = tracker_urls.lock().unwrap();
+        assert_eq!(tracker_urls.len(), 1);
+        assert!(
+            tracker_urls[0]
+                .query_pairs()
+                .any(|(key, value)| key == "event" && value == "stopped")
+        );
         assert_eq!(result.outbound_failures.len(), 1);
         assert!(
             result.outbound_failures[0]

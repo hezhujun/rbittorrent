@@ -15,6 +15,7 @@ use crate::peer::handshake::Handshake;
 use crate::peer::message::{PeerMessage, PeerMessageReadError};
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::state::PeerState;
+use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
 
 #[derive(Debug, Default)]
@@ -109,6 +110,7 @@ pub struct PeerSessionStats {
 pub struct SharedDownloadState {
     pub file: FileItem,
     pub claims: PieceClaims,
+    transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
 }
 
 #[derive(Debug)]
@@ -231,7 +233,23 @@ async fn report_download_progress(
 impl SharedDownloadState {
     pub fn new(file: FileItem) -> Self {
         let claims = PieceClaims::new(&file.finished_pieces);
-        Self { file, claims }
+        Self {
+            file,
+            claims,
+            transfer_stats: None,
+        }
+    }
+
+    fn new_with_transfer_stats(
+        file: FileItem,
+        transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
+    ) -> Self {
+        let claims = PieceClaims::new(&file.finished_pieces);
+        Self {
+            file,
+            claims,
+            transfer_stats: Some(transfer_stats),
+        }
     }
 }
 
@@ -657,10 +675,14 @@ where
                 }
             };
 
-            let (downloaded, uploaded) = {
+            let (downloaded, uploaded, transfer_stats) = {
                 let mut shared = shared.lock().await;
-                let SharedDownloadState { file, claims } = &mut *shared;
-                match self
+                let SharedDownloadState {
+                    file,
+                    claims,
+                    transfer_stats,
+                } = &mut *shared;
+                let (downloaded, uploaded) = match self
                     .process_received_with_claims(&message, file, claims)
                     .await
                 {
@@ -669,8 +691,26 @@ where
                         self.release_current_claim(claims)?;
                         return Err(error);
                     }
-                }
+                };
+                let transfer_stats = (downloaded || uploaded)
+                    .then(|| {
+                        transfer_stats.as_ref().map(|sender| {
+                            (
+                                sender.clone(),
+                                TrackerTransferStats {
+                                    downloaded: file.downloaded,
+                                    uploaded: file.uploaded,
+                                    left: file.left,
+                                },
+                            )
+                        })
+                    })
+                    .flatten();
+                (downloaded, uploaded, transfer_stats)
             };
+            if let Some((sender, stats)) = transfer_stats {
+                let _ = sender.send(stats);
+            }
             stats.received_messages = stats
                 .received_messages
                 .checked_add(1)
@@ -1068,6 +1108,11 @@ pub async fn run_inbound_peer_service(
         }
         Ok::<(), Box<dyn Error>>(())
     };
+    let (transfer_stats, _) = tokio::sync::watch::channel(TrackerTransferStats {
+        downloaded: file.downloaded,
+        uploaded: file.uploaded,
+        left: file.left,
+    });
     let service = run_inbound_peer_service_with_channel(
         listener,
         info_hash,
@@ -1080,6 +1125,7 @@ pub async fn run_inbound_peer_service(
         accepted_sender,
         accepted_receiver,
         session_slots,
+        transfer_stats,
         shutdown,
     );
     let (feed_result, service_result) = tokio::join!(feed_initial, service);
@@ -1100,10 +1146,13 @@ pub async fn run_inbound_peer_service_with_channel(
     accepted_sender: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     accepted_receiver: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<InboundPeerServiceResult, Box<dyn Error>> {
     let local_verified_pieces = file.verified_pieces.clone();
-    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(
+        SharedDownloadState::new_with_transfer_stats(file, transfer_stats),
+    ));
     let accept = accept_peer_sessions_until_shutdown(
         listener,
         info_hash,
@@ -1493,6 +1542,7 @@ mod tests {
             id: "progress".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 500,
@@ -4436,6 +4486,7 @@ mod tests {
             id: "upload".to_string(),
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
                 info: MetainfoContent {
                     name: "upload.bin".to_string(),
                     piece_length: 5,

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "tracker": "node tracker.mjs",
-    "seed": "node seed.mjs"
+    "seed": "node seed.mjs",
+    "seed:bep12": "node seed-bep12.mjs"
   },
   "dependencies": {
     "bittorrent-tracker": "11.2.3",
