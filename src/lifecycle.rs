@@ -170,17 +170,9 @@ fn spawn_outbound_connect(
             } => result,
         };
         match result {
-            Ok(mut session) => {
+            Ok((remote_handshake, mut session)) => {
                 session.set_admission_permit(session_permit);
-                permit.send((
-                    address,
-                    Handshake {
-                        reserved: [0; 8],
-                        info_hash,
-                        peer_id: peer.peer_id,
-                    },
-                    session,
-                ));
+                permit.send((address, remote_handshake, session));
                 (peer, Ok(()))
             }
             Err(error) => (peer, Err(error)),
@@ -350,7 +342,7 @@ mod tests {
         let initial = TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval: 30,
             peers: vec![PeerInfo {
-                peer_id: [3; 20],
+                peer_id: Some([3; 20]),
                 ip: "not-an-ip".to_string(),
                 port: 6881,
             }],

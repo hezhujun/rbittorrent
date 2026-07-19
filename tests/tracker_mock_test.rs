@@ -89,6 +89,7 @@ async fn tracker_announce_builds_url_and_parses_peer_response() {
         Some("20")
     );
     assert_eq!(query_pairs.get("left").map(String::as_str), Some("30"));
+    assert_eq!(query_pairs.get("compact").map(String::as_str), Some("1"));
     assert_eq!(
         query_pairs.get("event").map(String::as_str),
         Some("started")
@@ -99,7 +100,58 @@ async fn tracker_announce_builds_url_and_parses_peer_response() {
     };
     assert_eq!(success.interval, 1800);
     assert_eq!(success.peers.len(), 1);
-    assert_eq!(success.peers[0].peer_id, remote_peer_id);
+    assert_eq!(success.peers[0].peer_id, Some(remote_peer_id));
+    assert_eq!(success.peers[0].ip, "127.0.0.1");
+    assert_eq!(success.peers[0].port, 6881);
+}
+
+#[tokio::test]
+async fn tracker_announce_requests_and_parses_compact_peers() {
+    let tracker_response = BencodeValue::Dict(BTreeMap::from([
+        (b"interval".to_vec(), BencodeValue::Integer(1800)),
+        (
+            b"peers".to_vec(),
+            BencodeValue::String(vec![127, 0, 0, 1, 0x1a, 0xe1]),
+        ),
+    ]))
+    .encode();
+    let manager = TrackerManager::with_client(RecordingMockHttpClient {
+        requested_url: Mutex::new(None),
+        response: tracker_response,
+    });
+    let request = TrackerRequestParam {
+        info_hash: [0x11; 20],
+        peer_id: *b"-RB0001-LOCAL--PEER1",
+        ip: None,
+        port: 6882,
+        uploaded: 0,
+        downloaded: 0,
+        left: 5,
+        event: Some(TrackerAnnouncementEvent::Started),
+    };
+
+    let response = manager
+        .request("http://tracker.example/announce", &request)
+        .await
+        .unwrap();
+
+    let requested_url = manager
+        .tracker_client
+        .requested_url
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(
+        requested_url
+            .query_pairs()
+            .any(|(key, value)| key == "compact" && value == "1")
+    );
+    let TrackerResponse::Success(success) = response else {
+        panic!("expected successful tracker response");
+    };
+    assert_eq!(success.peers.len(), 1);
+    assert_eq!(success.peers[0].peer_id, None);
     assert_eq!(success.peers[0].ip, "127.0.0.1");
     assert_eq!(success.peers[0].port, 6881);
 }
@@ -159,6 +211,6 @@ async fn tracker_response_peer_connects_to_local_tcp_listener() {
 
     server.await.unwrap();
     assert_eq!(marker, [0x2a]);
-    assert_eq!(success.peers[0].peer_id, remote_peer_id);
+    assert_eq!(success.peers[0].peer_id, Some(remote_peer_id));
     assert_eq!(success.peers[0].port, peer_port);
 }

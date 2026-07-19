@@ -1,11 +1,40 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use crate::bittorrent_value::BittorrentValue;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct CompactPeerInfo {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+}
+
+pub fn parse_compact_ipv4_peers(
+    encoded: &[u8],
+) -> Result<Vec<CompactPeerInfo>, Box<dyn std::error::Error>> {
+    if encoded.len() % 6 != 0 {
+        return Err("compact peer list length must be divisible by 6".into());
+    }
+
+    encoded
+        .chunks_exact(6)
+        .map(|peer| {
+            let port = u16::from_be_bytes([peer[4], peer[5]]);
+            if port == 0 {
+                return Err("compact peer port must be positive".into());
+            }
+            Ok(CompactPeerInfo {
+                ip: Ipv4Addr::new(peer[0], peer[1], peer[2], peer[3]),
+                port,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
-    pub peer_id: [u8; 20],
+    pub peer_id: Option<[u8; 20]>,
     pub ip: String,
     pub port: u16,
 }
@@ -40,7 +69,11 @@ impl TryFrom<BittorrentValue> for PeerInfo {
                     return Err("port must be positive".into());
                 }
 
-                Ok(PeerInfo { peer_id, ip, port })
+                Ok(PeerInfo {
+                    peer_id: Some(peer_id),
+                    ip,
+                    port,
+                })
             }
             _ => Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -52,17 +85,20 @@ impl TryFrom<BittorrentValue> for PeerInfo {
 
 impl From<PeerInfo> for BittorrentValue {
     fn from(peer_info: PeerInfo) -> Self {
-        BittorrentValue::Dict(BTreeMap::from([
-            (
-                "peer id".to_string(),
-                BittorrentValue::Bytes(peer_info.peer_id.to_vec()),
-            ),
+        let mut dict = BTreeMap::from([
             ("ip".to_string(), BittorrentValue::String(peer_info.ip)),
             (
                 "port".to_string(),
                 BittorrentValue::Integer(peer_info.port as i64),
             ),
-        ]))
+        ]);
+        if let Some(peer_id) = peer_info.peer_id {
+            dict.insert(
+                "peer id".to_string(),
+                BittorrentValue::Bytes(peer_id.to_vec()),
+            );
+        }
+        BittorrentValue::Dict(dict)
     }
 }
 
@@ -116,7 +152,22 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
                                 .into_iter()
                                 .map(|peer| peer.try_into())
                                 .collect::<Result<Vec<_>, _>>()?,
-                            _ => return Err("peers must be a list".into()),
+                            BittorrentValue::Bytes(peers) => {
+                                let peers = parse_compact_ipv4_peers(&peers)?;
+                                tracing::info!(
+                                    peers = peers.len(),
+                                    "tracker returned compact IPv4 peer list"
+                                );
+                                peers
+                                    .into_iter()
+                                    .map(|peer| PeerInfo {
+                                        peer_id: None,
+                                        ip: peer.ip.to_string(),
+                                        port: peer.port,
+                                    })
+                                    .collect()
+                            }
+                            _ => return Err("peers must be a list or compact byte string".into()),
                         };
                     Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                         interval,
@@ -156,12 +207,67 @@ mod tests {
 
     fn create_test_peer_info() -> PeerInfo {
         PeerInfo {
-            peer_id: [
+            peer_id: Some([
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-            ],
+            ]),
             ip: "192.0.2.1".to_string(),
             port: 6881,
         }
+    }
+
+    #[test]
+    fn parses_compact_ipv4_peers_in_network_byte_order() {
+        let encoded = [
+            127, 0, 0, 1, 0x1a, 0xe1, // 6881
+            192, 0, 2, 2, 0x01, 0xbb, // 443
+        ];
+
+        let peers = parse_compact_ipv4_peers(&encoded).unwrap();
+
+        assert_eq!(
+            peers,
+            vec![
+                CompactPeerInfo {
+                    ip: Ipv4Addr::new(127, 0, 0, 1),
+                    port: 6881,
+                },
+                CompactPeerInfo {
+                    ip: Ipv4Addr::new(192, 0, 2, 2),
+                    port: 443,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_compact_peer_or_zero_port() {
+        assert!(parse_compact_ipv4_peers(&[127, 0, 0, 1, 0x1a]).is_err());
+        assert!(parse_compact_ipv4_peers(&[127, 0, 0, 1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn tracker_response_accepts_compact_peer_byte_string_without_peer_id() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("interval".to_string(), BittorrentValue::Integer(1800)),
+            (
+                "peers".to_string(),
+                BittorrentValue::Bytes(vec![127, 0, 0, 1, 0x1a, 0xe1]),
+            ),
+        ]));
+
+        let response = TrackerResponse::try_from(value).unwrap();
+
+        let TrackerResponse::Success(success) = response else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(
+            success.peers,
+            vec![PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 6881,
+            }]
+        );
     }
 
     #[test]
@@ -291,7 +397,7 @@ mod tests {
         ];
 
         let peer_info = PeerInfo {
-            peer_id: raw_peer_id,
+            peer_id: Some(raw_peer_id),
             ip: "192.0.2.1".to_string(),
             port: 6881,
         };
@@ -308,14 +414,14 @@ mod tests {
 
         let decoded: PeerInfo = value.try_into().unwrap();
 
-        assert_eq!(decoded.peer_id, raw_peer_id);
+        assert_eq!(decoded.peer_id, Some(raw_peer_id));
     }
 
     #[test]
     fn test_tracker_response_success() {
         let peer1 = create_test_peer_info();
         let peer2 = PeerInfo {
-            peer_id: [2; 20],
+            peer_id: Some([2; 20]),
             ip: "10.0.0.1".to_string(),
             port: 6882,
         };

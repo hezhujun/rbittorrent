@@ -154,7 +154,7 @@ async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
     )
     .await
     .unwrap();
-    assert_eq!(remote_handshake.peer_id, tracker_peer.peer_id);
+    assert_eq!(Some(remote_handshake.peer_id), tracker_peer.peer_id);
     assert_eq!(initial_bitfield, None);
     assert!(state.am_interested);
     assert!(!state.peer_choking);

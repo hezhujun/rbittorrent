@@ -211,6 +211,15 @@
 - [x] 解析 Azureus 风格 `-XXdddd-` 前缀，保留两字节客户端代码和四字节版本字段，并拒绝错误分隔符或非数字版本。
 - [x] 未知或历史 peer id 格式安全返回未识别，不影响握手和下载；暂不实现低收益的完整历史客户端格式表。
 
+## BEP 23：Tracker 紧凑 Peer 列表
+
+- [x] 按每项 6 字节、大端序解析 IPv4 地址和端口，拒绝非 6 倍数长度及零端口。
+- [x] 用可选 peer id 统一 compact peers 与 BEP 03 普通字典列表；compact 出站连接使用真实远端握手 id，并继续拒绝连接到自己。
+- [x] 在 announce 请求中声明 advisory 的 `compact=1`，并用 mock tracker 覆盖完整 compact 请求与响应流程，同时保留普通列表支持。
+- [x] 用本地真实 `bittorrent-tracker` 和 WebTorrent seeder 完成 compact announce/response 实战：下载 1 MiB、64 pieces，输出文件与源文件 SHA-256 一致。
+- [x] 将入站握手错误限制在单个 socket 内：错误 peer 被记录并丢弃，监听循环继续接受后续连接；解决本地 tracker 返回下载器自身时全局 fatal 的问题。
+- [ ] 用公网 tracker 完成 BEP 23 实战；当前环境直连和本机代理访问 `torrent.ubuntu.com:443` 均在 TLS 握手阶段失败，独立 `curl` 复现 `SSL_ERROR_SYSCALL`，待在可访问网络中复测。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

@@ -154,7 +154,8 @@ impl TrackerRequestParam {
                 .append_pair("port", &self.port.to_string())
                 .append_pair("uploaded", &self.uploaded.to_string())
                 .append_pair("downloaded", &self.downloaded.to_string())
-                .append_pair("left", &self.left.to_string());
+                .append_pair("left", &self.left.to_string())
+                .append_pair("compact", "1");
 
             if let Some(ip) = self.ip.as_ref().filter(|ip| !ip.is_empty()) {
                 query.append_pair("ip", ip);

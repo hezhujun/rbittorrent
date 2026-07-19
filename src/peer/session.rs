@@ -792,16 +792,16 @@ pub async fn connect_peer_session(
     connection_timeout: Duration,
     handshake_timeout: Duration,
     message_timeout: Duration,
-) -> Result<PeerSession<TcpStream>, Box<dyn Error>> {
-    if peer.peer_id == local_peer_id {
+) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    if peer.peer_id == Some(local_peer_id) {
         return Err("peer id matches local peer id".into());
     }
     let mut stream = connect_to_peer(peer, connection_timeout).await?;
-    let (_, state) = exchange_handshake_and_initial_messages(
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         info_hash,
         local_peer_id,
-        Some(peer.peer_id),
+        peer.peer_id,
         Some(local_verified_pieces),
         false,
         handshake_timeout,
@@ -811,7 +811,7 @@ pub async fn connect_peer_session(
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
     session.configure_piece_availability(local_verified_pieces.len())?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece);
-    Ok(session)
+    Ok((remote_handshake, session))
 }
 
 pub async fn accept_peer_session(
@@ -910,8 +910,10 @@ pub async fn accept_peer_sessions_until_shutdown(
                 }
             }
             accepted = async {
-                accept_next_peer_session(
-                    listener,
+                let (stream, remote_address) = listener.accept().await
+                    .map_err(|error| format!("failed to accept peer connection: {error}"))?;
+                let session = accept_peer_session(
+                    stream,
                     info_hash,
                     local_peer_id,
                     local_verified_pieces,
@@ -920,15 +922,23 @@ pub async fn accept_peer_sessions_until_shutdown(
                     message_timeout,
                 )
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| (remote_address, error.to_string()));
+                Ok::<_, String>((remote_address, session))
             } => {
-                let (address, handshake, mut session) =
+                let (address, session) =
                     accepted.map_err(|error| -> Box<dyn Error> { error.into() })?;
-                session.set_admission_permit(session_permit);
-                channel_permit.send((address, handshake, session));
-                accepted_count = accepted_count
-                    .checked_add(1)
-                    .ok_or("accepted peer count overflow")?;
+                match session {
+                    Ok((handshake, mut session)) => {
+                        session.set_admission_permit(session_permit);
+                        channel_permit.send((address, handshake, session));
+                        accepted_count = accepted_count
+                            .checked_add(1)
+                            .ok_or("accepted peer count overflow")?;
+                    }
+                    Err((address, error)) => {
+                        tracing::warn!(peer = %address, %error, "inbound peer handshake failed");
+                    }
+                }
             }
         }
     }
@@ -1518,7 +1528,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let peer = PeerInfo {
-            peer_id: REMOTE_PEER_ID,
+            peer_id: Some(REMOTE_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port,
         };
@@ -1548,7 +1558,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let peer = PeerInfo {
-            peer_id: REMOTE_PEER_ID,
+            peer_id: Some(REMOTE_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port,
         };
@@ -1801,9 +1811,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbound_listener_continues_after_rejected_peer_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            accept_peer_sessions_until_shutdown(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                sender,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                shutdown,
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut rejected_peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: LOCAL_PEER_ID,
+        }
+        .write_to(&mut rejected_peer)
+        .await
+        .unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(rejected_peer.read(&mut byte).await.unwrap(), 0);
+
+        let mut accepted_peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut accepted_peer)
+        .await
+        .unwrap();
+        assert_eq!(
+            Handshake::read_from(&mut accepted_peer)
+                .await
+                .unwrap()
+                .peer_id,
+            LOCAL_PEER_ID
+        );
+
+        let (_, handshake, _) = receiver.recv().await.unwrap();
+        assert_eq!(handshake.peer_id, REMOTE_PEER_ID);
+        stop.send(true).unwrap();
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn outgoing_peer_rejects_tracker_entry_with_local_peer_id_before_connecting() {
         let peer = PeerInfo {
-            peer_id: LOCAL_PEER_ID,
+            peer_id: Some(LOCAL_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port: 1,
         };
@@ -1826,10 +1894,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_tracker_peer_uses_peer_id_from_remote_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = PeerInfo {
+            peer_id: None,
+            ip: address.ip().to_string(),
+            port: address.port(),
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+
+        let (remote_handshake, _session) = connect_peer_session(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            &[],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn tracker_peer_connects_and_returns_ready_peer_session() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let peer = PeerInfo {
-            peer_id: REMOTE_PEER_ID,
+            peer_id: Some(REMOTE_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port: listener.local_addr().unwrap().port(),
         };
@@ -1867,7 +1975,7 @@ mod tests {
                 .unwrap();
         });
 
-        let mut session = connect_peer_session(
+        let (remote_handshake, mut session) = connect_peer_session(
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
@@ -1879,6 +1987,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
         assert!(!session.state.am_interested);
         assert!(session.state.peer_choking);
         assert!(matches!(
@@ -1905,7 +2014,7 @@ mod tests {
     async fn peer_session_connection_returns_while_peer_remains_choking() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let peer = PeerInfo {
-            peer_id: REMOTE_PEER_ID,
+            peer_id: Some(REMOTE_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port: listener.local_addr().unwrap().port(),
         };
@@ -1924,7 +2033,7 @@ mod tests {
             assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
         });
 
-        let session = connect_peer_session(
+        let (remote_handshake, session) = connect_peer_session(
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
@@ -1936,6 +2045,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
 
         assert!(!session.state.am_interested);
         assert!(session.state.peer_choking);
@@ -1947,7 +2057,7 @@ mod tests {
     async fn peer_session_connection_rejects_peer_id_not_returned_by_tracker() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let peer = PeerInfo {
-            peer_id: REMOTE_PEER_ID,
+            peer_id: Some(REMOTE_PEER_ID),
             ip: "127.0.0.1".to_string(),
             port: listener.local_addr().unwrap().port(),
         };
