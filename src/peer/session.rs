@@ -1,0 +1,4350 @@
+use std::collections::VecDeque;
+use std::error::Error;
+use std::future::Future;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::file_manager::{FileItem, FileManager};
+use crate::peer::block::BLOCK_LENGTH;
+use crate::peer::download::PieceDownloadPlan;
+use crate::peer::handshake::Handshake;
+use crate::peer::message::{PeerMessage, PeerMessageReadError};
+use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
+use crate::peer::state::PeerState;
+use crate::tracker::response::PeerInfo;
+
+#[derive(Debug, Default)]
+pub struct PendingUploadRequests {
+    requests: VecDeque<PeerMessage>,
+}
+
+impl PendingUploadRequests {
+    pub fn apply_message(
+        &mut self,
+        state: &PeerState,
+        message: &PeerMessage,
+    ) -> Result<(), Box<dyn Error>> {
+        match message {
+            PeerMessage::Request { length, .. } => {
+                if *length == 0 {
+                    return Err("request block length must be positive".into());
+                }
+                if *length > BLOCK_LENGTH {
+                    return Err("request block length exceeds 16 KiB".into());
+                }
+                if !state.am_choking {
+                    self.requests.push_back(message.clone());
+                }
+                Ok(())
+            }
+            PeerMessage::Cancel {
+                piece_index,
+                begin,
+                length,
+            } => {
+                let position = self.requests.iter().position(|request| {
+                    matches!(
+                        request,
+                        PeerMessage::Request {
+                            piece_index: request_piece_index,
+                            begin: request_begin,
+                            length: request_length,
+                        } if request_piece_index == piece_index
+                            && request_begin == begin
+                            && request_length == length
+                    )
+                });
+                if let Some(position) = position {
+                    self.requests.remove(position);
+                }
+                Ok(())
+            }
+            _ => Err("expected request or cancel message".into()),
+        }
+    }
+
+    pub fn pop_next(&mut self) -> Option<PeerMessage> {
+        self.requests.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.requests.clear();
+    }
+}
+
+pub struct PeerSession<S> {
+    stream: S,
+    admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub state: PeerState,
+    pending_uploads: PendingUploadRequests,
+    active_download: Option<PieceDownloadPlan>,
+    completed_piece: Option<(u32, Vec<u8>)>,
+    peer_piece_availability: Option<PeerPieceAvailability>,
+    initial_bitfield: Option<Vec<u8>>,
+    received_peer_message: bool,
+    sent_peer_message: bool,
+    max_message_length: usize,
+    message_timeout: Duration,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct PeerSessionStats {
+    pub received_messages: u64,
+    pub downloaded_pieces: u64,
+    pub uploaded_blocks: u64,
+}
+
+pub struct SharedDownloadState {
+    pub file: FileItem,
+    pub claims: PieceClaims,
+}
+
+#[derive(Debug)]
+pub struct PeerSessionTaskResult {
+    pub remote_address: SocketAddr,
+    pub remote_peer_id: [u8; 20],
+    pub result: Result<PeerSessionStats, String>,
+}
+
+pub struct InboundPeerServiceResult {
+    pub accepted_count: u64,
+    pub sessions: Vec<PeerSessionTaskResult>,
+    pub shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct DownloadProgress {
+    percent: f64,
+    downloaded: u64,
+    uploaded: u64,
+    total_size: u64,
+    verified_pieces: usize,
+    total_pieces: usize,
+    download_bytes_per_second: u64,
+    upload_bytes_per_second: u64,
+    eta_seconds: Option<u64>,
+}
+
+impl DownloadProgress {
+    fn from_file(file: &FileItem, previous_downloaded: u64, previous_uploaded: u64) -> Self {
+        let download_bytes_per_second = file.downloaded.saturating_sub(previous_downloaded);
+        let upload_bytes_per_second = file.uploaded.saturating_sub(previous_uploaded);
+        let remaining = file.total_size.saturating_sub(file.downloaded);
+        let eta_seconds =
+            (download_bytes_per_second > 0).then(|| remaining.div_ceil(download_bytes_per_second));
+        let percent = if file.total_size == 0 {
+            100.0
+        } else {
+            file.downloaded as f64 * 100.0 / file.total_size as f64
+        };
+        Self {
+            percent,
+            downloaded: file.downloaded,
+            uploaded: file.uploaded,
+            total_size: file.total_size,
+            verified_pieces: file
+                .verified_pieces
+                .iter()
+                .filter(|verified| **verified)
+                .count(),
+            total_pieces: file.verified_pieces.len(),
+            download_bytes_per_second,
+            upload_bytes_per_second,
+            eta_seconds,
+        }
+    }
+}
+
+async fn report_download_progress(
+    shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut previous_downloaded = 0;
+    let mut previous_uploaded = 0;
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    eprintln!();
+                    return;
+                }
+            }
+            _ = interval.tick() => {
+                let progress = {
+                    let shared = shared.lock().await;
+                    DownloadProgress::from_file(
+                        &shared.file,
+                        previous_downloaded,
+                        previous_uploaded,
+                    )
+                };
+                previous_downloaded = progress.downloaded;
+                previous_uploaded = progress.uploaded;
+                let eta = progress
+                    .eta_seconds
+                    .map(|seconds| format!("{seconds}s"))
+                    .unwrap_or_else(|| "--".to_string());
+                eprint!(
+                    "\rprogress: {:6.2}% | {}/{} bytes | pieces {}/{} | down {}/s | up {}/s | ETA {}    ",
+                    progress.percent,
+                    progress.downloaded,
+                    progress.total_size,
+                    progress.verified_pieces,
+                    progress.total_pieces,
+                    progress.download_bytes_per_second,
+                    progress.upload_bytes_per_second,
+                    eta,
+                );
+                let _ = std::io::stderr().flush();
+                tracing::debug!(
+                    percent = progress.percent,
+                    downloaded = progress.downloaded,
+                    total_size = progress.total_size,
+                    verified_pieces = progress.verified_pieces,
+                    total_pieces = progress.total_pieces,
+                    download_bytes_per_second = progress.download_bytes_per_second,
+                    upload_bytes_per_second = progress.upload_bytes_per_second,
+                    eta_seconds = progress.eta_seconds,
+                    "download progress"
+                );
+            }
+        }
+    }
+}
+
+impl SharedDownloadState {
+    pub fn new(file: FileItem) -> Self {
+        let claims = PieceClaims::new(&file.finished_pieces);
+        Self { file, claims }
+    }
+}
+
+impl<S> PeerSession<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub fn new(
+        stream: S,
+        state: PeerState,
+        max_message_length: usize,
+        message_timeout: Duration,
+    ) -> Self {
+        Self {
+            stream,
+            admission_permit: None,
+            state,
+            pending_uploads: PendingUploadRequests::default(),
+            active_download: None,
+            completed_piece: None,
+            peer_piece_availability: None,
+            initial_bitfield: None,
+            received_peer_message: false,
+            sent_peer_message: false,
+            max_message_length,
+            message_timeout,
+        }
+    }
+
+    pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
+        self.admission_permit = Some(permit);
+    }
+
+    pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
+        let message = read_non_keepalive(
+            &mut self.stream,
+            self.max_message_length,
+            self.message_timeout,
+        )
+        .await?;
+        if matches!(&message, PeerMessage::Bitfield { .. }) && self.received_peer_message {
+            return Err("bitfield must be the first peer message".into());
+        }
+        self.state.apply_received_message(&message);
+        match &message {
+            PeerMessage::Bitfield { bytes } => self
+                .peer_piece_availability
+                .as_mut()
+                .ok_or("peer piece availability is not configured")?
+                .apply_bitfield(bytes)?,
+            PeerMessage::Have { piece_index } => self
+                .peer_piece_availability
+                .as_mut()
+                .ok_or("peer piece availability is not configured")?
+                .apply_have(*piece_index)?,
+            _ => {}
+        }
+        if matches!(
+            &message,
+            PeerMessage::Request { .. } | PeerMessage::Cancel { .. }
+        ) {
+            self.pending_uploads.apply_message(&self.state, &message)?;
+        }
+        if let PeerMessage::Piece { piece_index, .. } = &message {
+            if let Some(plan) = self
+                .active_download
+                .as_mut()
+                .filter(|plan| plan.piece_index == *piece_index)
+            {
+                if let Some(piece) = plan.apply_piece_message(&message)? {
+                    self.completed_piece = Some((plan.piece_index, piece));
+                    self.active_download = None;
+                }
+            }
+        }
+        self.received_peer_message = true;
+        Ok(message)
+    }
+
+    pub async fn send(&mut self, message: &PeerMessage) -> Result<(), Box<dyn Error>> {
+        if matches!(message, PeerMessage::Bitfield { .. }) && self.sent_peer_message {
+            return Err("bitfield must be the first sent peer message".into());
+        }
+        message.write_to(&mut self.stream).await?;
+        self.state.apply_sent_message(message);
+        if message != &PeerMessage::KeepAlive {
+            self.sent_peer_message = true;
+        }
+        if message == &PeerMessage::Choke {
+            self.pending_uploads.clear();
+        }
+        Ok(())
+    }
+
+    pub fn pending_upload_count(&self) -> usize {
+        self.pending_uploads.len()
+    }
+
+    pub fn configure_piece_availability(
+        &mut self,
+        piece_count: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut availability = PeerPieceAvailability::new(piece_count);
+        if let Some(bytes) = self.initial_bitfield.take() {
+            if let Err(error) = availability.apply_bitfield(&bytes) {
+                self.initial_bitfield = Some(bytes);
+                return Err(error);
+            }
+        }
+        self.peer_piece_availability = Some(availability);
+        Ok(())
+    }
+
+    pub async fn start_piece_download(
+        &mut self,
+        plan: PieceDownloadPlan,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.state.peer_choking {
+            return Err("cannot request piece while peer is choking".into());
+        }
+        if self.active_download.is_some() {
+            return Err("piece download is already active".into());
+        }
+        if self.completed_piece.is_some() {
+            return Err("completed piece must be taken before starting another download".into());
+        }
+
+        for request in &plan.requests {
+            request.write_to(&mut self.stream).await?;
+        }
+        self.active_download = Some(plan);
+        Ok(())
+    }
+
+    pub async fn start_next_unfinished_piece(
+        &mut self,
+        file: &FileItem,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
+            return Err("finished piece count does not match metainfo".into());
+        }
+        let piece_index = self
+            .peer_piece_availability
+            .as_ref()
+            .ok_or("peer piece availability is not configured")?
+            .select_next_piece(&file.finished_pieces)?;
+        let Some(piece_index) = piece_index else {
+            return Ok(None);
+        };
+        let piece_index = u32::try_from(piece_index)?;
+        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, piece_index)?;
+        self.start_piece_download(plan).await?;
+        Ok(Some(piece_index))
+    }
+
+    pub async fn start_next_claimed_piece(
+        &mut self,
+        file: &FileItem,
+        claims: &mut PieceClaims,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
+            return Err("finished piece count does not match metainfo".into());
+        }
+        let piece_index = claims.claim_next(
+            self.peer_piece_availability
+                .as_ref()
+                .ok_or("peer piece availability is not configured")?,
+        )?;
+        let Some(piece_index) = piece_index else {
+            return Ok(None);
+        };
+        let protocol_piece_index = match u32::try_from(piece_index) {
+            Ok(piece_index) => piece_index,
+            Err(error) => {
+                claims.release(piece_index)?;
+                return Err(error.into());
+            }
+        };
+        let plan = match PieceDownloadPlan::from_metainfo(&file.metainfo.info, protocol_piece_index)
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                claims.release(piece_index)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.start_piece_download(plan).await {
+            claims.release(piece_index)?;
+            return Err(error);
+        }
+        Ok(Some(protocol_piece_index))
+    }
+
+    async fn resume_active_download(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(plan) = &self.active_download else {
+            return Ok(false);
+        };
+        for request in plan.pending_requests() {
+            request.write_to(&mut self.stream).await?;
+        }
+        Ok(true)
+    }
+
+    async fn update_interest(&mut self, file: &FileItem) -> Result<bool, Box<dyn Error>> {
+        let Some(availability) = &self.peer_piece_availability else {
+            return Ok(false);
+        };
+        let should_be_interested = availability
+            .select_next_piece(&file.finished_pieces)?
+            .is_some();
+        if should_be_interested == self.state.am_interested {
+            return Ok(false);
+        }
+        let message = if should_be_interested {
+            PeerMessage::Interested
+        } else {
+            PeerMessage::NotInterested
+        };
+        self.send(&message).await?;
+        Ok(true)
+    }
+
+    async fn update_choking(&mut self, message: &PeerMessage) -> Result<bool, Box<dyn Error>> {
+        let next_message = match message {
+            PeerMessage::Interested if self.state.am_choking => Some(PeerMessage::Unchoke),
+            PeerMessage::NotInterested if !self.state.am_choking => Some(PeerMessage::Choke),
+            _ => None,
+        };
+        let Some(next_message) = next_message else {
+            return Ok(false);
+        };
+        self.send(&next_message).await?;
+        Ok(true)
+    }
+
+    pub fn take_completed_piece(&mut self) -> Option<Vec<u8>> {
+        self.completed_piece
+            .take()
+            .map(|(_piece_index, piece)| piece)
+    }
+
+    async fn persist_completed_piece(
+        &mut self,
+        file: &mut FileItem,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        let Some((piece_index, piece)) = self.completed_piece.take() else {
+            return Ok(None);
+        };
+        if let Err(error) =
+            FileManager::verify_and_write_piece(file, u64::from(piece_index), &piece).await
+        {
+            self.completed_piece = Some((piece_index, piece));
+            return Err(error);
+        }
+        Ok(Some(piece_index))
+    }
+
+    pub async fn send_next_upload(&mut self, file: &mut FileItem) -> Result<bool, Box<dyn Error>> {
+        send_next_pending_upload(
+            &mut self.stream,
+            file,
+            &self.state,
+            &mut self.pending_uploads,
+        )
+        .await
+    }
+
+    pub async fn process_next(
+        &mut self,
+        file: &mut FileItem,
+    ) -> Result<(PeerMessage, bool, bool), Box<dyn Error>> {
+        let message = self.receive_next().await?;
+        let downloaded_piece_index = self.persist_completed_piece(file).await?;
+        if let Some(piece_index) = downloaded_piece_index {
+            self.send(&PeerMessage::Have { piece_index }).await?;
+        }
+        let downloaded = downloaded_piece_index.is_some();
+        self.update_interest(file).await?;
+        self.update_choking(&message).await?;
+        if message == PeerMessage::Unchoke && self.resume_active_download().await? {
+            // The active plan was resumed above.
+        } else if !self.state.peer_choking
+            && self.state.am_interested
+            && self.active_download.is_none()
+        {
+            self.start_next_unfinished_piece(file).await?;
+        }
+        let uploaded = self.send_next_upload(file).await?;
+        Ok((message, downloaded, uploaded))
+    }
+
+    pub async fn process_next_with_claims(
+        &mut self,
+        file: &mut FileItem,
+        claims: &mut PieceClaims,
+    ) -> Result<(PeerMessage, bool, bool), Box<dyn Error>> {
+        let message = self.receive_next().await?;
+        let (downloaded, uploaded) = self
+            .process_received_with_claims(&message, file, claims)
+            .await?;
+        Ok((message, downloaded, uploaded))
+    }
+
+    pub async fn process_received_with_claims(
+        &mut self,
+        message: &PeerMessage,
+        file: &mut FileItem,
+        claims: &mut PieceClaims,
+    ) -> Result<(bool, bool), Box<dyn Error>> {
+        let downloaded_piece_index = self.persist_completed_piece(file).await?;
+        if let Some(piece_index) = downloaded_piece_index {
+            claims.complete(usize::try_from(piece_index)?)?;
+            self.send(&PeerMessage::Have { piece_index }).await?;
+        }
+        let downloaded = downloaded_piece_index.is_some();
+        self.update_interest(file).await?;
+        self.update_choking(message).await?;
+        if *message == PeerMessage::Unchoke && self.resume_active_download().await? {
+            // The active plan was resumed above.
+        } else if !self.state.peer_choking
+            && self.state.am_interested
+            && self.active_download.is_none()
+        {
+            self.start_next_claimed_piece(file, claims).await?;
+        }
+        let uploaded = self.send_next_upload(file).await?;
+        Ok((downloaded, uploaded))
+    }
+
+    fn release_current_claim(&self, claims: &mut PieceClaims) -> Result<(), Box<dyn Error>> {
+        let piece_index = self
+            .active_download
+            .as_ref()
+            .map(|plan| plan.piece_index)
+            .or_else(|| {
+                self.completed_piece
+                    .as_ref()
+                    .map(|(piece_index, _piece)| *piece_index)
+            });
+        if let Some(piece_index) = piece_index {
+            claims.release(usize::try_from(piece_index)?)?;
+        }
+        Ok(())
+    }
+
+    pub async fn run_with_claims(
+        &mut self,
+        file: &mut FileItem,
+        claims: &mut PieceClaims,
+    ) -> Result<PeerSessionStats, Box<dyn Error>> {
+        let mut stats = PeerSessionStats::default();
+        loop {
+            match self.process_next_with_claims(file, claims).await {
+                Ok((_message, downloaded, uploaded)) => {
+                    stats.received_messages = stats
+                        .received_messages
+                        .checked_add(1)
+                        .ok_or("received message count overflow")?;
+                    if downloaded {
+                        stats.downloaded_pieces = stats
+                            .downloaded_pieces
+                            .checked_add(1)
+                            .ok_or("downloaded piece count overflow")?;
+                    }
+                    if uploaded {
+                        stats.uploaded_blocks = stats
+                            .uploaded_blocks
+                            .checked_add(1)
+                            .ok_or("uploaded block count overflow")?;
+                    }
+                }
+                Err(error) => {
+                    self.release_current_claim(claims)?;
+                    if error
+                        .downcast_ref::<PeerMessageReadError>()
+                        .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed)
+                    {
+                        return Ok(stats);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    pub async fn run_with_shared_state(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedDownloadState>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PeerSessionStats, Box<dyn Error>> {
+        let mut stats = PeerSessionStats::default();
+        loop {
+            if *shutdown.borrow() {
+                let mut shared = shared.lock().await;
+                self.release_current_claim(&mut shared.claims)?;
+                return Ok(stats);
+            }
+            let received = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        let mut shared = shared.lock().await;
+                        self.release_current_claim(&mut shared.claims)?;
+                        return Ok(stats);
+                    }
+                    continue;
+                }
+                received = async {
+                    self.receive_next()
+                        .await
+                        .map_err(classify_peer_session_error)
+                } => received,
+            };
+            let message = match received {
+                Ok(message) => message,
+                Err((connection_closed, error_message)) => {
+                    let mut shared = shared.lock().await;
+                    self.release_current_claim(&mut shared.claims)?;
+                    if connection_closed {
+                        return Ok(stats);
+                    }
+                    return Err(error_message.into());
+                }
+            };
+
+            let (downloaded, uploaded) = {
+                let mut shared = shared.lock().await;
+                let SharedDownloadState { file, claims } = &mut *shared;
+                match self
+                    .process_received_with_claims(&message, file, claims)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.release_current_claim(claims)?;
+                        return Err(error);
+                    }
+                }
+            };
+            stats.received_messages = stats
+                .received_messages
+                .checked_add(1)
+                .ok_or("received message count overflow")?;
+            if downloaded {
+                stats.downloaded_pieces = stats
+                    .downloaded_pieces
+                    .checked_add(1)
+                    .ok_or("downloaded piece count overflow")?;
+            }
+            if uploaded {
+                stats.uploaded_blocks = stats
+                    .uploaded_blocks
+                    .checked_add(1)
+                    .ok_or("uploaded block count overflow")?;
+            }
+        }
+    }
+
+    pub async fn run(&mut self, file: &mut FileItem) -> Result<PeerSessionStats, Box<dyn Error>> {
+        let mut stats = PeerSessionStats::default();
+        loop {
+            match self.process_next(file).await {
+                Ok((_message, downloaded, uploaded)) => {
+                    stats.received_messages = stats
+                        .received_messages
+                        .checked_add(1)
+                        .ok_or("received message count overflow")?;
+                    if downloaded {
+                        stats.downloaded_pieces = stats
+                            .downloaded_pieces
+                            .checked_add(1)
+                            .ok_or("downloaded piece count overflow")?;
+                    }
+                    if uploaded {
+                        stats.uploaded_blocks = stats
+                            .uploaded_blocks
+                            .checked_add(1)
+                            .ok_or("uploaded block count overflow")?;
+                    }
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<PeerMessageReadError>()
+                        .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed) =>
+                {
+                    return Ok(stats);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+async fn await_io_with_timeout<T, F>(future: F, duration: Duration) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    match tokio::time::timeout(duration, future).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "peer connection timed out",
+        )),
+    }
+}
+
+fn classify_peer_session_error(error: Box<dyn Error>) -> (bool, String) {
+    let connection_closed = error
+        .downcast_ref::<PeerMessageReadError>()
+        .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed);
+    (connection_closed, error.to_string())
+}
+
+pub async fn connect_to_peer(peer: &PeerInfo, timeout: Duration) -> std::io::Result<TcpStream> {
+    await_io_with_timeout(TcpStream::connect((peer.ip.as_str(), peer.port)), timeout).await
+}
+
+pub async fn bind_peer_listener(
+    ip: IpAddr,
+    candidate_ports: &[u16],
+) -> std::io::Result<TcpListener> {
+    if candidate_ports.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "peer listener requires at least one candidate port",
+        ));
+    }
+
+    let mut last_address_in_use = None;
+    for port in candidate_ports {
+        match TcpListener::bind(SocketAddr::new(ip, *port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                last_address_in_use = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match last_address_in_use {
+        Some(error) => Err(error),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "peer listener requires at least one candidate port",
+        )),
+    }
+}
+
+pub async fn connect_peer_session(
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<PeerSession<TcpStream>, Box<dyn Error>> {
+    if peer.peer_id == local_peer_id {
+        return Err("peer id matches local peer id".into());
+    }
+    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (_, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        info_hash,
+        local_peer_id,
+        Some(peer.peer_id),
+        Some(local_verified_pieces),
+        false,
+        handshake_timeout,
+    )
+    .await?;
+
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.configure_piece_availability(local_verified_pieces.len())?;
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece);
+    Ok(session)
+}
+
+pub async fn accept_peer_session(
+    mut stream: TcpStream,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    let (remote_handshake, state) = exchange_inbound_handshake_and_initial_messages(
+        &mut stream,
+        info_hash,
+        local_peer_id,
+        local_verified_pieces,
+        handshake_timeout,
+    )
+    .await?;
+
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.configure_piece_availability(local_verified_pieces.len())?;
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece);
+    Ok((remote_handshake, session))
+}
+
+pub async fn accept_next_peer_session(
+    listener: &TcpListener,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(SocketAddr, Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    let (stream, remote_address) = listener.accept().await?;
+    let (remote_handshake, session) = accept_peer_session(
+        stream,
+        info_hash,
+        local_peer_id,
+        local_verified_pieces,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await?;
+    Ok((remote_address, remote_handshake, session))
+}
+
+pub async fn accept_peer_sessions_until_shutdown(
+    listener: &TcpListener,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    accepted_peers: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<u64, Box<dyn Error>> {
+    let mut accepted_count = 0_u64;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(accepted_count);
+        }
+        let session_permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+                continue;
+            }
+            permit = std::sync::Arc::clone(&session_slots).acquire_owned() => {
+                permit.map_err(|_| "peer session semaphore is closed")?
+            }
+        };
+        let channel_permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+                continue;
+            }
+            permit = accepted_peers.reserve() => {
+                permit.map_err(|_| "inbound peer session receiver is closed")?
+            }
+        };
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+            }
+            accepted = async {
+                accept_next_peer_session(
+                    listener,
+                    info_hash,
+                    local_peer_id,
+                    local_verified_pieces,
+                    max_message_length,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            } => {
+                let (address, handshake, mut session) =
+                    accepted.map_err(|error| -> Box<dyn Error> { error.into() })?;
+                session.set_admission_permit(session_permit);
+                channel_permit.send((address, handshake, session));
+                accepted_count = accepted_count
+                    .checked_add(1)
+                    .ok_or("accepted peer count overflow")?;
+            }
+        }
+    }
+}
+
+pub async fn run_peer_sessions<S>(
+    mut accepted_peers: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<S>)>,
+    shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+    max_concurrent_sessions: usize,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Vec<PeerSessionTaskResult>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if max_concurrent_sessions == 0 {
+        return Err("peer session concurrency limit must be positive".to_string());
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = Vec::new();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if tasks.len() >= max_concurrent_sessions {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                joined = tasks.join_next() => {
+                    if let Some(joined) = joined {
+                        results.push(peer_session_task_result(joined));
+                    }
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            accepted = accepted_peers.recv() => {
+                let Some((remote_address, handshake, mut session)) = accepted else {
+                    break;
+                };
+                let shared = std::sync::Arc::clone(&shared);
+                let session_shutdown = shutdown.clone();
+                tasks.spawn(async move {
+                    let result = session
+                        .run_with_shared_state(&shared, session_shutdown)
+                        .await
+                        .map_err(|error| error.to_string());
+                    PeerSessionTaskResult {
+                        remote_address,
+                        remote_peer_id: handshake.peer_id,
+                        result,
+                    }
+                });
+            }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(joined) = joined {
+                    results.push(peer_session_task_result(joined));
+                }
+            }
+        }
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        results.push(peer_session_task_result(joined));
+    }
+    Ok(results)
+}
+
+fn peer_session_task_result(
+    joined: Result<PeerSessionTaskResult, tokio::task::JoinError>,
+) -> PeerSessionTaskResult {
+    let result = match joined {
+        Ok(result) => result,
+        Err(error) => PeerSessionTaskResult {
+            remote_address: SocketAddr::from(([0, 0, 0, 0], 0)),
+            remote_peer_id: [0; 20],
+            result: Err(format!("peer session task failed: {error}")),
+        },
+    };
+    match &result.result {
+        Ok(stats) => tracing::info!(
+            peer = %result.remote_address,
+            received_messages = stats.received_messages,
+            downloaded_pieces = stats.downloaded_pieces,
+            uploaded_blocks = stats.uploaded_blocks,
+            "peer session ended"
+        ),
+        Err(error) => tracing::error!(
+            peer = %result.remote_address,
+            %error,
+            "peer session failed"
+        ),
+    }
+    result
+}
+
+pub async fn run_inbound_peer_service(
+    listener: &TcpListener,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    file: FileItem,
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_inbound_sessions: usize,
+    initial_sessions: Vec<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<InboundPeerServiceResult, Box<dyn Error>> {
+    let (accepted_sender, accepted_receiver) =
+        tokio::sync::mpsc::channel(max_inbound_sessions.max(1));
+    let session_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_inbound_sessions));
+    let initial_sender = accepted_sender.clone();
+    let initial_slots = std::sync::Arc::clone(&session_slots);
+    let feed_initial = async move {
+        for (address, handshake, mut session) in initial_sessions {
+            let permit = std::sync::Arc::clone(&initial_slots)
+                .acquire_owned()
+                .await
+                .map_err(|_| "peer session semaphore is closed")?;
+            session.set_admission_permit(permit);
+            initial_sender
+                .send((address, handshake, session))
+                .await
+                .map_err(|_| "peer session receiver is closed")?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let service = run_inbound_peer_service_with_channel(
+        listener,
+        info_hash,
+        local_peer_id,
+        file,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+        max_inbound_sessions,
+        accepted_sender,
+        accepted_receiver,
+        session_slots,
+        shutdown,
+    );
+    let (feed_result, service_result) = tokio::join!(feed_initial, service);
+    feed_result?;
+    service_result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_inbound_peer_service_with_channel(
+    listener: &TcpListener,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    file: FileItem,
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_scheduled_sessions: usize,
+    accepted_sender: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    accepted_receiver: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<InboundPeerServiceResult, Box<dyn Error>> {
+    let local_verified_pieces = file.verified_pieces.clone();
+    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+    let accept = accept_peer_sessions_until_shutdown(
+        listener,
+        info_hash,
+        local_peer_id,
+        &local_verified_pieces,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+        accepted_sender,
+        session_slots,
+        shutdown.clone(),
+    );
+    let schedule = run_peer_sessions(
+        accepted_receiver,
+        std::sync::Arc::clone(&shared),
+        max_scheduled_sessions,
+        shutdown.clone(),
+    );
+
+    let progress = report_download_progress(std::sync::Arc::clone(&shared), shutdown.clone());
+    let (accepted_count, sessions, ()) = tokio::join!(accept, schedule, progress);
+
+    Ok(InboundPeerServiceResult {
+        accepted_count: accepted_count?,
+        sessions: sessions.map_err(|error| -> Box<dyn Error> { error.into() })?,
+        shared,
+    })
+}
+
+async fn read_non_keepalive<R>(
+    reader: &mut R,
+    max_message_length: usize,
+    message_timeout: Duration,
+) -> Result<PeerMessage, Box<dyn Error>>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let message = match tokio::time::timeout(
+            message_timeout,
+            PeerMessage::read_from(reader, max_message_length),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "peer message timed out",
+                )
+                .into());
+            }
+        };
+        if message != PeerMessage::KeepAlive {
+            return Ok(message);
+        }
+    }
+}
+
+async fn read_handshake_with_timeout<R>(
+    reader: &mut R,
+    handshake_timeout: Duration,
+) -> Result<Handshake, Box<dyn Error>>
+where
+    R: AsyncRead + Unpin,
+{
+    match tokio::time::timeout(handshake_timeout, Handshake::read_from(reader)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "peer handshake timed out",
+        )
+        .into()),
+    }
+}
+
+pub async fn exchange_handshake_and_unchoke<S>(
+    stream: &mut S,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerState, Option<Vec<u8>>), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (remote_handshake, mut state) = exchange_handshake_and_initial_messages(
+        stream,
+        info_hash,
+        peer_id,
+        None,
+        None,
+        true,
+        handshake_timeout,
+    )
+    .await?;
+
+    let first_response = read_non_keepalive(stream, max_message_length, message_timeout).await?;
+    let (initial_bitfield, response) = match first_response {
+        PeerMessage::Bitfield { bytes } => (
+            Some(bytes),
+            read_non_keepalive(stream, max_message_length, message_timeout).await?,
+        ),
+        response => (None, response),
+    };
+    if response != PeerMessage::Unchoke {
+        return Err("peer must reply with unchoke in initial exchange".into());
+    }
+    state.apply_received_message(&response);
+
+    Ok((remote_handshake, state, initial_bitfield))
+}
+
+async fn exchange_handshake_and_initial_messages<S>(
+    stream: &mut S,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    expected_peer_id: Option<[u8; 20]>,
+    local_verified_pieces: Option<&[bool]>,
+    send_interested: bool,
+    handshake_timeout: Duration,
+) -> Result<(Handshake, PeerState), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let local_handshake = Handshake {
+        reserved: [0; 8],
+        info_hash,
+        peer_id,
+    };
+    local_handshake.write_to(stream).await?;
+
+    let remote_handshake = read_handshake_with_timeout(stream, handshake_timeout).await?;
+    if remote_handshake.info_hash != info_hash {
+        return Err("peer handshake info hash does not match torrent".into());
+    }
+    if remote_handshake.peer_id == peer_id {
+        return Err("peer id matches local peer id".into());
+    }
+    if expected_peer_id.is_some_and(|peer_id| remote_handshake.peer_id != peer_id) {
+        return Err("peer handshake peer id does not match tracker response".into());
+    }
+
+    let mut state = PeerState::default();
+    if let Some(pieces) = local_verified_pieces.filter(|pieces| pieces.iter().any(|piece| *piece)) {
+        PeerMessage::Bitfield {
+            bytes: encode_bitfield(pieces),
+        }
+        .write_to(stream)
+        .await?;
+    }
+    if send_interested {
+        let interested = PeerMessage::Interested;
+        interested.write_to(stream).await?;
+        state.apply_sent_message(&interested);
+    }
+    Ok((remote_handshake, state))
+}
+
+async fn exchange_inbound_handshake_and_initial_messages<S>(
+    stream: &mut S,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    local_verified_pieces: &[bool],
+    handshake_timeout: Duration,
+) -> Result<(Handshake, PeerState), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let remote_handshake = read_handshake_with_timeout(stream, handshake_timeout).await?;
+    if remote_handshake.info_hash != info_hash {
+        return Err("peer handshake info hash does not match torrent".into());
+    }
+    if remote_handshake.peer_id == peer_id {
+        return Err("peer id matches local peer id".into());
+    }
+
+    Handshake {
+        reserved: [0; 8],
+        info_hash,
+        peer_id,
+    }
+    .write_to(stream)
+    .await?;
+    if local_verified_pieces.iter().any(|piece| *piece) {
+        PeerMessage::Bitfield {
+            bytes: encode_bitfield(local_verified_pieces),
+        }
+        .write_to(stream)
+        .await?;
+    }
+    Ok((remote_handshake, PeerState::default()))
+}
+
+pub async fn download_piece<S>(
+    stream: &mut S,
+    plan: &mut PieceDownloadPlan,
+    max_message_length: usize,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for request in &plan.requests {
+        request.write_to(stream).await?;
+    }
+
+    for _ in 0..plan.requests.len() {
+        let message = read_non_keepalive(stream, max_message_length, message_timeout).await?;
+        if let Some(piece) = plan.apply_piece_message(&message)? {
+            return Ok(piece);
+        }
+    }
+
+    Err("peer did not send a complete piece".into())
+}
+
+pub async fn piece_response_for_request(
+    file: &FileItem,
+    request: &PeerMessage,
+) -> Result<PeerMessage, Box<dyn Error>> {
+    let PeerMessage::Request {
+        piece_index,
+        begin,
+        length,
+    } = request
+    else {
+        return Err("expected request message".into());
+    };
+    if *length == 0 {
+        return Err("request length must be positive".into());
+    }
+
+    let verified = file
+        .verified_pieces
+        .get(usize::try_from(*piece_index)?)
+        .ok_or("piece index out of range")?;
+    if !verified {
+        return Err("requested piece is not verified".into());
+    }
+
+    let piece = FileManager::read_piece_from_file(file, u64::from(*piece_index)).await?;
+    let block_start = usize::try_from(*begin)?;
+    let block_end = block_start
+        .checked_add(usize::try_from(*length)?)
+        .ok_or("request block range overflow")?;
+    let block = piece
+        .get(block_start..block_end)
+        .ok_or("request block range exceeds piece")?
+        .to_vec();
+
+    Ok(PeerMessage::Piece {
+        piece_index: *piece_index,
+        begin: *begin,
+        block,
+    })
+}
+
+pub async fn handle_upload_request<S>(
+    stream: &mut S,
+    file: &mut FileItem,
+    state: &PeerState,
+    request: &PeerMessage,
+) -> Result<bool, Box<dyn Error>>
+where
+    S: AsyncWrite + Unpin,
+{
+    if state.am_choking {
+        return Ok(false);
+    }
+
+    let response = piece_response_for_request(file, request).await?;
+    let PeerMessage::Piece { block, .. } = &response else {
+        unreachable!();
+    };
+    let uploaded = file
+        .uploaded
+        .checked_add(u64::try_from(block.len())?)
+        .ok_or("uploaded byte count overflow")?;
+
+    response.write_to(stream).await?;
+    file.uploaded = uploaded;
+    Ok(true)
+}
+
+pub async fn receive_upload_message<R>(
+    reader: &mut R,
+    state: &mut PeerState,
+    pending: &mut PendingUploadRequests,
+    max_message_length: usize,
+    message_timeout: Duration,
+) -> Result<PeerMessage, Box<dyn Error>>
+where
+    R: AsyncRead + Unpin,
+{
+    let message = read_non_keepalive(reader, max_message_length, message_timeout).await?;
+    state.apply_received_message(&message);
+    if matches!(
+        &message,
+        PeerMessage::Request { .. } | PeerMessage::Cancel { .. }
+    ) {
+        pending.apply_message(state, &message)?;
+    }
+    Ok(message)
+}
+
+pub async fn send_next_pending_upload<S>(
+    stream: &mut S,
+    file: &mut FileItem,
+    state: &PeerState,
+    pending: &mut PendingUploadRequests,
+) -> Result<bool, Box<dyn Error>>
+where
+    S: AsyncWrite + Unpin,
+{
+    if state.am_choking {
+        return Ok(false);
+    }
+    let Some(request) = pending.requests.front().cloned() else {
+        return Ok(false);
+    };
+
+    handle_upload_request(stream, file, state, &request).await?;
+    pending.requests.pop_front();
+    Ok(true)
+}
+
+pub async fn run_upload_session<S>(
+    stream: &mut S,
+    file: &mut FileItem,
+    state: &mut PeerState,
+    max_message_length: usize,
+    message_timeout: Duration,
+) -> Result<u64, Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut pending = PendingUploadRequests::default();
+    let mut sent_blocks = 0_u64;
+
+    loop {
+        match receive_upload_message(
+            stream,
+            state,
+            &mut pending,
+            max_message_length,
+            message_timeout,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<PeerMessageReadError>()
+                    .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed) =>
+            {
+                return Ok(sent_blocks);
+            }
+            Err(error) => return Err(error),
+        }
+
+        if send_next_pending_upload(stream, file, state, &mut pending).await? {
+            sent_blocks = sent_blocks
+                .checked_add(1)
+                .ok_or("sent block count overflow")?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_manager::FileDownloadStatus;
+    use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use once_cell::sync::OnceCell;
+    use sha1::{Digest, Sha1};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const INFO_HASH: [u8; 20] = [0x11; 20];
+    const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
+    const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+    #[test]
+    fn download_progress_calculates_percent_speed_and_eta_from_two_snapshots() {
+        let file = FileItem {
+            id: "progress".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 500,
+                    pieces: vec![[1; 20], [2; 20]],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1_000 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: None,
+            status: FileDownloadStatus::Downloading,
+            total_size: 1_000,
+            downloaded: 400,
+            uploaded: 80,
+            left: 600,
+            finished_pieces: vec![true, false],
+            verified_pieces: vec![true, false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+
+        let progress = DownloadProgress::from_file(&file, 100, 30);
+
+        assert_eq!(progress.percent, 40.0);
+        assert_eq!(progress.download_bytes_per_second, 300);
+        assert_eq!(progress.upload_bytes_per_second, 50);
+        assert_eq!(progress.verified_pieces, 1);
+        assert_eq!(progress.eta_seconds, Some(2));
+    }
+
+    #[tokio::test]
+    async fn tracker_peer_info_connects_to_tcp_peer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = PeerInfo {
+            peer_id: REMOTE_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port,
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0; 1];
+            socket.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0x2a]);
+            socket.write_all(&[0x2b]).await.unwrap();
+        });
+
+        let mut stream = connect_to_peer(&peer, Duration::from_secs(1))
+            .await
+            .unwrap();
+        stream.write_all(&[0x2a]).await.unwrap();
+        let mut response = [0; 1];
+        stream.read_exact(&mut response).await.unwrap();
+
+        server.await.unwrap();
+        assert_eq!(response, [0x2b]);
+    }
+
+    #[tokio::test]
+    async fn tracker_peer_info_reports_connection_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let peer = PeerInfo {
+            peer_id: REMOTE_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port,
+        };
+
+        let error = connect_to_peer(&peer, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn peer_listener_tries_next_candidate_when_port_is_in_use() {
+        let ip = "127.0.0.1".parse().unwrap();
+        let occupied = TcpListener::bind((ip, 0)).await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let listener = bind_peer_listener(ip, &[occupied_port, 0]).await.unwrap();
+
+        assert_eq!(listener.local_addr().unwrap().ip(), ip);
+        assert_ne!(listener.local_addr().unwrap().port(), occupied_port);
+    }
+
+    #[tokio::test]
+    async fn peer_listener_rejects_empty_candidates_and_reports_exhausted_port() {
+        let ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            bind_peer_listener(ip, &[]).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        let occupied = TcpListener::bind((ip, 0)).await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        assert_eq!(
+            bind_peer_listener(ip, &[occupied_port])
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_peer_exchanges_handshake_and_local_bitfield() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (remote_address, remote_handshake, session) = accept_next_peer_session(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[true, false, true],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            assert!(remote_address.ip().is_loopback());
+            assert_ne!(remote_address.port(), 0);
+            assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
+            assert!(session.state.am_choking);
+            assert!(!session.state.am_interested);
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
+        assert_eq!(local_handshake.info_hash, INFO_HASH);
+        assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::Bitfield {
+                bytes: vec![0b1010_0000]
+            }
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_listener_accepts_until_shutdown_without_losing_completed_session() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let (accepted_sender, mut accepted_receiver) = tokio::sync::mpsc::channel(1);
+        let server = tokio::spawn(async move {
+            accept_peer_sessions_until_shutdown(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                accepted_sender,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                shutdown_receiver,
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
+        assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
+
+        let (remote_address, remote_handshake, _session) = accepted_receiver.recv().await.unwrap();
+        assert!(remote_address.ip().is_loopback());
+        assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
+        shutdown_sender.send(true).unwrap();
+        let accepted_count = server.await.unwrap();
+
+        assert_eq!(accepted_count, 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_listener_reserves_channel_capacity_before_accepting_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let held_permit = sender.reserve().await.unwrap();
+        let server_sender = sender.clone();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            accept_peer_sessions_until_shutdown(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                server_sender,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                shutdown,
+            )
+            .await
+            .unwrap()
+        });
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), Handshake::read_from(&mut peer))
+                .await
+                .is_err()
+        );
+        drop(held_permit);
+        assert_eq!(
+            Handshake::read_from(&mut peer).await.unwrap().peer_id,
+            LOCAL_PEER_ID
+        );
+        receiver.recv().await.unwrap();
+        stop.send(true).unwrap();
+
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_peer_rejects_wrong_info_hash() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let error = accept_next_peer_session(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "peer handshake info hash does not match torrent"
+            );
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: [0x99; 20],
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_peer_rejects_local_peer_id_before_replying() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let error = accept_next_peer_session(
+                &listener,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.to_string(), "peer id matches local peer id");
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: LOCAL_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_peer_rejects_tracker_entry_with_local_peer_id_before_connecting() {
+        let peer = PeerInfo {
+            peer_id: LOCAL_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port: 1,
+        };
+
+        let error = connect_peer_session(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            &[],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert_eq!(error.to_string(), "peer id matches local peer id");
+    }
+
+    #[tokio::test]
+    async fn tracker_peer_connects_and_returns_ready_peer_session() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = PeerInfo {
+            peer_id: REMOTE_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+        };
+
+        let mock = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(handshake.info_hash, INFO_HASH);
+            assert_eq!(handshake.peer_id, LOCAL_PEER_ID);
+
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 64).await.unwrap(),
+                PeerMessage::Bitfield {
+                    bytes: vec![0b1010_0000]
+                }
+            );
+            PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+            PeerMessage::Have { piece_index: 3 }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+        });
+
+        let mut session = connect_peer_session(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            &[true, false, true, false],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(!session.state.am_interested);
+        assert!(session.state.peer_choking);
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Bitfield { .. }
+        ));
+        assert!(
+            session
+                .peer_piece_availability
+                .as_ref()
+                .unwrap()
+                .has_piece(0)
+        );
+        assert_eq!(session.receive_next().await.unwrap(), PeerMessage::Unchoke);
+        assert!(!session.state.peer_choking);
+        assert_eq!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Have { piece_index: 3 }
+        );
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_session_connection_returns_while_peer_remains_choking() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = PeerInfo {
+            peer_id: REMOTE_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let mock = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+
+        let session = connect_peer_session(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            &[false; 4],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+
+        assert!(!session.state.am_interested);
+        assert!(session.state.peer_choking);
+        drop(session);
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_session_connection_rejects_peer_id_not_returned_by_tracker() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = PeerInfo {
+            peer_id: REMOTE_PEER_ID,
+            ip: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+        };
+
+        let mock = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: [0x44; 20],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+
+        let error = connect_peer_session(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            &[],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(
+            error.to_string(),
+            "peer handshake peer id does not match tracker response"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_connection_timeout_returns_timed_out_error() {
+        let error = await_io_with_timeout(
+            std::future::pending::<std::io::Result<()>>(),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "peer connection timed out");
+    }
+
+    #[tokio::test]
+    async fn initial_exchange_times_out_waiting_for_handshake() {
+        let (mut client, _mock_peer) = tokio::io::duplex(256);
+
+        let error = exchange_handshake_and_unchoke(
+            &mut client,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            64,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(error.to_string(), "peer handshake timed out");
+    }
+
+    #[tokio::test]
+    async fn initial_exchange_times_out_waiting_for_peer_message() {
+        let (mut client, mut mock_peer) = tokio::io::duplex(256);
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let error = exchange_handshake_and_unchoke(
+            &mut client,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            64,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(error.to_string(), "peer message timed out");
+    }
+
+    #[tokio::test]
+    async fn mock_peer_exchanges_handshake_interested_and_unchoke() {
+        let (mut client, mut mock_peer) = tokio::io::duplex(256);
+
+        let mock = tokio::spawn(async move {
+            let received_handshake = Handshake::read_from(&mut mock_peer).await.unwrap();
+            assert_eq!(received_handshake.info_hash, INFO_HASH);
+            assert_eq!(received_handshake.peer_id, LOCAL_PEER_ID);
+
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::KeepAlive
+                .write_to(&mut mock_peer)
+                .await
+                .unwrap();
+            PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+        });
+
+        let (remote_handshake, state, initial_bitfield) = exchange_handshake_and_unchoke(
+            &mut client,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
+        assert_eq!(initial_bitfield, None);
+        assert!(state.am_interested);
+        assert!(!state.peer_choking);
+    }
+
+    #[tokio::test]
+    async fn initial_exchange_rejects_wrong_info_hash() {
+        let (mut client, mut mock_peer) = tokio::io::duplex(256);
+
+        let mock = tokio::spawn(async move {
+            Handshake::read_from(&mut mock_peer).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash: [0x22; 20],
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        });
+
+        let error = exchange_handshake_and_unchoke(
+            &mut client,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+        mock.await.unwrap();
+        assert_eq!(
+            error.to_string(),
+            "peer handshake info hash does not match torrent"
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_peer_serves_requested_blocks_out_of_order() {
+        let mut piece = vec![0x41; 16 * 1024];
+        piece.extend_from_slice(b"tail");
+        let info = MetainfoContent {
+            name: "piece.bin".to_string(),
+            piece_length: piece.len() as i64,
+            pieces: vec![Sha1::digest(&piece).into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo {
+                length: piece.len() as u64,
+            }),
+        };
+        let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        let (mut client, mut mock_peer) = tokio::io::duplex(32 * 1024);
+        let expected_piece = piece.clone();
+
+        let mock = tokio::spawn(async move {
+            Handshake::read_from(&mut mock_peer).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+
+            let first_request = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+            let second_request = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+            assert_eq!(
+                first_request,
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 16 * 1024,
+                }
+            );
+            assert_eq!(
+                second_request,
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 16 * 1024,
+                    length: 4,
+                }
+            );
+
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 16 * 1024,
+                block: b"tail".to_vec(),
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            PeerMessage::KeepAlive
+                .write_to(&mut mock_peer)
+                .await
+                .unwrap();
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: vec![0x41; 16 * 1024],
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        });
+
+        exchange_handshake_and_unchoke(
+            &mut client,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let downloaded = download_piece(
+            &mut client,
+            &mut plan,
+            16 * 1024 + 9,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(downloaded, expected_piece);
+    }
+
+    #[tokio::test]
+    async fn keepalive_followed_by_closed_stream_returns_clean_close() {
+        let (mut client, mut mock_peer) = tokio::io::duplex(4);
+        PeerMessage::KeepAlive
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        drop(mock_peer);
+
+        let error = read_non_keepalive(&mut client, 64, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<PeerMessageReadError>(),
+            Some(&PeerMessageReadError::ConnectionClosed)
+        );
+    }
+
+    #[tokio::test]
+    async fn download_piece_rejects_corrupted_block() {
+        let info = MetainfoContent {
+            name: "piece.bin".to_string(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+        };
+        let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        let (mut client, mut mock_peer) = tokio::io::duplex(64);
+
+        let mock = tokio::spawn(async move {
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 5,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"jello".to_vec(),
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        });
+
+        let error = download_piece(&mut client, &mut plan, 64, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+
+        mock.await.unwrap();
+        assert_eq!(
+            error.to_string(),
+            "assembled piece hash does not match metainfo"
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_piece_serves_requested_block() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+
+        let response = piece_response_for_request(
+            &file,
+            &PeerMessage::Request {
+                piece_index: 0,
+                begin: 1,
+                length: 3,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            response,
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_unverified_or_out_of_range_request() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let unverified = upload_file_item(temp_dir.path(), false);
+        assert_eq!(
+            piece_response_for_request(
+                &unverified,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 5,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "requested piece is not verified"
+        );
+
+        let verified = upload_file_item(temp_dir.path(), true);
+        assert_eq!(
+            piece_response_for_request(
+                &verified,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 4,
+                    length: 2,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "request block range exceeds piece"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_request_is_ignored_while_choking() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (mut client, _mock_peer) = tokio::io::duplex(64);
+
+        let sent = handle_upload_request(
+            &mut client,
+            &mut file,
+            &PeerState::default(),
+            &PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 5,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!sent);
+        assert_eq!(file.uploaded, 0);
+        assert!(!temp_dir.path().join("upload.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn unchoked_upload_request_writes_piece_and_counts_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let (mut client, mut mock_peer) = tokio::io::duplex(64);
+
+        let sent = handle_upload_request(
+            &mut client,
+            &mut file,
+            &state,
+            &PeerMessage::Request {
+                piece_index: 0,
+                begin: 1,
+                length: 3,
+            },
+        )
+        .await
+        .unwrap();
+        let response = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+
+        assert!(sent);
+        assert_eq!(
+            response,
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[test]
+    fn cancel_removes_only_matching_pending_upload_request() {
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let first = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 16 * 1024,
+        };
+        let second = PeerMessage::Request {
+            piece_index: 0,
+            begin: 16 * 1024,
+            length: 4,
+        };
+        let mut pending = PendingUploadRequests::default();
+        pending.apply_message(&state, &first).unwrap();
+        pending.apply_message(&state, &second).unwrap();
+
+        pending
+            .apply_message(
+                &state,
+                &PeerMessage::Cancel {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 16 * 1024,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.pop_next(), Some(second));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn cancel_mismatch_and_choked_request_do_not_change_queue() {
+        let unchoked = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let request = PeerMessage::Request {
+            piece_index: 1,
+            begin: 0,
+            length: 4,
+        };
+        let mut pending = PendingUploadRequests::default();
+        pending.apply_message(&unchoked, &request).unwrap();
+        pending
+            .apply_message(
+                &unchoked,
+                &PeerMessage::Cancel {
+                    piece_index: 1,
+                    begin: 1,
+                    length: 3,
+                },
+            )
+            .unwrap();
+        pending
+            .apply_message(
+                &PeerState::default(),
+                &PeerMessage::Request {
+                    piece_index: 2,
+                    begin: 0,
+                    length: 4,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.pop_next(), Some(request));
+    }
+
+    #[test]
+    fn upload_queue_accepts_16_kib_request_and_rejects_larger_block() {
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut pending = PendingUploadRequests::default();
+        pending
+            .apply_message(
+                &state,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: BLOCK_LENGTH,
+                },
+            )
+            .unwrap();
+
+        let error = pending
+            .apply_message(
+                &state,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: BLOCK_LENGTH + 1,
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "request block length exceeds 16 KiB");
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn upload_queue_rejects_zero_length_request() {
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut pending = PendingUploadRequests::default();
+
+        let error = pending
+            .apply_message(
+                &state,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 0,
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "request block length must be positive");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_zero_length_request_before_queueing() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 0,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let error = session.receive_next().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "request block length must be positive");
+        assert_eq!(session.pending_upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_oversized_request_before_queueing() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: BLOCK_LENGTH + 1,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let error = session.receive_next().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "request block length exceeds 16 KiB");
+        assert_eq!(session.pending_upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_receiver_routes_peer_messages_to_state_and_queue() {
+        let (mut client, mut mock_peer) = tokio::io::duplex(128);
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        };
+        PeerMessage::Interested
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        request.write_to(&mut mock_peer).await.unwrap();
+        PeerMessage::Cancel {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        let mut state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut pending = PendingUploadRequests::default();
+
+        let interested = receive_upload_message(
+            &mut client,
+            &mut state,
+            &mut pending,
+            64,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(interested, PeerMessage::Interested);
+        assert!(state.peer_interested);
+        assert!(pending.is_empty());
+
+        let received_request = receive_upload_message(
+            &mut client,
+            &mut state,
+            &mut pending,
+            64,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received_request, request);
+        assert_eq!(pending.len(), 1);
+
+        let cancel = receive_upload_message(
+            &mut client,
+            &mut state,
+            &mut pending,
+            64,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(cancel, PeerMessage::Cancel { .. }));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_sender_writes_and_removes_queue_front() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 1,
+            length: 3,
+        };
+        let mut pending = PendingUploadRequests::default();
+        pending.apply_message(&state, &request).unwrap();
+        let (mut client, mut mock_peer) = tokio::io::duplex(64);
+
+        let sent = send_next_pending_upload(&mut client, &mut file, &state, &mut pending)
+            .await
+            .unwrap();
+        let response = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+
+        assert!(sent);
+        assert_eq!(
+            response,
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+        assert!(pending.is_empty());
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test]
+    async fn upload_sender_keeps_queue_while_choking() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let unchoked = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut pending = PendingUploadRequests::default();
+        pending
+            .apply_message(
+                &unchoked,
+                &PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 5,
+                },
+            )
+            .unwrap();
+        let (mut client, _mock_peer) = tokio::io::duplex(64);
+
+        let sent =
+            send_next_pending_upload(&mut client, &mut file, &PeerState::default(), &mut pending)
+                .await
+                .unwrap();
+
+        assert!(!sent);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(file.uploaded, 0);
+    }
+
+    #[tokio::test]
+    async fn upload_session_runs_until_peer_disconnects() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let mut state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let (mut client, mut mock_peer) = tokio::io::duplex(128);
+
+        let peer = async move {
+            PeerMessage::Interested
+                .write_to(&mut mock_peer)
+                .await
+                .unwrap();
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 1,
+                length: 3,
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            let response = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+            assert_eq!(
+                response,
+                PeerMessage::Piece {
+                    piece_index: 0,
+                    begin: 1,
+                    block: b"ell".to_vec(),
+                }
+            );
+        };
+        let session = run_upload_session(
+            &mut client,
+            &mut file,
+            &mut state,
+            64,
+            Duration::from_secs(1),
+        );
+
+        let (sent_blocks, ()) = tokio::join!(session, peer);
+
+        assert_eq!(sent_blocks.unwrap(), 1);
+        assert!(state.peer_interested);
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test]
+    async fn peer_session_is_single_reader_and_dispatches_messages() {
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Interested
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        PeerMessage::Cancel {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Interested
+        );
+        assert!(session.state.peer_interested);
+        assert_eq!(session.pending_upload_count(), 0);
+
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Request { .. }
+        ));
+        assert_eq!(session.pending_upload_count(), 1);
+
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Cancel { .. }
+        ));
+        assert_eq!(session.pending_upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn peer_session_routes_piece_to_active_download_plan() {
+        let info = MetainfoContent {
+            name: "piece.bin".to_string(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+        };
+        let plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_interested: true,
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+
+        session.start_piece_download(plan).await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 5,
+            }
+        );
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Piece { .. }
+        ));
+        assert_eq!(session.take_completed_piece(), Some(b"hello".to_vec()));
+        assert_eq!(session.take_completed_piece(), None);
+    }
+
+    #[tokio::test]
+    async fn peer_session_ignores_late_block_for_different_piece() {
+        let info = MetainfoContent {
+            name: "pieces.bin".to_string(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into(), Sha1::digest(b"world").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 10 }),
+        };
+        let plan = PieceDownloadPlan::from_metainfo(&info, 1).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_interested: true,
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+
+        session.start_piece_download(plan).await.unwrap();
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 1, .. }
+        ));
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert!(session.take_completed_piece().is_none());
+
+        PeerMessage::Piece {
+            piece_index: 1,
+            begin: 0,
+            block: b"world".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.take_completed_piece(), Some(b"world".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn peer_session_starts_lowest_unfinished_piece_from_file_state() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        file.metainfo.info.pieces =
+            vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.total_size = 8;
+        file.downloaded = 5;
+        file.left = 3;
+        file.finished_pieces = vec![true, false];
+        file.verified_pieces = vec![true, false];
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+
+        session.configure_piece_availability(2).unwrap();
+        PeerMessage::Bitfield {
+            bytes: vec![0b0100_0000],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Bitfield { .. }
+        ));
+
+        let selected = session.start_next_unfinished_piece(&file).await.unwrap();
+
+        assert_eq!(selected, Some(1));
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 1,
+                begin: 0,
+                length: 3,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_does_not_start_piece_when_file_is_complete() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let (client, _mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+
+        assert_eq!(
+            session.start_next_unfinished_piece(&file).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_sessions_claim_different_pieces_and_release_failed_start() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.metainfo.info.pieces =
+            vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.finished_pieces = vec![false, false];
+        file.verified_pieces = vec![false, false];
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+
+        let (first_stream, mut first_peer) = tokio::io::duplex(128);
+        let mut first = PeerSession::new(
+            first_stream,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        first.configure_piece_availability(2).unwrap();
+        PeerMessage::Bitfield {
+            bytes: vec![0b1100_0000],
+        }
+        .write_to(&mut first_peer)
+        .await
+        .unwrap();
+        first.receive_next().await.unwrap();
+
+        let (second_stream, mut second_peer) = tokio::io::duplex(128);
+        let mut second = PeerSession::new(
+            second_stream,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        second.configure_piece_availability(2).unwrap();
+        PeerMessage::Bitfield {
+            bytes: vec![0b1100_0000],
+        }
+        .write_to(&mut second_peer)
+        .await
+        .unwrap();
+        second.receive_next().await.unwrap();
+
+        assert_eq!(
+            first
+                .start_next_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            second
+                .start_next_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut first_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+        assert!(matches!(
+            PeerMessage::read_from(&mut second_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 1, .. }
+        ));
+
+        claims.release(0).unwrap();
+        let (choked_stream, _choked_peer) = tokio::io::duplex(64);
+        let mut choked = PeerSession::new(
+            choked_stream,
+            PeerState::default(),
+            64,
+            Duration::from_secs(1),
+        );
+        choked.configure_piece_availability(2).unwrap();
+        choked
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        assert_eq!(
+            choked
+                .start_next_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cannot request piece while peer is choking"
+        );
+        assert_eq!(
+            claims
+                .claim_next(choked.peer_piece_availability.as_ref().unwrap())
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_mismatched_finished_piece_count() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.finished_pieces.clear();
+        let (client, _mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+
+        let error = session
+            .start_next_unfinished_piece(&file)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "finished piece count does not match metainfo"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_routes_have_to_piece_availability() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Have { piece_index: 0 }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+        session.receive_next().await.unwrap();
+        let selected = session.start_next_unfinished_piece(&file).await.unwrap();
+
+        assert_eq!(selected, Some(0));
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_availability_message_before_configuration() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        PeerMessage::Have { piece_index: 0 }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+        let error = session.receive_next().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "peer piece availability is not configured"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_accepts_bitfield_as_first_non_keepalive_message() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::KeepAlive
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        let bitfield = PeerMessage::Bitfield {
+            bytes: vec![0b1000_0000],
+        };
+        bitfield.write_to(&mut mock_peer).await.unwrap();
+
+        assert_eq!(session.receive_next().await.unwrap(), bitfield);
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_bitfield_after_another_peer_message() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Interested
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        PeerMessage::Bitfield {
+            bytes: vec![0b1000_0000],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let error = session.receive_next().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "bitfield must be the first peer message");
+    }
+
+    #[tokio::test]
+    async fn peer_session_only_sends_bitfield_as_first_non_keepalive_message() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+
+        session.send(&PeerMessage::KeepAlive).await.unwrap();
+        session
+            .send(&PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .send(&PeerMessage::Bitfield {
+                    bytes: vec![0b1000_0000],
+                })
+                .await
+                .unwrap_err()
+                .to_string(),
+            "bitfield must be the first sent peer message"
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::KeepAlive
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Bitfield { .. }
+        ));
+
+        let (client, _mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.send(&PeerMessage::Interested).await.unwrap();
+        assert_eq!(
+            session
+                .send(&PeerMessage::Bitfield { bytes: vec![0] })
+                .await
+                .unwrap_err()
+                .to_string(),
+            "bitfield must be the first sent peer message"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_becomes_interested_and_requests_available_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Have { piece_index: 0 }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+        session.process_next(&mut file).await.unwrap();
+
+        assert!(session.state.am_interested);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Interested
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_session_becomes_not_interested_when_no_piece_is_needed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let state = PeerState {
+            am_interested: true,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Have { piece_index: 0 }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+        session.process_next(&mut file).await.unwrap();
+
+        assert!(!session.state.am_interested);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::NotInterested
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_start_while_choked_and_ignores_piece_without_plan() {
+        let info = MetainfoContent {
+            name: "piece.bin".to_string(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+        };
+        let plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        assert_eq!(
+            session
+                .start_piece_download(plan)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cannot request piece while peer is choking"
+        );
+
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"hello".to_vec(),
+            }
+        );
+        assert!(session.take_completed_piece().is_none());
+    }
+
+    #[tokio::test]
+    async fn peer_session_receives_and_sends_upload_on_owned_stream() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 1,
+            length: 3,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        session.receive_next().await.unwrap();
+        assert_eq!(session.pending_upload_count(), 1);
+        assert!(session.send_next_upload(&mut file).await.unwrap());
+        let response = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+
+        assert_eq!(
+            response,
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+        assert_eq!(session.pending_upload_count(), 0);
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test]
+    async fn peer_session_discards_queued_uploads_after_local_choke() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        session.send(&PeerMessage::Choke).await.unwrap();
+        assert!(!session.send_next_upload(&mut file).await.unwrap());
+
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Choke
+        );
+        assert_eq!(session.pending_upload_count(), 0);
+        assert_eq!(file.uploaded, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_session_keeps_upload_queue_when_choke_write_fails() {
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        drop(mock_peer);
+
+        session.send(&PeerMessage::Choke).await.unwrap_err();
+
+        assert!(!session.state.am_choking);
+        assert_eq!(session.pending_upload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_session_processes_inbound_request_and_upload_in_one_step() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 1,
+            length: 3,
+        };
+        request.write_to(&mut mock_peer).await.unwrap();
+
+        let (received, downloaded, uploaded) = session.process_next(&mut file).await.unwrap();
+        let response = PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+
+        assert_eq!(received, request);
+        assert!(!downloaded);
+        assert!(uploaded);
+        assert_eq!(
+            response,
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+        assert_eq!(session.pending_upload_count(), 0);
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test]
+    async fn peer_session_unchokes_interested_peer_and_rechokes_when_interest_ends() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+
+        PeerMessage::Interested
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        session.process_next(&mut file).await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Unchoke
+        );
+        assert!(!session.state.am_choking);
+
+        PeerMessage::NotInterested
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        session.process_next(&mut file).await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Choke
+        );
+        assert!(session.state.am_choking);
+    }
+
+    #[tokio::test]
+    async fn peer_session_process_step_does_not_upload_while_choking() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        };
+        request.write_to(&mut mock_peer).await.unwrap();
+
+        let (received, downloaded, uploaded) = session.process_next(&mut file).await.unwrap();
+
+        assert_eq!(received, request);
+        assert!(!downloaded);
+        assert!(!uploaded);
+        assert_eq!(session.pending_upload_count(), 0);
+        assert_eq!(file.uploaded, 0);
+    }
+
+    #[tokio::test]
+    async fn peer_session_process_step_persists_completed_download_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session.start_piece_download(plan).await.unwrap();
+        PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let (_message, downloaded, uploaded) = session.process_next(&mut file).await.unwrap();
+
+        assert!(downloaded);
+        assert!(!uploaded);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Have { piece_index: 0 }
+        );
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("upload.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(file.finished_pieces, vec![true]);
+        assert_eq!(file.verified_pieces, vec![true]);
+        assert_eq!(file.downloaded, 5);
+        assert_eq!(file.left, 0);
+        assert_eq!(file.status, FileDownloadStatus::Completed);
+        assert_eq!(session.take_completed_piece(), None);
+    }
+
+    #[tokio::test]
+    async fn claimed_process_step_completes_claim_only_after_piece_is_persisted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        assert_eq!(
+            session
+                .start_next_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let message = session.receive_next().await.unwrap();
+        let (downloaded, uploaded) = session
+            .process_received_with_claims(&message, &mut file, &mut claims)
+            .await
+            .unwrap();
+
+        assert!(downloaded);
+        assert!(!uploaded);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Have { piece_index: 0 }
+        );
+        assert_eq!(file.finished_pieces, vec![true]);
+        assert_eq!(
+            claims
+                .claim_next(session.peer_piece_availability.as_ref().unwrap())
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_session_releases_active_piece_when_peer_disconnects() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        assert_eq!(
+            session
+                .start_next_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+        drop(mock_peer);
+
+        let stats = session
+            .run_with_claims(&mut file, &mut claims)
+            .await
+            .unwrap();
+
+        assert_eq!(stats, PeerSessionStats::default());
+        assert_eq!(
+            claims
+                .claim_next(session.peer_piece_availability.as_ref().unwrap())
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_download_state_is_not_locked_while_waiting_for_peer_message() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+        let (client, mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let runner = session.run_with_shared_state(&shared, shutdown);
+        let probe = async {
+            tokio::task::yield_now().await;
+            let guard = tokio::time::timeout(Duration::from_millis(50), shared.lock())
+                .await
+                .expect("shared state must remain unlocked during peer receive");
+            drop(guard);
+            drop(mock_peer);
+        };
+
+        let (result, ()) = tokio::join!(runner, probe);
+
+        assert_eq!(result.unwrap(), PeerSessionStats::default());
+    }
+
+    #[tokio::test]
+    async fn session_admission_permit_is_released_only_when_session_drops() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = std::sync::Arc::clone(&slots).acquire_owned().await.unwrap();
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(1));
+        session.set_admission_permit(permit);
+
+        assert_eq!(slots.available_permits(), 0);
+        drop(session);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_session_scheduler_runs_a_responsive_peer_while_another_is_silent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(2);
+        let (silent_stream, silent_peer) = tokio::io::duplex(64);
+        let silent_session = PeerSession::new(
+            silent_stream,
+            PeerState::default(),
+            64,
+            Duration::from_secs(1),
+        );
+        accepted_sender
+            .send((
+                "127.0.0.1:6001".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                silent_session,
+            ))
+            .await
+            .unwrap();
+        let (responsive_stream, mut responsive_peer) = tokio::io::duplex(64);
+        let responsive_session = PeerSession::new(
+            responsive_stream,
+            PeerState::default(),
+            64,
+            Duration::from_secs(1),
+        );
+        accepted_sender
+            .send((
+                "127.0.0.1:6002".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: *b"-RB0001-REMOTE-PEER2",
+                },
+                responsive_session,
+            ))
+            .await
+            .unwrap();
+        drop(accepted_sender);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let scheduler = run_peer_sessions(accepted_receiver, shared, 2, shutdown);
+        let peers = async {
+            PeerMessage::Interested
+                .write_to(&mut responsive_peer)
+                .await
+                .unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_millis(50),
+                PeerMessage::read_from(&mut responsive_peer, 64),
+            )
+            .await
+            .expect("responsive peer must not wait for silent peer")
+            .unwrap();
+            assert_eq!(response, PeerMessage::Unchoke);
+            drop(responsive_peer);
+            drop(silent_peer);
+        };
+
+        let (results, ()) = tokio::join!(scheduler, peers);
+        let results = results.unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.result.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn peer_session_scheduler_waits_for_a_free_concurrency_slot() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(2);
+        let (first_stream, first_peer) = tokio::io::duplex(64);
+        accepted_sender
+            .send((
+                "127.0.0.1:6001".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                PeerSession::new(
+                    first_stream,
+                    PeerState::default(),
+                    64,
+                    Duration::from_secs(1),
+                ),
+            ))
+            .await
+            .unwrap();
+        let (second_stream, mut second_peer) = tokio::io::duplex(64);
+        accepted_sender
+            .send((
+                "127.0.0.1:6002".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: *b"-RB0001-REMOTE-PEER2",
+                },
+                PeerSession::new(
+                    second_stream,
+                    PeerState::default(),
+                    64,
+                    Duration::from_secs(1),
+                ),
+            ))
+            .await
+            .unwrap();
+        drop(accepted_sender);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let scheduler = run_peer_sessions(accepted_receiver, shared, 1, shutdown);
+        let peers = async {
+            PeerMessage::Interested
+                .write_to(&mut second_peer)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    PeerMessage::read_from(&mut second_peer, 64),
+                )
+                .await
+                .is_err()
+            );
+            drop(first_peer);
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    PeerMessage::read_from(&mut second_peer, 64),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                PeerMessage::Unchoke
+            );
+            drop(second_peer);
+        };
+
+        let (results, ()) = tokio::join!(scheduler, peers);
+
+        assert_eq!(results.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn peer_session_scheduler_rejects_zero_concurrency_limit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (_sender, receiver) = tokio::sync::mpsc::channel::<(
+            SocketAddr,
+            Handshake,
+            PeerSession<tokio::io::DuplexStream>,
+        )>(1);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let error = run_peer_sessions(receiver, shared, 0, shutdown)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "peer session concurrency limit must be positive");
+    }
+
+    #[tokio::test]
+    async fn peer_session_scheduler_stops_a_silent_active_session() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (stream, _peer) = tokio::io::duplex(64);
+        sender
+            .send((
+                "127.0.0.1:6001".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(1)),
+            ))
+            .await
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let scheduler = run_peer_sessions(receiver, shared, 1, shutdown);
+        let stopper = async {
+            tokio::task::yield_now().await;
+            stop.send(true).unwrap();
+        };
+        let (results, ()) = tokio::join!(scheduler, stopper);
+
+        let results = results.unwrap();
+        assert!(results.len() <= 1);
+        assert!(results.iter().all(|result| result.result.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn inbound_peer_service_connects_accept_and_scheduler_lifecycles() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let service = run_inbound_peer_service(
+            &listener,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            file,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            2,
+            Vec::new(),
+            shutdown,
+        );
+        let peer = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                Handshake::read_from(&mut stream).await.unwrap().peer_id,
+                LOCAL_PEER_ID
+            );
+            assert!(matches!(
+                PeerMessage::read_from(&mut stream, 64).await.unwrap(),
+                PeerMessage::Bitfield { .. }
+            ));
+            PeerMessage::Interested.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 64).await.unwrap(),
+                PeerMessage::Unchoke
+            );
+            stop.send(true).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(service, peer);
+        let result = result.unwrap();
+
+        assert_eq!(result.accepted_count, 1);
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.sessions[0].remote_peer_id, REMOTE_PEER_ID);
+        assert!(result.sessions[0].result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn peer_session_starts_next_available_piece_after_persisting() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.metainfo.info.pieces =
+            vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.status = FileDownloadStatus::Downloading;
+        file.total_size = 8;
+        file.downloaded = 0;
+        file.left = 8;
+        file.finished_pieces = vec![false, false];
+        file.verified_pieces = vec![false, false];
+        let (client, mut mock_peer) = tokio::io::duplex(256);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(2).unwrap();
+        PeerMessage::Bitfield {
+            bytes: vec![0b1100_0000],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(
+            session.start_next_unfinished_piece(&file).await.unwrap(),
+            Some(0)
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let (_message, downloaded, _uploaded) = session.process_next(&mut file).await.unwrap();
+
+        assert!(downloaded);
+        assert_eq!(file.finished_pieces, vec![true, false]);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Have { piece_index: 0 }
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Interested
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 1,
+                begin: 0,
+                length: 3,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_resends_only_missing_requests_after_unchoke() {
+        let mut piece = vec![0x41; crate::peer::block::BLOCK_LENGTH as usize];
+        piece.extend_from_slice(b"end");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.metainfo.info.piece_length = i64::try_from(piece.len()).unwrap();
+        file.metainfo.info.pieces = vec![Sha1::digest(&piece).into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo {
+            length: piece.len() as u64,
+        });
+        file.total_size = piece.len() as u64;
+        file.left = piece.len() as u64;
+        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(64 * 1024);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64 * 1024, Duration::from_secs(1));
+        session.start_piece_download(plan).await.unwrap();
+        let first_request = PeerMessage::read_from(&mut mock_peer, 64 * 1024)
+            .await
+            .unwrap();
+        let second_request = PeerMessage::read_from(&mut mock_peer, 64 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(
+            first_request,
+            PeerMessage::Request { begin: 0, .. }
+        ));
+        assert!(matches!(
+            second_request,
+            PeerMessage::Request {
+                begin: crate::peer::block::BLOCK_LENGTH,
+                ..
+            }
+        ));
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![0x41; crate::peer::block::BLOCK_LENGTH as usize],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.process_next(&mut file).await.unwrap();
+
+        PeerMessage::Choke.write_to(&mut mock_peer).await.unwrap();
+        session.process_next(&mut file).await.unwrap();
+        assert!(session.state.peer_choking);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                PeerMessage::read_from(&mut mock_peer, 64 * 1024),
+            )
+            .await
+            .is_err()
+        );
+
+        PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+        session.process_next(&mut file).await.unwrap();
+
+        assert!(!session.state.peer_choking);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64 * 1024)
+                .await
+                .unwrap(),
+            second_request
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_starts_available_piece_when_idle_peer_unchokes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Have { piece_index: 0 }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+
+        session.process_next(&mut file).await.unwrap();
+
+        assert!(!session.state.peer_choking);
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Interested
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_session_keeps_completed_piece_when_persisting_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.dir_path = None;
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session.start_piece_download(plan).await.unwrap();
+        PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let error = session.process_next(&mut file).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "dir path is none");
+        assert_eq!(session.take_completed_piece(), Some(b"hello".to_vec()));
+        assert_eq!(file.finished_pieces, vec![false]);
+        assert_eq!(file.verified_pieces, vec![false]);
+        assert_eq!(file.downloaded, 0);
+        assert_eq!(file.left, 5);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                PeerMessage::read_from(&mut mock_peer, 64),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_run_returns_stats_after_peer_disconnects() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let state = PeerState {
+            am_choking: false,
+            ..PeerState::default()
+        };
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+
+        let peer = async move {
+            PeerMessage::Interested
+                .write_to(&mut mock_peer)
+                .await
+                .unwrap();
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 1,
+                length: 3,
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+                PeerMessage::Piece {
+                    piece_index: 0,
+                    begin: 1,
+                    block: b"ell".to_vec(),
+                }
+            );
+        };
+        let run = session.run(&mut file);
+
+        let (stats, ()) = tokio::join!(run, peer);
+
+        assert_eq!(
+            stats.unwrap(),
+            PeerSessionStats {
+                received_messages: 2,
+                downloaded_pieces: 0,
+                uploaded_blocks: 1,
+            }
+        );
+        assert!(session.state.peer_interested);
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test]
+    async fn peer_session_run_counts_persisted_download_pieces() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(128);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session.start_piece_download(plan).await.unwrap();
+
+        let peer = async move {
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap();
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"hello".to_vec(),
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+        };
+        let run = session.run(&mut file);
+
+        let (stats, ()) = tokio::join!(run, peer);
+
+        assert_eq!(
+            stats.unwrap(),
+            PeerSessionStats {
+                received_messages: 1,
+                downloaded_pieces: 1,
+                uploaded_blocks: 0,
+            }
+        );
+        assert_eq!(file.downloaded, 5);
+        assert_eq!(file.left, 0);
+        assert_eq!(file.status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn peer_session_run_propagates_message_timeout() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, _mock_peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_millis(1));
+
+        let error = session.run(&mut file).await.unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(error.to_string(), "peer message timed out");
+    }
+
+    #[tokio::test]
+    async fn peer_session_run_rejects_truncated_message_frame() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut mock_peer) = tokio::io::duplex(4);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        mock_peer.write_all(&[0, 0]).await.unwrap();
+        drop(mock_peer);
+
+        let error = session.run(&mut file).await.unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
+        FileItem {
+            id: "upload".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                info: MetainfoContent {
+                    name: "upload.bin".to_string(),
+                    piece_length: 5,
+                    pieces: vec![Sha1::digest(b"hello").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(path.to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Completed,
+            total_size: 5,
+            downloaded: 5,
+            uploaded: 0,
+            left: 0,
+            finished_pieces: vec![verified],
+            verified_pieces: vec![verified],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        }
+    }
+}

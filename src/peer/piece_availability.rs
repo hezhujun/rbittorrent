@@ -1,0 +1,298 @@
+use std::error::Error;
+
+pub fn encode_bitfield(pieces: &[bool]) -> Vec<u8> {
+    let mut bytes = vec![0; pieces.len().div_ceil(8)];
+    for (piece_index, has_piece) in pieces.iter().enumerate() {
+        if *has_piece {
+            bytes[piece_index / 8] |= 0x80_u8 >> (piece_index % 8);
+        }
+    }
+    bytes
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PeerPieceAvailability {
+    pieces: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PieceClaims {
+    completed: Vec<bool>,
+    claimed: Vec<bool>,
+}
+
+impl PieceClaims {
+    pub fn new(completed: &[bool]) -> Self {
+        Self {
+            completed: completed.to_vec(),
+            claimed: vec![false; completed.len()],
+        }
+    }
+
+    pub fn claim_next(
+        &mut self,
+        peer: &PeerPieceAvailability,
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        if peer.pieces.len() != self.completed.len() {
+            return Err("piece claim and peer piece counts must match".into());
+        }
+        let next = (0..self.completed.len()).find(|piece_index| {
+            peer.pieces[*piece_index]
+                && !self.completed[*piece_index]
+                && !self.claimed[*piece_index]
+        });
+        if let Some(piece_index) = next {
+            self.claimed[piece_index] = true;
+        }
+        Ok(next)
+    }
+
+    pub fn release(&mut self, piece_index: usize) -> Result<(), Box<dyn Error>> {
+        let claimed = self
+            .claimed
+            .get_mut(piece_index)
+            .ok_or("piece claim index is out of range")?;
+        if !*claimed {
+            return Err("piece is not claimed".into());
+        }
+        *claimed = false;
+        Ok(())
+    }
+
+    pub fn complete(&mut self, piece_index: usize) -> Result<(), Box<dyn Error>> {
+        let claimed = self
+            .claimed
+            .get_mut(piece_index)
+            .ok_or("piece claim index is out of range")?;
+        if !*claimed {
+            return Err("piece is not claimed".into());
+        }
+        *claimed = false;
+        self.completed[piece_index] = true;
+        Ok(())
+    }
+}
+
+impl PeerPieceAvailability {
+    pub fn new(piece_count: usize) -> Self {
+        Self {
+            pieces: vec![false; piece_count],
+        }
+    }
+
+    pub fn apply_bitfield(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+        let expected_length = self.pieces.len().div_ceil(8);
+        if bytes.len() != expected_length {
+            return Err("bitfield length does not match piece count".into());
+        }
+
+        let used_bits_in_last_byte = self.pieces.len() % 8;
+        if used_bits_in_last_byte != 0 {
+            let unused_bits = 8 - used_bits_in_last_byte;
+            let unused_bits_mask = (1_u8 << unused_bits) - 1;
+            if bytes.last().copied().unwrap_or_default() & unused_bits_mask != 0 {
+                return Err("bitfield unused bits must be zero".into());
+            }
+        }
+
+        let pieces = (0..self.pieces.len())
+            .map(|piece_index| {
+                let byte = bytes[piece_index / 8];
+                let mask = 0x80_u8 >> (piece_index % 8);
+                byte & mask != 0
+            })
+            .collect();
+        self.pieces = pieces;
+
+        Ok(())
+    }
+
+    pub fn has_piece(&self, piece_index: usize) -> bool {
+        self.pieces.get(piece_index).copied().unwrap_or(false)
+    }
+
+    pub fn apply_have(&mut self, piece_index: u32) -> Result<(), Box<dyn Error>> {
+        let piece_index = usize::try_from(piece_index)?;
+        let piece = self
+            .pieces
+            .get_mut(piece_index)
+            .ok_or("have piece index is out of range")?;
+        *piece = true;
+        Ok(())
+    }
+
+    pub fn select_next_piece(
+        &self,
+        local_pieces: &[bool],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        if local_pieces.len() != self.pieces.len() {
+            return Err("local and peer piece counts must match".into());
+        }
+
+        Ok(self
+            .pieces
+            .iter()
+            .zip(local_pieces)
+            .position(|(peer_has_piece, local_has_piece)| *peer_has_piece && !*local_has_piece))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_local_pieces_from_high_bits_and_zeroes_unused_bits() {
+        assert_eq!(
+            encode_bitfield(&[
+                true, false, true, false, false, false, false, true, false, true
+            ]),
+            vec![0b1010_0001, 0b0100_0000]
+        );
+    }
+
+    #[test]
+    fn bitfield_maps_high_bits_to_piece_indexes() {
+        let mut availability = PeerPieceAvailability::new(10);
+
+        availability
+            .apply_bitfield(&[0b1010_0001, 0b0100_0000])
+            .unwrap();
+
+        assert!(availability.has_piece(0));
+        assert!(!availability.has_piece(1));
+        assert!(availability.has_piece(2));
+        assert!(availability.has_piece(7));
+        assert!(!availability.has_piece(8));
+        assert!(availability.has_piece(9));
+        assert!(!availability.has_piece(10));
+    }
+
+    #[test]
+    fn bitfield_rejects_wrong_length_and_nonzero_unused_bits_without_updating() {
+        let mut availability = PeerPieceAvailability::new(10);
+
+        assert_eq!(
+            availability
+                .apply_bitfield(&[0xff])
+                .unwrap_err()
+                .to_string(),
+            "bitfield length does not match piece count"
+        );
+        assert_eq!(
+            availability
+                .apply_bitfield(&[0xff, 0b0100_0001])
+                .unwrap_err()
+                .to_string(),
+            "bitfield unused bits must be zero"
+        );
+        assert!(!availability.has_piece(0));
+        assert!(!availability.has_piece(9));
+    }
+
+    #[test]
+    fn have_marks_one_peer_piece_as_available() {
+        let mut availability = PeerPieceAvailability::new(3);
+
+        availability.apply_have(1).unwrap();
+
+        assert!(!availability.has_piece(0));
+        assert!(availability.has_piece(1));
+        assert!(!availability.has_piece(2));
+    }
+
+    #[test]
+    fn have_rejects_out_of_range_piece_without_updating() {
+        let mut availability = PeerPieceAvailability::new(3);
+
+        let result = availability.apply_have(3);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "have piece index is out of range"
+        );
+        assert!(!availability.has_piece(0));
+        assert!(!availability.has_piece(1));
+        assert!(!availability.has_piece(2));
+    }
+
+    #[test]
+    fn selects_lowest_piece_that_peer_has_and_local_lacks() {
+        let mut availability = PeerPieceAvailability::new(5);
+        availability.apply_bitfield(&[0b0111_0000]).unwrap();
+
+        assert_eq!(
+            availability
+                .select_next_piece(&[false, true, false, false, false])
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            availability
+                .select_next_piece(&[false, true, true, true, false])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn piece_selection_rejects_mismatched_piece_counts() {
+        let availability = PeerPieceAvailability::new(3);
+
+        let result = availability.select_next_piece(&[false; 2]);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "local and peer piece counts must match"
+        );
+    }
+
+    #[test]
+    fn piece_claims_prevent_duplicate_download_and_release_for_retry() {
+        let mut peer = PeerPieceAvailability::new(3);
+        peer.apply_bitfield(&[0b1110_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[true, false, false]);
+
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(1));
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(2));
+        assert_eq!(claims.claim_next(&peer).unwrap(), None);
+
+        claims.release(1).unwrap();
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn completed_piece_claim_cannot_be_selected_again() {
+        let mut peer = PeerPieceAvailability::new(1);
+        peer.apply_bitfield(&[0b1000_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false]);
+
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(0));
+        claims.complete(0).unwrap();
+
+        assert_eq!(claims.claim_next(&peer).unwrap(), None);
+        assert_eq!(
+            claims.release(0).unwrap_err().to_string(),
+            "piece is not claimed"
+        );
+    }
+
+    #[test]
+    fn piece_claims_reject_mismatched_counts_and_invalid_transitions() {
+        let peer = PeerPieceAvailability::new(2);
+        let mut claims = PieceClaims::new(&[false]);
+
+        assert_eq!(
+            claims.claim_next(&peer).unwrap_err().to_string(),
+            "piece claim and peer piece counts must match"
+        );
+        assert_eq!(
+            claims.release(0).unwrap_err().to_string(),
+            "piece is not claimed"
+        );
+        assert_eq!(
+            claims.complete(1).unwrap_err().to_string(),
+            "piece claim index is out of range"
+        );
+    }
+}

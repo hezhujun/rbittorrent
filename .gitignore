@@ -1,1 +1,6 @@
 /target
+/download
+/tools/bep03-lab/node_modules
+/tools/bep03-lab/source
+/tools/bep03-lab/download-*
+/tools/bep03-lab/bep03-fixture.torrent

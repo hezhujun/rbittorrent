@@ -17,15 +17,13 @@ async fn test_read_folder_test_torrent() {
         .expect("无法读取 folder_test.torrent");
 
     // 解码 Bencode
-    let bencode_value = BencodeValue::decode(&buffer)
-        .expect("无法解码 Bencode");
+    let bencode_value = BencodeValue::decode(&buffer).expect("无法解码 Bencode");
 
     // 转换为 BittorrentValue
     let bittorrent_value = BittorrentValue::from(bencode_value);
 
     // 解析为 Metainfo
-    let metainfo = Metainfo::try_from(bittorrent_value)
-        .expect("无法解析 Metainfo");
+    let metainfo = Metainfo::try_from(bittorrent_value).expect("无法解析 Metainfo");
 
     // 验证基本字段
     assert!(!metainfo.announce.is_empty(), "announce URL 不应为空");
@@ -71,15 +69,13 @@ async fn test_folder_test_roundtrip() {
         .expect("无法读取 folder_test.torrent");
 
     // 解码
-    let bencode_value = BencodeValue::decode(&original_buffer)
-        .expect("无法解码 Bencode");
+    let bencode_value = BencodeValue::decode(&original_buffer).expect("无法解码 Bencode");
 
     // 转换为 BittorrentValue
     let bittorrent_value = BittorrentValue::from(bencode_value);
 
     // 解析为 Metainfo
-    let metainfo = Metainfo::try_from(bittorrent_value)
-        .expect("无法解析 Metainfo");
+    let metainfo = Metainfo::try_from(bittorrent_value).expect("无法解析 Metainfo");
 
     // 保存原始信息用于验证
     let original_announce = metainfo.announce.clone();
@@ -98,11 +94,9 @@ async fn test_folder_test_roundtrip() {
     assert!(!re_encoded.is_empty(), "重新编码的结果不应为空");
 
     // 重新解析验证结构正确
-    let bencode_value_re = BencodeValue::decode(&re_encoded)
-        .expect("重新编码的数据无法解码");
+    let bencode_value_re = BencodeValue::decode(&re_encoded).expect("重新编码的数据无法解码");
     let bittorrent_value_re = BittorrentValue::from(bencode_value_re);
-    let metainfo_re = Metainfo::try_from(bittorrent_value_re)
-        .expect("重新解析的 Metainfo 失败");
+    let metainfo_re = Metainfo::try_from(bittorrent_value_re).expect("重新解析的 Metainfo 失败");
 
     // 验证关键信息一致
     assert_eq!(original_announce, metainfo_re.announce);
@@ -136,15 +130,15 @@ async fn test_all_torrent_files_parseable() {
             .expect(&format!("无法读取 {}", torrent_file));
 
         // 解码 Bencode
-        let bencode_value = BencodeValue::decode(&buffer)
-            .expect(&format!("无法解码 {}", torrent_file));
+        let bencode_value =
+            BencodeValue::decode(&buffer).expect(&format!("无法解码 {}", torrent_file));
 
         // 转换为 BittorrentValue
         let bittorrent_value = BittorrentValue::from(bencode_value);
 
         // 解析为 Metainfo
-        let metainfo = Metainfo::try_from(bittorrent_value)
-            .expect(&format!("无法解析 {}", torrent_file));
+        let metainfo =
+            Metainfo::try_from(bittorrent_value).expect(&format!("无法解析 {}", torrent_file));
 
         println!("  ✓ 成功解析");
         println!("    - 文件名: {}", metainfo.info.name);

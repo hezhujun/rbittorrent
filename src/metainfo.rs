@@ -1,13 +1,22 @@
+use hex;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs::{File, read_dir};
 use tokio::io::{AsyncReadExt, BufReader};
-use sha1::{Sha1, Digest};
-use serde::{Deserialize, Serialize};
-use hex;
-use urlencoding;
 
+use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
+
+fn is_safe_path_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && !component.contains('/')
+        && !component.contains('\\')
+        && !component.contains('\0')
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MetainfoFileInfo {
@@ -27,36 +36,40 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
         match value {
             BittorrentValue::Dict(mut value) => {
                 let length = match value.remove("length").ok_or("length not found")? {
-                    BittorrentValue::Integer(value) => value as u64,
+                    BittorrentValue::Integer(value) if value >= 0 => value as u64,
+                    BittorrentValue::Integer(_) => return Err("length must be non-negative".into()),
                     _ => return Err("length must be an integer".into()),
                 };
 
-                let path_raw = match value.remove("path").ok_or("path not found")? {
+                let path = match value.remove("path").ok_or("path not found")? {
                     BittorrentValue::List(value) => {
                         let mut path = Vec::new();
                         for item in value {
                             match item {
                                 BittorrentValue::String(value) => path.push(value),
-                                BittorrentValue::Bytes(value) => path.push(String::from_utf8_lossy(&value).to_string()),
+                                BittorrentValue::Bytes(value) => {
+                                    path.push(String::from_utf8(value)?)
+                                }
                                 _ => return Err("path must be a list of strings".into()),
                             }
                         }
                         path
-                    },
+                    }
                     _ => return Err("path must be a list".into()),
                 };
 
-                if path_raw.is_empty() {
+                if path.is_empty() {
                     return Err("path must be a non-empty list".into());
                 }
+                if path
+                    .iter()
+                    .any(|component| !is_safe_path_component(component))
+                {
+                    return Err("path contains an unsafe component".into());
+                }
 
-                let path = path_raw.into_iter().map(|s| urlencoding::decode(&s).map(|c| c.to_string())).collect::<Result<Vec<_>, _>>()?;
-
-                Ok(MetainfoDirectoryFileInfo {
-                    length,
-                    path,
-                })
-            },
+                Ok(MetainfoDirectoryFileInfo { length, path })
+            }
             _ => return Err("not a dict".into()),
         }
     }
@@ -65,10 +78,11 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
 impl From<MetainfoDirectoryFileInfo> for BittorrentValue {
     fn from(value: MetainfoDirectoryFileInfo) -> Self {
         Self::Dict(BTreeMap::from([
-                ("length".to_string(), Self::Integer(value.length as i64)),
-                ("path".to_string(), Self::List(value.path.into_iter().map(|s| {
-                    Self::String(urlencoding::encode(&s).to_string())
-                }).collect()))
+            ("length".to_string(), Self::Integer(value.length as i64)),
+            (
+                "path".to_string(),
+                Self::List(value.path.into_iter().map(Self::String).collect()),
+            ),
         ]))
     }
 }
@@ -100,53 +114,95 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
     fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
         match value {
             BittorrentValue::Dict(mut value) => {
-                let name_raw = match value.remove("name").ok_or("name not found")? {
+                let name = match value.remove("name").ok_or("name not found")? {
                     BittorrentValue::String(value) => value,
-                    BittorrentValue::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
+                    BittorrentValue::Bytes(value) => String::from_utf8(value)?,
                     _ => return Err("name must be a string".into()),
                 };
+                if !is_safe_path_component(&name) {
+                    return Err("name is not a safe path component".into());
+                }
 
-                let name = urlencoding::decode(&name_raw).map(|c| c.to_string())?;
-
-                let piece_length = match value.remove("piece length").ok_or("piece_length not found")? {
+                let piece_length = match value
+                    .remove("piece length")
+                    .ok_or("piece_length not found")?
+                {
                     BittorrentValue::Integer(value) => value,
                     _ => return Err("piece_length must be an integer".into()),
                 };
+                if piece_length <= 0 {
+                    return Err("piece_length must be positive".into());
+                }
 
-                let pieces: Vec<[u8; 20]> = match value.remove("pieces").ok_or("pieces not found")? {
-                    BittorrentValue::Bytes(value) =>  {
-                        if value.len() % 20 != 0 {
-                            return Err("pieces must be a list of 20-byte strings".into());
+                let pieces: Vec<[u8; 20]> =
+                    match value.remove("pieces").ok_or("pieces not found")? {
+                        BittorrentValue::Bytes(value) => {
+                            if value.len() % 20 != 0 {
+                                return Err("pieces must be a list of 20-byte strings".into());
+                            }
+                            value
+                                .chunks_exact(20)
+                                .map(|chunk| {
+                                    chunk
+                                        .try_into()
+                                        .map_err(|_| "pieces must contain 20-byte hashes")
+                                })
+                                .collect::<Result<Vec<_>, _>>()?
                         }
-                        value.chunks_exact(20).map(|v| v.try_into().unwrap()).collect()
-                    },
-                    _ => return Err("pieces must be a list of 20-byte strings".into()),
-                };
-                
-                let file_info = if value.contains_key("files") {
-                    let files: Vec<MetainfoDirectoryFileInfo> = match value.remove("files").ok_or("files not found")? {
-                        BittorrentValue::List(value) => value.into_iter()
-                            .map(|v| v.try_into())
-                            .collect::<Result<Vec<_>, _>>()?,
-                        _ => return Err("files must be a list".into()),
+                        _ => return Err("pieces must be a list of 20-byte strings".into()),
                     };
+
+                let has_length = value.contains_key("length");
+                let has_files = value.contains_key("files");
+                if has_length == has_files {
+                    return Err("info must contain exactly one of length or files".into());
+                }
+
+                let file_info = if has_files {
+                    let files: Vec<MetainfoDirectoryFileInfo> =
+                        match value.remove("files").ok_or("files not found")? {
+                            BittorrentValue::List(value) => value
+                                .into_iter()
+                                .map(|v| v.try_into())
+                                .collect::<Result<Vec<_>, _>>()?,
+                            _ => return Err("files must be a list".into()),
+                        };
                     MetainfoFile::Directory(MetainfoDirectoryInfo { files })
                 } else {
                     let length = match value.remove("length").ok_or("length not found")? {
-                        BittorrentValue::Integer(value) => value,
+                        BittorrentValue::Integer(value) if value >= 0 => value,
+                        BittorrentValue::Integer(_) => {
+                            return Err("length must be non-negative".into());
+                        }
                         _ => return Err("length must be an integer".into()),
                     };
-                    assert_eq!((length + piece_length - 1) / piece_length, pieces.len() as i64);
-                    MetainfoFile::File(MetainfoFileInfo { length: length as u64 })
+                    MetainfoFile::File(MetainfoFileInfo {
+                        length: length as u64,
+                    })
                 };
-                
+
+                let total_length = match &file_info {
+                    MetainfoFile::File(info) => info.length,
+                    MetainfoFile::Directory(info) => {
+                        info.files.iter().try_fold(0u64, |total, file| {
+                            total
+                                .checked_add(file.length)
+                                .ok_or("total length overflow")
+                        })?
+                    }
+                };
+                let expected_piece_count = total_length.div_ceil(piece_length as u64);
+                if pieces.len() as u64 != expected_piece_count {
+                    return Err("piece count does not match total length".into());
+                }
+
                 Ok(Self {
                     name,
                     piece_length,
                     pieces,
                     file_info,
                 })
-            },
+            }
             _ => return Err("not a dict".into()),
         }
     }
@@ -155,26 +211,27 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
 impl From<MetainfoContent> for BittorrentValue {
     fn from(value: MetainfoContent) -> Self {
         match value.file_info {
-            MetainfoFile::File(info) => Self::Dict(
-                BTreeMap::from([
-                    ("name".to_string(), Self::String(urlencoding::encode(&value.name).to_string())),
-                    ("piece length".to_string(), Self::Integer(value.piece_length)),
-                    ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
-                    ("length".to_string(), Self::Integer(info.length as i64)),
-                ])
-            ),
-            MetainfoFile::Directory(info) => Self::Dict(
-                BTreeMap::from([
-                    ("name".to_string(), Self::String(urlencoding::encode(&value.name).to_string())),
-                    ("piece length".to_string(), Self::Integer(value.piece_length)),
-                    ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
-                    ("files".to_string(), Self::List(
-                        info.files.into_iter().map(|f| 
-                            f.into()
-                        ).collect()
-                    )),
-                ])
-            )
+            MetainfoFile::File(info) => Self::Dict(BTreeMap::from([
+                ("name".to_string(), Self::String(value.name)),
+                (
+                    "piece length".to_string(),
+                    Self::Integer(value.piece_length),
+                ),
+                ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
+                ("length".to_string(), Self::Integer(info.length as i64)),
+            ])),
+            MetainfoFile::Directory(info) => Self::Dict(BTreeMap::from([
+                ("name".to_string(), Self::String(value.name)),
+                (
+                    "piece length".to_string(),
+                    Self::Integer(value.piece_length),
+                ),
+                ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
+                (
+                    "files".to_string(),
+                    Self::List(info.files.into_iter().map(|f| f.into()).collect()),
+                ),
+            ])),
         }
     }
 }
@@ -182,27 +239,35 @@ impl From<MetainfoContent> for BittorrentValue {
 impl std::fmt::Debug for MetainfoContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let pieces_str = if self.pieces.len() <= 2 {
-            format!("{:?}", self.pieces.iter().map(|p| hex::encode(p)).collect::<Vec<_>>())
+            format!(
+                "{:?}",
+                self.pieces
+                    .iter()
+                    .map(|p| hex::encode(p))
+                    .collect::<Vec<_>>()
+            )
         } else {
-            format!("[{:?}...{:?}]", hex::encode(self.pieces[0]), hex::encode(self.pieces[self.pieces.len() - 1]))
+            format!(
+                "[{:?}...{:?}]",
+                hex::encode(self.pieces[0]),
+                hex::encode(self.pieces[self.pieces.len() - 1])
+            )
         };
         match &self.file_info {
-            MetainfoFile::File(info) => {
-                f.debug_struct("MetainfoContent")
-                    .field("name", &self.name)
-                    .field("piece_length", &self.piece_length)
-                    .field("pieces", &pieces_str)
-                    .field("length", &info.length)
-                    .finish()
-            }
-            MetainfoFile::Directory(info) => {
-                f.debug_struct("MetainfoContent")
-                    .field("name", &self.name)
-                    .field("piece_length", &self.piece_length)
-                    .field("pieces", &pieces_str)
-                    .field("files", &info.files)
-                    .finish()
-            }
+            MetainfoFile::File(info) => f
+                .debug_struct("MetainfoContent")
+                .field("name", &self.name)
+                .field("piece_length", &self.piece_length)
+                .field("pieces", &pieces_str)
+                .field("length", &info.length)
+                .finish(),
+            MetainfoFile::Directory(info) => f
+                .debug_struct("MetainfoContent")
+                .field("name", &self.name)
+                .field("piece_length", &self.piece_length)
+                .field("pieces", &pieces_str)
+                .field("files", &info.files)
+                .finish(),
         }
     }
 }
@@ -221,17 +286,19 @@ impl TryFrom<BittorrentValue> for Metainfo {
             BittorrentValue::Dict(mut value) => {
                 let announce = match value.remove("announce").ok_or("announce not found")? {
                     BittorrentValue::String(value) => value,
-                    BittorrentValue::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
-                    _ => return Err(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "announce must be a string"))),
+                    BittorrentValue::Bytes(value) => String::from_utf8(value)?,
+                    _ => {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "announce must be a string",
+                        )));
+                    }
                 };
-                
+
                 let info = value.remove("info").ok_or("info not found")?.try_into()?;
-                
-                Ok(Self {
-                    announce,
-                    info,
-                })
-            },
+
+                Ok(Self { announce, info })
+            }
             _ => return Err("not a dict".into()),
         }
     }
@@ -239,18 +306,26 @@ impl TryFrom<BittorrentValue> for Metainfo {
 
 impl From<Metainfo> for BittorrentValue {
     fn from(value: Metainfo) -> Self {
-        Self::Dict(
-            BTreeMap::from([
-                ("announce".to_string(), Self::String(value.announce)),
-                ("info".to_string(), value.info.into()),
-            ])
-        )
+        Self::Dict(BTreeMap::from([
+            ("announce".to_string(), Self::String(value.announce)),
+            ("info".to_string(), value.info.into()),
+        ]))
     }
 }
 
 impl Metainfo {
+    /// 对 torrent 文件中原始 bencode `info` 值计算 SHA-1。
+    pub fn calculate_info_hash(encoded: &[u8]) -> Result<[u8; 20], Box<dyn std::error::Error>> {
+        let (info_start, info_end) = BencodeValue::location_value(encoded, b"info")?;
+        let digest = Sha1::digest(&encoded[info_start..info_end]);
+        Ok(digest.into())
+    }
 
-    pub async fn create_metainfo(announce: String, path: impl AsRef<Path>, piece_size: u64) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn create_metainfo(
+        announce: String,
+        path: impl AsRef<Path>,
+        piece_size: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if path.as_ref().is_file() {
             Self::create_metainfo_from_file(announce, path, piece_size).await
         } else {
@@ -258,33 +333,47 @@ impl Metainfo {
         }
     }
 
-    async fn create_metainfo_from_file(announce: String, path: impl AsRef<Path>, piece_size: u64) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn create_metainfo_from_file(
+        announce: String,
+        path: impl AsRef<Path>,
+        piece_size: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if !path.as_ref().is_file() {
             return Err("path must be a file".into());
         }
-        let filename = path.as_ref().file_name().unwrap().to_string_lossy().to_string();
-        let (pieces, file_sizes) = Self::calc_pieces(&vec![path.as_ref().to_path_buf()], piece_size).await?;
+        let filename = path
+            .as_ref()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let (pieces, file_sizes) =
+            Self::calc_pieces(&vec![path.as_ref().to_path_buf()], piece_size).await?;
         let size = file_sizes[0];
 
         let info = MetainfoContent {
             name: filename,
             piece_length: piece_size as i64,
             pieces: pieces,
-            file_info: MetainfoFile::File(MetainfoFileInfo {
-                length: size,
-            }),
+            file_info: MetainfoFile::File(MetainfoFileInfo { length: size }),
         };
-        Ok(Self {
-            announce,
-            info,
-        })
+        Ok(Self { announce, info })
     }
 
-    async fn create_metainfo_from_directory(announce: String, path: impl AsRef<Path>, piece_size: u64) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn create_metainfo_from_directory(
+        announce: String,
+        path: impl AsRef<Path>,
+        piece_size: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if !path.as_ref().is_dir() {
             return Err("path must be a directory".into());
         }
-        let dirname = path.as_ref().file_name().unwrap().to_string_lossy().to_string();
+        let dirname = path
+            .as_ref()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         let mut dirs: Vec<(Vec<String>, _)> = vec![(vec![], path.as_ref().to_path_buf())];
         let mut file_infos: Vec<(Vec<String>, PathBuf)> = Vec::new();
@@ -304,30 +393,39 @@ impl Metainfo {
             }
         }
 
-        let (pieces, file_sizes) = Self::calc_pieces(&file_infos.iter().map(|(_, path)| path.clone()).collect::<Vec<_>>(), piece_size).await?;
-        let file_values: Vec<MetainfoDirectoryFileInfo> = file_infos.into_iter().enumerate().map(|(idx, (dirpath, filepath))| {
-            let mut path = dirpath;
-            path.push(filepath.file_name().unwrap().to_string_lossy().to_string());
-            MetainfoDirectoryFileInfo {
-                length: file_sizes[idx],
-                path
-            }
-        }).collect();
+        let (pieces, file_sizes) = Self::calc_pieces(
+            &file_infos
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>(),
+            piece_size,
+        )
+        .await?;
+        let file_values: Vec<MetainfoDirectoryFileInfo> = file_infos
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (dirpath, filepath))| {
+                let mut path = dirpath;
+                path.push(filepath.file_name().unwrap().to_string_lossy().to_string());
+                MetainfoDirectoryFileInfo {
+                    length: file_sizes[idx],
+                    path,
+                }
+            })
+            .collect();
         let info = MetainfoContent {
             name: dirname,
             piece_length: piece_size as i64,
             pieces: pieces,
-            file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
-                files: file_values,
-            })
+            file_info: MetainfoFile::Directory(MetainfoDirectoryInfo { files: file_values }),
         };
-        Ok(Self {
-            announce,
-            info,
-        })
+        Ok(Self { announce, info })
     }
 
-    async fn calc_pieces(files: &Vec<PathBuf>, piece_size: u64) -> Result<(Vec<[u8; 20]>, Vec<u64>), Box<dyn std::error::Error>> {
+    async fn calc_pieces(
+        files: &Vec<PathBuf>,
+        piece_size: u64,
+    ) -> Result<(Vec<[u8; 20]>, Vec<u64>), Box<dyn std::error::Error>> {
         // 性能优化：先异步收集所有文件大小，用于预分配 Vec 容量
         let mut file_sizes: Vec<u64> = Vec::new();
         for filepath in files.iter() {
@@ -381,9 +479,16 @@ impl Metainfo {
             total_read = 0;
         }
 
-        assert_eq!(estimated_pieces,  pieces.len());
-        
+        assert_eq!(estimated_pieces, pieces.len());
+
         Ok((pieces, file_sizes))
+    }
+
+    pub fn is_single_file(&self) -> bool {
+        match self.info.file_info {
+            MetainfoFile::File(_) => true,
+            MetainfoFile::Directory(_) => false,
+        }
     }
 }
 
@@ -391,18 +496,33 @@ impl Metainfo {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_calculate_info_hash_from_raw_info_bytes() {
+        let torrent = b"d4:infod4:name4:testee";
+
+        let info_hash = Metainfo::calculate_info_hash(torrent).unwrap();
+
+        assert_eq!(
+            hex::encode(info_hash),
+            "1ade8a1a581f338e4fce4ce784da3f7d03f81f3a"
+        );
+    }
+
     // ============= MetainfoDirectoryFileInfo Tests =============
 
     #[test]
     fn test_metainfo_directory_file_info_from_bittorrent_value_success() {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("test".to_string()),
-            BittorrentValue::String("file.txt".to_string()),
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("test".to_string()),
+                BittorrentValue::String("file.txt".to_string()),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
         assert_eq!(info.length, 1024);
         assert_eq!(info.path, vec!["test", "file.txt"]);
@@ -412,13 +532,16 @@ mod tests {
     fn test_metainfo_directory_file_info_from_bittorrent_value_bytes_path() {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(2048));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::Bytes(b"path".to_vec()),
-            BittorrentValue::Bytes(b"to".to_vec()),
-            BittorrentValue::Bytes(b"file.dat".to_vec()),
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::Bytes(b"path".to_vec()),
+                BittorrentValue::Bytes(b"to".to_vec()),
+                BittorrentValue::Bytes(b"file.dat".to_vec()),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
         assert_eq!(info.length, 2048);
         assert_eq!(info.path, vec!["path", "to", "file.dat"]);
@@ -427,9 +550,12 @@ mod tests {
     #[test]
     fn test_metainfo_directory_file_info_from_bittorrent_value_missing_length() {
         let mut dict = BTreeMap::new();
-        dict.insert("path".to_string(), BittorrentValue::String("file.txt".to_string()));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::String("file.txt".to_string()),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoDirectoryFileInfo, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -439,7 +565,7 @@ mod tests {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoDirectoryFileInfo, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -448,12 +574,18 @@ mod tests {
     fn test_metainfo_directory_file_info_from_bittorrent_value_wrong_types() {
         // length 不是 integer
         let mut dict = BTreeMap::new();
-        dict.insert("length".to_string(), BittorrentValue::String("not a number".to_string()));
-        dict.insert("path".to_string(), BittorrentValue::String("file.txt".to_string()));
+        dict.insert(
+            "length".to_string(),
+            BittorrentValue::String("not a number".to_string()),
+        );
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::String("file.txt".to_string()),
+        );
         let value = BittorrentValue::Dict(dict);
         let result: Result<MetainfoDirectoryFileInfo, _> = value.try_into();
         assert!(result.is_err());
-        
+
         // path 不是 string/bytes
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
@@ -476,38 +608,54 @@ mod tests {
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
         dict.insert("path".to_string(), BittorrentValue::List(vec![]));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoDirectoryFileInfo, _> = value.try_into();
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("path must be a non-empty list"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("path must be a non-empty list")
+        );
     }
 
     #[test]
     fn test_metainfo_directory_file_info_from_bittorrent_value_invalid_item_in_path_list() {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("file.txt".to_string()),
-            BittorrentValue::Integer(123), // 无效元素
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("file.txt".to_string()),
+                BittorrentValue::Integer(123), // 无效元素
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoDirectoryFileInfo, _> = value.try_into();
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("path must be a list of strings"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("path must be a list of strings")
+        );
     }
 
     #[test]
     fn test_metainfo_directory_file_info_from_bittorrent_value_mixed_types_path_list() {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("dir".to_string()),
-            BittorrentValue::Bytes(b"subdir".to_vec()),
-            BittorrentValue::String("file.txt".to_string()),
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("dir".to_string()),
+                BittorrentValue::Bytes(b"subdir".to_vec()),
+                BittorrentValue::String("file.txt".to_string()),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
         assert_eq!(info.length, 1024);
         assert_eq!(info.path, vec!["dir", "subdir", "file.txt"]);
@@ -520,14 +668,17 @@ mod tests {
             path: vec!["dir".to_string(), "file.bin".to_string()],
         };
         let value: BittorrentValue = info.into();
-        
+
         match value {
             BittorrentValue::Dict(dict) => {
                 assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(4096)));
-                assert_eq!(dict.get("path"), Some(&BittorrentValue::List(vec![
-                    BittorrentValue::String("dir".to_string()),
-                    BittorrentValue::String("file.bin".to_string()),
-                ])));
+                assert_eq!(
+                    dict.get("path"),
+                    Some(&BittorrentValue::List(vec![
+                        BittorrentValue::String("dir".to_string()),
+                        BittorrentValue::String("file.bin".to_string()),
+                    ]))
+                );
             }
             _ => panic!("Expected Dict"),
         }
@@ -537,7 +688,12 @@ mod tests {
     fn test_metainfo_directory_file_info_roundtrip() {
         let original = MetainfoDirectoryFileInfo {
             length: 8192,
-            path: vec!["some".to_string(), "path".to_string(), "to".to_string(), "file.ext".to_string()],
+            path: vec![
+                "some".to_string(),
+                "path".to_string(),
+                "to".to_string(),
+                "file.ext".to_string(),
+            ],
         };
         let value: BittorrentValue = original.clone().into();
         let back: MetainfoDirectoryFileInfo = value.try_into().unwrap();
@@ -550,12 +706,15 @@ mod tests {
     fn test_metainfo_content_from_bittorrent_value_file_mode() {
         let pieces: Vec<u8> = (0..40).collect(); // 两个 piece，每个 20 字节
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("test.txt".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.txt".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
         dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.clone()));
         dict.insert("length".to_string(), BittorrentValue::Integer(20000)); // 需要两个 piece
         let value = BittorrentValue::Dict(dict);
-        
+
         let content: MetainfoContent = value.try_into().unwrap();
         assert_eq!(content.name, "test.txt");
         assert_eq!(content.piece_length, 16384);
@@ -568,33 +727,41 @@ mod tests {
 
     #[test]
     fn test_metainfo_content_from_bittorrent_value_directory_mode() {
-        let pieces: Vec<u8> = (0..60).collect(); // 三个 pieces
+        let pieces: Vec<u8> = (0..20).collect(); // 总长度小于 piece length，只有一个 piece
         let mut files_dict1 = BTreeMap::new();
         files_dict1.insert("length".to_string(), BittorrentValue::Integer(1024));
-        files_dict1.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("file1.txt".to_string()),
-        ]));
-        
+        files_dict1.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![BittorrentValue::String("file1.txt".to_string())]),
+        );
+
         let mut files_dict2 = BTreeMap::new();
         files_dict2.insert("length".to_string(), BittorrentValue::Integer(2048));
-        files_dict2.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("file2.txt".to_string()),
-        ]));
-        
+        files_dict2.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![BittorrentValue::String("file2.txt".to_string())]),
+        );
+
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("mydir".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("mydir".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
         dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.clone()));
-        dict.insert("files".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::Dict(files_dict1),
-            BittorrentValue::Dict(files_dict2),
-        ]));
+        dict.insert(
+            "files".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::Dict(files_dict1),
+                BittorrentValue::Dict(files_dict2),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let content: MetainfoContent = value.try_into().unwrap();
         assert_eq!(content.name, "mydir");
         assert_eq!(content.piece_length, 16384);
-        assert_eq!(content.pieces.len(), 3);
+        assert_eq!(content.pieces.len(), 1);
         match content.file_info {
             MetainfoFile::Directory(info) => {
                 assert_eq!(info.files.len(), 2);
@@ -614,7 +781,7 @@ mod tests {
         dict.insert("pieces".to_string(), BittorrentValue::Bytes(vec![0u8; 20]));
         dict.insert("length".to_string(), BittorrentValue::Integer(1000));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoContent, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -622,23 +789,156 @@ mod tests {
     #[test]
     fn test_metainfo_content_from_bittorrent_value_missing_piece_length() {
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("test.txt".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.txt".to_string()),
+        );
         dict.insert("pieces".to_string(), BittorrentValue::Bytes(vec![0u8; 20]));
         dict.insert("length".to_string(), BittorrentValue::Integer(1000));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoContent, _> = value.try_into();
         assert!(result.is_err());
     }
 
     #[test]
+    fn test_metainfo_content_rejects_non_positive_piece_length() {
+        for piece_length in [0, -1] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                (
+                    "name".to_string(),
+                    BittorrentValue::String("test.bin".to_string()),
+                ),
+                (
+                    "piece length".to_string(),
+                    BittorrentValue::Integer(piece_length),
+                ),
+                ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+                ("length".to_string(), BittorrentValue::Integer(1)),
+            ]));
+
+            let result = MetainfoContent::try_from(value);
+            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "piece_length must be positive"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metainfo_rejects_negative_file_lengths() {
+        let single_file = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(-1)),
+        ]));
+        let single_result = MetainfoContent::try_from(single_file);
+        assert_eq!(
+            single_result.unwrap_err().to_string(),
+            "length must be non-negative"
+        );
+
+        let directory_file = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(-1)),
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("test.bin".to_string())]),
+            ),
+        ]));
+        let directory_result = MetainfoDirectoryFileInfo::try_from(directory_file);
+        assert_eq!(
+            directory_result.unwrap_err().to_string(),
+            "length must be non-negative"
+        );
+    }
+
+    #[test]
+    fn test_metainfo_content_requires_exactly_one_file_mode() {
+        let common_fields = || {
+            BTreeMap::from([
+                (
+                    "name".to_string(),
+                    BittorrentValue::String("test".to_string()),
+                ),
+                ("piece length".to_string(), BittorrentValue::Integer(16)),
+                ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ])
+        };
+
+        let mut both = common_fields();
+        both.insert("length".to_string(), BittorrentValue::Integer(1));
+        both.insert("files".to_string(), BittorrentValue::List(Vec::new()));
+
+        let neither = common_fields();
+
+        for value in [BittorrentValue::Dict(both), BittorrentValue::Dict(neither)] {
+            let result = MetainfoContent::try_from(value);
+            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "info must contain exactly one of length or files"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metainfo_content_rejects_incorrect_piece_count() {
+        let single_file = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(17)),
+        ]));
+
+        let directory_file = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(17)),
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("test.bin".to_string())]),
+            ),
+        ]));
+        let directory = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            (
+                "files".to_string(),
+                BittorrentValue::List(vec![directory_file]),
+            ),
+        ]));
+
+        for value in [single_file, directory] {
+            let result = MetainfoContent::try_from(value);
+            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "piece count does not match total length"
+            );
+        }
+    }
+
+    #[test]
     fn test_metainfo_content_from_bittorrent_value_missing_pieces() {
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("test.txt".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.txt".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
         dict.insert("length".to_string(), BittorrentValue::Integer(1000));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoContent, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -646,12 +946,15 @@ mod tests {
     #[test]
     fn test_metainfo_content_from_bittorrent_value_invalid_pieces_length() {
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("test.txt".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.txt".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
         dict.insert("pieces".to_string(), BittorrentValue::Bytes(vec![0u8; 15])); // 不是 20 的倍数
         dict.insert("length".to_string(), BittorrentValue::Integer(1000));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<MetainfoContent, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -672,14 +975,20 @@ mod tests {
             file_info: MetainfoFile::File(MetainfoFileInfo { length: 5000 }),
         };
         let value: BittorrentValue = content.into();
-        
+
         match value {
             BittorrentValue::Dict(dict) => {
-                assert_eq!(dict.get("name"), Some(&BittorrentValue::String("file.dat".to_string())));
-                assert_eq!(dict.get("piece length"), Some(&BittorrentValue::Integer(32768)));
+                assert_eq!(
+                    dict.get("name"),
+                    Some(&BittorrentValue::String("file.dat".to_string()))
+                );
+                assert_eq!(
+                    dict.get("piece length"),
+                    Some(&BittorrentValue::Integer(32768))
+                );
                 assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(5000)));
                 assert!(!dict.contains_key("files"));
-                
+
                 match dict.get("pieces") {
                     Some(BittorrentValue::Bytes(pieces)) => {
                         assert_eq!(pieces.len(), 40);
@@ -699,19 +1008,31 @@ mod tests {
             pieces: vec![[0u8; 20]],
             file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
                 files: vec![
-                    MetainfoDirectoryFileInfo { length: 100, path: vec!["a.txt".to_string()] },
-                    MetainfoDirectoryFileInfo { length: 200, path: vec!["b.txt".to_string()] },
+                    MetainfoDirectoryFileInfo {
+                        length: 100,
+                        path: vec!["a.txt".to_string()],
+                    },
+                    MetainfoDirectoryFileInfo {
+                        length: 200,
+                        path: vec!["b.txt".to_string()],
+                    },
                 ],
             }),
         };
         let value: BittorrentValue = content.into();
-        
+
         match value {
             BittorrentValue::Dict(dict) => {
-                assert_eq!(dict.get("name"), Some(&BittorrentValue::String("mydir".to_string())));
-                assert_eq!(dict.get("piece length"), Some(&BittorrentValue::Integer(16384)));
+                assert_eq!(
+                    dict.get("name"),
+                    Some(&BittorrentValue::String("mydir".to_string()))
+                );
+                assert_eq!(
+                    dict.get("piece length"),
+                    Some(&BittorrentValue::Integer(16384))
+                );
                 assert!(!dict.contains_key("length"));
-                
+
                 match dict.get("files") {
                     Some(BittorrentValue::List(files)) => {
                         assert_eq!(files.len(), 2);
@@ -729,16 +1050,25 @@ mod tests {
     fn test_metainfo_from_bittorrent_value_success() {
         let pieces = vec![[0u8; 20]];
         let mut info_dict = BTreeMap::new();
-        info_dict.insert("name".to_string(), BittorrentValue::String("test.torrent".to_string()));
+        info_dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.torrent".to_string()),
+        );
         info_dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        info_dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        info_dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
         info_dict.insert("length".to_string(), BittorrentValue::Integer(10000));
-        
+
         let mut dict = BTreeMap::new();
-        dict.insert("announce".to_string(), BittorrentValue::String("http://tracker.example.com".to_string()));
+        dict.insert(
+            "announce".to_string(),
+            BittorrentValue::String("http://tracker.example.com".to_string()),
+        );
         dict.insert("info".to_string(), BittorrentValue::Dict(info_dict));
         let value = BittorrentValue::Dict(dict);
-        
+
         let metainfo: Metainfo = value.try_into().unwrap();
         assert_eq!(metainfo.announce, "http://tracker.example.com");
         assert_eq!(metainfo.info.name, "test.torrent");
@@ -749,33 +1079,68 @@ mod tests {
     fn test_metainfo_from_bittorrent_value_announce_as_bytes() {
         let pieces = vec![[0u8; 20]];
         let mut info_dict = BTreeMap::new();
-        info_dict.insert("name".to_string(), BittorrentValue::String("test.torrent".to_string()));
+        info_dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.torrent".to_string()),
+        );
         info_dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        info_dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        info_dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
         info_dict.insert("length".to_string(), BittorrentValue::Integer(10000));
-        
+
         let mut dict = BTreeMap::new();
-        dict.insert("announce".to_string(), BittorrentValue::Bytes(b"http://tracker.example.com".to_vec()));
+        dict.insert(
+            "announce".to_string(),
+            BittorrentValue::Bytes(b"http://tracker.example.com".to_vec()),
+        );
         dict.insert("info".to_string(), BittorrentValue::Dict(info_dict));
         let value = BittorrentValue::Dict(dict);
-        
+
         let metainfo: Metainfo = value.try_into().unwrap();
         assert_eq!(metainfo.announce, "http://tracker.example.com");
+    }
+
+    #[test]
+    fn test_metainfo_rejects_invalid_utf8_announce() {
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(1)),
+        ]));
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("announce".to_string(), BittorrentValue::Bytes(vec![0xff])),
+            ("info".to_string(), info),
+        ]));
+
+        let result = Metainfo::try_from(value);
+        assert!(result.is_err());
     }
 
     #[test]
     fn test_metainfo_from_bittorrent_value_missing_announce() {
         let pieces = vec![[0u8; 20]];
         let mut info_dict = BTreeMap::new();
-        info_dict.insert("name".to_string(), BittorrentValue::String("test.torrent".to_string()));
+        info_dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.torrent".to_string()),
+        );
         info_dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        info_dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        info_dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
         info_dict.insert("length".to_string(), BittorrentValue::Integer(10000));
-        
+
         let mut dict = BTreeMap::new();
         dict.insert("info".to_string(), BittorrentValue::Dict(info_dict));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<Metainfo, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -783,9 +1148,12 @@ mod tests {
     #[test]
     fn test_metainfo_from_bittorrent_value_missing_info() {
         let mut dict = BTreeMap::new();
-        dict.insert("announce".to_string(), BittorrentValue::String("http://tracker.example.com".to_string()));
+        dict.insert(
+            "announce".to_string(),
+            BittorrentValue::String("http://tracker.example.com".to_string()),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<Metainfo, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -794,16 +1162,22 @@ mod tests {
     fn test_metainfo_from_bittorrent_value_announce_wrong_type() {
         let pieces = vec![[0u8; 20]];
         let mut info_dict = BTreeMap::new();
-        info_dict.insert("name".to_string(), BittorrentValue::String("test.torrent".to_string()));
+        info_dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("test.torrent".to_string()),
+        );
         info_dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        info_dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        info_dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
         info_dict.insert("length".to_string(), BittorrentValue::Integer(10000));
-        
+
         let mut dict = BTreeMap::new();
         dict.insert("announce".to_string(), BittorrentValue::Integer(12345));
         dict.insert("info".to_string(), BittorrentValue::Dict(info_dict));
         let value = BittorrentValue::Dict(dict);
-        
+
         let result: Result<Metainfo, _> = value.try_into();
         assert!(result.is_err());
     }
@@ -827,10 +1201,15 @@ mod tests {
             },
         };
         let value: BittorrentValue = metainfo.into();
-        
+
         match value {
             BittorrentValue::Dict(dict) => {
-                assert_eq!(dict.get("announce"), Some(&BittorrentValue::String("http://tracker.test.com/announce".to_string())));
+                assert_eq!(
+                    dict.get("announce"),
+                    Some(&BittorrentValue::String(
+                        "http://tracker.test.com/announce".to_string()
+                    ))
+                );
                 assert!(dict.contains_key("info"));
             }
             _ => panic!("Expected Dict"),
@@ -848,7 +1227,7 @@ mod tests {
                 file_info: MetainfoFile::File(MetainfoFileInfo { length: 1500000 }),
             },
         };
-        
+
         let value: BittorrentValue = original.clone().into();
         let back: Metainfo = value.try_into().unwrap();
         assert_eq!(original, back);
@@ -876,7 +1255,7 @@ mod tests {
                 }),
             },
         };
-        
+
         let value: BittorrentValue = original.clone().into();
         let back: Metainfo = value.try_into().unwrap();
         assert_eq!(original, back);
@@ -888,28 +1267,30 @@ mod tests {
     async fn test_create_metainfo_single_file() {
         use tokio::fs::File;
         use tokio::io::AsyncWriteExt;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let file_path = temp_dir.path().join("test_file.txt");
-        
+
         // 创建测试文件
         let mut file = File::create(&file_path).await.unwrap();
-        file.write_all(b"Hello, World! This is a test file content.").await.unwrap();
+        file.write_all(b"Hello, World! This is a test file content.")
+            .await
+            .unwrap();
         file.flush().await.unwrap();
         drop(file);
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64;
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &file_path, piece_size)
             .await
             .unwrap();
-        
+
         assert_eq!(metainfo.announce, announce);
         assert_eq!(metainfo.info.name, "test_file.txt");
         assert_eq!(metainfo.info.piece_length, piece_size as i64);
         assert!(!metainfo.info.pieces.is_empty());
-        
+
         match metainfo.info.file_info {
             MetainfoFile::File(info) => {
                 assert_eq!(info.length, 42); // "Hello, World! This is a test file content.".len()
@@ -922,36 +1303,36 @@ mod tests {
     async fn test_create_metainfo_directory() {
         use tokio::fs::File;
         use tokio::io::AsyncWriteExt;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let test_dir = temp_dir.path().join("test_directory");
         tokio::fs::create_dir(&test_dir).await.unwrap();
-        
+
         // 创建多个测试文件
         let file1_path = test_dir.join("file1.txt");
         let mut file1 = File::create(&file1_path).await.unwrap();
         file1.write_all(b"Content of file 1").await.unwrap();
         file1.flush().await.unwrap();
         drop(file1);
-        
+
         let file2_path = test_dir.join("file2.txt");
         let mut file2 = File::create(&file2_path).await.unwrap();
         file2.write_all(b"Content of file 2").await.unwrap();
         file2.flush().await.unwrap();
         drop(file2);
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64;
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &test_dir, piece_size)
             .await
             .unwrap();
-        
+
         assert_eq!(metainfo.announce, announce);
         assert_eq!(metainfo.info.name, "test_directory");
         assert_eq!(metainfo.info.piece_length, piece_size as i64);
         assert!(!metainfo.info.pieces.is_empty());
-        
+
         match metainfo.info.file_info {
             MetainfoFile::Directory(info) => {
                 assert_eq!(info.files.len(), 2);
@@ -970,37 +1351,42 @@ mod tests {
     async fn test_create_metainfo_directory_with_subdirectories() {
         use tokio::fs::File;
         use tokio::io::AsyncWriteExt;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let test_dir = temp_dir.path().join("test_directory");
         tokio::fs::create_dir(&test_dir).await.unwrap();
-        
+
         // 创建子目录
         let sub_dir = test_dir.join("subdir");
         tokio::fs::create_dir(&sub_dir).await.unwrap();
-        
+
         // 在子目录中创建文件
         let file_path = sub_dir.join("file_in_subdir.txt");
         let mut file = File::create(&file_path).await.unwrap();
         file.write_all(b"Content in subdirectory").await.unwrap();
         file.flush().await.unwrap();
         drop(file);
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64;
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &test_dir, piece_size)
             .await
             .unwrap();
-        
+
         assert_eq!(metainfo.announce, announce);
         assert_eq!(metainfo.info.name, "test_directory");
-        
+
         match metainfo.info.file_info {
             MetainfoFile::Directory(info) => {
                 assert_eq!(info.files.len(), 1);
                 // 验证路径包含子目录信息
-                assert!(info.files[0].path.iter().any(|p| p == "subdir" || p.contains("subdir")));
+                assert!(
+                    info.files[0]
+                        .path
+                        .iter()
+                        .any(|p| p == "subdir" || p.contains("subdir"))
+                );
             }
             _ => panic!("Expected MetainfoFile::Directory"),
         }
@@ -1009,23 +1395,23 @@ mod tests {
     #[tokio::test]
     async fn test_create_metainfo_empty_file() {
         use tokio::fs::File;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let file_path = temp_dir.path().join("empty_file.txt");
-        
+
         // 创建空文件
         File::create(&file_path).await.unwrap();
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64;
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &file_path, piece_size)
             .await
             .unwrap();
-        
+
         assert_eq!(metainfo.announce, announce);
         assert_eq!(metainfo.info.name, "empty_file.txt");
-        
+
         match metainfo.info.file_info {
             MetainfoFile::File(info) => {
                 assert_eq!(info.length, 0);
@@ -1038,27 +1424,27 @@ mod tests {
     async fn test_create_metainfo_large_file() {
         use tokio::fs::File;
         use tokio::io::AsyncWriteExt;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let file_path = temp_dir.path().join("large_file.bin");
-        
+
         // 创建一个大于 piece_size 的文件
         let mut file = File::create(&file_path).await.unwrap();
         let data = vec![0u8; 32768]; // 32KB
         file.write_all(&data).await.unwrap();
         file.flush().await.unwrap();
         drop(file);
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64; // 16KB
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &file_path, piece_size)
             .await
             .unwrap();
-        
+
         assert_eq!(metainfo.announce, announce);
         assert_eq!(metainfo.info.pieces.len(), 2); // 32KB / 16KB = 2 pieces
-        
+
         match metainfo.info.file_info {
             MetainfoFile::File(info) => {
                 assert_eq!(info.length, 32768);
@@ -1071,10 +1457,10 @@ mod tests {
     async fn test_create_metainfo_nonexistent_path() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let nonexistent_path = temp_dir.path().join("nonexistent_file.txt");
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
         let piece_size = 16384u64;
-        
+
         let result = Metainfo::create_metainfo(announce, &nonexistent_path, piece_size).await;
         assert!(result.is_err());
     }
@@ -1083,10 +1469,10 @@ mod tests {
     async fn test_create_metainfo_multiple_pieces_calculation() {
         use tokio::fs::File;
         use tokio::io::AsyncWriteExt;
-        
+
         let temp_dir = tempfile::TempDir::new().unwrap();
         let file_path = temp_dir.path().join("multi_piece_file.bin");
-        
+
         // 创建一个文件，大小是 piece_size 的 2.5 倍
         let mut file = File::create(&file_path).await.unwrap();
         let piece_size = 100u64;
@@ -1095,16 +1481,16 @@ mod tests {
         file.write_all(&data).await.unwrap();
         file.flush().await.unwrap();
         drop(file);
-        
+
         let announce = "http://tracker.example.com/announce".to_string();
-        
+
         let metainfo = Metainfo::create_metainfo(announce.clone(), &file_path, piece_size)
             .await
             .unwrap();
-        
+
         // 应该有 3 个 pieces (前两个 100 字节，最后一个 50 字节)
         assert_eq!(metainfo.info.pieces.len(), 3);
-        
+
         match metainfo.info.file_info {
             MetainfoFile::File(info) => {
                 assert_eq!(info.length, file_size);
@@ -1116,74 +1502,85 @@ mod tests {
     // ============= URL Encoding Tests =============
 
     #[test]
-    fn test_url_encoded_filename_in_file_mode() {
-        // 测试包含特殊字符的文件名（单文件模式）
+    fn test_name_preserves_percent_sequences_in_file_mode() {
         let pieces = vec![[0u8; 20]];
         let mut dict = BTreeMap::new();
-        // 文件名包含空格和特殊字符，已 URL 编码
-        dict.insert("name".to_string(), BittorrentValue::String("my%20file%20name.txt".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("my%20file%20name.txt".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
+        dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
         dict.insert("length".to_string(), BittorrentValue::Integer(1000));
         let value = BittorrentValue::Dict(dict);
-        
+
         let content: MetainfoContent = value.try_into().unwrap();
-        // 解码后应该得到原始文件名
-        assert_eq!(content.name, "my file name.txt");
+        assert_eq!(content.name, "my%20file%20name.txt");
     }
 
     #[test]
-    fn test_url_encoded_filename_in_directory_mode() {
+    fn test_name_and_path_preserve_percent_sequences_in_directory_mode() {
         // 测试包含特殊字符的目录名（目录模式）
         let pieces = vec![[0u8; 20]];
         let mut files_dict = BTreeMap::new();
         files_dict.insert("length".to_string(), BittorrentValue::Integer(1024));
-        files_dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("file%2Btest.txt".to_string()),
-        ]));
-        
+        files_dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![BittorrentValue::String("file%2Btest.txt".to_string())]),
+        );
+
         let mut dict = BTreeMap::new();
-        dict.insert("name".to_string(), BittorrentValue::String("my%23folder".to_string()));
+        dict.insert(
+            "name".to_string(),
+            BittorrentValue::String("my%23folder".to_string()),
+        );
         dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
-        dict.insert("pieces".to_string(), BittorrentValue::Bytes(pieces.concat()));
-        dict.insert("files".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::Dict(files_dict),
-        ]));
+        dict.insert(
+            "pieces".to_string(),
+            BittorrentValue::Bytes(pieces.concat()),
+        );
+        dict.insert(
+            "files".to_string(),
+            BittorrentValue::List(vec![BittorrentValue::Dict(files_dict)]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let content: MetainfoContent = value.try_into().unwrap();
-        assert_eq!(content.name, "my#folder"); // %23 解码为 #
+        assert_eq!(content.name, "my%23folder");
         match content.file_info {
             MetainfoFile::Directory(info) => {
-                assert_eq!(info.files[0].path, vec!["file+test.txt"]); // %2B 解码为 +
+                assert_eq!(info.files[0].path, vec!["file%2Btest.txt"]);
             }
             _ => panic!("Expected Directory"),
         }
     }
 
     #[test]
-    fn test_url_encoded_path_components() {
-        // 测试路径组件中的 URL 编码
+    fn test_path_components_preserve_percent_sequences() {
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(2048));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("dir%20with%20spaces".to_string()),
-            BittorrentValue::String("sub%2Fdir".to_string()),
-            BittorrentValue::String("file%3Fname%26test.dat".to_string()),
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("dir%20with%20spaces".to_string()),
+                BittorrentValue::String("sub%2Fdir".to_string()),
+                BittorrentValue::String("file%3Fname%26test.dat".to_string()),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
-        assert_eq!(info.path, vec![
-            "dir with spaces",
-            "sub/dir",
-            "file?name&test.dat"
-        ]);
+        assert_eq!(
+            info.path,
+            vec!["dir%20with%20spaces", "sub%2Fdir", "file%3Fname%26test.dat"]
+        );
     }
 
     #[test]
-    fn test_url_encoding_roundtrip_file_mode() {
-        // 测试文件名的 URL 编码往返
+    fn test_utf8_name_roundtrip_file_mode() {
         let original_name = "test file (2024).txt";
         let content = MetainfoContent {
             name: original_name.to_string(),
@@ -1191,31 +1588,25 @@ mod tests {
             pieces: vec![[0u8; 20]],
             file_info: MetainfoFile::File(MetainfoFileInfo { length: 1000 }),
         };
-        
-        // 转换为 BittorrentValue 时应该编码
+
         let value: BittorrentValue = content.clone().into();
         match &value {
-            BittorrentValue::Dict(dict) => {
-                match dict.get("name") {
-                    Some(BittorrentValue::String(encoded_name)) => {
-                        // 验证已编码
-                        assert_eq!(encoded_name, "test%20file%20%282024%29.txt");
-                    }
-                    _ => panic!("Expected String for name"),
+            BittorrentValue::Dict(dict) => match dict.get("name") {
+                Some(BittorrentValue::String(name)) => {
+                    assert_eq!(name, original_name);
                 }
-            }
+                _ => panic!("Expected String for name"),
+            },
             _ => panic!("Expected Dict"),
         }
-        
-        // 转换回来时应该解码
+
         let back: MetainfoContent = value.try_into().unwrap();
         assert_eq!(back.name, original_name);
     }
 
     #[test]
-    fn test_url_encoding_roundtrip_directory_mode() {
-        // 测试目录名和路径的 URL 编码往返
-        let original_name = "my folder/test";
+    fn test_utf8_name_and_path_roundtrip_directory_mode() {
+        let original_name = "my folder-test";
         let original = MetainfoContent {
             name: original_name.to_string(),
             piece_length: 16384,
@@ -1233,23 +1624,21 @@ mod tests {
                 ],
             }),
         };
-        
+
         // 转换为 BittorrentValue
         let value: BittorrentValue = original.clone().into();
-        
-        // 验证 name 字段已编码
+
+        // name 是 UTF-8 文本，不进行 URL 编码；path 暂时仍保留旧行为。
         match &value {
-            BittorrentValue::Dict(dict) => {
-                match dict.get("name") {
-                    Some(BittorrentValue::String(encoded_name)) => {
-                        assert_eq!(encoded_name, "my%20folder%2Ftest");
-                    }
-                    _ => panic!("Expected String for name"),
+            BittorrentValue::Dict(dict) => match dict.get("name") {
+                Some(BittorrentValue::String(name)) => {
+                    assert_eq!(name, original_name);
                 }
-            }
+                _ => panic!("Expected String for name"),
+            },
             _ => panic!("Expected Dict"),
         }
-        
+
         // 转换回来应该解码
         let back: MetainfoContent = value.try_into().unwrap();
         assert_eq!(back.name, original_name);
@@ -1265,26 +1654,63 @@ mod tests {
 
     #[test]
     fn test_special_characters_in_filename() {
-        // 测试各种特殊字符的编码和解码
-        let special_chars = vec![
-            ("file name.txt", "file%20name.txt"),
-            ("file%name.txt", "file%25name.txt"),
-            ("file&name.txt", "file%26name.txt"),
-            ("file=name.txt", "file%3Dname.txt"),
-            ("file+name.txt", "file%2Bname.txt"),
-            ("file#name.txt", "file%23name.txt"),
+        let names = vec![
+            "file name.txt",
+            "file%name.txt",
+            "file&name.txt",
+            "file=name.txt",
+            "file+name.txt",
+            "file#name.txt",
         ];
-        
-        for (original, expected_encoded) in special_chars {
+
+        for name in names {
             let mut dict = BTreeMap::new();
-            dict.insert("name".to_string(), BittorrentValue::String(expected_encoded.to_string()));
+            dict.insert(
+                "name".to_string(),
+                BittorrentValue::String(name.to_string()),
+            );
             dict.insert("piece length".to_string(), BittorrentValue::Integer(16384));
             dict.insert("pieces".to_string(), BittorrentValue::Bytes(vec![0u8; 20]));
             dict.insert("length".to_string(), BittorrentValue::Integer(1000));
             let value = BittorrentValue::Dict(dict);
-            
+
             let content: MetainfoContent = value.try_into().unwrap();
-            assert_eq!(content.name, original, "Failed to decode: {}", expected_encoded);
+            assert_eq!(content.name, name);
+        }
+    }
+
+    #[test]
+    fn test_name_rejects_invalid_utf8_bytes() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("name".to_string(), BittorrentValue::Bytes(vec![0xff])),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(1)),
+        ]));
+
+        let result = MetainfoContent::try_from(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_name_rejects_unsafe_path_components() {
+        for name in ["", ".", "..", "dir/file", "dir\\file", "file\0name"] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                (
+                    "name".to_string(),
+                    BittorrentValue::String(name.to_string()),
+                ),
+                ("piece length".to_string(), BittorrentValue::Integer(16)),
+                ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+                ("length".to_string(), BittorrentValue::Integer(1)),
+            ]));
+
+            let result = MetainfoContent::try_from(value);
+            assert!(result.is_err(), "{name:?} should be rejected");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "name is not a safe path component"
+            );
         }
     }
 
@@ -1293,33 +1719,75 @@ mod tests {
         // 测试非 ASCII 字符（UTF-8）
         let mut dict = BTreeMap::new();
         dict.insert("length".to_string(), BittorrentValue::Integer(1024));
-        dict.insert("path".to_string(), BittorrentValue::List(vec![
-            BittorrentValue::String("中文".to_string()),
-            BittorrentValue::String("文件名.txt".to_string()),
-        ]));
+        dict.insert(
+            "path".to_string(),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("中文".to_string()),
+                BittorrentValue::String("文件名.txt".to_string()),
+            ]),
+        );
         let value = BittorrentValue::Dict(dict);
-        
+
         let info: MetainfoDirectoryFileInfo = value.try_into().unwrap();
         assert_eq!(info.path, vec!["中文", "文件名.txt"]);
     }
 
     #[test]
-    fn test_directory_file_info_to_bittorrent_value_with_encoding() {
-        // 测试转换到 BittorrentValue 时的编码
+    fn test_path_rejects_invalid_utf8_bytes() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(1)),
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::Bytes(vec![0xff])]),
+            ),
+        ]));
+
+        let result = MetainfoDirectoryFileInfo::try_from(value);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_path_rejects_unsafe_components() {
+        for component in ["", ".", "..", "dir/file", "dir\\file", "file\0name"] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                ("length".to_string(), BittorrentValue::Integer(1)),
+                (
+                    "path".to_string(),
+                    BittorrentValue::List(vec![BittorrentValue::String(component.to_string())]),
+                ),
+            ]));
+
+            let result = MetainfoDirectoryFileInfo::try_from(value);
+            assert!(result.is_err(), "{component:?} should be rejected");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "path contains an unsafe component"
+            );
+        }
+    }
+
+    #[test]
+    fn test_directory_file_info_to_bittorrent_value_preserves_utf8() {
         let info = MetainfoDirectoryFileInfo {
             length: 4096,
             path: vec!["dir with spaces".to_string(), "file&name.bin".to_string()],
         };
         let value: BittorrentValue = info.into();
-        
+
         match value {
             BittorrentValue::Dict(dict) => {
                 assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(4096)));
                 match dict.get("path") {
                     Some(BittorrentValue::List(path_list)) => {
                         assert_eq!(path_list.len(), 2);
-                        assert_eq!(path_list[0], BittorrentValue::String("dir%20with%20spaces".to_string()));
-                        assert_eq!(path_list[1], BittorrentValue::String("file%26name.bin".to_string()));
+                        assert_eq!(
+                            path_list[0],
+                            BittorrentValue::String("dir with spaces".to_string())
+                        );
+                        assert_eq!(
+                            path_list[1],
+                            BittorrentValue::String("file&name.bin".to_string())
+                        );
                     }
                     _ => panic!("Expected List for path"),
                 }
@@ -1336,7 +1804,7 @@ mod tests {
             info: MetainfoContent {
                 name: "ubuntu 22.04 LTS".to_string(),
                 piece_length: 524288,
-                pieces: vec![[0xAA; 20], [0xBB; 20]],
+                pieces: vec![[0xAA; 20]],
                 file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
                     files: vec![
                         MetainfoDirectoryFileInfo {
@@ -1351,10 +1819,10 @@ mod tests {
                 }),
             },
         };
-        
+
         // 转换为 BittorrentValue 并验证编码
         let value: BittorrentValue = original.clone().into();
-        
+
         // 转换回来应该得到原始数据
         let back: Metainfo = value.try_into().unwrap();
         assert_eq!(back.info.name, "ubuntu 22.04 LTS");

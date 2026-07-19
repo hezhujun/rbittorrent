@@ -1,0 +1,13 @@
+{
+  "name": "rbittorrent-bep03-lab",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tracker": "node tracker.mjs",
+    "seed": "node seed.mjs"
+  },
+  "dependencies": {
+    "bittorrent-tracker": "11.2.3",
+    "webtorrent": "2.8.5"
+  }
+}

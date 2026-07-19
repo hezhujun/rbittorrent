@@ -12,7 +12,13 @@ pub enum BencodeValue {
 impl BencodeValue {
     // 输入必须是字典
     // 输出是 字典中 value 的起始索引和结束索引
-    pub fn location_value(encoded: &[u8], target_key: &[u8]) -> Result<(usize, usize), Box<dyn Error>> {
+    pub fn location_value(
+        encoded: &[u8],
+        target_key: &[u8],
+    ) -> Result<(usize, usize), Box<dyn Error>> {
+        if encoded.is_empty() {
+            return Err("empty bencode input".into());
+        }
         if encoded[0] != b'd' {
             return Err("input is not a dict".into());
         }
@@ -20,6 +26,11 @@ impl BencodeValue {
         if encoded[encoded.len() - 1] != b'e' {
             return Err("input is not a dict end".into());
         }
+
+        // 先验证完整输入，再定位原始 value 字节。这样既拒绝非规范
+        // bencode，又不会通过“解码后重新编码”改变 info_hash。
+        Self::decode(encoded)?;
+
         let mut index = 1;
         let end_index = encoded.len() - 1;
         loop {
@@ -78,7 +89,11 @@ impl BencodeValue {
 
     pub fn decode(encoded: &[u8]) -> Result<Self, Box<dyn Error>> {
         let mut index = 0;
-        Self::decode_inner(encoded, &mut index)
+        let value = Self::decode_inner(encoded, &mut index)?;
+        if index != encoded.len() {
+            return Err("trailing data after bencode value".into());
+        }
+        Ok(value)
     }
 
     fn decode_inner(encoded: &[u8], index: &mut usize) -> Result<Self, Box<dyn Error>> {
@@ -90,8 +105,12 @@ impl BencodeValue {
             while integer_end < encoded.len() && encoded[integer_end] != b'e' {
                 integer_end += 1;
             }
-            if integer_end < encoded.len() && integer_end > (*index + 1) && encoded[integer_end] == b'e' {
-                let integer = BencodeValue::decode_integer(encoded, *index + 1, integer_end)?;
+            if integer_end < encoded.len()
+                && integer_end > (*index + 1)
+                && encoded[integer_end] == b'e'
+            {
+                let integer =
+                    BencodeValue::decode_bencoded_integer(encoded, *index + 1, integer_end)?;
                 *index = integer_end + 1;
                 Ok(BencodeValue::Integer(integer))
             } else {
@@ -100,16 +119,21 @@ impl BencodeValue {
         } else if encoded[*index] == b'l' {
             let mut list = Vec::new();
             let mut list_index = *index + 1;
-            if encoded[list_index] == b'e' {
+            if encoded.get(list_index) == Some(&b'e') {
                 *index = list_index + 1;
                 return Ok(BencodeValue::List(list));
+            }
+            if list_index >= encoded.len() {
+                return Err("unclosed list".into());
             }
             loop {
                 match Self::decode_inner(encoded, &mut list_index) {
                     Ok(item) => {
                         list.push(item);
-                        if encoded[list_index] == b'e' {
-                            break;
+                        match encoded.get(list_index) {
+                            Some(b'e') => break,
+                            Some(_) => {}
+                            None => return Err("unclosed list".into()),
                         }
                     }
                     Err(e) => {
@@ -117,47 +141,59 @@ impl BencodeValue {
                     }
                 }
             }
-            if encoded[list_index] == b'e' {
-                *index = list_index + 1;
-                Ok(BencodeValue::List(list))
-            } else {
-                Err("invalid value".into())
-            }
+            *index = list_index + 1;
+            Ok(BencodeValue::List(list))
         } else if encoded[*index] == b'd' {
             let mut dict = BTreeMap::new();
+            let mut previous_key: Option<Vec<u8>> = None;
             let mut dict_index = *index + 1;
-            if encoded[dict_index] == b'e' {
+            if encoded.get(dict_index) == Some(&b'e') {
                 *index = dict_index + 1;
                 return Ok(BencodeValue::Dict(dict));
             }
+            if dict_index >= encoded.len() {
+                return Err("unclosed dict".into());
+            }
             loop {
                 let (key, value, _) = Self::decode_dict_entry(encoded, &mut dict_index)?;
+                if let Some(previous_key) = &previous_key {
+                    if key.as_slice() == previous_key.as_slice() {
+                        return Err("duplicate dict key".into());
+                    }
+                    if key.as_slice() < previous_key.as_slice() {
+                        return Err("dict keys are not sorted".into());
+                    }
+                }
+                previous_key = Some(key.clone());
                 dict.insert(key, value);
-                if encoded[dict_index] == b'e' {
-                    break;
+                match encoded.get(dict_index) {
+                    Some(b'e') => break,
+                    Some(_) => {}
+                    None => return Err("unclosed dict".into()),
                 }
             }
 
-            if encoded[dict_index] == b'e' {
-                *index = dict_index + 1;
-                Ok(BencodeValue::Dict(dict))
-            } else {
-                Err("invalid value".into())
-            }
+            *index = dict_index + 1;
+            Ok(BencodeValue::Dict(dict))
         } else {
             // string
-            let mut colon_pos = *index + 1;
-            while colon_pos < encoded.len() && encoded[colon_pos] != b':' {
-                colon_pos += 1;
-            }
-            let size = BencodeValue::decode_integer(encoded, *index, colon_pos)?;
+            let colon_pos = encoded[*index..]
+                .iter()
+                .position(|byte| *byte == b':')
+                .map(|position| *index + position)
+                .ok_or("invalid string length")?;
+            let size = Self::decode_string_length(encoded, *index, colon_pos)?;
             let string_start = colon_pos + 1;
-            let string_end = string_start + size as usize;
+            let string_end = string_start
+                .checked_add(size)
+                .ok_or("invalid string length")?;
             if string_end > encoded.len() {
                 return Err("invalid string".into());
             }
             *index = string_end;
-            Ok(BencodeValue::String(encoded[string_start..string_end].to_vec()))
+            Ok(BencodeValue::String(
+                encoded[string_start..string_end].to_vec(),
+            ))
         }
     }
 
@@ -166,41 +202,86 @@ impl BencodeValue {
             return Err("invalid integer".into());
         }
         let integer_str = &encoded[start..end];
-        let s = std::str::from_utf8(integer_str)
-            .map_err(|_| "invalid utf8 in integer")?;
-        s.parse::<i64>()
-            .map_err(|_| "invalid integer".into())
+        let s = std::str::from_utf8(integer_str).map_err(|_| "invalid utf8 in integer")?;
+        s.parse::<i64>().map_err(|_| "invalid integer".into())
     }
 
-    fn decode_dict_entry(encoded: &[u8], index: &mut usize) -> Result<(Vec<u8>, BencodeValue, (usize, usize)), Box<dyn Error>> {
+    fn decode_string_length(
+        encoded: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<usize, Box<dyn Error>> {
+        let length_bytes = encoded.get(start..end).ok_or("invalid string length")?;
+
+        if length_bytes.is_empty()
+            || !length_bytes.iter().all(u8::is_ascii_digit)
+            || (length_bytes.len() > 1 && length_bytes[0] == b'0')
+        {
+            return Err("invalid string length".into());
+        }
+
+        let length = std::str::from_utf8(length_bytes)?
+            .parse::<usize>()
+            .map_err(|_| "invalid string length")?;
+        Ok(length)
+    }
+
+    /// 解码 `i...e` 中间的整数内容，并校验 BEP 03 要求的规范格式。
+    fn decode_bencoded_integer(
+        encoded: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        let integer_bytes = encoded.get(start..end).ok_or("invalid integer")?;
+
+        let digits = if integer_bytes.first() == Some(&b'-') {
+            &integer_bytes[1..]
+        } else {
+            integer_bytes
+        };
+
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return Err("invalid integer format".into());
+        }
+
+        if integer_bytes == b"-0"
+            || (integer_bytes.len() > 1 && integer_bytes[0] == b'0')
+            || (integer_bytes.len() > 2 && integer_bytes[0] == b'-' && integer_bytes[1] == b'0')
+        {
+            return Err("invalid integer format".into());
+        }
+
+        Self::decode_integer(encoded, start, end)
+    }
+
+    fn decode_dict_entry(
+        encoded: &[u8],
+        index: &mut usize,
+    ) -> Result<(Vec<u8>, BencodeValue, (usize, usize)), Box<dyn Error>> {
         if *index > encoded.len() {
             return Err("invalid dict entry".into());
         }
         let mut dict_index = index;
         loop {
             match Self::decode_inner(encoded, &mut dict_index) {
-                Ok(first) => {
-                    match first {
-                        BencodeValue::String(key) => {
-                            let value_start = *dict_index;
-                            let value = Self::decode_inner(encoded, &mut dict_index)?;
-                            let value_end = *dict_index;
-                            return Ok((key, value, (value_start, value_end)));
-                        }
-                        _ => {
-                            return Err("invalid dict key".into());
-                        }
+                Ok(first) => match first {
+                    BencodeValue::String(key) => {
+                        let value_start = *dict_index;
+                        let value = Self::decode_inner(encoded, &mut dict_index)?;
+                        let value_end = *dict_index;
+                        return Ok((key, value, (value_start, value_end)));
                     }
-                }
+                    _ => {
+                        return Err("invalid dict key".into());
+                    }
+                },
                 Err(e) => {
                     return Err(e);
                 }
             }
         }
     }
-
 }
-
 
 #[cfg(test)]
 mod test {
@@ -250,14 +331,20 @@ mod test {
         dict.insert(b"a".to_vec(), BencodeValue::Integer(123));
         dict.insert(b"b".to_vec(), BencodeValue::Integer(-123));
         dict.insert(b"c".to_vec(), BencodeValue::String(b"hello".to_vec()));
-        dict.insert(b"d".to_vec(), BencodeValue::List(vec![
-            BencodeValue::Integer(123),
-            BencodeValue::Integer(-123),
-            BencodeValue::String(b"hello".to_vec()),
-        ]));
+        dict.insert(
+            b"d".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Integer(123),
+                BencodeValue::Integer(-123),
+                BencodeValue::String(b"hello".to_vec()),
+            ]),
+        );
         let value = BencodeValue::Dict(dict);
         let encoded = value.encode();
-        assert_eq!(encoded, b"d1:ai123e1:bi-123e1:c5:hello1:dli123ei-123e5:helloee");
+        assert_eq!(
+            encoded,
+            b"d1:ai123e1:bi-123e1:c5:hello1:dli123ei-123e5:helloee"
+        );
 
         let mut dict = BTreeMap::new();
         dict.insert(b"cow".to_vec(), BencodeValue::String(b"moo".to_vec()));
@@ -267,10 +354,13 @@ mod test {
         assert_eq!(encoded, b"d3:cow3:moo4:spam4:eggse");
 
         let mut dict = BTreeMap::new();
-        dict.insert(b"spam".to_vec(), BencodeValue::List(vec![
-            BencodeValue::String(b"a".to_vec()),
-            BencodeValue::String(b"b".to_vec()),
-        ]));
+        dict.insert(
+            b"spam".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::String(b"a".to_vec()),
+                BencodeValue::String(b"b".to_vec()),
+            ]),
+        );
         let value = BencodeValue::Dict(dict);
         let encoded = value.encode();
         assert_eq!(encoded, b"d4:spaml1:a1:bee");
@@ -290,11 +380,91 @@ mod test {
     }
 
     #[test]
+    fn test_decode_integer_rejects_leading_zero_and_negative_zero() {
+        for encoded in [b"i03e".as_slice(), b"i-03e", b"i-0e"] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), "invalid integer format");
+        }
+    }
+
+    #[test]
+    fn test_decode_integer_rejects_invalid_characters() {
+        for encoded in [b"i+1e".as_slice(), b"i-e", b"i--1e", b"i1-2e", b"i 1e"] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), "invalid integer format");
+        }
+    }
+
+    #[test]
+    fn test_decode_rejects_trailing_data() {
+        for encoded in [b"i1ei2e".as_slice(), b"4:spamjunk", b"lee"] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "trailing data after bencode value"
+            );
+        }
+    }
+
+    #[test]
+    fn test_public_decode_apis_reject_empty_input() {
+        let decode_result = BencodeValue::decode(b"");
+        assert!(decode_result.is_err());
+
+        let location_result = BencodeValue::location_value(b"", b"info");
+        assert!(location_result.is_err());
+        assert_eq!(
+            location_result.unwrap_err().to_string(),
+            "empty bencode input"
+        );
+    }
+
+    #[test]
+    fn test_decode_rejects_unclosed_containers() {
+        for (encoded, expected_error) in [
+            (b"l".as_slice(), "unclosed list"),
+            (b"li1e", "unclosed list"),
+            (b"d", "unclosed dict"),
+            (b"d1:ai1e", "unclosed dict"),
+        ] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), expected_error);
+        }
+    }
+
+    #[test]
     fn test_decode_string() {
+        let empty = BencodeValue::decode(b"0:").unwrap();
+        assert_eq!(empty, BencodeValue::String(Vec::new()));
+
         let value = BencodeValue::String(b"hello".to_vec());
         let encoded = b"5:hello";
         let decoded_value = BencodeValue::decode(encoded).unwrap();
         assert_eq!(decoded_value, value);
+    }
+
+    #[test]
+    fn test_decode_string_rejects_invalid_length_format() {
+        for encoded in [
+            b"spam".as_slice(),
+            b":",
+            b"-1:a",
+            b"03:abc",
+            b"184467440737095516160:a",
+        ] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), "invalid string length");
+        }
     }
 
     #[test]
@@ -325,11 +495,14 @@ mod test {
         dict.insert(b"a".to_vec(), BencodeValue::Integer(123));
         dict.insert(b"b".to_vec(), BencodeValue::Integer(-123));
         dict.insert(b"c".to_vec(), BencodeValue::String(b"hello".to_vec()));
-        dict.insert(b"d".to_vec(), BencodeValue::List(vec![
-            BencodeValue::Integer(123),
-            BencodeValue::Integer(-123),
-            BencodeValue::String(b"hello".to_vec()),
-        ]));
+        dict.insert(
+            b"d".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Integer(123),
+                BencodeValue::Integer(-123),
+                BencodeValue::String(b"hello".to_vec()),
+            ]),
+        );
         let value = BencodeValue::Dict(dict);
         let encoded = b"d1:ai123e1:bi-123e1:c5:hello1:dli123ei-123e5:helloee";
         let decoded_value = BencodeValue::decode(encoded).unwrap();
@@ -344,14 +517,41 @@ mod test {
         assert_eq!(decoded_value, value);
 
         let mut dict = BTreeMap::new();
-        dict.insert(b"spam".to_vec(), BencodeValue::List(vec![
-            BencodeValue::String(b"a".to_vec()),
-            BencodeValue::String(b"b".to_vec()),
-        ]));
+        dict.insert(
+            b"spam".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::String(b"a".to_vec()),
+                BencodeValue::String(b"b".to_vec()),
+            ]),
+        );
         let value = BencodeValue::Dict(dict);
         let encoded = b"d4:spaml1:a1:bee";
         let decoded_value = BencodeValue::decode(encoded).unwrap();
         assert_eq!(decoded_value, value);
+    }
+
+    #[test]
+    fn test_decode_dict_rejects_unsorted_keys() {
+        for encoded in [
+            b"d1:bi1e1:ai2ee".as_slice(),
+            b"d1:ad1:bi1e1:ai2eee",
+            b"d1:\xffi1e1:ai2ee",
+        ] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), "dict keys are not sorted");
+        }
+    }
+
+    #[test]
+    fn test_decode_dict_rejects_duplicate_keys() {
+        for encoded in [b"d1:ai1e1:ai2ee".as_slice(), b"d1:ad1:xi1e1:xi2eee"] {
+            let result = BencodeValue::decode(encoded);
+
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+            assert_eq!(result.unwrap_err().to_string(), "duplicate dict key");
+        }
     }
 
     #[test]
@@ -360,9 +560,21 @@ mod test {
         let encoded = b"d1:ai123e1:bi-123ee";
         let (start, end) = BencodeValue::location_value(encoded, b"a").unwrap();
         assert_eq!(&encoded[start..end], b"i123e");
-        
+
         let (start, end) = BencodeValue::location_value(encoded, b"b").unwrap();
         assert_eq!(&encoded[start..end], b"i-123e");
+    }
+
+    #[test]
+    fn test_location_value_rejects_invalid_bencode_before_locating() {
+        let unsorted = b"d4:infoi1e1:ai2ee";
+        let duplicate = b"d4:infoi1e4:infoi2ee";
+        let invalid_info = b"d4:infoi03ee";
+
+        for encoded in [unsorted.as_slice(), duplicate, invalid_info] {
+            let result = BencodeValue::location_value(encoded, b"info");
+            assert!(result.is_err(), "{encoded:?} should be rejected");
+        }
     }
 
     #[test]
@@ -371,7 +583,7 @@ mod test {
         let encoded = b"d3:cow3:moo4:spam4:eggse";
         let (start, end) = BencodeValue::location_value(encoded, b"cow").unwrap();
         assert_eq!(&encoded[start..end], b"3:moo");
-        
+
         let (start, end) = BencodeValue::location_value(encoded, b"spam").unwrap();
         assert_eq!(&encoded[start..end], b"4:eggs");
     }
@@ -437,15 +649,14 @@ mod test {
     fn test_location_value_complex() {
         // 测试复杂结构
         let encoded = b"d1:ai123e1:bi-123e1:c5:hello1:dli123ei-123e5:helloee";
-        
+
         let (start, end) = BencodeValue::location_value(encoded, b"a").unwrap();
         assert_eq!(&encoded[start..end], b"i123e");
-        
+
         let (start, end) = BencodeValue::location_value(encoded, b"c").unwrap();
         assert_eq!(&encoded[start..end], b"5:hello");
-        
+
         let (start, end) = BencodeValue::location_value(encoded, b"d").unwrap();
         assert_eq!(&encoded[start..end], b"li123ei-123e5:helloe");
     }
 }
-

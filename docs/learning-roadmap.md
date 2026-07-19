@@ -1,0 +1,211 @@
+# rbittorrent 学习路线与当前状态
+
+更新时间：2026-07-15
+
+## 当前代码盘点
+
+### 已有实现
+
+- bencode：整数、字节串、列表、字典的编码/解码，以及定位顶层字典 value 原始区间。
+- metainfo：单文件/多文件 torrent 的解析和生成、piece SHA-1 计算。
+- HTTP tracker：请求参数模型、请求发送、非紧凑 peer 列表响应的部分解析。
+- 文件管理：下载任务持久化、piece 到文件区间映射、piece 的读写骨架。
+- 测试基线：`cargo test` 当前为 173 个测试通过（166 个单元测试、7 个集成测试）。
+- 格式基线：`cargo fmt --check` 当前不通过，差异来自初始化前已有的 Rust 源码；后续在不混淆协议改动的前提下单独格式化。
+
+### BEP 03 尚未完成
+
+- metainfo 对原始字节和文本的处理需要校正；torrent 内 UTF-8 文本不是 URL 编码文本。
+- HTTP tracker 查询的二进制参数可能发生重复 percent-encoding，需要用测试确认并修正。
+- tracker 失败字段应为 `failure reason`；响应还缺少必要的健壮性校验。
+- peer wire protocol 尚未实现：握手、长度前缀消息、消息编解码、连接状态。
+- 下载流程尚未实现：peer 连接、bitfield/have、interest/choke、block request、piece 组装与 SHA-1 校验。
+- 上传、cancel、keepalive、超时和基础 choking 行为尚未实现。
+- 文件管理代码尚需在接入下载流程前做正确性测试，尤其是跨文件 piece、目录创建、完整写入。
+
+## BEP 03 实现顺序
+
+每项只在测试通过且学习者能解释数据流后标记完成。
+
+- [x] 1. 收紧 bencode 解码规则，建立可信的协议解析基础。
+  - [x] 拒绝整数前导零和负零。
+  - [x] 拒绝顶层 bencode 值之后的尾随数据。
+  - [x] 公开解析入口安全拒绝空输入。
+  - [x] 拒绝未闭合列表和字典，且不发生越界 panic。
+  - [x] 校验字典 key 的原始字节升序排列。
+  - [x] 拒绝重复的字典 key，避免后值静默覆盖前值。
+  - [x] 校验字符串长度格式、前导零和长度溢出。
+  - [x] 校验整数只能包含可选负号和十进制数字。
+  - [x] `location_value` 先严格验证完整输入，再定位原始 value 字节。
+- [x] 2. 修正 metainfo 的字节/UTF-8 边界，并实现原始 info hash 计算。
+  - [x] 从完整 torrent 的原始 `info` bencode 字节计算 SHA-1。
+  - [x] 将 `name` 按严格 UTF-8 文本处理，不进行 URL 编解码。
+  - [x] 将多文件 `path` 组件按严格 UTF-8 文本处理。
+  - [x] 校验 `piece length` 必须为正整数。
+  - [x] 校验单文件和多文件条目的长度不能为负数。
+  - [x] 要求 `length` 与 `files` 恰好存在一个。
+  - [x] 校验单文件和多文件的 piece 数量与总长度一致。
+  - [x] 拒绝可能逃出下载目录的多文件 `path` 组件。
+  - [x] 拒绝不安全的单文件名或多文件根目录 `name`。
+  - [x] 移除 metainfo 协议解析路径中的 `unwrap`/`assert`。
+  - [x] 将 `announce` 按严格 UTF-8 处理。
+- [x] 3. 完成 HTTP tracker announce URL 构造与普通 peer 列表解析。
+  - [x] `info_hash` 和 `peer_id` 只进行一次字节级 percent-encoding。
+  - [x] 拒绝值为 0 的监听端口。
+  - [x] 正确编码 started/completed/stopped，并在无事件时省略参数。
+  - [x] 空 `ip` 不输出，非空 IP/DNS 文本由 URL 库编码。
+  - [x] uploaded/downloaded/left 使用非负十进制 `u64` 输出。
+  - [x] 使用 BEP 03 标准失败字段 `failure reason`。
+  - [x] 使用严格 UTF-8 解析 tracker 失败文本。
+  - [x] 要求成功响应的 `interval` 为正整数。
+  - [x] 将普通 peer 字典的 `peer id` 按原始 20 字节解析和生成，不进行 URL 编解码。
+  - [x] 使用严格 UTF-8 解析普通 peer 字典的 `ip` 文本。
+  - [x] 要求普通 peer 字典的 `port` 在 1–65535 范围内。
+  - [x] 严格解析普通 peer 字典列表，任一非字典或无效 peer 都拒绝整个响应。
+  - [x] 将 HTTP GET 抽象为可注入的 `TrackerHttpClient`，为 mock 集成测试建立边界。
+  - [x] 使用 mock HTTP 客户端覆盖 announce URL 构造与普通 peer 成功响应的完整集成场景。
+- [x] 4. 实现 peer handshake 的纯编解码（暂不联网）。
+  - [x] 按 BEP 03 固定 68 字节布局编码 handshake。
+  - [x] 严格解码并校验 handshake 长度和协议标识。
+- [x] 5. 实现 keepalive 和 0–8 号 peer 消息的纯编解码。
+  - [x] 实现长度前缀为 0、无消息 ID 和 payload 的 keepalive 编解码。
+  - [x] 实现 0–3 号无 payload 状态消息编解码。
+  - [x] 实现 4 号 `have` 消息编解码。
+  - [x] 实现 5 号 `bitfield` 原始字节编解码；未使用 bit 待结合 piece 总数校验。
+  - [x] 实现 6 号 `request` 消息编解码。
+  - [x] 实现 7 号 `piece` 消息编解码，block 保持原始字节。
+  - [x] 实现 8 号 `cancel` 消息编解码。
+- [x] 6. 建立单个 peer 连接的 choke/interested 状态机。
+  - [x] 定义双方 choke/interested 状态及 BEP 03 初始值。
+  - [x] 使用收到的 0–3 号消息更新远端 peer 状态。
+  - [x] 使用本地发送的 0–3 号消息更新本客户端状态。
+- [x] 7. 实现 bitfield/have 处理与最简单的顺序 piece 选择。
+  - [x] 严格校验 bitfield 长度、bit 顺序和末尾未使用 bit，并建立远端 piece 状态。
+  - [x] 使用 `have` 增量更新远端 piece 状态，并拒绝越界索引。
+  - [x] 从远端拥有而本地缺少的 piece 中选择最小索引。
+- [x] 8. 将 piece 切成 16 KiB block，完成 request/piece 的请求与组装。
+  - [x] 将正长度 piece 切成连续的 16 KiB block，并正确缩短最后一块。
+  - [x] 根据 piece 索引和实际 piece 长度生成连续的 `request` 消息。
+  - [x] 按 `(piece_index, begin)` 接收并乱序组装 `piece` block，拒绝未请求、错误长度和重复 block。
+- [x] 9. 校验 piece SHA-1，并正确写入单文件和跨文件存储。
+  - [x] 计算完整 piece 的 SHA-1 并与 metainfo 的 20 字节 hash 比较。
+  - [x] 提供验证后写入入口，hash 不匹配时不触碰磁盘。
+  - [x] 验证单文件多 piece 按索引偏移乱序写入，并能完整读回。
+  - [x] 创建多文件父目录，并验证跨文件 piece 的完整写入与读回。
+  - [x] 使用 `read_exact` 读取完整 piece/chunk，截断文件返回 `UnexpectedEof`。
+  - [x] 单文件和跨文件写入均使用 `write_all`，避免静默短写。
+- [x] 10. 串起最小可用下载流程：torrent → tracker → peer → 文件。
+  - [x] 根据 torrent 总长度、标准 piece 长度和索引计算实际 piece 长度。
+  - [x] 根据 metainfo 和选中索引创建实际长度、预期 hash、request 列表与组装器。
+  - [x] 下载计划仅在所有 block 收齐且 SHA-1 匹配后产出完整 piece。
+  - [x] 验证写入成功后原子更新 piece 标记、downloaded、left 和下载状态，拒绝重复提交。
+  - [x] 使用异步流完整收发 68 字节握手，支持 TCP 分段到达并拒绝截断握手。
+  - [x] 按 4 字节长度前缀异步读取完整 peer 消息，支持分段到达、截断检测和可配置长度上限。
+  - [x] 使用异步流完整写出 peer 消息 frame，在短写/背压下继续发送并传递连接错误。
+  - [x] 用本地 mock peer 串联握手、info hash 校验、interested 和 unchoke 状态交换。
+  - [x] 向本地 mock peer 发送单个 piece 的 block requests，乱序接收、组装并校验 piece 数据。
+  - [x] 用本地 mock peer 串联握手、消息、piece 下载与文件写入，并验证完成状态。
+  - [x] 将 tracker 的 `PeerInfo` 地址接入异步 TCP 连接，并覆盖本地连接成功和拒绝连接。
+  - [x] 将 mock tracker 实际解析出的 `PeerInfo` 直接传入 TCP 连接入口并连接本地 peer。
+- [ ] 11. 补齐上传、cancel、keepalive、超时、基础 choking 与统一 peer 会话。
+  - [x] 等待 unchoke 和 piece block 时忽略 keepalive，并在 keepalive 后连接关闭时返回 EOF。
+  - [x] 为 peer TCP 建连增加调用方可配置的超时，并返回标准 `TimedOut` I/O 错误。
+  - [x] 为远端握手和 peer 消息读取增加可配置超时，keepalive 会刷新消息等待期限。
+  - [x] 从已验证的本地 piece 读取 request 指定区间并生成 piece 上传响应，拒绝未验证和越界请求。
+  - [x] 单次上传处理在 choking 时忽略 request，unchoke 后发送 piece 并更新 uploaded。
+  - [x] 用待上传 FIFO 队列记录 request，并按完全匹配的 `(index, begin, length)` cancel 尚未发送的请求。
+  - [x] 从 peer 流读取上传相关消息，更新状态并把 request/cancel 路由到待上传队列。
+  - [x] unchoke 后调度并发送 FIFO 队首，成功才出队；choking 或失败时保留请求。
+  - [x] 将消息读取和队首发送组成持续上传循环，peer 断开时正常结束并返回发送 block 数。
+  - [x] 建立拥有 stream、PeerState 和上传队列的 `PeerSession`，由唯一 `receive_next` 读取并分发状态/request/cancel。
+  - [x] 将单个活动 `PieceDownloadPlan` 接入 `PeerSession`，统一发送 request、分发 piece 并产出校验后的完整数据。
+  - [x] 将上传队首写出迁入 `PeerSession`，使用会话私有 stream；本地 choke 成功写出后丢弃尚未发送的上传请求。
+  - [x] 提供完成 TCP 建连和握手后直接返回 `PeerSession<TcpStream>` 的顶层入口，并校验握手 peer id 与 tracker 响应一致。
+  - [x] 让顶层会话单次调度读取并分发一条入站消息，再尝试发送一个待上传请求。
+  - [x] 增加持续运行的顶层会话循环；peer 正常断开时返回收包和上传 block 统计，超时等错误继续向上传递。
+  - [x] 明确区分消息边界上的正常关闭与消息 frame 中途截断，只有前者会让会话循环正常退出。
+  - [x] 在顶层会话中保留完成 piece 的索引，经 `FileManager` 再次校验后写盘并更新下载状态；写入失败时保留 piece。
+  - [x] 将完成并成功落盘的 piece 数加入顶层会话统计，写盘失败不计数。
+  - [x] 让会话按索引顺序从 `finished_pieces` 选择第一个未完成 piece，构造计划并启动下载。
+  - [x] 把 peer 的 bitfield/have 可用性接入会话，只选择“peer 有且本地未完成”的 piece。
+  - [x] 在一个 piece 落盘后自动选择并请求同一 peer 可提供的下一个 piece，完成或无可用 piece 时停止续选。
+  - [x] peer 在活动下载期间发送 choke 时停止新请求；再次 unchoke 后仅重发缺失 block，空闲时则启动下一个可用 piece。
+  - [x] 对照 BEP 03 原文审计 peer 会话边界并列出剩余协议行为。
+  - [x] 本地发送 choke 成功后清空尚未写出的上传 request；写出失败时保留队列和原状态。
+  - [x] 限制收到的 request block 长度不超过 BEP 03 的 16 KiB，非法请求不进入上传队列。
+  - [x] 在入队边界拒绝零长度 request，使上传 block 合法范围统一为 1–16 KiB。
+  - [x] 在统一会话中强制 bitfield 只能是第一条非 keepalive peer 消息。
+  - [x] 让初始握手交换接受合法的“bitfield 后再 unchoke”，暂存原始 bitfield 并在配置 piece 数时校验应用。
+  - [x] 根据 peer 可用且本地缺少的 piece 实时切换 interested/not interested，状态不变时不重复发送。
+  - [x] 在 piece 校验并成功落盘后向 peer 发送 have；写盘失败时不宣告。
+  - [x] TCP 建连入口在握手完成后立即返回，不把 peer 保持 choking 当成连接失败。
+  - [x] 握手后按本地已校验 piece 状态发送 bitfield，并在没有任何 piece 时按 BEP 03 省略该消息。
+  - [x] tracker 给出预期 peer id 时，在发送 bitfield/interested 前校验远端握手，不匹配则立即断开。
+  - [x] 安全忽略 choke/unchoke 竞态产生的无活动下载计划 `piece`，不写盘也不中断连接。
+  - [x] 活动下载期间忽略属于其他 piece 的迟到 block，同时保留当前 piece 的下载计划。
+  - [x] 将合法的重复 block 作为幂等消息忽略，保留首次数据，并继续拒绝错误偏移或长度。
+  - [x] 顶层建连在尚未获知 peer 可用 piece 时保持 not interested，收到 bitfield/have 后再按实际需求切换。
+  - [x] 增加单-peer基础 choking 策略：peer interested 时 unchoke，not interested 时重新 choke。
+  - [x] 发送侧强制 bitfield 只能作为第一条非 keepalive 消息，并继承建连阶段已发送消息的状态。
+  - [x] 为已接受的入站 TCP 流完成对称握手、info hash 校验和本地 bitfield 发送，并返回远端握手身份。
+  - [x] 从 `TcpListener` 接受单个入站连接，保留远端 socket 地址并升级为统一 peer 会话。
+  - [x] 按候选端口顺序绑定 peer 监听器，仅在端口占用时回退到下一个候选。
+  - [x] 入站连接先读取并校验远端 info hash，匹配后才回复本地握手和 bitfield。
+  - [x] 将 peer 监听器实际绑定的非零端口写入 tracker announce 参数，避免宣告预设或零端口。
+  - [x] 出站和入站握手均拒绝与本地相同的 peer id，避免客户端连接到自己。
+  - [x] 将 tracker 成功响应的正 `interval` 转换为下一次定期 announce 延迟，拒绝失败或非法响应。
+  - [x] 注入可测试的异步等待器，按上次成功 interval 等待后执行一次定期 reannounce。
+  - [x] 建立 tracker 事件生命周期：started、首次完成时一次 completed、停止时 stopped，并跳过初始已完成任务的 completed。
+  - [x] 定期 reannounce 使用请求副本并清空 event，避免重复发送 started/completed/stopped。
+  - [x] 事件 announce 使用请求副本覆盖 event，发送后不污染基础的定期请求参数。
+  - [x] 持续使用最新 interval 定期 reannounce，并在等待期间响应停止信号且不多发请求。
+  - [x] 持续接受并完成入站 peer 握手，将每个会话立即交给 channel；收到停止信号后不再 accept。
+  - [x] 增加共享 piece 认领表，避免多个 peer 重复选择同一 piece，并支持失败释放和完成确认。
+  - [x] 将认领表接入 peer 的下载启动入口；多个会话选择不同 piece，启动失败时自动释放认领。
+  - [x] 在共享认领会话中仅于 piece 校验并成功落盘后确认完成，随后发送 have 并通过认领表续选。
+  - [x] 共享认领会话在断开或处理失败时释放活动 piece，使其他 peer 可以重试。
+  - [x] 将共享认领会话拆成独立网络接收与短暂共享状态处理，避免未来把共享锁跨网络等待持有。
+  - [x] 建立包含文件与认领表的共享下载状态，并让会话仅在处理已收到消息时持锁。
+  - [x] 将 channel 交付的 peer 会话放入独立 Tokio task 并发运行，汇总每个远端的会话结果。
+  - [x] 为多 peer 调度器增加正数并发上限，槽位满时等待已有会话退出后再启动排队会话。
+  - [x] 为调度器和活跃会话接入统一停止信号，停止时释放活动 piece 认领并汇总退出结果。
+  - [x] 用内部 channel 串联持续入站 accept 与多 peer 调度器，并由同一停止信号结束两侧。
+  - [x] 用同一停止广播并发运行 tracker 定期 announce 与 peer 服务，任一侧结束时主动停止另一侧。
+  - [x] 主动连接初始 tracker 响应中的 peers，将成功会话送入统一调度器，并记录单 peer 连接失败。
+  - [x] 使用独立正数并发上限连接初始 tracker peers；槽位释放后启动下一项，停止时取消待连接任务。
+  - [x] outbound peer 连接成功后立即通过共享 channel 交给会话调度器，不等待整个连接批次结束。
+  - [x] 将统一会话 channel 改为按会话上限设置容量的有界 channel，以 backpressure 限制等待调度的已连接 peers。
+  - [x] inbound/outbound 在 accept/connect 前预留 channel permit，容量满时不额外创建应用层 socket。
+  - [x] 用独立的 inbound/outbound session semaphore 从建连前持有到会话结束；上限参数统一命名为 `max_inbound_sessions` 和 `max_outbound_sessions`，调度容量为两边上限之和。
+- [x] 12. 用本地 mock tracker、TCP peer 和小型 metainfo fixture 完成 BEP 03 端到端下载测试。
+- [x] 13. 增加 `rbittorrent <torrent-file> <download-directory>` 真实运行入口，接入原始 info hash、HTTP tracker、peer 监听和 BEP 03 生命周期。
+- [x] 用 `tracing`、双输出 subscriber 和 non-blocking file appender，将结构化运行日志持久化到下载目录的 `rbittorrent.log`。
+  - [x] 将 non-blocking appender guard 持有到顶层错误完成记录之后，确保启动和 tracker 失败也能落盘。
+- [x] 每秒显示下载百分比、字节数、已验证 piece、上下行速度和 ETA，并将快照以 DEBUG 结构化日志持久化。
+- [ ] 14. 用公开小型 torrent 完成首次真实网络下载，记录 tracker/peer 兼容性问题；当前需用 Ctrl-C 停止。
+  - [x] 本地真实 tracker 实测发现二进制随机 peer id 被部分 tracker 经 UTF-8 往返扩长；改用 `-RB0001-` 加 12 个十六进制 ASCII 字符的固定 20 字节 peer id。
+  - [x] 本地 WebTorrent seeder 实测发现生产建连入口未初始化远端 piece availability；出站和入站会话现在按 torrent piece 数返回即就绪。
+  - [x] 独立 HTTP tracker 与 WebTorrent TCP seeder 实战完成 1 MiB、64 pieces 下载；全部 piece 校验通过，下载文件与源文件 SHA-256 一致。
+
+## 后续 BEP 顺序（BEP 03 完成后）
+
+以依赖关系和学习难度安排，而非按编号机械排序：
+
+1. BEP 20（peer id 约定）、BEP 23（紧凑 peer 列表）
+2. BEP 12（多 tracker）、BEP 15（UDP tracker）
+3. BEP 10（扩展协议）、BEP 9（metadata/magnet）、BEP 11（PEX）、BEP 53（选择文件）
+4. BEP 5（DHT）、BEP 32（DHT IPv6）
+5. BEP 7（tracker IPv6）、BEP 14（本地发现）
+6. BEP 27（私有 torrent）、BEP 47（padding/属性）
+7. BEP 29（uTP）
+
+本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
+
+## 暂缓的优化清单
+
+- 更大的读缓冲、并行哈希和内存预分配策略。
+- 多 peer 并行调度、稀有优先、endgame 优化。
+- 错误类型统一、模块重构和公共 API 美化。
+- 数据库/更复杂的任务持久化。
+
+这些项目可以记录问题，但在协议功能完成前不作为当前任务。

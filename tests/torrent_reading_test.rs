@@ -12,20 +12,16 @@ async fn test_read_ubuntu_torrent_file() {
     path.push("tests/resources/ubuntu-24.04-beta-desktop-amd64.iso.torrent");
 
     // 读取文件内容
-    let buffer = tokio::fs::read(&path)
-        .await
-        .expect("无法读取 torrent 文件");
+    let buffer = tokio::fs::read(&path).await.expect("无法读取 torrent 文件");
 
     // 解码 Bencode
-    let bencode_value = BencodeValue::decode(&buffer)
-        .expect("无法解码 Bencode");
+    let bencode_value = BencodeValue::decode(&buffer).expect("无法解码 Bencode");
 
     // 转换为 BittorrentValue
     let bittorrent_value = BittorrentValue::from(bencode_value);
 
     // 解析为 Metainfo
-    let metainfo = Metainfo::try_from(bittorrent_value)
-        .expect("无法解析 Metainfo");
+    let metainfo = Metainfo::try_from(bittorrent_value).expect("无法解析 Metainfo");
 
     // 验证基本字段
     assert!(!metainfo.announce.is_empty(), "announce URL 不应为空");
@@ -61,13 +57,10 @@ async fn test_torrent_bencode_roundtrip() {
     path.push("tests/resources/ubuntu-24.04-beta-desktop-amd64.iso.torrent");
 
     // 读取原始文件内容
-    let original_buffer = tokio::fs::read(&path)
-        .await
-        .expect("无法读取 torrent 文件");
+    let original_buffer = tokio::fs::read(&path).await.expect("无法读取 torrent 文件");
 
     // 解码
-    let bencode_value = BencodeValue::decode(&original_buffer)
-        .expect("无法解码 Bencode");
+    let bencode_value = BencodeValue::decode(&original_buffer).expect("无法解码 Bencode");
 
     // 重新编码
     let re_encoded = bencode_value.encode();
@@ -79,8 +72,7 @@ async fn test_torrent_bencode_roundtrip() {
         "重新编码后的长度应该相同"
     );
     assert_eq!(
-        original_buffer,
-        re_encoded,
+        original_buffer, re_encoded,
         "重新编码后的内容应该与原始内容相同"
     );
 }
@@ -93,20 +85,16 @@ async fn test_torrent_complete_parsing_flow() {
     path.push("tests/resources/ubuntu-24.04-beta-desktop-amd64.iso.torrent");
 
     // 读取文件
-    let buffer = tokio::fs::read(&path)
-        .await
-        .expect("无法读取 torrent 文件");
+    let buffer = tokio::fs::read(&path).await.expect("无法读取 torrent 文件");
 
     // 第一阶段: Bencode 解码
-    let bencode_value = BencodeValue::decode(&buffer)
-        .expect("Bencode 解码失败");
+    let bencode_value = BencodeValue::decode(&buffer).expect("Bencode 解码失败");
 
     // 第二阶段: 转换为 BittorrentValue
     let bittorrent_value = BittorrentValue::from(bencode_value);
 
     // 第三阶段: 解析为 Metainfo
-    let metainfo = Metainfo::try_from(bittorrent_value)
-        .expect("Metainfo 解析失败");
+    let metainfo = Metainfo::try_from(bittorrent_value).expect("Metainfo 解析失败");
 
     // 第四阶段: 将 Metainfo 转换回 BittorrentValue
     let bittorrent_value_back: BittorrentValue = metainfo.into();
