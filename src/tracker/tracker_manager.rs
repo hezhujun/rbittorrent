@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 use urlencoding;
 
@@ -13,6 +15,21 @@ use crate::tracker::request_param::{
     TrackerAnnouncementEvent, TrackerRequestParam, TrackerTransferStats,
 };
 use crate::tracker::response::TrackerResponse;
+use crate::tracker::udp::DefaultUdpTrackerClient;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TrackerProtocol {
+    Http,
+    Udp,
+}
+
+pub fn tracker_protocol(tracker: &str) -> Result<TrackerProtocol, Box<dyn Error>> {
+    match Url::parse(tracker)?.scheme() {
+        "http" | "https" => Ok(TrackerProtocol::Http),
+        "udp" => Ok(TrackerProtocol::Udp),
+        _ => Err("tracker URL scheme must be http, https, or udp".into()),
+    }
+}
 
 pub fn next_announce_delay(
     response: &TrackerResponse,
@@ -58,22 +75,39 @@ impl TrackerHttpClient for ReqwestTrackerHttpClient {
 }
 
 pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
-    pub tracker_client: C,
+    http_client: C,
+    udp_clients: AsyncMutex<HashMap<String, Arc<AsyncMutex<DefaultUdpTrackerClient>>>>,
 }
 
 impl TrackerManager<ReqwestTrackerHttpClient> {
     pub fn new() -> Self {
         Self {
-            tracker_client: ReqwestTrackerHttpClient {
+            http_client: ReqwestTrackerHttpClient {
                 client: Client::new(),
             },
+            udp_clients: AsyncMutex::new(HashMap::new()),
         }
     }
 }
 
 impl<C: TrackerHttpClient> TrackerManager<C> {
-    pub fn with_client(tracker_client: C) -> Self {
-        Self { tracker_client }
+    pub fn with_client(http_client: C) -> Self {
+        Self {
+            http_client,
+            udp_clients: AsyncMutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn udp_client_for_tracker(
+        &self,
+        tracker: &str,
+    ) -> Arc<AsyncMutex<DefaultUdpTrackerClient>> {
+        let mut clients = self.udp_clients.lock().await;
+        Arc::clone(
+            clients
+                .entry(tracker.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(DefaultUdpTrackerClient::new()))),
+        )
     }
 
     pub async fn request(
@@ -81,10 +115,24 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+        match tracker_protocol(tracker)? {
+            TrackerProtocol::Http => self.request_http(tracker, request).await,
+            TrackerProtocol::Udp => {
+                let client = self.udp_client_for_tracker(tracker).await;
+                client.lock().await.request(tracker, request).await
+            }
+        }
+    }
+
+    pub async fn request_http(
+        &self,
+        tracker: &str,
+        request: &TrackerRequestParam,
+    ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
         let mut url = Url::parse(tracker)?;
         request.append_to_url(&mut url)?;
 
-        let raw_data = self.tracker_client.get(url).await?;
+        let raw_data = self.http_client.get(url).await?;
         let data_bc = BencodeValue::decode(&raw_data)?;
         let data_value = BittorrentValue::try_from(data_bc)?;
         let resp = TrackerResponse::try_from(data_value)?;
@@ -362,6 +410,28 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn tracker_protocol_recognizes_http_https_and_udp() {
+        assert_eq!(
+            tracker_protocol("http://tracker.example/announce").unwrap(),
+            TrackerProtocol::Http
+        );
+        assert_eq!(
+            tracker_protocol("https://tracker.example/announce").unwrap(),
+            TrackerProtocol::Http
+        );
+        assert_eq!(
+            tracker_protocol("udp://tracker.example:6969/announce").unwrap(),
+            TrackerProtocol::Udp
+        );
+    }
+
+    #[test]
+    fn tracker_protocol_rejects_unknown_or_invalid_url() {
+        assert!(tracker_protocol("ftp://tracker.example/announce").is_err());
+        assert!(tracker_protocol("not a URL").is_err());
+    }
+
     struct MockTrackerHttpClient {
         response: Vec<u8>,
     }
@@ -424,6 +494,24 @@ mod tests {
         calls: Arc<Mutex<u64>>,
         transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
         shutdown: tokio::sync::watch::Sender<bool>,
+    }
+
+    struct UdpCompletingTrackerSleeper {
+        transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
+    }
+
+    impl TrackerSleeper for UdpCompletingTrackerSleeper {
+        fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> + Send {
+            let transfer_stats = self.transfer_stats.clone();
+            async move {
+                let _ = transfer_stats.send(TrackerTransferStats {
+                    downloaded: 5,
+                    uploaded: 2,
+                    left: 0,
+                });
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     impl TrackerSleeper for CompletingTrackerSleeper {
@@ -490,6 +578,10 @@ mod tests {
             .request("http://tracker.example/announce", &request)
             .await
             .unwrap();
+        let direct_http_response = manager
+            .request_http("http://tracker.example/announce", &request)
+            .await
+            .unwrap();
 
         assert_eq!(
             response,
@@ -497,6 +589,244 @@ mod tests {
                 fail_reason: "mock error".to_string(),
             })
         );
+        assert_eq!(response, direct_http_response);
+    }
+
+    #[tokio::test]
+    async fn tracker_manager_reuses_udp_client_per_url_and_isolates_trackers() {
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+
+        let first = manager
+            .udp_client_for_tracker("udp://tracker-a.example:6969/announce")
+            .await;
+        let first_again = manager
+            .udp_client_for_tracker("udp://tracker-a.example:6969/announce")
+            .await;
+        let second = manager
+            .udp_client_for_tracker("udp://tracker-b.example:6969/announce")
+            .await;
+
+        assert!(Arc::ptr_eq(&first, &first_again));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(manager.udp_clients.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tracker_manager_dispatches_udp_request_to_local_tracker() {
+        let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut connect_request = [0; 16];
+            let (connect_length, connect_client) =
+                tracker.recv_from(&mut connect_request).await.unwrap();
+            assert_eq!(connect_length, 16);
+            assert_eq!(&connect_request[8..12], &0_u32.to_be_bytes());
+            let mut connect_response = [0; 16];
+            connect_response[4..8].copy_from_slice(&connect_request[12..16]);
+            connect_response[8..16].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_be_bytes());
+            tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let mut announce_request = [0; 98];
+            let (announce_length, announce_client) =
+                tracker.recv_from(&mut announce_request).await.unwrap();
+            assert_eq!(announce_length, 98);
+            assert_eq!(
+                &announce_request[0..8],
+                &0x0123_4567_89ab_cdef_u64.to_be_bytes()
+            );
+            assert_eq!(&announce_request[8..12], &1_u32.to_be_bytes());
+            let mut announce_response = [0; 20];
+            announce_response[3] = 1;
+            announce_response[4..8].copy_from_slice(&announce_request[12..16]);
+            announce_response[8..12].copy_from_slice(&1800_u32.to_be_bytes());
+            tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 3,
+            downloaded: 4,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.request(&format!("udp://{tracker_address}/announce"), &request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            response,
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 1800,
+                peers: Vec::new(),
+            })
+        );
+        mock_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_tracker_tier_falls_back_from_http_error_to_udp_success() {
+        let udp_tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_address = udp_tracker.local_addr().unwrap();
+        let mock_udp_tracker = tokio::spawn(async move {
+            let mut connect_request = [0; 16];
+            let (_, connect_client) = udp_tracker.recv_from(&mut connect_request).await.unwrap();
+            let mut connect_response = [0; 16];
+            connect_response[4..8].copy_from_slice(&connect_request[12..16]);
+            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+            udp_tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let mut announce_request = [0; 98];
+            let (_, announce_client) = udp_tracker.recv_from(&mut announce_request).await.unwrap();
+            assert_eq!(&announce_request[80..84], &2_u32.to_be_bytes());
+            let mut announce_response = [0; 20];
+            announce_response[3] = 1;
+            announce_response[4..8].copy_from_slice(&announce_request[12..16]);
+            announce_response[8..12].copy_from_slice(&30_u32.to_be_bytes());
+            udp_tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let attempted_http_urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([Err("HTTP tracker offline")])),
+            urls: Arc::clone(&attempted_http_urls),
+        });
+        let http_url = "http://offline.example/announce".to_string();
+        let udp_url = format!("udp://{udp_address}/announce");
+        let mut tiers = vec![vec![http_url.clone(), udp_url.clone()]];
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut started_trackers = HashSet::new();
+
+        let (successful_tracker, response) = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.request_tiers(&mut tiers, &request, &mut started_trackers),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(successful_tracker, udp_url);
+        assert!(matches!(response, TrackerResponse::Success(_)));
+        assert_eq!(tiers[0], vec![udp_url.clone(), http_url]);
+        assert!(started_trackers.contains(&udp_url));
+        assert_eq!(attempted_http_urls.lock().unwrap().len(), 1);
+        mock_udp_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_tracker_lifecycle_sends_started_completed_and_stopped_with_latest_stats() {
+        let udp_tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_address = udp_tracker.local_addr().unwrap();
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let mock_shutdown = shutdown_sender.clone();
+        let mock_udp_tracker = tokio::spawn(async move {
+            let mut packet = [0_u8; 98];
+            let (_, connect_client) = udp_tracker.recv_from(&mut packet).await.unwrap();
+            let mut connect_response = [0_u8; 16];
+            connect_response[4..8].copy_from_slice(&packet[12..16]);
+            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+            udp_tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            for expected_event in [2_u32, 1, 3] {
+                let (length, client) = udp_tracker.recv_from(&mut packet).await.unwrap();
+                assert_eq!(length, 98);
+                assert_eq!(&packet[80..84], &expected_event.to_be_bytes());
+                if expected_event != 2 {
+                    assert_eq!(&packet[56..64], &5_u64.to_be_bytes());
+                    assert_eq!(&packet[64..72], &0_u64.to_be_bytes());
+                    assert_eq!(&packet[72..80], &2_u64.to_be_bytes());
+                }
+
+                let mut response = [0_u8; 20];
+                response[3] = 1;
+                response[4..8].copy_from_slice(&packet[12..16]);
+                response[8..12].copy_from_slice(&30_u32.to_be_bytes());
+                udp_tracker.send_to(&response, client).await.unwrap();
+                if expected_event == 1 {
+                    let _ = mock_shutdown.send(true);
+                }
+            }
+        });
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let tracker_url = format!("udp://{udp_address}/announce");
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut tiers = vec![vec![tracker_url.clone()]];
+        let mut started_trackers = HashSet::new();
+        let (_, initial_response) = manager
+            .request_tiers(&mut tiers, &request, &mut started_trackers)
+            .await
+            .unwrap();
+        let (stats_sender, stats_receiver) = tokio::sync::watch::channel(TrackerTransferStats {
+            downloaded: 0,
+            uploaded: 0,
+            left: 5,
+        });
+        let sleeper = UdpCompletingTrackerSleeper {
+            transfer_stats: stats_sender,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.run_periodic_announces(
+                tiers,
+                started_trackers,
+                &request,
+                initial_response,
+                &sleeper,
+                stats_receiver,
+                shutdown_receiver,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        mock_udp_tracker.await.unwrap();
     }
 
     #[tokio::test]

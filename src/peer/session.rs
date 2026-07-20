@@ -120,7 +120,7 @@ pub struct PeerSessionTaskResult {
     pub result: Result<PeerSessionStats, String>,
 }
 
-pub struct InboundPeerServiceResult {
+pub struct PeerServiceResult {
     pub accepted_count: u64,
     pub sessions: Vec<PeerSessionTaskResult>,
     pub shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
@@ -1088,7 +1088,7 @@ pub async fn run_inbound_peer_service(
     max_inbound_sessions: usize,
     initial_sessions: Vec<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<InboundPeerServiceResult, Box<dyn Error>> {
+) -> Result<PeerServiceResult, Box<dyn Error>> {
     let (accepted_sender, accepted_receiver) =
         tokio::sync::mpsc::channel(max_inbound_sessions.max(1));
     let session_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_inbound_sessions));
@@ -1113,7 +1113,7 @@ pub async fn run_inbound_peer_service(
         uploaded: file.uploaded,
         left: file.left,
     });
-    let service = run_inbound_peer_service_with_channel(
+    let service = run_peer_service(
         listener,
         info_hash,
         local_peer_id,
@@ -1134,7 +1134,7 @@ pub async fn run_inbound_peer_service(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_inbound_peer_service_with_channel(
+pub async fn run_peer_service(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
@@ -1148,7 +1148,7 @@ pub async fn run_inbound_peer_service_with_channel(
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<InboundPeerServiceResult, Box<dyn Error>> {
+) -> Result<PeerServiceResult, Box<dyn Error>> {
     let local_verified_pieces = file.verified_pieces.clone();
     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(
         SharedDownloadState::new_with_transfer_stats(file, transfer_stats),
@@ -1175,7 +1175,7 @@ pub async fn run_inbound_peer_service_with_channel(
     let progress = report_download_progress(std::sync::Arc::clone(&shared), shutdown.clone());
     let (accepted_count, sessions, ()) = tokio::join!(accept, schedule, progress);
 
-    Ok(InboundPeerServiceResult {
+    Ok(PeerServiceResult {
         accepted_count: accepted_count?,
         sessions: sessions.map_err(|error| -> Box<dyn Error> { error.into() })?,
         shared,

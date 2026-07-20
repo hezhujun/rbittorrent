@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rbittorrent::bencode::BencodeValue;
@@ -16,12 +16,12 @@ use tokio::net::TcpListener;
 use url::Url;
 
 struct RecordingMockHttpClient {
-    requested_url: Mutex<Option<Url>>,
+    requested_url: Arc<Mutex<Option<Url>>>,
     response: Vec<u8>,
 }
 
 struct Bep12FallbackMockHttpClient {
-    requested_urls: Mutex<Vec<Url>>,
+    requested_urls: Arc<Mutex<Vec<Url>>>,
     success_response: Vec<u8>,
 }
 
@@ -65,8 +65,9 @@ async fn tracker_announce_builds_url_and_parses_peer_response() {
         (b"peers".to_vec(), BencodeValue::List(vec![peer])),
     ]))
     .encode();
+    let requested_url = Arc::new(Mutex::new(None));
     let manager = TrackerManager::with_client(RecordingMockHttpClient {
-        requested_url: Mutex::new(None),
+        requested_url: Arc::clone(&requested_url),
         response: tracker_response,
     });
 
@@ -90,13 +91,7 @@ async fn tracker_announce_builds_url_and_parses_peer_response() {
         .await
         .unwrap();
 
-    let requested_url = manager
-        .tracker_client
-        .requested_url
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap();
+    let requested_url = requested_url.lock().unwrap().clone().unwrap();
     let raw_query = requested_url.query().unwrap();
     assert!(raw_query.contains("passkey=secret"));
     assert!(raw_query.contains("info_hash=%00%FF%20%25"));
@@ -137,8 +132,9 @@ async fn tracker_announce_requests_and_parses_compact_peers() {
         ),
     ]))
     .encode();
+    let requested_url = Arc::new(Mutex::new(None));
     let manager = TrackerManager::with_client(RecordingMockHttpClient {
-        requested_url: Mutex::new(None),
+        requested_url: Arc::clone(&requested_url),
         response: tracker_response,
     });
     let request = TrackerRequestParam {
@@ -157,13 +153,7 @@ async fn tracker_announce_requests_and_parses_compact_peers() {
         .await
         .unwrap();
 
-    let requested_url = manager
-        .tracker_client
-        .requested_url
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap();
+    let requested_url = requested_url.lock().unwrap().clone().unwrap();
     assert!(
         requested_url
             .query_pairs()
@@ -223,8 +213,9 @@ async fn bep12_metainfo_falls_back_across_tiers_and_promotes_successful_tracker(
         ),
     ]))
     .encode();
+    let requested_urls = Arc::new(Mutex::new(Vec::new()));
     let manager = TrackerManager::with_client(Bep12FallbackMockHttpClient {
-        requested_urls: Mutex::new(Vec::new()),
+        requested_urls: Arc::clone(&requested_urls),
         success_response: tracker_response,
     });
     let request = TrackerRequestParam {
@@ -245,7 +236,7 @@ async fn bep12_metainfo_falls_back_across_tiers_and_promotes_successful_tracker(
         .unwrap();
 
     assert_eq!(selected, "http://backup.test/announce");
-    let requested_urls = manager.tracker_client.requested_urls.lock().unwrap();
+    let requested_urls = requested_urls.lock().unwrap();
     assert_eq!(
         requested_urls
             .iter()
@@ -289,7 +280,7 @@ async fn tracker_response_peer_connects_to_local_tcp_listener() {
     ]))
     .encode();
     let manager = TrackerManager::with_client(RecordingMockHttpClient {
-        requested_url: Mutex::new(None),
+        requested_url: Arc::new(Mutex::new(None)),
         response: tracker_response,
     });
     let request = TrackerRequestParam {

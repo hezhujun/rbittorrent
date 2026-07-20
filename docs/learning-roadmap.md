@@ -237,6 +237,44 @@
 - [x] 用完整 bencode metainfo 和 mock HTTP 客户端集成覆盖跨 tier fallback、逐 URL `started`、compact 响应解析及成功 tracker 状态；同 tier 和提升细节由单元测试覆盖。
 - [x] 用本地离线第一 tier、真实 `bittorrent-tracker` 第二 tier 和 WebTorrent seeder 完成故障转移实战；1 MiB/64 pieces 下载、SHA-256、`started → completed → stopped` 均通过。
 
+## BEP 15：UDP Tracker 协议
+
+- [x] 编码和解析 16 字节 connect request：校验 magic protocol ID、connect action 和大端 transaction ID，并允许未来扩展尾部。
+- [x] 解析 connect response，校验最小长度、action 和 transaction ID，取得大端 connection ID，并允许未来扩展尾部。
+- [x] 编码固定 98 字节的 IPv4 announce request，包括事件编号、`num_want=-1` 和全部大端字段。
+- [x] 解析 IPv4 compact announce response：校验 action、transaction ID、20 字节头和 6 字节 peer 记录，并拒绝零端口。
+- [x] 解析 action 为 3 的 error response：校验 8 字节头、transaction ID 和 UTF-8 错误消息。
+- [x] 抽象 `UdpTrackerTransport` 并实现一次 IPv4 `send_to`/`recv_from` 数据报交换，校验响应来源；使用本机 mock UDP tracker 覆盖。
+- [x] 使用可注入 transport 完成单次 connect 请求/响应流程，按 action 分派成功或 tracker error，并返回 connection ID。
+- [x] 使用已有 connection ID 和可注入 transport 完成单次 announce 请求/响应流程，按 action 分派成功或 tracker error。
+- [x] 实现 `15 × 2^n` 秒的纯重传等待时间计算，覆盖并限制 BEP 15 规定的 `n=0..8`。
+- [x] 抽象可注入的 UDP 超时执行器；真实实现使用 `tokio::time::timeout`，mock 可立即完成或超时并记录等待时长。
+- [x] connect 超时后以相同 transaction ID 和请求按 `n=0..8` 重传；收到响应或非超时错误时立即结束。
+- [x] announce 超时后以相同 connection ID、transaction ID 和 98 字节请求按 `n=0..8` 重传。
+- [x] 用取得时刻管理 connection ID 的一分钟客户端有效期；未满 60 秒可用，恰好 60 秒即过期，并拒绝倒退时间。
+- [x] 抽象 `UdpTrackerClock`；真实实现读取单调时钟，测试可注入固定 `Instant` 模拟有效或过期。
+- [x] `UdpTrackerClient` 保存可选 connection ID；announce 前返回未过期值，缺失或过期时返回 `None` 并清空缓存。
+- [x] 客户端确保 connection ID 可用：有效缓存零网络请求复用，缺失或过期时执行带重传的 connect 并保存新值。
+- [x] 客户端完整 announce 入口先确保 connection ID，再覆盖请求中的 ID 并执行带重传 announce；有效缓存跳过 connect。
+- [x] 解析带显式端口的 `udp://IPv4:port/...` tracker URL；校验 scheme、用户信息、IPv4 和非零端口，路径不参与 socket 地址。
+- [x] 抽象 DNS 解析，将 `udp://domain:port/...` 解析为首个 IPv4 socket 地址；字面量绕过 DNS，IPv6-only 结果拒绝。
+- [x] 将 UDP announce 成功响应转换为统一 `TrackerResponse`：interval 和 peers 保留，compact peer ID 为 `None`。
+- [x] tracker manager 纯函数将 `http/https` 识别为 HTTP、`udp` 识别为 UDP，并拒绝未知 scheme。
+- [x] 将现有 HTTP URL 参数、GET、bencode 和响应解析提取为 `request_http()`；`request()` 暂时保持委托且行为不变。
+- [x] 将通用 `TrackerRequestParam` 转为 UDP announce request；复制原始字节与统计，映射可选 IPv4，补充 connection/transaction/key/num_want。
+- [x] 抽象 transaction ID/key 生成器；真实实现使用随机 `u32`，测试可注入两个独立 transaction ID 和固定 key。
+- [x] 可注入 `request_udp()` 适配器完成地址解析、ID/key 生成、通用请求映射、客户端 announce 和统一响应转换。
+- [x] `DefaultUdpTrackerClient` 组合真实 Tokio transport/timeout/DNS、系统时钟、随机 ID 及单 tracker connection ID 缓存。
+- [x] tracker manager 按完整 tracker URL 缓存独立 UDP 客户端；同 URL 复用，不同 URL 隔离，网络期间不持有全局 map 锁。
+- [x] 明确 tracker client 所有权：共享无协议状态的私有 `http_client`，每个完整 UDP tracker URL 独立维护 client 和 connection ID。
+- [x] 将同时调度 inbound/outbound session 的内部入口命名为 `run_peer_service`，避免旧名误导为只处理 inbound。
+- [x] 将统一 peer 服务返回类型命名为 `PeerServiceResult`，反映结果包含 inbound 和 outbound session。
+- [x] tracker manager `request()` 按 URL scheme 分派 HTTP/HTTPS 或 UDP，并用本机 mock UDP tracker 验证真实 connect → announce 链。
+- [x] BEP 12 混合 tier 从 HTTP 网络错误故障转移到本机 UDP tracker；UDP 收到 started，成功 URL 提升并记录 started 状态。
+- [x] 用本机 UDP tracker 返回 IPv4 compact peer，串联 TCP 握手、piece 请求、哈希校验和文件落盘，完成真实下载集成测试；同时覆盖 UDP peer 不携带 peer id。
+- [x] 将 `udp://` tracker 接入 BEP 12 tiers 与生命周期状态：本机 UDP tracker 精确收到 `started → completed → stopped`，后两个事件携带最新 downloaded/left/uploaded 统计。
+- [x] 使用本地真实 `bittorrent-tracker` UDP 服务和 WebTorrent seeder 完成 1 MiB/64 pieces 下载实战；tracker 收到 `started → completed → stopped`，输出与源文件 SHA-256 均为 `40614ae33698d083e941b628ff1d436cbb32f8eadcde0d3fb9549471504ad14f`。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

@@ -1,10 +1,6 @@
-use std::collections::BTreeMap;
-use std::error::Error;
-use std::future::Future;
 use std::time::Duration;
 
 use once_cell::sync::OnceCell;
-use rbittorrent::bencode::BencodeValue;
 use rbittorrent::file_manager::{FileDownloadStatus, FileItem, FileManager};
 use rbittorrent::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
 use rbittorrent::peer::download::PieceDownloadPlan;
@@ -13,31 +9,20 @@ use rbittorrent::peer::message::PeerMessage;
 use rbittorrent::peer::session::{connect_to_peer, download_piece, exchange_handshake_and_unchoke};
 use rbittorrent::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use rbittorrent::tracker::response::TrackerResponse;
-use rbittorrent::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
+use rbittorrent::tracker::tracker_manager::TrackerManager;
 use sha1::{Digest, Sha1};
-use tokio::net::TcpListener;
-use url::Url;
+use tokio::net::{TcpListener, UdpSocket};
 
 const INFO_HASH: [u8; 20] = [0x11; 20];
 const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
 const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
 
-struct MockTrackerClient {
-    response: Vec<u8>,
-}
-
-impl TrackerHttpClient for MockTrackerClient {
-    fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-        async move { Ok(self.response.clone()) }
-    }
-}
-
 #[tokio::test]
-async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
+async fn torrent_udp_tracker_tcp_peer_and_file_form_one_download_flow() {
     let piece = b"hello";
     let temp_dir = tempfile::tempdir().unwrap();
     let metainfo = Metainfo {
-        announce: "http://tracker.example/announce".to_string(),
+        announce: String::new(),
         announce_list: None,
         info: MetainfoContent {
             name: "complete.bin".to_string(),
@@ -67,27 +52,50 @@ async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let peer_port = listener.local_addr().unwrap().port();
-    let tracker_body = BencodeValue::Dict(BTreeMap::from([
-        (b"interval".to_vec(), BencodeValue::Integer(1800)),
-        (
-            b"peers".to_vec(),
-            BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
-                (
-                    b"peer id".to_vec(),
-                    BencodeValue::String(REMOTE_PEER_ID.to_vec()),
-                ),
-                (b"ip".to_vec(), BencodeValue::String(b"127.0.0.1".to_vec())),
-                (
-                    b"port".to_vec(),
-                    BencodeValue::Integer(i64::from(peer_port)),
-                ),
-            ]))]),
-        ),
-    ]))
-    .encode();
-    let tracker = TrackerManager::with_client(MockTrackerClient {
-        response: tracker_body,
+    let tracker_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    file.metainfo.announce = format!("udp://{}/announce", tracker_socket.local_addr().unwrap());
+    let mock_tracker = tokio::spawn(async move {
+        let mut buffer = [0_u8; 98];
+
+        let (connect_length, client) = tracker_socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(connect_length, 16);
+        assert_eq!(&buffer[..8], &0x4172_7101_980_u64.to_be_bytes());
+        assert_eq!(&buffer[8..12], &0_u32.to_be_bytes());
+        let connect_transaction_id = &buffer[12..16];
+        let connection_id = 0x0102_0304_0506_0708_u64;
+        let mut connect_response = [0_u8; 16];
+        connect_response[..4].copy_from_slice(&0_u32.to_be_bytes());
+        connect_response[4..8].copy_from_slice(connect_transaction_id);
+        connect_response[8..].copy_from_slice(&connection_id.to_be_bytes());
+        tracker_socket
+            .send_to(&connect_response, client)
+            .await
+            .unwrap();
+
+        let (announce_length, announce_client) =
+            tracker_socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(announce_length, 98);
+        assert_eq!(&buffer[..8], &connection_id.to_be_bytes());
+        assert_eq!(&buffer[8..12], &1_u32.to_be_bytes());
+        assert_eq!(&buffer[16..36], &INFO_HASH);
+        assert_eq!(&buffer[36..56], &LOCAL_PEER_ID);
+        assert_eq!(&buffer[80..84], &2_u32.to_be_bytes());
+
+        let announce_transaction_id = &buffer[12..16];
+        let mut announce_response = Vec::with_capacity(26);
+        announce_response.extend_from_slice(&1_u32.to_be_bytes());
+        announce_response.extend_from_slice(announce_transaction_id);
+        announce_response.extend_from_slice(&1800_u32.to_be_bytes());
+        announce_response.extend_from_slice(&1_u32.to_be_bytes());
+        announce_response.extend_from_slice(&0_u32.to_be_bytes());
+        announce_response.extend_from_slice(&[127, 0, 0, 1]);
+        announce_response.extend_from_slice(&peer_port.to_be_bytes());
+        tracker_socket
+            .send_to(&announce_response, announce_client)
+            .await
+            .unwrap();
     });
+    let tracker = TrackerManager::new();
 
     let mock_peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -155,7 +163,8 @@ async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
     )
     .await
     .unwrap();
-    assert_eq!(Some(remote_handshake.peer_id), tracker_peer.peer_id);
+    assert_eq!(tracker_peer.peer_id, None);
+    assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
     assert_eq!(initial_bitfield, None);
     assert!(state.am_interested);
     assert!(!state.peer_choking);
@@ -168,6 +177,7 @@ async fn torrent_tracker_tcp_peer_and_file_form_one_download_flow() {
         .await
         .unwrap();
 
+    mock_tracker.await.unwrap();
     mock_peer.await.unwrap();
     assert_eq!(
         tokio::fs::read(temp_dir.path().join("complete.bin"))

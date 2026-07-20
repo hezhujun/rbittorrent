@@ -6,8 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::file_manager::FileItem;
 use crate::peer::handshake::Handshake;
 use crate::peer::session::{
-    InboundPeerServiceResult, PeerSession, connect_peer_session,
-    run_inbound_peer_service_with_channel,
+    PeerServiceResult, PeerSession, connect_peer_session, run_peer_service,
 };
 use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
@@ -16,7 +15,7 @@ use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, Tracker
 
 pub struct Bep03LifecycleResult {
     pub latest_tracker_response: TrackerResponse,
-    pub peer_service: InboundPeerServiceResult,
+    pub peer_service: PeerServiceResult,
     pub outbound_failures: Vec<OutboundPeerFailure>,
 }
 
@@ -245,7 +244,7 @@ where
         transfer_stats_receiver,
         shutdown.subscribe(),
     );
-    let peers = run_inbound_peer_service_with_channel(
+    let peers = run_peer_service(
         listener,
         info_hash,
         local_peer_id,
