@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::file_manager::{FileItem, FileManager};
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
+use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
 use crate::peer::handshake::Handshake;
 use crate::peer::message::{PeerMessage, PeerMessageReadError};
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
@@ -94,6 +95,7 @@ pub struct PeerSession<S> {
     completed_piece: Option<(u32, Vec<u8>)>,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
+    remote_extensions: BTreeMap<Vec<u8>, u8>,
     received_peer_message: bool,
     sent_peer_message: bool,
     max_message_length: usize,
@@ -272,6 +274,7 @@ where
             completed_piece: None,
             peer_piece_availability: None,
             initial_bitfield: None,
+            remote_extensions: BTreeMap::new(),
             received_peer_message: false,
             sent_peer_message: false,
             max_message_length,
@@ -281,6 +284,10 @@ where
 
     pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
         self.admission_permit = Some(permit);
+    }
+
+    pub fn remote_extension_id(&self, name: &[u8]) -> Option<u8> {
+        self.remote_extensions.get(name).copied()
     }
 
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
@@ -294,6 +301,28 @@ where
             return Err("bitfield must be the first peer message".into());
         }
         self.state.apply_received_message(&message);
+        if matches!(
+            &message,
+            PeerMessage::Extended {
+                extension_id: EXTENDED_HANDSHAKE_ID,
+                ..
+            }
+        ) {
+            let extensions = ExtendedHandshake::decode_message(&message)?.extensions;
+            let changed_extensions = extensions.len();
+            for (name, id) in extensions {
+                if id == 0 {
+                    self.remote_extensions.remove(&name);
+                } else {
+                    self.remote_extensions.insert(name, id);
+                }
+            }
+            tracing::debug!(
+                changed_extensions,
+                active_extensions = self.remote_extensions.len(),
+                "peer extended handshake applied"
+            );
+        }
         match &message {
             PeerMessage::Bitfield { bytes } => self
                 .peer_piece_availability
@@ -325,7 +354,15 @@ where
                 }
             }
         }
-        self.received_peer_message = true;
+        if !matches!(
+            &message,
+            PeerMessage::Extended {
+                extension_id: EXTENDED_HANDSHAKE_ID,
+                ..
+            }
+        ) {
+            self.received_peer_message = true;
+        }
         Ok(message)
     }
 
@@ -850,7 +887,8 @@ pub async fn connect_peer_session(
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
     session.configure_piece_availability(local_verified_pieces.len())?;
-    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece);
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
+        || remote_handshake.supports_extension_protocol();
     Ok((remote_handshake, session))
 }
 
@@ -874,7 +912,8 @@ pub async fn accept_peer_session(
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
     session.configure_piece_availability(local_verified_pieces.len())?;
-    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece);
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
+        || remote_handshake.supports_extension_protocol();
     Ok((remote_handshake, session))
 }
 
@@ -1279,11 +1318,12 @@ async fn exchange_handshake_and_initial_messages<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let local_handshake = Handshake {
+    let mut local_handshake = Handshake {
         reserved: [0; 8],
         info_hash,
         peer_id,
     };
+    local_handshake.enable_extension_protocol();
     local_handshake.write_to(stream).await?;
 
     let remote_handshake = read_handshake_with_timeout(stream, handshake_timeout).await?;
@@ -1302,6 +1342,14 @@ where
         PeerMessage::Bitfield {
             bytes: encode_bitfield(pieces),
         }
+        .write_to(stream)
+        .await?;
+    }
+    if remote_handshake.supports_extension_protocol() {
+        ExtendedHandshake {
+            extensions: BTreeMap::new(),
+        }
+        .encode_message()
         .write_to(stream)
         .await?;
     }
@@ -1331,17 +1379,25 @@ where
         return Err("peer id matches local peer id".into());
     }
 
-    Handshake {
+    let mut local_handshake = Handshake {
         reserved: [0; 8],
         info_hash,
         peer_id,
-    }
-    .write_to(stream)
-    .await?;
+    };
+    local_handshake.enable_extension_protocol();
+    local_handshake.write_to(stream).await?;
     if local_verified_pieces.iter().any(|piece| *piece) {
         PeerMessage::Bitfield {
             bytes: encode_bitfield(local_verified_pieces),
         }
+        .write_to(stream)
+        .await?;
+    }
+    if remote_handshake.supports_extension_protocol() {
+        ExtendedHandshake {
+            extensions: BTreeMap::new(),
+        }
+        .encode_message()
         .write_to(stream)
         .await?;
     }
@@ -1686,6 +1742,7 @@ mod tests {
         let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
         assert_eq!(local_handshake.info_hash, INFO_HASH);
         assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
+        assert!(local_handshake.supports_extension_protocol());
         assert_eq!(
             PeerMessage::read_from(&mut peer, 64).await.unwrap(),
             PeerMessage::Bitfield {
@@ -1693,6 +1750,48 @@ mod tests {
             }
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_peers_exchange_extended_handshake_only_when_remote_supports_bep10() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_peer_session(
+                stream,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                &[],
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        let mut remote_handshake = Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        };
+        remote_handshake.enable_extension_protocol();
+        remote_handshake.write_to(&mut peer).await.unwrap();
+
+        let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
+        assert!(local_handshake.supports_extension_protocol());
+        let local_extended = PeerMessage::read_from(&mut peer, 64).await.unwrap();
+        assert_eq!(
+            ExtendedHandshake::decode_message(&local_extended).unwrap(),
+            ExtendedHandshake {
+                extensions: BTreeMap::new(),
+            }
+        );
+
+        let (received_handshake, _session) = server.await.unwrap();
+        assert!(received_handshake.supports_extension_protocol());
     }
 
     #[tokio::test]
@@ -2058,6 +2157,41 @@ mod tests {
             PeerMessage::Have { piece_index: 3 }
         );
         mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_session_applies_incremental_extended_handshake_per_peer() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let first = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 3), (b"ut_pex".to_vec(), 4)]),
+        }
+        .encode_message();
+        first.write_to(&mut peer).await.unwrap();
+
+        assert_eq!(session.receive_next().await.unwrap(), first);
+        assert_eq!(session.remote_extension_id(b"ut_metadata"), Some(3));
+        assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
+
+        let update = ExtendedHandshake {
+            extensions: BTreeMap::from([
+                (b"LT_metadata".to_vec(), 9),
+                (b"ut_metadata".to_vec(), 0),
+            ]),
+        }
+        .encode_message();
+        update.write_to(&mut peer).await.unwrap();
+
+        assert_eq!(session.receive_next().await.unwrap(), update);
+        assert_eq!(session.remote_extension_id(b"ut_metadata"), None);
+        assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
+        assert_eq!(session.remote_extension_id(b"LT_metadata"), Some(9));
+
+        let bitfield = PeerMessage::Bitfield { bytes: vec![0x80] };
+        bitfield.write_to(&mut peer).await.unwrap();
+        assert_eq!(session.receive_next().await.unwrap(), bitfield);
     }
 
     #[tokio::test]

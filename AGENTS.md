@@ -27,9 +27,9 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 15 在独立的 `bep15` 分支开发。
+详细状态和路线见 `docs/learning-roadmap.md`。BEP 10 在独立的 `bep10` 分支开发。
 
-BEP 15 已完成：本地真实 `bittorrent-tracker` UDP 服务与 WebTorrent seeder 实战下载 1 MiB/64 pieces，源文件和下载文件 SHA-256 一致，tracker 收到 `started → completed → stopped`。共享且无协议状态的 HTTP 网络客户端为私有 `http_client`，UDP 按完整 tracker URL 维护独立 client 和 connection ID。下一步开始 BEP 10 扩展协议。
+BEP 10 已完成：生产标准握手声明扩展协议能力，仅在双方支持时发送本地扩展握手；session 按 peer 保存增量映射。本地 WebTorrent 实战收到含两个映射的扩展握手，并完成 1 MiB/64 pieces 下载和 SHA-256 校验。下一步开始 BEP 9 metadata/magnet。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

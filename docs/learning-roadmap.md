@@ -275,6 +275,15 @@
 - [x] 将 `udp://` tracker 接入 BEP 12 tiers 与生命周期状态：本机 UDP tracker 精确收到 `started → completed → stopped`，后两个事件携带最新 downloaded/left/uploaded 统计。
 - [x] 使用本地真实 `bittorrent-tracker` UDP 服务和 WebTorrent seeder 完成 1 MiB/64 pieces 下载实战；tracker 收到 `started → completed → stopped`，输出与源文件 SHA-256 均为 `40614ae33698d083e941b628ff1d436cbb32f8eadcde0d3fb9549471504ad14f`。
 
+## BEP 10：扩展协议
+
+- [x] 为标准握手提供扩展协议能力位 API：检查或设置 `reserved[5] & 0x10`，启用时不覆盖其他 reserved bits，并通过编码/解码往返保留。
+- [x] 生产标准握手声明 BEP 10 支持；仅在远端也设置能力位时发送本地空 `m` 扩展握手，旧 peer 不接收 message id 20，并允许远端扩展握手先于 bitfield。
+- [x] 编码和解析 message id 20 的 extended message 外层帧：长度包含 message id、extension id 和原始 payload，并拒绝缺少 extension id 的帧。
+- [x] 编码和解析 extended message id 0 的 bencode 扩展握手核心 `m` 字典：名称保留原始字节、ID 限制为 `0..=255`，允许缺少 `m`、忽略未知顶层字段并拒绝错误类型。
+- [x] 每个 `PeerSession` 独立保存远端扩展名称到消息 ID 的映射；重复握手增量新增/替换非零 ID、用零禁用，并保留未提及的已有映射。
+- [x] 与本地真实 WebTorrent peer 完成 BEP 10 实战：解析含两个有效映射的远端扩展握手，随后完成 1 MiB/64 pieces 下载；输出与源文件 SHA-256 均为 `40614ae33698d083e941b628ff1d436cbb32f8eadcde0d3fb9549471504ad14f`。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

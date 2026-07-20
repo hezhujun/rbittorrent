@@ -3,6 +3,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const HANDSHAKE_LENGTH: usize = 68;
 pub const PROTOCOL_NAME: &[u8; 19] = b"BitTorrent protocol";
+const EXTENSION_PROTOCOL_BYTE: usize = 5;
+const EXTENSION_PROTOCOL_MASK: u8 = 0x10;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Handshake {
@@ -12,6 +14,14 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    pub fn supports_extension_protocol(&self) -> bool {
+        self.reserved[EXTENSION_PROTOCOL_BYTE] & EXTENSION_PROTOCOL_MASK != 0
+    }
+
+    pub fn enable_extension_protocol(&mut self) {
+        self.reserved[EXTENSION_PROTOCOL_BYTE] |= EXTENSION_PROTOCOL_MASK;
+    }
+
     pub fn encode(&self) -> [u8; HANDSHAKE_LENGTH] {
         let mut encoded = [0; HANDSHAKE_LENGTH];
 
@@ -100,6 +110,26 @@ mod tests {
         let decoded = Handshake::decode(&expected.encode()).unwrap();
 
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn handshake_checks_and_enables_bep10_reserved_bit_without_changing_other_bits() {
+        let mut handshake = Handshake {
+            reserved: [0x80, 0, 0, 0, 0, 0x02, 0, 0x01],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!handshake.supports_extension_protocol());
+
+        handshake.enable_extension_protocol();
+
+        assert!(handshake.supports_extension_protocol());
+        assert_eq!(handshake.reserved, [0x80, 0, 0, 0, 0, 0x12, 0, 0x01]);
+        assert!(
+            Handshake::decode(&handshake.encode())
+                .unwrap()
+                .supports_extension_protocol()
+        );
     }
 
     #[test]

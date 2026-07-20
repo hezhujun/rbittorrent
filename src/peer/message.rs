@@ -45,6 +45,10 @@ pub enum PeerMessage {
         begin: u32,
         length: u32,
     },
+    Extended {
+        extension_id: u8,
+        payload: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
@@ -103,6 +107,17 @@ impl PeerMessage {
                 encoded.extend_from_slice(&piece_index.to_be_bytes());
                 encoded.extend_from_slice(&begin.to_be_bytes());
                 encoded.extend_from_slice(&length.to_be_bytes());
+                encoded
+            }
+            Self::Extended {
+                extension_id,
+                payload,
+            } => {
+                let length = 2 + payload.len() as u32;
+                let mut encoded = length.to_be_bytes().to_vec();
+                encoded.push(20);
+                encoded.push(*extension_id);
+                encoded.extend_from_slice(payload);
                 encoded
             }
         }
@@ -181,6 +196,15 @@ impl PeerMessage {
                     piece_index,
                     begin,
                     length,
+                })
+            }
+            20 => {
+                if length < 2 {
+                    return Err("extended message must contain an extension id".into());
+                }
+                Ok(Self::Extended {
+                    extension_id: encoded[5],
+                    payload: encoded[6..].to_vec(),
                 })
             }
             _ => Err("unsupported peer message id".into()),
@@ -414,6 +438,32 @@ mod tests {
         assert_eq!(
             PeerMessage::decode(&encoded).unwrap_err().to_string(),
             "cancel message length prefix must be 13"
+        );
+    }
+
+    #[test]
+    fn extended_message_encodes_and_decodes_extension_id_and_raw_payload() {
+        let message = PeerMessage::Extended {
+            extension_id: 0,
+            payload: b"d1:md11:ut_metadatai1eee".to_vec(),
+        };
+
+        let encoded = message.encode();
+
+        assert_eq!(u32::from_be_bytes(encoded[..4].try_into().unwrap()), 26);
+        assert_eq!(encoded[4], 20);
+        assert_eq!(encoded[5], 0);
+        assert_eq!(&encoded[6..], b"d1:md11:ut_metadatai1eee");
+        assert_eq!(PeerMessage::decode(&encoded).unwrap(), message);
+    }
+
+    #[test]
+    fn extended_message_rejects_missing_extension_id() {
+        assert_eq!(
+            PeerMessage::decode(&[0, 0, 0, 1, 20])
+                .unwrap_err()
+                .to_string(),
+            "extended message must contain an extension id"
         );
     }
 

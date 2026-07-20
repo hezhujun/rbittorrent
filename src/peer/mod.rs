@@ -1,5 +1,6 @@
 pub mod block;
 pub mod download;
+pub mod extension;
 pub mod handshake;
 pub mod message;
 pub mod peer_id;
