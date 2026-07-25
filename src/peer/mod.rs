@@ -5,6 +5,7 @@ pub mod handshake;
 pub mod message;
 pub mod metadata;
 pub mod peer_id;
+pub mod pex;
 pub mod piece_availability;
 pub mod session;
 pub mod state;

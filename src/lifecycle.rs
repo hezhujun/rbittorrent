@@ -6,7 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::file_manager::{FileItem, FileManager};
 use crate::peer::handshake::Handshake;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, connect_peer_session, run_peer_service,
+    PeerServiceResult, PeerSession, connect_peer_session_with_listen_port, run_peer_service,
 };
 use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
@@ -131,6 +131,7 @@ async fn connect_tracker_peers(
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
+    local_listen_port: u16,
     local_verified_pieces: Vec<bool>,
     max_message_length: usize,
     connection_timeout: Duration,
@@ -170,6 +171,7 @@ async fn connect_tracker_peers(
             info_hash,
             local_peer_id,
             local_metadata_size,
+            local_listen_port,
             std::sync::Arc::clone(&verified),
             max_message_length,
             connection_timeout,
@@ -217,6 +219,7 @@ async fn connect_tracker_peers(
                 info_hash,
                 local_peer_id,
                 local_metadata_size,
+                local_listen_port,
                 std::sync::Arc::clone(&verified),
                 max_message_length,
                 connection_timeout,
@@ -235,6 +238,7 @@ async fn connect_tracker_peers(
 async fn connect_peer_batches(
     file_manager: std::sync::Arc<FileManager>,
     mut peer_batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
+    local_listener: std::net::SocketAddr,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
@@ -266,6 +270,7 @@ async fn connect_peer_batches(
         };
         let peers = batch
             .into_iter()
+            .filter(|peer| !is_local_listener_peer(peer, local_listener))
             .filter(|peer| attempted.insert((peer.ip.clone(), peer.port)))
             .collect();
         let mut batch_failures = connect_tracker_peers(
@@ -274,6 +279,7 @@ async fn connect_peer_batches(
             info_hash,
             local_peer_id,
             local_metadata_size,
+            local_listener.port(),
             local_verified_pieces.clone(),
             max_message_length,
             connection_timeout,
@@ -289,6 +295,25 @@ async fn connect_peer_batches(
     }
 }
 
+fn is_local_listener_peer(peer: &PeerInfo, listener: std::net::SocketAddr) -> bool {
+    if peer.port != listener.port() {
+        return false;
+    }
+    let Ok(peer_ip) = peer.ip.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if peer_ip == listener.ip() {
+        return true;
+    }
+    listener.ip().is_unspecified()
+        && peer_ip.is_loopback()
+        && matches!(
+            (listener.ip(), peer_ip),
+            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
+                | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_connect(
     tasks: &mut tokio::task::JoinSet<(PeerInfo, Result<Option<PeerInfo>, String>)>,
@@ -297,6 +322,7 @@ fn spawn_outbound_connect(
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
+    local_listen_port: u16,
     verified: std::sync::Arc<Vec<bool>>,
     max_message_length: usize,
     connection_timeout: Duration,
@@ -327,11 +353,12 @@ fn spawn_outbound_connect(
             biased;
             _ = shutdown.changed() => return (peer, Ok(None)),
             result = async {
-                connect_peer_session(
+                connect_peer_session_with_listen_port(
                     &peer,
                     info_hash,
                     local_peer_id,
                     local_metadata_size,
+                    Some(local_listen_port),
                     &verified,
                     max_message_length,
                     connection_timeout,
@@ -409,10 +436,12 @@ where
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(tracker_peers).await?;
+    let pex_peer_batches = peer_batch_sender.clone();
     let download_state_manager = std::sync::Arc::clone(&file_manager);
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
         peer_batch_receiver,
+        listener.local_addr()?,
         info_hash,
         local_peer_id,
         local_metadata_size,
@@ -466,6 +495,7 @@ where
         inbound_session_slots,
         transfer_stats_sender,
         active_sessions_sender,
+        Some(pex_peer_batches),
         shutdown.subscribe(),
     );
     tokio::pin!(tracker);
@@ -527,9 +557,13 @@ pub async fn run_static_peer_lifecycle(
         });
     let (active_sessions_sender, _active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let download_state_manager = std::sync::Arc::clone(&file_manager);
-    let connector = tokio::spawn(connect_tracker_peers(
+    let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
+    peer_batch_sender.send(peers).await?;
+    let pex_peer_batches = peer_batch_sender.clone();
+    let connector = tokio::spawn(connect_peer_batches(
         file_manager,
-        peers,
+        peer_batch_receiver,
+        listener.local_addr()?,
         info_hash,
         local_peer_id,
         local_metadata_size,
@@ -559,6 +593,7 @@ pub async fn run_static_peer_lifecycle(
         inbound_session_slots,
         transfer_stats_sender,
         active_sessions_sender,
+        Some(pex_peer_batches),
         shutdown.subscribe(),
     )
     .await;
@@ -576,9 +611,14 @@ mod tests {
     use super::*;
     use crate::file_manager::FileDownloadStatus;
     use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use crate::peer::extension::ExtendedHandshake;
+    use crate::peer::message::PeerMessage;
+    use crate::peer::pex::{PexContact, PexMessage, UT_PEX_EXTENSION_ID};
     use crate::tracker::response::TrackerResponseSuccessInfo;
     use once_cell::sync::OnceCell;
     use sha1::{Digest, Sha1};
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
     use url::Url;
 
@@ -602,6 +642,36 @@ mod tests {
         fn sleep(&self, _duration: Duration) -> impl std::future::Future<Output = ()> + Send {
             std::future::pending()
         }
+    }
+
+    #[test]
+    fn wildcard_listener_excludes_only_same_port_loopback_candidate() {
+        let listener = "0.0.0.0:6881".parse().unwrap();
+
+        assert!(is_local_listener_peer(
+            &PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 6881,
+            },
+            listener,
+        ));
+        assert!(!is_local_listener_peer(
+            &PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.1".to_string(),
+                port: 6881,
+            },
+            listener,
+        ));
+        assert!(!is_local_listener_peer(
+            &PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 6882,
+            },
+            listener,
+        ));
     }
 
     #[tokio::test]
@@ -728,6 +798,7 @@ mod tests {
             [1; 20],
             [2; 20],
             None,
+            6881,
             Vec::new(),
             64,
             Duration::from_secs(1),
@@ -776,6 +847,7 @@ mod tests {
         let failures = connect_peer_batches(
             file_manager,
             batch_receiver,
+            "0.0.0.0:0".parse().unwrap(),
             [1; 20],
             [2; 20],
             None,
@@ -1019,5 +1091,134 @@ mod tests {
                 .error
                 .starts_with("invalid peer IP address:")
         );
+    }
+
+    #[tokio::test]
+    async fn static_peer_lifecycle_connects_peer_introduced_by_pex() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileItem {
+            id: "static-pex".to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let initial_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let initial_address = initial_listener.local_addr().unwrap();
+        let introduced_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let introduced_address = introduced_listener.local_addr().unwrap();
+        let service_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let info_hash = [1; 20];
+        let local_peer_id = [2; 20];
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let stop = shutdown.clone();
+
+        let initial_peer = tokio::spawn(async move {
+            let (mut stream, _) = initial_listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            let mut handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: [3; 20],
+            };
+            handshake.enable_extension_protocol();
+            handshake.write_to(&mut stream).await.unwrap();
+            PeerMessage::read_from(&mut stream, 1024).await.unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_pex".to_vec(), 9)]),
+                metadata_size: None,
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            PexMessage {
+                added: vec![PexContact {
+                    address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, introduced_address.port()),
+                    flags: 0x10,
+                }],
+                dropped: Vec::new(),
+                added6: Vec::new(),
+                dropped6: Vec::new(),
+            }
+            .encode(UT_PEX_EXTENSION_ID, true)
+            .unwrap()
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let introduced_peer = tokio::spawn(async move {
+            let (mut stream, _) = introduced_listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: [4; 20],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        let file_manager = Arc::new(FileManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_static_peer_lifecycle(
+                file_manager,
+                vec![PeerInfo {
+                    peer_id: None,
+                    ip: initial_address.ip().to_string(),
+                    port: initial_address.port(),
+                }],
+                &service_listener,
+                info_hash,
+                local_peer_id,
+                None,
+                file,
+                1024,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                1,
+                2,
+                Duration::from_secs(1),
+                shutdown,
+            ),
+        )
+        .await
+        .expect("static lifecycle did not connect the PEX peer")
+        .unwrap();
+
+        initial_peer.await.unwrap();
+        introduced_peer.await.unwrap();
+        assert_eq!(result.outbound_failures.len(), 0);
+        assert_eq!(result.peer_service.sessions.len(), 2);
     }
 }

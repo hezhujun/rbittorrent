@@ -14,6 +14,13 @@ pub struct ExtendedHandshake {
 
 impl ExtendedHandshake {
     pub fn encode_message(&self) -> Result<PeerMessage, Box<dyn Error>> {
+        self.encode_message_with_listen_port(None)
+    }
+
+    pub fn encode_message_with_listen_port(
+        &self,
+        listen_port: Option<u16>,
+    ) -> Result<PeerMessage, Box<dyn Error>> {
         let extensions = self
             .extensions
             .iter()
@@ -30,6 +37,12 @@ impl ExtendedHandshake {
                 b"metadata_size".to_vec(),
                 BencodeValue::Integer(metadata_size),
             );
+        }
+        if let Some(listen_port) = listen_port {
+            if listen_port == 0 {
+                return Err("extended handshake p must be between 1 and 65535".into());
+            }
+            fields.insert(b"p".to_vec(), BencodeValue::Integer(i64::from(listen_port)));
         }
         let payload = BencodeValue::Dict(fields).encode();
 
@@ -80,11 +93,47 @@ impl ExtendedHandshake {
             }
             Some(_) => return Err("metadata_size must be an integer".into()),
         };
+        match fields.remove(b"p".as_slice()) {
+            None => None,
+            Some(BencodeValue::Integer(port)) => Some(
+                u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or("extended handshake p must be between 1 and 65535")?,
+            ),
+            Some(_) => return Err("extended handshake p must be an integer".into()),
+        };
 
         Ok(Self {
             extensions,
             metadata_size,
         })
+    }
+
+    pub fn decode_listen_port(message: &PeerMessage) -> Result<Option<u16>, Box<dyn Error>> {
+        let PeerMessage::Extended {
+            extension_id,
+            payload,
+        } = message
+        else {
+            return Err("expected extended peer message".into());
+        };
+        if *extension_id != EXTENDED_HANDSHAKE_ID {
+            return Err("extended handshake message id must be 0".into());
+        }
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+            return Err("extended handshake payload must be a dictionary".into());
+        };
+        match fields.remove(b"p".as_slice()) {
+            None => Ok(None),
+            Some(BencodeValue::Integer(port)) => Ok(Some(
+                u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or("extended handshake p must be between 1 and 65535")?,
+            )),
+            Some(_) => Err("extended handshake p must be an integer".into()),
+        }
     }
 }
 
@@ -127,6 +176,64 @@ mod tests {
                 extensions: BTreeMap::new(),
                 metadata_size: None,
             }
+        );
+    }
+
+    #[test]
+    fn extended_handshake_rejects_invalid_listen_port() {
+        for (payload, expected_error) in [
+            (
+                b"d1:pi0ee".as_slice(),
+                "extended handshake p must be between 1 and 65535",
+            ),
+            (
+                b"d1:pi65536ee".as_slice(),
+                "extended handshake p must be between 1 and 65535",
+            ),
+            (
+                b"d1:p1:xe".as_slice(),
+                "extended handshake p must be an integer",
+            ),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert_eq!(
+                ExtendedHandshake::decode_message(&message)
+                    .unwrap_err()
+                    .to_string(),
+                expected_error
+            );
+        }
+    }
+
+    #[test]
+    fn extended_handshake_decodes_listen_port() {
+        let message = PeerMessage::Extended {
+            extension_id: 0,
+            payload: b"d1:pi6881ee".to_vec(),
+        };
+
+        assert_eq!(
+            ExtendedHandshake::decode_listen_port(&message).unwrap(),
+            Some(6881)
+        );
+    }
+
+    #[test]
+    fn extended_handshake_encodes_listen_port() {
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::new(),
+            metadata_size: None,
+        };
+        let message = handshake
+            .encode_message_with_listen_port(Some(6881))
+            .unwrap();
+
+        assert_eq!(
+            ExtendedHandshake::decode_listen_port(&message).unwrap(),
+            Some(6881)
         );
     }
 

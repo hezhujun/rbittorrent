@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
@@ -16,6 +16,9 @@ use crate::peer::handshake::Handshake;
 use crate::peer::message::{PeerMessage, PeerMessageReadError};
 use crate::peer::metadata::{
     MetadataCollector, MetadataMessage, MetadataRequestPlan, UT_METADATA_EXTENSION_ID,
+};
+use crate::peer::pex::{
+    PEX_FLAG_OUTGOING, PexEventQueue, PexMessage, PexPeerEvent, UT_PEX_EXTENSION_ID,
 };
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::state::PeerState;
@@ -101,6 +104,12 @@ pub struct PeerSession<S> {
     defer_piece_availability: bool,
     remote_extensions: BTreeMap<Vec<u8>, u8>,
     remote_metadata_size: Option<u64>,
+    remote_listen_port: Option<u16>,
+    is_outbound: bool,
+    received_pex_messages: VecDeque<PexMessage>,
+    has_received_pex: bool,
+    accepted_pex_ips: HashSet<IpAddr>,
+    last_pex_sent_at: Option<tokio::time::Instant>,
     received_peer_message: bool,
     sent_peer_message: bool,
     max_message_length: usize,
@@ -290,6 +299,12 @@ where
             defer_piece_availability: false,
             remote_extensions: BTreeMap::new(),
             remote_metadata_size: None,
+            remote_listen_port: None,
+            is_outbound: false,
+            received_pex_messages: VecDeque::new(),
+            has_received_pex: false,
+            accepted_pex_ips: HashSet::new(),
+            last_pex_sent_at: None,
             received_peer_message: false,
             sent_peer_message: false,
             max_message_length,
@@ -307,6 +322,89 @@ where
 
     pub fn remote_metadata_size(&self) -> Option<u64> {
         self.remote_metadata_size
+    }
+
+    pub fn remote_listen_port(&self) -> Option<u16> {
+        self.remote_listen_port
+    }
+
+    fn mark_outbound(&mut self) {
+        self.is_outbound = true;
+    }
+
+    fn pex_address(&self, remote_socket_address: SocketAddr) -> Option<SocketAddr> {
+        if self.is_outbound {
+            Some(remote_socket_address)
+        } else {
+            self.remote_listen_port
+                .map(|port| SocketAddr::new(remote_socket_address.ip(), port))
+        }
+    }
+
+    fn pex_flags(&self) -> u8 {
+        if self.is_outbound {
+            PEX_FLAG_OUTGOING
+        } else {
+            0
+        }
+    }
+
+    pub fn take_received_pex(&mut self) -> Option<PexMessage> {
+        self.received_pex_messages.pop_front()
+    }
+
+    pub async fn send_pending_pex_at(
+        &mut self,
+        queue: &mut PexEventQueue,
+        now: tokio::time::Instant,
+    ) -> Result<bool, Box<dyn Error>> {
+        let Some(extension_id) = self.remote_extension_id(b"ut_pex") else {
+            return Ok(false);
+        };
+        let is_initial = self.last_pex_sent_at.is_none();
+        if let Some(last_sent_at) = self.last_pex_sent_at {
+            let Some(elapsed) = now.checked_duration_since(last_sent_at) else {
+                return Ok(false);
+            };
+            if elapsed < Duration::from_secs(60) {
+                return Ok(false);
+            }
+        }
+        let Some(prepared) = queue.prepare(is_initial) else {
+            return Ok(false);
+        };
+        let message = prepared.message().encode(extension_id, is_initial)?;
+        self.send(&message).await?;
+        queue.commit(prepared);
+        self.last_pex_sent_at = Some(now);
+        Ok(true)
+    }
+
+    fn take_received_pex_peers(&mut self) -> Vec<PeerInfo> {
+        let mut peers = Vec::new();
+        while let Some(pex) = self.take_received_pex() {
+            for contact in pex.added {
+                let ip = IpAddr::V4(*contact.address.ip());
+                if self.accepted_pex_ips.insert(ip) {
+                    peers.push(PeerInfo {
+                        peer_id: None,
+                        ip: ip.to_string(),
+                        port: contact.address.port(),
+                    });
+                }
+            }
+            for contact in pex.added6 {
+                let ip = IpAddr::V6(*contact.address.ip());
+                if self.accepted_pex_ips.insert(ip) {
+                    peers.push(PeerInfo {
+                        peer_id: None,
+                        ip: ip.to_string(),
+                        port: contact.address.port(),
+                    });
+                }
+            }
+        }
+        peers
     }
 
     pub async fn request_metadata_piece(&mut self, piece: u32) -> Result<(), Box<dyn Error>> {
@@ -444,6 +542,15 @@ where
             }
         ) {
             let handshake = ExtendedHandshake::decode_message(&message)?;
+            if let Some(listen_port) = ExtendedHandshake::decode_listen_port(&message)? {
+                if self
+                    .remote_listen_port
+                    .is_some_and(|current| current != listen_port)
+                {
+                    return Err("peer changed listen port during the session".into());
+                }
+                self.remote_listen_port = Some(listen_port);
+            }
             if let Some(metadata_size) = handshake.metadata_size {
                 if self
                     .remote_metadata_size
@@ -468,6 +575,17 @@ where
                 remote_metadata_size = ?self.remote_metadata_size,
                 "peer extended handshake applied"
             );
+        }
+        if matches!(
+            &message,
+            PeerMessage::Extended {
+                extension_id: UT_PEX_EXTENSION_ID,
+                ..
+            }
+        ) {
+            let pex = PexMessage::decode(&message, UT_PEX_EXTENSION_ID, !self.has_received_pex)?;
+            self.has_received_pex = true;
+            self.received_pex_messages.push_back(pex);
         }
         match &message {
             PeerMessage::Bitfield { bytes } if self.defer_piece_availability => {
@@ -836,9 +954,36 @@ where
     pub async fn run_with_shared_state(
         &mut self,
         shared: &tokio::sync::Mutex<SharedDownloadState>,
+        peer_batches: Option<&tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PeerSessionStats, Box<dyn Error>> {
+        self.run_with_shared_state_and_pex(shared, peer_batches, shutdown, None)
+            .await
+    }
+
+    async fn run_with_shared_state_and_pex(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedDownloadState>,
+        peer_batches: Option<&tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
+        pex_context: Option<(SocketAddr, PexPeerRegistry)>,
     ) -> Result<PeerSessionStats, Box<dyn Error>> {
         let mut stats = PeerSessionStats::default();
+        let mut pex_queue = PexEventQueue::default();
+        let mut registered_pex_address = None;
+        let mut pex_events = pex_context
+            .as_ref()
+            .map(|(_remote_socket_address, registry)| registry.subscribe());
+        if let Some((remote_socket_address, registry)) = &pex_context
+            && let Some(address) = self.pex_address(*remote_socket_address)
+        {
+            for (existing, flags) in registry.register(address, self.pex_flags()).await {
+                pex_queue.connected(existing, flags);
+            }
+            registered_pex_address = Some(address);
+        }
+        let mut pex_interval = tokio::time::interval(Duration::from_secs(1));
+        pex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if *shutdown.borrow() {
                 let mut shared = shared.lock().await;
@@ -853,6 +998,37 @@ where
                         self.release_current_claim(&mut shared.claims)?;
                         return Ok(stats);
                     }
+                    continue;
+                }
+                _ = pex_interval.tick(), if pex_events.is_some() => {
+                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                        .await?;
+                    continue;
+                }
+                event = async {
+                    match &mut pex_events {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Ok(PexPeerEvent::Connected(address, flags)) => {
+                            if registered_pex_address != Some(address) {
+                                pex_queue.connected(address, flags);
+                            }
+                        }
+                        Ok(PexPeerEvent::Disconnected(address)) => {
+                            if registered_pex_address != Some(address) {
+                                pex_queue.disconnected(address);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            pex_events = None;
+                        }
+                    }
+                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                        .await?;
                     continue;
                 }
                 received = async {
@@ -872,6 +1048,24 @@ where
                     return Err(error_message.into());
                 }
             };
+            if registered_pex_address.is_none()
+                && let Some((remote_socket_address, registry)) = &pex_context
+                && let Some(address) = self.pex_address(*remote_socket_address)
+            {
+                for (existing, flags) in registry.register(address, self.pex_flags()).await {
+                    pex_queue.connected(existing, flags);
+                }
+                registered_pex_address = Some(address);
+            }
+            let pex_peers = self.take_received_pex_peers();
+            if !pex_peers.is_empty()
+                && let Some(peer_batches) = peer_batches
+            {
+                peer_batches
+                    .send(pex_peers)
+                    .await
+                    .map_err(|_| "PEX peer batch receiver is closed")?;
+            }
             let verified_metadata = {
                 let shared = shared.lock().await;
                 shared.verified_metadata.clone()
@@ -936,6 +1130,8 @@ where
                     .checked_add(1)
                     .ok_or("uploaded block count overflow")?;
             }
+            self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                .await?;
         }
     }
 
@@ -1043,6 +1239,34 @@ pub async fn connect_peer_session(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    connect_peer_session_with_listen_port(
+        peer,
+        info_hash,
+        local_peer_id,
+        local_metadata_size,
+        None,
+        local_verified_pieces,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_peer_session_with_listen_port(
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
     if peer.peer_id == Some(local_peer_id) {
         return Err("peer id matches local peer id".into());
     }
@@ -1053,6 +1277,7 @@ pub async fn connect_peer_session(
         local_peer_id,
         peer.peer_id,
         local_metadata_size,
+        local_listen_port,
         Some(local_verified_pieces),
         false,
         handshake_timeout,
@@ -1060,6 +1285,7 @@ pub async fn connect_peer_session(
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.mark_outbound();
     session.configure_piece_availability(local_verified_pieces.len())?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
         || remote_handshake.supports_extension_protocol();
@@ -1081,6 +1307,7 @@ pub async fn download_metadata_from_peer(
         info_hash,
         local_peer_id,
         peer.peer_id,
+        None,
         None,
         None,
         false,
@@ -1135,10 +1362,36 @@ pub async fn download_metadata_from_candidates(
 }
 
 pub async fn accept_peer_session(
+    stream: TcpStream,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    accept_peer_session_with_listen_port(
+        stream,
+        info_hash,
+        local_peer_id,
+        local_metadata_size,
+        None,
+        local_verified_pieces,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_peer_session_with_listen_port(
     mut stream: TcpStream,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -1149,6 +1402,7 @@ pub async fn accept_peer_session(
         info_hash,
         local_peer_id,
         local_metadata_size,
+        local_listen_port,
         local_verified_pieces,
         handshake_timeout,
     )
@@ -1172,11 +1426,12 @@ pub async fn accept_next_peer_session(
     message_timeout: Duration,
 ) -> Result<(SocketAddr, Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
     let (stream, remote_address) = listener.accept().await?;
-    let (remote_handshake, session) = accept_peer_session(
+    let (remote_handshake, session) = accept_peer_session_with_listen_port(
         stream,
         info_hash,
         local_peer_id,
         local_metadata_size,
+        Some(listener.local_addr()?.port()),
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -1200,6 +1455,7 @@ pub async fn accept_peer_sessions_until_shutdown(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64, Box<dyn Error>> {
     let mut accepted_count = 0_u64;
+    let local_listen_port = listener.local_addr()?.port();
     loop {
         if *shutdown.borrow() {
             return Ok(accepted_count);
@@ -1238,11 +1494,12 @@ pub async fn accept_peer_sessions_until_shutdown(
             accepted = async {
                 let (stream, remote_address) = listener.accept().await
                     .map_err(|error| format!("failed to accept peer connection: {error}"))?;
-                let session = accept_peer_session(
+                let session = accept_peer_session_with_listen_port(
                     stream,
                     info_hash,
                     local_peer_id,
                     local_metadata_size,
+                    Some(local_listen_port),
                     local_verified_pieces,
                     max_message_length,
                     handshake_timeout,
@@ -1271,11 +1528,53 @@ pub async fn accept_peer_sessions_until_shutdown(
     }
 }
 
+#[derive(Clone)]
+struct PexPeerRegistry {
+    peers: std::sync::Arc<tokio::sync::Mutex<BTreeMap<SocketAddr, u8>>>,
+    events: tokio::sync::broadcast::Sender<PexPeerEvent>,
+}
+
+impl PexPeerRegistry {
+    fn new() -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(256);
+        Self {
+            peers: std::sync::Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            events,
+        }
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<PexPeerEvent> {
+        self.events.subscribe()
+    }
+
+    async fn register(&self, address: SocketAddr, flags: u8) -> Vec<(SocketAddr, u8)> {
+        let mut peers = self.peers.lock().await;
+        if peers.contains_key(&address) {
+            return Vec::new();
+        }
+        let existing = peers
+            .iter()
+            .map(|(address, flags)| (*address, *flags))
+            .collect();
+        peers.insert(address, flags);
+        drop(peers);
+        let _ = self.events.send(PexPeerEvent::Connected(address, flags));
+        existing
+    }
+
+    async fn unregister(&self, address: SocketAddr) {
+        if self.peers.lock().await.remove(&address).is_some() {
+            let _ = self.events.send(PexPeerEvent::Disconnected(address));
+        }
+    }
+}
+
 pub async fn run_peer_sessions<S>(
     mut accepted_peers: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<S>)>,
     shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
     max_concurrent_sessions: usize,
     active_sessions: tokio::sync::watch::Sender<usize>,
+    peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<PeerSessionTaskResult>, String>
 where
@@ -1286,6 +1585,7 @@ where
     }
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
+    let pex_registry = PexPeerRegistry::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -1296,7 +1596,8 @@ where
                 _ = shutdown.changed() => break,
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
-                        results.push(peer_session_task_result(joined));
+                        let result = peer_session_task_result(joined);
+                        results.push(result);
                         active_sessions.send_replace(tasks.len());
                     }
                 }
@@ -1312,11 +1613,24 @@ where
                 };
                 let shared = std::sync::Arc::clone(&shared);
                 let session_shutdown = shutdown.clone();
+                let peer_batches = peer_batches.clone();
+                let pex_registry = pex_registry.clone();
                 tasks.spawn(async move {
+                    let pex_address = session.pex_address(remote_address);
                     let result = session
-                        .run_with_shared_state(&shared, session_shutdown)
+                        .run_with_shared_state_and_pex(
+                            &shared,
+                            peer_batches.as_ref(),
+                            session_shutdown,
+                            Some((remote_address, pex_registry.clone())),
+                        )
                         .await
                         .map_err(|error| error.to_string());
+                    if let Some(address) = pex_address {
+                        pex_registry.unregister(address).await;
+                    } else if let Some(address) = session.pex_address(remote_address) {
+                        pex_registry.unregister(address).await;
+                    }
                     PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
@@ -1327,7 +1641,8 @@ where
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(joined) = joined {
-                    results.push(peer_session_task_result(joined));
+                    let result = peer_session_task_result(joined);
+                    results.push(result);
                     active_sessions.send_replace(tasks.len());
                 }
             }
@@ -1335,7 +1650,8 @@ where
     }
 
     while let Some(joined) = tasks.join_next().await {
-        results.push(peer_session_task_result(joined));
+        let result = peer_session_task_result(joined);
+        results.push(result);
         active_sessions.send_replace(tasks.len());
     }
     Ok(results)
@@ -1422,6 +1738,7 @@ pub async fn run_inbound_peer_service(
         session_slots,
         transfer_stats,
         active_sessions,
+        None,
         shutdown,
     );
     let (feed_result, service_result) = tokio::join!(feed_initial, service);
@@ -1446,6 +1763,7 @@ pub async fn run_peer_service(
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     active_sessions: tokio::sync::watch::Sender<usize>,
+    peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
     let verified_metadata = verified_metadata.map(std::sync::Arc::<[u8]>::from);
@@ -1480,6 +1798,7 @@ pub async fn run_peer_service(
         std::sync::Arc::clone(&shared),
         max_scheduled_sessions,
         active_sessions,
+        peer_batches,
         shutdown.clone(),
     );
 
@@ -1558,6 +1877,7 @@ where
         None,
         None,
         None,
+        None,
         true,
         handshake_timeout,
     )
@@ -1585,6 +1905,7 @@ async fn exchange_handshake_and_initial_messages<S>(
     peer_id: [u8; 20],
     expected_peer_id: Option<[u8; 20]>,
     local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
     local_verified_pieces: Option<&[bool]>,
     send_interested: bool,
     handshake_timeout: Duration,
@@ -1621,10 +1942,13 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID)]),
+            extensions: BTreeMap::from([
+                (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
+                (b"ut_pex".to_vec(), UT_PEX_EXTENSION_ID),
+            ]),
             metadata_size: local_metadata_size,
         }
-        .encode_message()?;
+        .encode_message_with_listen_port(local_listen_port)?;
         extended_handshake.write_to(stream).await?;
     }
     if send_interested {
@@ -1640,6 +1964,7 @@ async fn exchange_inbound_handshake_and_initial_messages<S>(
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
     local_verified_pieces: &[bool],
     handshake_timeout: Duration,
 ) -> Result<(Handshake, PeerState), Box<dyn Error>>
@@ -1670,10 +1995,13 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID)]),
+            extensions: BTreeMap::from([
+                (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
+                (b"ut_pex".to_vec(), UT_PEX_EXTENSION_ID),
+            ]),
             metadata_size: local_metadata_size,
         }
-        .encode_message()?;
+        .encode_message_with_listen_port(local_listen_port)?;
         extended_handshake.write_to(stream).await?;
     }
     Ok((remote_handshake, PeerState::default()))
@@ -1859,8 +2187,10 @@ mod tests {
     use super::*;
     use crate::file_manager::FileDownloadStatus;
     use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use crate::peer::pex::{PexContact, PexEventQueue, PexMessage};
     use once_cell::sync::OnceCell;
     use sha1::{Digest, Sha1};
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const INFO_HASH: [u8; 20] = [0x11; 20];
@@ -2034,13 +2364,14 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            accept_peer_session(
+            accept_peer_session_with_listen_port(
                 stream,
                 INFO_HASH,
                 LOCAL_PEER_ID,
                 Some(12_345),
+                Some(address.port()),
                 &[],
-                64,
+                128,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             )
@@ -2059,11 +2390,18 @@ mod tests {
 
         let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
         assert!(local_handshake.supports_extension_protocol());
-        let local_extended = PeerMessage::read_from(&mut peer, 64).await.unwrap();
+        let local_extended = PeerMessage::read_from(&mut peer, 128).await.unwrap();
+        assert_eq!(
+            ExtendedHandshake::decode_listen_port(&local_extended).unwrap(),
+            Some(address.port())
+        );
         assert_eq!(
             ExtendedHandshake::decode_message(&local_extended).unwrap(),
             ExtendedHandshake {
-                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID,)]),
+                extensions: BTreeMap::from([
+                    (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
+                    (b"ut_pex".to_vec(), crate::peer::pex::UT_PEX_EXTENSION_ID,),
+                ]),
                 metadata_size: Some(12_345),
             }
         );
@@ -2327,7 +2665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_peer_receives_local_metadata_size_in_extended_handshake() {
+    async fn outbound_peer_receives_local_metadata_size_and_listen_port() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let peer = PeerInfo {
@@ -2348,22 +2686,27 @@ mod tests {
             remote_handshake.write_to(&mut stream).await.unwrap();
             let extended = PeerMessage::read_from(&mut stream, 128).await.unwrap();
             assert_eq!(
+                ExtendedHandshake::decode_listen_port(&extended).unwrap(),
+                Some(6881)
+            );
+            assert_eq!(
                 ExtendedHandshake::decode_message(&extended).unwrap(),
                 ExtendedHandshake {
-                    extensions: BTreeMap::from([(
-                        b"ut_metadata".to_vec(),
-                        UT_METADATA_EXTENSION_ID,
-                    )]),
+                    extensions: BTreeMap::from([
+                        (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
+                        (b"ut_pex".to_vec(), crate::peer::pex::UT_PEX_EXTENSION_ID,),
+                    ]),
                     metadata_size: Some(12_345),
                 }
             );
         });
 
-        let (remote_handshake, _session) = connect_peer_session(
+        let (remote_handshake, _session) = connect_peer_session_with_listen_port(
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
             Some(12_345),
+            Some(6881),
             &[],
             128,
             Duration::from_secs(1),
@@ -2465,7 +2808,7 @@ mod tests {
             extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 3), (b"ut_pex".to_vec(), 4)]),
             metadata_size: Some(32_769),
         }
-        .encode_message()
+        .encode_message_with_listen_port(Some(6881))
         .unwrap();
         first.write_to(&mut peer).await.unwrap();
 
@@ -2473,6 +2816,7 @@ mod tests {
         assert_eq!(session.remote_extension_id(b"ut_metadata"), Some(3));
         assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
         assert_eq!(session.remote_metadata_size(), Some(32_769));
+        assert_eq!(session.remote_listen_port(), Some(6881));
 
         let update = ExtendedHandshake {
             extensions: BTreeMap::from([
@@ -2490,10 +2834,270 @@ mod tests {
         assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
         assert_eq!(session.remote_extension_id(b"LT_metadata"), Some(9));
         assert_eq!(session.remote_metadata_size(), Some(32_769));
+        assert_eq!(session.remote_listen_port(), Some(6881));
+
+        let repeated_port = ExtendedHandshake {
+            extensions: BTreeMap::new(),
+            metadata_size: None,
+        }
+        .encode_message_with_listen_port(Some(6881))
+        .unwrap();
+        repeated_port.write_to(&mut peer).await.unwrap();
+        assert_eq!(session.receive_next().await.unwrap(), repeated_port);
+
+        let changed_port = ExtendedHandshake {
+            extensions: BTreeMap::new(),
+            metadata_size: None,
+        }
+        .encode_message_with_listen_port(Some(6882))
+        .unwrap();
+        changed_port.write_to(&mut peer).await.unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "peer changed listen port during the session"
+        );
 
         let bitfield = PeerMessage::Bitfield { bytes: vec![0x80] };
         bitfield.write_to(&mut peer).await.unwrap();
         assert_eq!(session.receive_next().await.unwrap(), bitfield);
+    }
+
+    #[test]
+    fn peer_session_uses_listen_port_for_inbound_pex_address() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut inbound =
+            PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(1));
+        let remote_socket: SocketAddr = "192.0.2.1:50000".parse().unwrap();
+
+        assert_eq!(inbound.pex_address(remote_socket), None);
+        assert_eq!(inbound.pex_flags(), 0);
+        inbound.remote_listen_port = Some(6881);
+        assert_eq!(
+            inbound.pex_address(remote_socket),
+            Some("192.0.2.1:6881".parse().unwrap())
+        );
+
+        inbound.mark_outbound();
+        assert_eq!(inbound.pex_address(remote_socket), Some(remote_socket));
+        assert_eq!(inbound.pex_flags(), PEX_FLAG_OUTGOING);
+    }
+
+    #[tokio::test]
+    async fn pex_registry_preserves_outgoing_flag_in_events_and_snapshots() {
+        let registry = PexPeerRegistry::new();
+        let mut events = registry.subscribe();
+        let first: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+        let second: SocketAddr = "192.0.2.2:6881".parse().unwrap();
+
+        assert!(registry.register(first, PEX_FLAG_OUTGOING).await.is_empty());
+        assert_eq!(
+            events.recv().await.unwrap(),
+            PexPeerEvent::Connected(first, PEX_FLAG_OUTGOING)
+        );
+        assert_eq!(
+            registry.register(second, 0).await,
+            vec![(first, PEX_FLAG_OUTGOING)]
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_sends_pex_with_remote_id_at_most_once_per_minute() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let first_address: SocketAddrV4 = "192.0.2.1:6881".parse().unwrap();
+        let second_address: SocketAddrV4 = "192.0.2.2:6881".parse().unwrap();
+        let mut queue = PexEventQueue::default();
+        queue.connected(first_address.into(), 0x10);
+        let started_at = tokio::time::Instant::now();
+        assert!(
+            !session
+                .send_pending_pex_at(&mut queue, started_at)
+                .await
+                .unwrap()
+        );
+
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_pex".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message()
+        .unwrap();
+        handshake.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+
+        assert!(
+            session
+                .send_pending_pex_at(&mut queue, started_at)
+                .await
+                .unwrap()
+        );
+        let first = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+        assert_eq!(
+            PexMessage::decode(&first, 9, true).unwrap().added[0].address,
+            first_address
+        );
+
+        queue.connected(second_address.into(), 0);
+        assert!(
+            !session
+                .send_pending_pex_at(&mut queue, started_at + Duration::from_secs(59))
+                .await
+                .unwrap()
+        );
+        assert!(
+            session
+                .send_pending_pex_at(&mut queue, started_at + Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+        let second = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+        assert_eq!(
+            PexMessage::decode(&second, 9, false).unwrap().added[0].address,
+            second_address
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_keeps_pex_queue_when_write_fails() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_pex".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message()
+        .unwrap();
+        handshake.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+
+        let mut queue = PexEventQueue::default();
+        queue.connected("192.0.2.1:6881".parse().unwrap(), 0);
+        drop(peer);
+
+        session
+            .send_pending_pex_at(&mut queue, tokio::time::Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(queue.prepare(true).is_some());
+    }
+
+    #[tokio::test]
+    async fn peer_session_parses_pex_and_tracks_initial_message_per_session() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let first = PexMessage {
+            added: vec![PexContact {
+                address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 6881),
+                flags: 0x10,
+            }],
+            dropped: Vec::new(),
+            added6: Vec::new(),
+            dropped6: Vec::new(),
+        };
+        first
+            .encode(UT_PEX_EXTENSION_ID, true)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+
+        session.receive_next().await.unwrap();
+        assert_eq!(session.take_received_pex(), Some(first));
+        assert_eq!(session.take_received_pex(), None);
+
+        let overflow = PexMessage {
+            added: (1..=51)
+                .map(|last_octet| PexContact {
+                    address: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, last_octet), 6881),
+                    flags: 0,
+                })
+                .collect(),
+            dropped: Vec::new(),
+            added6: Vec::new(),
+            dropped6: Vec::new(),
+        };
+        overflow
+            .encode(UT_PEX_EXTENSION_ID, true)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "non-initial PEX message must not add more than 50 contacts"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_session_loop_forwards_pex_added_contacts_as_peer_batch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        let (peer_batches, mut batches) = tokio::sync::mpsc::channel(1);
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let runner = session.run_with_shared_state(&shared, Some(&peer_batches), shutdown);
+        let peer = async {
+            PexMessage {
+                added: vec![
+                    PexContact {
+                        address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 6881),
+                        flags: 0x10,
+                    },
+                    PexContact {
+                        address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 6882),
+                        flags: 0,
+                    },
+                ],
+                dropped: vec![SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 6882)],
+                added6: Vec::new(),
+                dropped6: Vec::new(),
+            }
+            .encode(UT_PEX_EXTENSION_ID, true)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                batches.recv().await.unwrap(),
+                vec![PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.9".to_string(),
+                    port: 6881,
+                }]
+            );
+            PexMessage {
+                added: vec![PexContact {
+                    address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 6883),
+                    flags: 0,
+                }],
+                dropped: Vec::new(),
+                added6: Vec::new(),
+                dropped6: Vec::new(),
+            }
+            .encode(UT_PEX_EXTENSION_ID, false)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), batches.recv())
+                    .await
+                    .is_err()
+            );
+            shutdown_sender.send(true).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(runner, peer);
+
+        assert_eq!(result.unwrap().received_messages, 2);
     }
 
     #[tokio::test]
@@ -4773,7 +5377,7 @@ mod tests {
             PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let runner = session.run_with_shared_state(&shared, shutdown);
+        let runner = session.run_with_shared_state(&shared, None, shutdown);
         let probe = async {
             tokio::task::yield_now().await;
             let guard = tokio::time::timeout(Duration::from_millis(50), shared.lock())
@@ -4808,7 +5412,7 @@ mod tests {
             PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
         let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
 
-        let runner = session.run_with_shared_state(&shared, shutdown);
+        let runner = session.run_with_shared_state(&shared, None, shutdown);
         let peer = async {
             ExtendedHandshake {
                 extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
@@ -4913,7 +5517,7 @@ mod tests {
             drop(mock_peer);
         });
         let result = session
-            .run_with_shared_state(&shared, shutdown)
+            .run_with_shared_state(&shared, None, shutdown)
             .await
             .unwrap();
         peer.await.unwrap();
@@ -4990,7 +5594,14 @@ mod tests {
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
-        let scheduler = run_peer_sessions(accepted_receiver, shared, 2, active_sessions, shutdown);
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            shared,
+            2,
+            active_sessions,
+            None,
+            shutdown,
+        );
         let peers = async {
             active_session_count
                 .wait_for(|count| *count == 2)
@@ -5018,6 +5629,125 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|result| result.result.is_ok()));
         assert_eq!(*active_session_count.borrow(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_session_scheduler_announces_new_connection_to_existing_peer() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(2);
+        let (first_stream, mut first_peer) = tokio::io::duplex(4096);
+        let first_address = "127.0.0.1:6001".parse().unwrap();
+        accepted_sender
+            .send((
+                first_address,
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                PeerSession::new(
+                    first_stream,
+                    PeerState::default(),
+                    4096,
+                    Duration::from_secs(1),
+                ),
+            ))
+            .await
+            .unwrap();
+
+        let (second_stream, mut second_peer) = tokio::io::duplex(4096);
+        let second_address = "127.0.0.1:6002".parse().unwrap();
+        accepted_sender
+            .send((
+                second_address,
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: *b"-RB0001-REMOTE-PEER2",
+                },
+                PeerSession::new(
+                    second_stream,
+                    PeerState::default(),
+                    4096,
+                    Duration::from_secs(1),
+                ),
+            ))
+            .await
+            .unwrap();
+        drop(accepted_sender);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            shared,
+            2,
+            active_sessions,
+            None,
+            shutdown,
+        );
+        let peers = async {
+            for (peer, listen_port) in [(&mut first_peer, 7001), (&mut second_peer, 7002)] {
+                ExtendedHandshake {
+                    extensions: BTreeMap::from([(b"ut_pex".to_vec(), 9)]),
+                    metadata_size: None,
+                }
+                .encode_message_with_listen_port(Some(listen_port))
+                .unwrap()
+                .write_to(peer)
+                .await
+                .unwrap();
+            }
+
+            let message = tokio::time::timeout(
+                Duration::from_secs(1),
+                PeerMessage::read_from(&mut first_peer, 4096),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pex = PexMessage::decode(&message, 9, true).unwrap();
+            let second_pex_address: SocketAddr = "127.0.0.1:7002".parse().unwrap();
+            assert_eq!(SocketAddr::V4(pex.added[0].address), second_pex_address);
+            assert_ne!(SocketAddr::V4(pex.added[0].address), second_address);
+            assert_eq!(pex.added[0].flags, 0);
+
+            drop(second_peer);
+            active_session_count
+                .wait_for(|count| *count == 1)
+                .await
+                .unwrap();
+
+            tokio::time::advance(Duration::from_secs(59)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                tokio::time::timeout(
+                    Duration::ZERO,
+                    PeerMessage::read_from(&mut first_peer, 4096),
+                )
+                .await
+                .is_err()
+            );
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            let message = PeerMessage::read_from(&mut first_peer, 4096).await.unwrap();
+            let pex = PexMessage::decode(&message, 9, false).unwrap();
+            assert_eq!(
+                pex.dropped,
+                vec![match second_pex_address {
+                    SocketAddr::V4(address) => address,
+                    SocketAddr::V6(_) => unreachable!(),
+                }]
+            );
+
+            drop(first_peer);
+        };
+
+        let (results, ()) = tokio::join!(scheduler, peers);
+        assert_eq!(results.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -5066,7 +5796,14 @@ mod tests {
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let (active_sessions, _) = tokio::sync::watch::channel(0);
-        let scheduler = run_peer_sessions(accepted_receiver, shared, 1, active_sessions, shutdown);
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            shared,
+            1,
+            active_sessions,
+            None,
+            shutdown,
+        );
         let peers = async {
             PeerMessage::Interested
                 .write_to(&mut second_peer)
@@ -5112,7 +5849,7 @@ mod tests {
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let (active_sessions, _) = tokio::sync::watch::channel(0);
-        let error = run_peer_sessions(receiver, shared, 0, active_sessions, shutdown)
+        let error = run_peer_sessions(receiver, shared, 0, active_sessions, None, shutdown)
             .await
             .unwrap_err();
 
@@ -5141,7 +5878,7 @@ mod tests {
         let (stop, shutdown) = tokio::sync::watch::channel(false);
 
         let (active_sessions, _) = tokio::sync::watch::channel(0);
-        let scheduler = run_peer_sessions(receiver, shared, 1, active_sessions, shutdown);
+        let scheduler = run_peer_sessions(receiver, shared, 1, active_sessions, None, shutdown);
         let stopper = async {
             tokio::task::yield_now().await;
             stop.send(true).unwrap();

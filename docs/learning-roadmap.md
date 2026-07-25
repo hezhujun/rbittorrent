@@ -347,6 +347,31 @@
 - [x] 为实战吞吐诊断增加 choke/unchoke、每个 block 到达、piece 请求启动及 hash 校验落盘的 debug 时间线。
 - [x] CLI 级本地 HTTP tracker 集成测试验证 magnet `started` announce 使用 `left=1`、解析 compact peer，并完成 metadata 与文件下载。
 
+## BEP 11：Peer Exchange
+
+状态：已完成；单元、生命周期、本地 TCP mock 和 `tools/bep11-lab` wire 实战均已验证。
+
+- [x] 编码和解析 `ut_pex` payload 的 IPv4 `added`、`added.f` 与 `dropped` 字段：联系人使用 6 字节 compact IPv4/大端端口布局，flags 与 added 联系人一一对应，并拒绝错误长度与零端口。
+- [x] 扩展 `ut_pex` payload 支持 IPv6 `added6`、`added6.f` 与 `dropped6`：联系人使用 18 字节 compact IPv6/大端端口布局，解析后不保留 wire 中不存在的 flowinfo/scope id。
+- [x] 编码前和解析后统一校验 PEX 消息约束：各地址族的 added/dropped 不得重复或相互重叠，非初始消息的 IPv4/IPv6 added 与 dropped 分别合计不超过 50 项。
+- [x] inbound 与 outbound 生产扩展握手声明本地 `ut_pex=2` 接收 ID，同时保留 `ut_metadata=1`；发送 PEX 时仍使用远端独立声明的 ID。
+- [x] `PeerSession` 解析本地 `ut_pex` ID 上的消息，按 session 独立记录首条/后续消息约束，并将已验证的 PEX 结果排队供上层取走；暂不连接其中的地址。
+- [x] 共享 session 循环仅将 PEX added/added6 转换为无 peer id 的候选批次，忽略 dropped；tracker 生命周期将批次接入现有 outbound 消费者，复用运行期去重、并发限制和失败处理。
+- [x] 静态 peer 生命周期改为持续消费初始与 PEX 候选批次；本地双 peer 测试验证无 tracker 场景可连接由首个 peer 引荐的第二个 peer。
+- [x] 每个 PEX 来源 session 按 IP 去重候选：同一消息或后续消息中相同 IP 的不同端口仅保留首次出现项，避免单个恶意来源放大连接尝试。
+- [x] outbound 批次入口排除下载器自身监听地址：具体绑定只排除完全相同地址，通配绑定额外排除同地址族、同端口的 loopback，不因远端复用常见端口而误删。
+- [x] 实现待发送 PEX 事件队列：跟踪已公告、待 added 与待 dropped 联系人，抵消发送前的瞬时连接变化，并将非初始更新按 added/dropped 各 50 项分批。
+- [x] PEX 事件队列使用 `prepare`/`commit` 两阶段发送：网络写入前只生成可重试快照，成功写出后才更新已公告状态，避免写失败丢失联系人变化。
+- [x] `PeerSession` 使用远端声明的 `ut_pex` ID 发送事件队列，并用可注入时刻限制后续消息至少间隔 60 秒；无远端能力、频率未到或写入失败时均保留事件。
+- [x] session 调度器广播已完成握手连接的 connected/disconnected 事件；各 session 排除自身、维护独立 PEX 队列，本地暂停时钟的双 session 测试验证后建立的连接进入 `added`，断开后第 59 秒不发送、第 60 秒进入 `dropped`。
+- [x] 增加 `tools/bep11-lab/pex-probe.mjs` 实战探针；与真实运行的 rbittorrent 建立两个 TCP/BEP 10 连接，确认第一个连接在探针声明的 `ut_pex=9` 上收到第二个连接声明的监听端口，而非临时 TCP 源端口。
+- [x] BEP 10 扩展握手支持可选 `p` 监听端口的编码、解析和 `1..=65535` 校验；`PeerSession` 保存远端声明，增量握手缺少 `p` 时保留原值。
+- [x] 修正入站 peer 的 PEX 地址：torrent 级注册表仅在取得 BEP 10 `p` 后使用远端 IP 与监听端口注册并广播；没有 `p` 时不传播临时源端口。outbound peer 继续使用已验证的连接目标地址。
+- [x] PEX 注册表保存并传播连接 flags：outbound 联系人在 `added.f` 设置 `0x10`，inbound 保持 `0`；实时 connected 事件和新 session 初始快照均保留该标志。
+- [x] 同一 session 的增量扩展握手允许重复相同 `p`，但拒绝中途改变监听端口；错误退出仍使用原地址注销，避免注册表遗留幽灵联系人。
+- [x] 生产 inbound 握手从已绑定 listener 读取实际端口，并在发给远端的 BEP 10 扩展握手中声明 `p`，使主动连接本客户端的 peer 能传播可连接地址。
+- [x] 生产 outbound connector 同样将实际 `local_listener.port()` 写入 BEP 10 `p`；本地 mock peer 的 wire 测试同时验证 metadata_size、扩展映射与监听端口。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15 和 BEP 10 已完成，当前学习 BEP 9。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9 和 BEP 11 已完成；下一项是 BEP 53。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,9 +27,9 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 9 在独立的 `bep9` 分支开发。
+详细状态和路线见 `docs/learning-roadmap.md`。BEP 11 已在独立的 `bep11` 分支完成；开始 BEP 53 前需从已验证基线新建 `bep53` 分支。
 
-BEP 10 已完成。BEP 9 的 metadata/magnet、metadata 与 peer 缓存、任务状态持久化及两次启动断点续传均已通过集成测试和 `tools/bep03-lab` 真实 tracker/WebTorrent seeder 实战；真实 peer 的低速已确认来自远端上传限速。下一步先完成 BEP 9 收尾审查并形成已验证基线，再从该基线新建独立 `bep11` 分支学习 PEX。
+BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
