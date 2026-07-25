@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9 和 BEP 11 已完成；下一项是 BEP 53。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11 和 BEP 53 已完成；下一项是 BEP 5。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 11 已在独立的 `bep11` 分支完成；开始 BEP 53 前需从已验证基线新建 `bep53` 分支。
+详细状态和路线见 `docs/learning-roadmap.md`。BEP 53 已在独立的 `bep53` 分支完成：支持 magnet `so` 解析、文件到 piece 映射、选择状态持久化、调度与统计、已有任务追加选择，以及 CLI 级两次启动集成测试。开始 BEP 5 前需完成 BEP 53 收尾并从已验证基线新建 `bep5` 分支。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 

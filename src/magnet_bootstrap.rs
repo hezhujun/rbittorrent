@@ -217,6 +217,7 @@ mod tests {
                 host: address.ip().to_string(),
                 port: address.port(),
             }],
+            select_only: None,
         };
         let cache_directory = tempfile::tempdir().unwrap();
         let file_manager = FileManager::new(
@@ -318,6 +319,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 7001,
             }],
+            select_only: None,
         };
 
         let result = bootstrap_magnet(
@@ -393,6 +395,7 @@ mod tests {
                 host: "peer.example".to_string(),
                 port: 6881,
             }],
+            select_only: None,
         };
 
         let result = bootstrap_magnet(

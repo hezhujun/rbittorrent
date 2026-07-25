@@ -37,6 +37,7 @@ async fn mock_peer_downloads_verifies_and_writes_one_piece() {
         downloaded: 0,
         uploaded: 0,
         left: piece.len() as u64,
+        selected_pieces: vec![true],
         finished_pieces: vec![false],
         verified_pieces: vec![false],
         download_speed: 0,

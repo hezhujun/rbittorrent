@@ -159,27 +159,34 @@ struct DownloadProgress {
 
 impl DownloadProgress {
     fn from_file(file: &FileItem, previous_downloaded: u64, previous_uploaded: u64) -> Self {
-        let download_bytes_per_second = file.downloaded.saturating_sub(previous_downloaded);
+        let selected_downloaded = file.selected_verified_bytes();
+        let selected_total_size = file.selected_total_bytes();
+        let download_bytes_per_second = selected_downloaded.saturating_sub(previous_downloaded);
         let upload_bytes_per_second = file.uploaded.saturating_sub(previous_uploaded);
-        let remaining = file.total_size.saturating_sub(file.downloaded);
+        let remaining = file.left;
         let eta_seconds =
             (download_bytes_per_second > 0).then(|| remaining.div_ceil(download_bytes_per_second));
-        let percent = if file.total_size == 0 {
+        let percent = if selected_total_size == 0 {
             100.0
         } else {
-            file.downloaded as f64 * 100.0 / file.total_size as f64
+            selected_downloaded as f64 * 100.0 / selected_total_size as f64
         };
         Self {
             percent,
-            downloaded: file.downloaded,
+            downloaded: selected_downloaded,
             uploaded: file.uploaded,
-            total_size: file.total_size,
+            total_size: selected_total_size,
             verified_pieces: file
-                .verified_pieces
+                .selected_pieces
                 .iter()
-                .filter(|verified| **verified)
+                .zip(&file.verified_pieces)
+                .filter(|(selected, verified)| **selected && **verified)
                 .count(),
-            total_pieces: file.verified_pieces.len(),
+            total_pieces: file
+                .selected_pieces
+                .iter()
+                .filter(|selected| **selected)
+                .count(),
             download_bytes_per_second,
             upload_bytes_per_second,
             eta_seconds,
@@ -702,11 +709,14 @@ where
         if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("finished piece count does not match metainfo".into());
         }
+        if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
+            return Err("selected piece count does not match metainfo".into());
+        }
         let piece_index = self
             .peer_piece_availability
             .as_ref()
             .ok_or("peer piece availability is not configured")?
-            .select_next_piece(&file.finished_pieces)?;
+            .select_next_selected_piece(&file.finished_pieces, &file.selected_pieces)?;
         let Some(piece_index) = piece_index else {
             return Ok(None);
         };
@@ -724,10 +734,14 @@ where
         if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("finished piece count does not match metainfo".into());
         }
-        let piece_index = claims.claim_next(
+        if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
+            return Err("selected piece count does not match metainfo".into());
+        }
+        let piece_index = claims.claim_next_selected(
             self.peer_piece_availability
                 .as_ref()
                 .ok_or("peer piece availability is not configured")?,
+            &file.selected_pieces,
         )?;
         let Some(piece_index) = piece_index else {
             return Ok(None);
@@ -769,7 +783,7 @@ where
             return Ok(false);
         };
         let should_be_interested = availability
-            .select_next_piece(&file.finished_pieces)?
+            .select_next_selected_piece(&file.finished_pieces, &file.selected_pieces)?
             .is_some();
         if should_be_interested == self.state.am_interested {
             return Ok(false);
@@ -2215,9 +2229,10 @@ mod tests {
             dir_path: None,
             status: FileDownloadStatus::Downloading,
             total_size: 1_000,
-            downloaded: 400,
+            downloaded: 500,
             uploaded: 80,
-            left: 600,
+            left: 500,
+            selected_pieces: vec![true, true],
             finished_pieces: vec![true, false],
             verified_pieces: vec![true, false],
             download_speed: 0,
@@ -2225,13 +2240,36 @@ mod tests {
             piece_to_files_map: OnceCell::new(),
         };
 
-        let progress = DownloadProgress::from_file(&file, 100, 30);
+        let progress = DownloadProgress::from_file(&file, 200, 30);
 
-        assert_eq!(progress.percent, 40.0);
+        assert_eq!(progress.percent, 50.0);
         assert_eq!(progress.download_bytes_per_second, 300);
         assert_eq!(progress.upload_bytes_per_second, 50);
         assert_eq!(progress.verified_pieces, 1);
         assert_eq!(progress.eta_seconds, Some(2));
+    }
+
+    #[test]
+    fn download_progress_ignores_unselected_verified_pieces() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        file.metainfo.info.pieces = vec![[1; 20], [2; 20]];
+        file.metainfo.info.piece_length = 5;
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 10 });
+        file.total_size = 10;
+        file.selected_pieces = vec![false, true];
+        file.finished_pieces = vec![true, false];
+        file.verified_pieces = vec![true, false];
+        file.refresh_selection_progress();
+
+        let progress = DownloadProgress::from_file(&file, 0, 0);
+
+        assert_eq!(progress.percent, 0.0);
+        assert_eq!(progress.downloaded, 0);
+        assert_eq!(progress.total_size, 5);
+        assert_eq!(progress.verified_pieces, 0);
+        assert_eq!(progress.total_pieces, 1);
+        assert_eq!(progress.eta_seconds, None);
     }
 
     #[tokio::test]
@@ -4617,6 +4655,7 @@ mod tests {
         file.total_size = 8;
         file.downloaded = 5;
         file.left = 3;
+        file.selected_pieces = vec![false, true];
         file.finished_pieces = vec![true, false];
         file.verified_pieces = vec![true, false];
         let (client, mut mock_peer) = tokio::io::duplex(128);
@@ -4628,7 +4667,7 @@ mod tests {
 
         session.configure_piece_availability(2).unwrap();
         PeerMessage::Bitfield {
-            bytes: vec![0b0100_0000],
+            bytes: vec![0b1100_0000],
         }
         .write_to(&mut mock_peer)
         .await
@@ -4676,6 +4715,7 @@ mod tests {
         file.metainfo.info.pieces =
             vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
         file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.selected_pieces = vec![true, true];
         file.finished_pieces = vec![false, false];
         file.verified_pieces = vec![false, false];
         let mut claims = PieceClaims::new(&file.finished_pieces);
@@ -5955,6 +5995,7 @@ mod tests {
         file.total_size = 8;
         file.downloaded = 0;
         file.left = 8;
+        file.selected_pieces = vec![true, true];
         file.finished_pieces = vec![false, false];
         file.verified_pieces = vec![false, false];
         let (client, mut mock_peer) = tokio::io::duplex(256);
@@ -6311,6 +6352,7 @@ mod tests {
             downloaded: 5,
             uploaded: 0,
             left: 0,
+            selected_pieces: vec![true],
             finished_pieces: vec![verified],
             verified_pieces: vec![verified],
             download_speed: 0,

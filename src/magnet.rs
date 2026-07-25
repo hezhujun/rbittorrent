@@ -6,7 +6,7 @@ use url::{Host, Url};
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
-use crate::metainfo::{Metainfo, MetainfoContent};
+use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::PeerInfo;
 use crate::tracker::response::TrackerResponse;
@@ -21,6 +21,13 @@ pub struct MagnetLink {
     pub display_name: Option<String>,
     pub trackers: Vec<String>,
     pub peers: Vec<MagnetPeer>,
+    pub select_only: Option<Vec<MagnetFileRange>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MagnetFileRange {
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -80,12 +87,23 @@ impl MagnetLink {
             .filter(|(key, _)| key == "x.pe")
             .map(|(_, value)| MagnetPeer::parse(value))
             .collect::<Result<_, _>>()?;
+        let select_only_values = query_pairs
+            .iter()
+            .filter(|(key, _)| key == "so")
+            .map(|(_, value)| value.as_ref())
+            .collect::<Vec<_>>();
+        let select_only = match select_only_values.as_slice() {
+            [] => None,
+            [value] => Some(parse_select_only(value)?),
+            _ => return Err("magnet so must not be repeated".into()),
+        };
 
         Ok(Self {
             info_hash,
             display_name,
             trackers,
             peers,
+            select_only,
         })
     }
 
@@ -109,6 +127,52 @@ impl MagnetLink {
             announce_list,
             info,
         })
+    }
+
+    pub fn selected_piece_mask(&self, info: &MetainfoContent) -> Result<Vec<bool>, Box<dyn Error>> {
+        let Some(selected_ranges) = &self.select_only else {
+            return Ok(vec![true; info.pieces.len()]);
+        };
+        let file_lengths = match &info.file_info {
+            MetainfoFile::File(file) => vec![file.length],
+            MetainfoFile::Directory(directory) => {
+                directory.files.iter().map(|file| file.length).collect()
+            }
+        };
+        if selected_ranges
+            .iter()
+            .any(|range| range.end >= file_lengths.len())
+        {
+            return Err("magnet so file index is outside metadata file list".into());
+        }
+        let piece_length =
+            u64::try_from(info.piece_length).map_err(|_| "piece length must be positive")?;
+        if piece_length == 0 {
+            return Err("piece length must be positive".into());
+        }
+
+        let mut selected_pieces = vec![false; info.pieces.len()];
+        let mut file_start = 0_u64;
+        for (file_index, file_length) in file_lengths.into_iter().enumerate() {
+            let file_end = file_start
+                .checked_add(file_length)
+                .ok_or("metadata total file length overflow")?;
+            let selected = selected_ranges
+                .iter()
+                .any(|range| range.start <= file_index && file_index <= range.end);
+            if selected && file_length > 0 {
+                let first_piece = file_start / piece_length;
+                let last_piece = (file_end - 1) / piece_length;
+                if last_piece >= info.pieces.len() as u64 {
+                    return Err("metadata piece count does not cover selected file".into());
+                }
+                let first_piece = usize::try_from(first_piece)?;
+                let last_piece = usize::try_from(last_piece)?;
+                selected_pieces[first_piece..=last_piece].fill(true);
+            }
+            file_start = file_end;
+        }
+        Ok(selected_pieces)
     }
 
     pub fn peer_candidates(&self, tracker_peers: &[PeerInfo]) -> Vec<PeerInfo> {
@@ -167,6 +231,42 @@ impl MagnetLink {
             response,
         })
     }
+}
+
+fn parse_select_only(value: &str) -> Result<Vec<MagnetFileRange>, Box<dyn Error>> {
+    if value.is_empty() {
+        return Err("magnet so must not be empty".into());
+    }
+    value
+        .split(',')
+        .map(|item| {
+            if item.is_empty() {
+                return Err("magnet so item must not be empty".into());
+            }
+            let Some((start, end)) = item.split_once('-') else {
+                let index = item
+                    .parse()
+                    .map_err(|_| "magnet so index must be a non-negative integer")?;
+                return Ok(MagnetFileRange {
+                    start: index,
+                    end: index,
+                });
+            };
+            if end.contains('-') {
+                return Err("magnet so range must contain exactly one dash".into());
+            }
+            let start = start
+                .parse()
+                .map_err(|_| "magnet so index must be a non-negative integer")?;
+            let end = end
+                .parse()
+                .map_err(|_| "magnet so index must be a non-negative integer")?;
+            if start > end {
+                return Err("magnet so range start must not exceed its end".into());
+            }
+            Ok(MagnetFileRange { start, end })
+        })
+        .collect()
 }
 
 impl MagnetPeer {
@@ -235,6 +335,147 @@ mod tests {
         .unwrap();
 
         assert_eq!(magnet.info_hash, core::array::from_fn(|index| index as u8));
+    }
+
+    #[test]
+    fn magnet_parses_bep53_select_only_file_ranges() {
+        let magnet = MagnetLink::parse(concat!(
+            "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213",
+            "&so=0,2,4,6-8"
+        ))
+        .unwrap();
+
+        assert_eq!(
+            magnet.select_only,
+            Some(vec![
+                MagnetFileRange { start: 0, end: 0 },
+                MagnetFileRange { start: 2, end: 2 },
+                MagnetFileRange { start: 4, end: 4 },
+                MagnetFileRange { start: 6, end: 8 },
+            ])
+        );
+    }
+
+    #[test]
+    fn magnet_rejects_invalid_bep53_select_only_ranges() {
+        for (select_only, expected_error) in [
+            ("", "magnet so must not be empty"),
+            ("0,,2", "magnet so item must not be empty"),
+            ("8-6", "magnet so range start must not exceed its end"),
+            ("x", "magnet so index must be a non-negative integer"),
+            ("1-2-3", "magnet so range must contain exactly one dash"),
+        ] {
+            let value = format!(
+                "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&so={select_only}"
+            );
+            assert_eq!(
+                MagnetLink::parse(&value).unwrap_err().to_string(),
+                expected_error
+            );
+        }
+
+        assert_eq!(
+            MagnetLink::parse(concat!(
+                "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213",
+                "&so=0&so=2"
+            ))
+            .unwrap_err()
+            .to_string(),
+            "magnet so must not be repeated"
+        );
+    }
+
+    #[test]
+    fn magnet_maps_selected_files_to_every_overlapping_piece() {
+        let magnet = MagnetLink::parse(concat!(
+            "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213",
+            "&so=1"
+        ))
+        .unwrap();
+        let info = MetainfoContent {
+            name: "fixture".to_string(),
+            piece_length: 4,
+            pieces: vec![[0; 20]; 3],
+            file_info: crate::metainfo::MetainfoFile::Directory(
+                crate::metainfo::MetainfoDirectoryInfo {
+                    files: vec![
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 3,
+                            path: vec!["first".to_string()],
+                        },
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 4,
+                            path: vec!["selected".to_string()],
+                        },
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 3,
+                            path: vec!["last".to_string()],
+                        },
+                    ],
+                },
+            ),
+        };
+
+        assert_eq!(
+            magnet.selected_piece_mask(&info).unwrap(),
+            vec![true, true, false]
+        );
+    }
+
+    #[test]
+    fn magnet_file_selection_respects_piece_boundaries_and_rejects_unknown_files() {
+        let info = MetainfoContent {
+            name: "fixture".to_string(),
+            piece_length: 4,
+            pieces: vec![[0; 20]; 3],
+            file_info: crate::metainfo::MetainfoFile::Directory(
+                crate::metainfo::MetainfoDirectoryInfo {
+                    files: vec![
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 4,
+                            path: vec!["first".to_string()],
+                        },
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 4,
+                            path: vec!["selected".to_string()],
+                        },
+                        crate::metainfo::MetainfoDirectoryFileInfo {
+                            length: 2,
+                            path: vec!["last".to_string()],
+                        },
+                    ],
+                },
+            ),
+        };
+        let selected = MagnetLink::parse(concat!(
+            "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213",
+            "&so=1"
+        ))
+        .unwrap();
+        let out_of_range = MagnetLink::parse(concat!(
+            "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213",
+            "&so=3"
+        ))
+        .unwrap();
+        let all_files =
+            MagnetLink::parse("magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213")
+                .unwrap();
+
+        assert_eq!(
+            selected.selected_piece_mask(&info).unwrap(),
+            vec![false, true, false]
+        );
+        assert_eq!(
+            all_files.selected_piece_mask(&info).unwrap(),
+            vec![true, true, true]
+        );
+        assert_eq!(
+            out_of_range
+                .selected_piece_mask(&info)
+                .unwrap_err()
+                .to_string(),
+            "magnet so file index is outside metadata file list"
+        );
     }
 
     #[test]
@@ -351,6 +592,7 @@ mod tests {
                 "udp://second:6969/announce".to_string(),
             ],
             peers: Vec::new(),
+            select_only: None,
         };
 
         let metainfo = magnet.metainfo_from_metadata(&raw_info).unwrap();
@@ -373,6 +615,7 @@ mod tests {
             display_name: None,
             trackers: Vec::new(),
             peers: Vec::new(),
+            select_only: None,
         };
 
         assert_eq!(
@@ -400,6 +643,7 @@ mod tests {
                     port: 6882,
                 },
             ],
+            select_only: None,
         };
         let tracker_peers = vec![
             PeerInfo {
@@ -446,6 +690,7 @@ mod tests {
                 host: "seed.example".to_string(),
                 port: 6881,
             }],
+            select_only: None,
         };
 
         assert_eq!(
@@ -488,6 +733,7 @@ mod tests {
             display_name: None,
             trackers: vec!["http://tracker.example/announce".to_string()],
             peers: Vec::new(),
+            select_only: None,
         };
 
         let announce = magnet
@@ -529,6 +775,7 @@ mod tests {
             display_name: None,
             trackers: Vec::new(),
             peers: Vec::new(),
+            select_only: None,
         };
 
         assert_eq!(

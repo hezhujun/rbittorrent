@@ -43,6 +43,7 @@ async fn torrent_udp_tracker_tcp_peer_and_file_form_one_download_flow() {
         downloaded: 0,
         uploaded: 0,
         left: piece.len() as u64,
+        selected_pieces: vec![true],
         finished_pieces: vec![false],
         verified_pieces: vec![false],
         download_speed: 0,

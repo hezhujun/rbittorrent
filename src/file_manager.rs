@@ -45,6 +45,8 @@ pub struct FileItem {
     pub downloaded: u64,
     pub uploaded: u64,
     pub left: u64,
+    #[serde(default)]
+    pub selected_pieces: Vec<bool>,
     pub finished_pieces: Vec<bool>,
     pub verified_pieces: Vec<bool>,
 
@@ -62,6 +64,52 @@ impl FileItem {
         self.dir_path
             .as_deref()
             .map(|dir_path| PathBuf::from(dir_path))
+    }
+
+    fn migrate_missing_piece_selection(&mut self) {
+        if self.selected_pieces.is_empty() && !self.metainfo.info.pieces.is_empty() {
+            self.selected_pieces = vec![true; self.metainfo.info.pieces.len()];
+        }
+    }
+
+    fn piece_size(&self, piece_index: usize) -> u64 {
+        let piece_length = self.metainfo.info.piece_length as u64;
+        let piece_start = (piece_index as u64).saturating_mul(piece_length);
+        self.total_size
+            .saturating_sub(piece_start)
+            .min(piece_length)
+    }
+
+    pub fn selected_total_bytes(&self) -> u64 {
+        self.selected_pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, selected)| **selected)
+            .map(|(index, _)| self.piece_size(index))
+            .sum()
+    }
+
+    pub fn selected_verified_bytes(&self) -> u64 {
+        self.selected_pieces
+            .iter()
+            .zip(&self.verified_pieces)
+            .enumerate()
+            .filter(|(_, (selected, verified))| **selected && **verified)
+            .map(|(index, _)| self.piece_size(index))
+            .sum()
+    }
+
+    pub fn refresh_selection_progress(&mut self) {
+        self.left = self
+            .selected_total_bytes()
+            .saturating_sub(self.selected_verified_bytes());
+        self.status = if self.left == 0 {
+            FileDownloadStatus::Completed
+        } else if self.status == FileDownloadStatus::Completed {
+            FileDownloadStatus::Downloading
+        } else {
+            self.status.clone()
+        };
     }
 }
 
@@ -192,7 +240,10 @@ impl FileManager {
             }
             Err(error) => return Err(error.into()),
         };
-        let files: HashMap<String, FileItem> = serde_json::from_slice(&data)?;
+        let mut files: HashMap<String, FileItem> = serde_json::from_slice(&data)?;
+        for file in files.values_mut() {
+            file.migrate_missing_piece_selection();
+        }
         self.files = files;
         Ok(())
     }
@@ -375,6 +426,17 @@ impl FileManager {
     pub async fn add_file(&mut self, mut file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(restored) = self.files.get(&file.id) {
             Self::validate_restored_file(&file, restored)?;
+            let (changed, updated) = {
+                let restored = self
+                    .files
+                    .get_mut(&file.id)
+                    .ok_or("restored task disappeared during selection merge")?;
+                let changed = Self::merge_piece_selection(restored, &file.selected_pieces)?;
+                (changed, restored.clone())
+            };
+            if changed {
+                self.save_file_state(&updated).await?;
+            }
             return Ok(());
         }
 
@@ -402,23 +464,42 @@ impl FileManager {
             let buffer = tokio::fs::read(&download_info_path).await?;
             let file_item: Result<FileItem, serde_json::Error> = serde_json::from_slice(&buffer);
             match file_item {
-                Ok(file_item) => {
+                Ok(mut file_item) => {
+                    file_item.migrate_missing_piece_selection();
                     if file_item.id != file.id {
                         return Err("file id not match".into());
                     }
                     Self::validate_restored_file(&file, &file_item)?;
+                    Self::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
                     file = file_item;
                 }
                 Err(_e) => {}
             }
-        } else {
-            let buffer = serde_json::to_vec_pretty(&file)?;
-            tokio::fs::write(&download_info_path, buffer).await?;
         }
 
-        self.files.insert(file.id.clone(), file);
-        self.save_data().await?;
+        self.files.insert(file.id.clone(), file.clone());
+        self.save_file_state(&file).await?;
         Ok(())
+    }
+
+    fn merge_piece_selection(
+        file: &mut FileItem,
+        requested_selection: &[bool],
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if file.selected_pieces.len() != requested_selection.len() {
+            return Err("selected piece counts must match when merging tasks".into());
+        }
+        let mut changed = false;
+        for (selected, requested) in file.selected_pieces.iter_mut().zip(requested_selection) {
+            if *requested && !*selected {
+                *selected = true;
+                changed = true;
+            }
+        }
+        if changed {
+            file.refresh_selection_progress();
+        }
+        Ok(changed)
     }
 
     fn validate_restored_file(
@@ -438,7 +519,8 @@ impl FileManager {
             return Err("restored file total size does not match".into());
         }
         let piece_count = current.metainfo.info.pieces.len();
-        if restored.finished_pieces.len() != piece_count
+        if restored.selected_pieces.len() != piece_count
+            || restored.finished_pieces.len() != piece_count
             || restored.verified_pieces.len() != piece_count
         {
             return Err("restored file piece state length does not match metadata".into());
@@ -447,24 +529,10 @@ impl FileManager {
             return Err("restored finished and verified piece states differ".into());
         }
 
-        let piece_length = u64::try_from(current.metainfo.info.piece_length)
-            .map_err(|_| "piece length must be positive")?;
-        let mut verified_bytes = 0_u64;
-        for (index, verified) in restored.verified_pieces.iter().enumerate() {
-            if *verified {
-                let piece_start = u64::try_from(index)?
-                    .checked_mul(piece_length)
-                    .ok_or("restored piece offset overflow")?;
-                let piece_size = current
-                    .total_size
-                    .saturating_sub(piece_start)
-                    .min(piece_length);
-                verified_bytes = verified_bytes
-                    .checked_add(piece_size)
-                    .ok_or("restored verified size overflow")?;
-            }
-        }
-        if restored.left != restored.total_size.saturating_sub(verified_bytes) {
+        let expected_left = restored
+            .selected_total_bytes()
+            .saturating_sub(restored.selected_verified_bytes());
+        if restored.left != expected_left {
             return Err("restored left bytes do not match verified pieces".into());
         }
         Ok(())
@@ -651,6 +719,13 @@ impl FileManager {
             .verified_pieces
             .get(piece_index)
             .ok_or("verified piece state is missing")?;
+        let selected = *file
+            .selected_pieces
+            .get(piece_index)
+            .ok_or("selected piece state is missing")?;
+        if !selected {
+            return Err("piece is not selected for download".into());
+        }
         if finished || verified {
             return Err("piece is already completed".into());
         }
@@ -692,6 +767,22 @@ mod tests {
 
     fn sha1(bytes: &[u8]) -> [u8; 20] {
         Sha1::digest(bytes).into()
+    }
+
+    #[test]
+    fn file_item_counts_only_selected_piece_bytes_for_remaining_work() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = single_file_item(temp_dir.path(), "selected.bin", 4, vec![[0; 20]; 3], 10);
+        file.selected_pieces = vec![false, true, true];
+        file.finished_pieces = vec![false, true, false];
+        file.verified_pieces = vec![false, true, false];
+
+        file.refresh_selection_progress();
+
+        assert_eq!(file.total_size, 10);
+        assert_eq!(file.selected_total_bytes(), 6);
+        assert_eq!(file.selected_verified_bytes(), 4);
+        assert_eq!(file.left, 2);
     }
 
     #[tokio::test]
@@ -755,6 +846,86 @@ mod tests {
         manager.files.insert(current.id.clone(), restored);
 
         manager.add_file(current).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_manager_merges_new_piece_selection_into_existing_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut restored = single_file_item(
+            directory.path(),
+            "resume.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"xyz")],
+            8,
+        );
+        restored.selected_pieces = vec![true, false];
+        restored.finished_pieces = vec![true, false];
+        restored.verified_pieces = vec![true, false];
+        restored.downloaded = 5;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        let mut requested = single_file_item(
+            directory.path(),
+            "resume.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"xyz")],
+            8,
+        );
+        requested.selected_pieces = vec![false, true];
+        requested.refresh_selection_progress();
+        manager.files.insert(restored.id.clone(), restored);
+
+        manager.add_file(requested.clone()).await.unwrap();
+        manager.add_file(requested).await.unwrap();
+
+        let merged = manager.files.get("test").unwrap();
+        assert_eq!(merged.selected_pieces, vec![true, true]);
+        assert_eq!(merged.finished_pieces, vec![true, false]);
+        assert_eq!(merged.left, 3);
+        assert_eq!(merged.status, FileDownloadStatus::Downloading);
+
+        let manifest: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(data_path).await.unwrap()).unwrap();
+        assert_eq!(manifest["test"].selected_pieces, vec![true, true]);
+        let task: FileItem = serde_json::from_slice(
+            &tokio::fs::read(directory.path().join("resume.bin.rbittorrent"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(task.selected_pieces, vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn file_manager_merges_selection_restored_from_task_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut restored = single_file_item(
+            directory.path(),
+            "resume.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"xyz")],
+            8,
+        );
+        restored.selected_pieces = vec![true, false];
+        restored.refresh_selection_progress();
+        tokio::fs::write(
+            directory.path().join("resume.bin.rbittorrent"),
+            serde_json::to_vec_pretty(&restored).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut requested = restored.clone();
+        requested.selected_pieces = vec![false, true];
+        requested.refresh_selection_progress();
+
+        manager.add_file(requested).await.unwrap();
+
+        assert_eq!(manager.files["test"].selected_pieces, vec![true, true]);
+        assert_eq!(manager.files["test"].left, 8);
     }
 
     #[tokio::test]
@@ -1137,6 +1308,7 @@ mod tests {
             downloaded: 0,
             uploaded: 0,
             left: total_length,
+            selected_pieces: vec![true; total_length.div_ceil(piece_length as u64) as usize],
             finished_pieces: vec![false; total_length.div_ceil(piece_length as u64) as usize],
             verified_pieces: vec![false; total_length.div_ceil(piece_length as u64) as usize],
             download_speed: 0,
@@ -1171,6 +1343,7 @@ mod tests {
             downloaded: 0,
             uploaded: 0,
             left: 5,
+            selected_pieces: vec![true],
             finished_pieces: vec![false],
             verified_pieces: vec![false],
             download_speed: 0,
@@ -1204,6 +1377,31 @@ mod tests {
         );
         assert_eq!(file.downloaded, 5);
         assert_eq!(file.left, 0);
+    }
+
+    #[tokio::test]
+    async fn verified_write_rejects_an_unselected_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = single_file_item(
+            temp_dir.path(),
+            "unselected.bin",
+            5,
+            vec![sha1(b"hello")],
+            5,
+        );
+        file.selected_pieces = vec![false];
+        file.refresh_selection_progress();
+
+        assert_eq!(
+            FileManager::verify_and_write_piece(&mut file, 0, b"hello")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "piece is not selected for download"
+        );
+        assert_eq!(file.left, 0);
+        assert_eq!(file.status, FileDownloadStatus::Completed);
+        assert!(!temp_dir.path().join("unselected.bin").exists());
     }
 
     #[tokio::test]
@@ -1273,6 +1471,7 @@ mod tests {
             downloaded: 0,
             uploaded: 0,
             left: 8,
+            selected_pieces: vec![true; 2],
             finished_pieces: vec![false; 2],
             verified_pieces: vec![false; 2],
             download_speed: 0,

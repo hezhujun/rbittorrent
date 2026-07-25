@@ -49,10 +49,11 @@ fn create_file_item(
     download_directory: &std::path::Path,
     metainfo: Metainfo,
     info_hash: [u8; 20],
+    selected_pieces: Vec<bool>,
 ) -> FileItem {
     let total_size = total_size(&metainfo);
     let piece_count = metainfo.info.pieces.len();
-    FileItem {
+    let mut file = FileItem {
         id: hex::encode(info_hash),
         metainfo,
         metainfo_file_path: torrent_path.map(|path| path.to_string_lossy().into_owned()),
@@ -62,12 +63,15 @@ fn create_file_item(
         downloaded: 0,
         uploaded: 0,
         left: total_size,
+        selected_pieces,
         finished_pieces: vec![false; piece_count],
         verified_pieces: vec![false; piece_count],
         download_speed: 0,
         upload_speed: 0,
         piece_to_files_map: OnceCell::new(),
-    }
+    };
+    file.refresh_selection_progress();
+    file
 }
 
 fn create_peer_id() -> [u8; 20] {
@@ -127,6 +131,7 @@ async fn run(
         mut started_trackers,
         bootstrap_response,
         static_peers,
+        selected_pieces,
     ) = if source.starts_with("magnet:") {
         let magnet = MagnetLink::parse(&source)?;
         let bootstrap = bootstrap_magnet(
@@ -141,6 +146,7 @@ async fn run(
             Duration::from_secs(60),
         )
         .await?;
+        let selected_pieces = magnet.selected_piece_mask(&bootstrap.metainfo.info)?;
         let (tracker_tiers, started_trackers, response, static_peers) =
             match bootstrap.tracker_announce {
                 Some(announce) => (
@@ -165,6 +171,7 @@ async fn run(
             started_trackers,
             response,
             static_peers,
+            selected_pieces,
         )
     } else {
         let torrent_path = PathBuf::from(&source);
@@ -175,6 +182,7 @@ async fn run(
         let metainfo =
             Metainfo::try_from(BittorrentValue::try_from(BencodeValue::decode(&encoded)?)?)?;
         let tracker_tiers = metainfo.tracker_tiers();
+        let selected_pieces = vec![true; metainfo.info.pieces.len()];
         (
             metainfo,
             info_hash,
@@ -184,6 +192,7 @@ async fn run(
             std::collections::HashSet::new(),
             None,
             Vec::new(),
+            selected_pieces,
         )
     };
     let file = create_file_item(
@@ -191,6 +200,7 @@ async fn run(
         &download_directory,
         metainfo,
         info_hash,
+        selected_pieces,
     );
     let file_id = file.id.clone();
     file_manager.add_file(file).await?;
@@ -385,10 +395,12 @@ mod tests {
             std::path::Path::new("downloads"),
             metainfo,
             [3; 20],
+            vec![true, true],
         );
 
         assert_eq!(file.total_size, 7);
         assert_eq!(file.left, 7);
+        assert_eq!(file.selected_pieces, vec![true, true]);
         assert_eq!(file.finished_pieces, vec![false, false]);
         assert_eq!(file.verified_pieces, vec![false, false]);
     }

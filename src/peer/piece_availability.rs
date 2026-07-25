@@ -33,11 +33,23 @@ impl PieceClaims {
         &mut self,
         peer: &PeerPieceAvailability,
     ) -> Result<Option<usize>, Box<dyn Error>> {
+        self.claim_next_selected(peer, &vec![true; self.completed.len()])
+    }
+
+    pub fn claim_next_selected(
+        &mut self,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
         if peer.pieces.len() != self.completed.len() {
             return Err("piece claim and peer piece counts must match".into());
         }
+        if selected.len() != self.completed.len() {
+            return Err("selected and completed piece counts must match".into());
+        }
         let next = (0..self.completed.len()).find(|piece_index| {
-            peer.pieces[*piece_index]
+            selected[*piece_index]
+                && peer.pieces[*piece_index]
                 && !self.completed[*piece_index]
                 && !self.claimed[*piece_index]
         });
@@ -125,15 +137,29 @@ impl PeerPieceAvailability {
         &self,
         local_pieces: &[bool],
     ) -> Result<Option<usize>, Box<dyn Error>> {
+        self.select_next_selected_piece(local_pieces, &vec![true; local_pieces.len()])
+    }
+
+    pub fn select_next_selected_piece(
+        &self,
+        local_pieces: &[bool],
+        selected_pieces: &[bool],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
         if local_pieces.len() != self.pieces.len() {
             return Err("local and peer piece counts must match".into());
+        }
+        if selected_pieces.len() != self.pieces.len() {
+            return Err("selected and peer piece counts must match".into());
         }
 
         Ok(self
             .pieces
             .iter()
             .zip(local_pieces)
-            .position(|(peer_has_piece, local_has_piece)| *peer_has_piece && !*local_has_piece))
+            .zip(selected_pieces)
+            .position(|((peer_has_piece, local_has_piece), selected)| {
+                *selected && *peer_has_piece && !*local_has_piece
+            }))
     }
 }
 
@@ -274,6 +300,33 @@ mod tests {
         assert_eq!(
             claims.release(0).unwrap_err().to_string(),
             "piece is not claimed"
+        );
+    }
+
+    #[test]
+    fn piece_claims_skip_pieces_not_selected_for_download() {
+        let mut peer = PeerPieceAvailability::new(3);
+        peer.apply_bitfield(&[0b1110_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false, false, false]);
+
+        assert_eq!(
+            claims
+                .claim_next_selected(&peer, &[false, true, false])
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            claims
+                .claim_next_selected(&peer, &[false, true, false])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            claims
+                .claim_next_selected(&peer, &[true, false])
+                .unwrap_err()
+                .to_string(),
+            "selected and completed piece counts must match"
         );
     }
 
