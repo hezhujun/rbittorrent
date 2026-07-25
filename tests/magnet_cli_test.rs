@@ -1,0 +1,573 @@
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+
+use rbittorrent::bencode::BencodeValue;
+use rbittorrent::file_manager::{CachedPeer, FileItem, PeerSource};
+use rbittorrent::peer::extension::ExtendedHandshake;
+use rbittorrent::peer::handshake::Handshake;
+use rbittorrent::peer::message::PeerMessage;
+use rbittorrent::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+
+const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+#[tokio::test]
+async fn cli_downloads_file_from_x_pe_magnet() {
+    let piece = b"hello";
+    let raw_info = BencodeValue::Dict(BTreeMap::from([
+        (
+            b"length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"name".to_vec(),
+            BencodeValue::String(b"magnet.bin".to_vec()),
+        ),
+        (
+            b"piece length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"pieces".to_vec(),
+            BencodeValue::String(Sha1::digest(piece).to_vec()),
+        ),
+    ]))
+    .encode();
+    let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+    let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let peer_address = peer_listener.local_addr().unwrap();
+    let peer_task = tokio::spawn({
+        let raw_info = raw_info.clone();
+        async move {
+            let (mut metadata_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut metadata_stream).await.unwrap();
+            let mut metadata_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            metadata_handshake.enable_extension_protocol();
+            metadata_handshake
+                .write_to(&mut metadata_stream)
+                .await
+                .unwrap();
+            PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(raw_info.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: raw_info.len() as u64,
+                block: raw_info,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+
+            let (mut file_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut file_stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: piece.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+        }
+    });
+    let download_directory = tempfile::tempdir().unwrap();
+    let magnet = format!(
+        "magnet:?xt=urn:btih:{}&x.pe={}:{}",
+        hex::encode(info_hash),
+        peer_address.ip(),
+        peer_address.port()
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .arg(magnet)
+        .arg(download_directory.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let output_path = download_directory.path().join("magnet.bin");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(piece) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CLI magnet download timed out");
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    peer_task.await.unwrap();
+    assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
+}
+
+#[tokio::test]
+async fn cli_downloads_magnet_file_from_http_tracker_peer() {
+    let piece = b"world";
+    let raw_info = BencodeValue::Dict(BTreeMap::from([
+        (
+            b"length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"name".to_vec(),
+            BencodeValue::String(b"tracker-magnet.bin".to_vec()),
+        ),
+        (
+            b"piece length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"pieces".to_vec(),
+            BencodeValue::String(Sha1::digest(piece).to_vec()),
+        ),
+    ]))
+    .encode();
+    let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+    let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let peer_address = peer_listener.local_addr().unwrap();
+    let tracker_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let tracker_address = tracker_listener.local_addr().unwrap();
+
+    let tracker_task = tokio::spawn(async move {
+        let (mut stream, _) = tracker_listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let length = stream.read(&mut buffer).await.unwrap();
+            if length == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..length]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&request);
+        assert!(request.contains("event=started"));
+        assert!(request.contains("left=1"));
+        let body = [
+            b"d8:intervali1800e5:peers6:".as_slice(),
+            &[127, 0, 0, 1],
+            &peer_address.port().to_be_bytes(),
+            b"e",
+        ]
+        .concat();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    });
+    let peer_task = tokio::spawn({
+        let raw_info = raw_info.clone();
+        async move {
+            let (mut metadata_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut metadata_stream).await.unwrap();
+            let mut metadata_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            metadata_handshake.enable_extension_protocol();
+            metadata_handshake
+                .write_to(&mut metadata_stream)
+                .await
+                .unwrap();
+            PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(raw_info.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+            PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: raw_info.len() as u64,
+                block: raw_info,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+
+            let (mut file_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut file_stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+        }
+    });
+    let download_directory = tempfile::tempdir().unwrap();
+    let tracker_url = format!("http://{tracker_address}/announce");
+    let magnet = format!(
+        "magnet:?xt=urn:btih:{}&tr={}",
+        hex::encode(info_hash),
+        urlencoding::encode(&tracker_url)
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .arg(magnet)
+        .arg(download_directory.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let output_path = download_directory.path().join("tracker-magnet.bin");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(piece) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("tracker CLI magnet download timed out");
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    tracker_task.await.unwrap();
+    peer_task.await.unwrap();
+    assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
+    let peer_cache_path = download_directory
+        .path()
+        .join(".rbittorrent")
+        .join(format!("{}.peers.json", hex::encode(info_hash)));
+    let cached: Vec<CachedPeer> =
+        serde_json::from_slice(&tokio::fs::read(peer_cache_path).await.unwrap()).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].peer.ip, peer_address.ip().to_string());
+    assert_eq!(cached[0].peer.port, peer_address.port());
+    assert_eq!(cached[0].peer.peer_id, Some(REMOTE_PEER_ID));
+    assert_eq!(cached[0].source, PeerSource::Tracker);
+    assert!(cached[0].last_successful_at.is_some());
+}
+
+#[tokio::test]
+async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
+    let pieces: [&[u8]; 2] = [b"hello", b"world"];
+    let piece_hashes = pieces
+        .iter()
+        .flat_map(|piece| Sha1::digest(piece).to_vec())
+        .collect();
+    let raw_info = BencodeValue::Dict(BTreeMap::from([
+        (
+            b"length".to_vec(),
+            BencodeValue::Integer(pieces.iter().map(|piece| piece.len()).sum::<usize>() as i64),
+        ),
+        (
+            b"name".to_vec(),
+            BencodeValue::String(b"resume-magnet.bin".to_vec()),
+        ),
+        (
+            b"piece length".to_vec(),
+            BencodeValue::Integer(pieces[0].len() as i64),
+        ),
+        (b"pieces".to_vec(), BencodeValue::String(piece_hashes)),
+    ]))
+    .encode();
+    let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+    let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let peer_address = peer_listener.local_addr().unwrap();
+    let peer_task = tokio::spawn({
+        let raw_info = raw_info.clone();
+        async move {
+            let (mut metadata_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut metadata_stream).await.unwrap();
+            let mut metadata_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            metadata_handshake.enable_extension_protocol();
+            metadata_handshake
+                .write_to(&mut metadata_stream)
+                .await
+                .unwrap();
+            PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(raw_info.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: raw_info.len() as u64,
+                block: raw_info,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+
+            let (mut first_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut first_stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut first_stream)
+            .await
+            .unwrap();
+            PeerMessage::Bitfield { bytes: vec![0xc0] }
+                .write_to(&mut first_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut first_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut first_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut first_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: pieces[0].len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: pieces[0].to_vec(),
+            }
+            .write_to(&mut first_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut first_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            drop(first_stream);
+
+            let (mut second_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut second_stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut second_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut second_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Bitfield { bytes: vec![0x80] }
+            );
+            PeerMessage::Bitfield { bytes: vec![0xc0] }
+                .write_to(&mut second_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut second_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut second_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut second_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 1,
+                    begin: 0,
+                    length: pieces[1].len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 1,
+                begin: 0,
+                block: pieces[1].to_vec(),
+            }
+            .write_to(&mut second_stream)
+            .await
+            .unwrap();
+        }
+    });
+    let download_directory = tempfile::tempdir().unwrap();
+    let first_magnet = format!(
+        "magnet:?xt=urn:btih:{}&x.pe={}:{}",
+        hex::encode(info_hash),
+        peer_address.ip(),
+        peer_address.port()
+    );
+    let mut first_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .arg(first_magnet)
+        .arg(download_directory.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let task_state_path = download_directory
+        .path()
+        .join("resume-magnet.bin.rbittorrent");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(encoded) = tokio::fs::read(&task_state_path).await
+                && let Ok(file) = serde_json::from_slice::<FileItem>(&encoded)
+                && file.verified_pieces == vec![true, false]
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first CLI run did not persist its completed piece");
+    first_child.kill().await.unwrap();
+    first_child.wait().await.unwrap();
+
+    let cached_only_magnet = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
+    let mut second_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .arg(cached_only_magnet)
+        .arg(download_directory.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let output_path = download_directory.path().join("resume-magnet.bin");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(b"helloworld") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second CLI run did not finish the resumed download");
+    second_child.kill().await.unwrap();
+    second_child.wait().await.unwrap();
+    peer_task.await.unwrap();
+
+    let restored: FileItem =
+        serde_json::from_slice(&tokio::fs::read(task_state_path).await.unwrap()).unwrap();
+    assert_eq!(restored.verified_pieces, vec![true, true]);
+    assert_eq!(restored.downloaded, 10);
+    assert_eq!(restored.left, 0);
+}

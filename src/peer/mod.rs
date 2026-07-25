@@ -3,6 +3,7 @@ pub mod download;
 pub mod extension;
 pub mod handshake;
 pub mod message;
+pub mod metadata;
 pub mod peer_id;
 pub mod piece_availability;
 pub mod session;

@@ -1,13 +1,31 @@
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use crate::metainfo::{Metainfo, MetainfoFile};
 use crate::peer::block::verify_piece_hash;
+use crate::tracker::response::PeerInfo;
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerSource {
+    Tracker,
+    Explicit,
+    SuccessfulConnection,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedPeer {
+    pub peer: PeerInfo,
+    pub source: PeerSource,
+    pub last_successful_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileDownloadStatus {
     Init,
     Downloading,
@@ -15,7 +33,7 @@ pub enum FileDownloadStatus {
     Failed,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileItem {
     pub id: String,
     pub metainfo: Metainfo,
@@ -166,22 +184,197 @@ impl FileManager {
     }
 
     pub async fn load_data(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let data = tokio::fs::read(&self.data_path).await?;
+        let data = match tokio::fs::read(&self.data_path).await {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.files.clear();
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let files: HashMap<String, FileItem> = serde_json::from_slice(&data)?;
         self.files = files;
         Ok(())
     }
 
     pub async fn save_data(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new(&self.data_path);
+        let state_directory = path
+            .parent()
+            .ok_or("file manager data path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
         let data = serde_json::to_vec_pretty(&self.files)?;
-        tokio::fs::write(&self.data_path, data).await?;
+        let temporary_path = path.with_extension("json.tmp");
+        tokio::fs::write(&temporary_path, data).await?;
+        tokio::fs::rename(temporary_path, path).await?;
+        Ok(())
+    }
+
+    pub async fn save_file_state(&self, file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        files.insert(file.id.clone(), file.clone());
+
+        let manifest_path = Path::new(&self.data_path);
+        let state_directory = manifest_path
+            .parent()
+            .ok_or("file manager data path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+        let manifest_temporary = manifest_path.with_extension("json.tmp");
+        tokio::fs::write(&manifest_temporary, serde_json::to_vec_pretty(&files)?).await?;
+        tokio::fs::rename(manifest_temporary, manifest_path).await?;
+
+        let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
+        let task_path =
+            Path::new(download_directory).join(format!("{}.rbittorrent", file.metainfo.info.name));
+        let task_temporary = task_path.with_extension("rbittorrent.tmp");
+        tokio::fs::write(&task_temporary, serde_json::to_vec_pretty(file)?).await?;
+        tokio::fs::rename(task_temporary, task_path).await?;
+        Ok(())
+    }
+
+    pub fn metadata_path(&self, info_hash: [u8; 20]) -> PathBuf {
+        let state_directory = Path::new(&self.data_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        state_directory.join(format!("{}.metadata", hex::encode(info_hash)))
+    }
+
+    pub fn peers_path(&self, info_hash: [u8; 20]) -> PathBuf {
+        let state_directory = Path::new(&self.data_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        state_directory.join(format!("{}.peers.json", hex::encode(info_hash)))
+    }
+
+    pub async fn load_peers(
+        &self,
+        info_hash: [u8; 20],
+    ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
+        let encoded = match tokio::fs::read(self.peers_path(info_hash)).await {
+            Ok(encoded) => encoded,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let peers: Vec<CachedPeer> = serde_json::from_slice(&encoded)?;
+        Self::normalize_cached_peers(peers)
+    }
+
+    pub async fn save_peers(
+        &self,
+        info_hash: [u8; 20],
+        peers: &[CachedPeer],
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let peers = Self::normalize_cached_peers(peers.to_vec())?;
+        let path = self.peers_path(info_hash);
+        let state_directory = path
+            .parent()
+            .ok_or("peer cache path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+
+        let temporary_path = path.with_extension("peers.tmp");
+        let encoded = serde_json::to_vec_pretty(&peers)?;
+        tokio::fs::write(&temporary_path, encoded).await?;
+        tokio::fs::rename(&temporary_path, &path).await?;
+        Ok(path)
+    }
+
+    pub async fn record_successful_peer(
+        &self,
+        info_hash: [u8; 20],
+        peer: PeerInfo,
+        successful_at: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut peers = self.load_peers(info_hash).await?;
+        peers.push(CachedPeer {
+            peer,
+            source: PeerSource::SuccessfulConnection,
+            last_successful_at: Some(successful_at),
+        });
+        self.save_peers(info_hash, &peers).await?;
+        Ok(())
+    }
+
+    fn normalize_cached_peers(
+        peers: Vec<CachedPeer>,
+    ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
+        let mut unique = Vec::<CachedPeer>::new();
+        let mut indices = HashMap::<(IpAddr, u16), usize>::new();
+        for cached in peers {
+            if cached.peer.port == 0 {
+                return Err("cached peer port must be positive".into());
+            }
+            let ip: IpAddr = cached
+                .peer
+                .ip
+                .parse()
+                .map_err(|_| "cached peer IP address is invalid")?;
+            let key = (ip, cached.peer.port);
+            if let Some(index) = indices.get(&key).copied() {
+                let existing = &mut unique[index];
+                if existing.peer.peer_id.is_none() {
+                    existing.peer.peer_id = cached.peer.peer_id;
+                }
+                existing.last_successful_at =
+                    existing.last_successful_at.max(cached.last_successful_at);
+            } else {
+                indices.insert(key, unique.len());
+                unique.push(cached);
+            }
+        }
+        Ok(unique)
+    }
+
+    pub async fn load_metadata(
+        &self,
+        info_hash: [u8; 20],
+    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        let metadata = match tokio::fs::read(self.metadata_path(info_hash)).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Self::verify_metadata(&metadata, info_hash)?;
+        Ok(Some(metadata))
+    }
+
+    pub async fn save_metadata(
+        &self,
+        info_hash: [u8; 20],
+        metadata: &[u8],
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Self::verify_metadata(metadata, info_hash)?;
+        let path = self.metadata_path(info_hash);
+        let state_directory = path
+            .parent()
+            .ok_or("metadata cache path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+
+        let temporary_path = path.with_extension("metadata.tmp");
+        tokio::fs::write(&temporary_path, metadata).await?;
+        tokio::fs::rename(&temporary_path, &path).await?;
+        Ok(path)
+    }
+
+    fn verify_metadata(
+        metadata: &[u8],
+        expected_info_hash: [u8; 20],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let actual_info_hash: [u8; 20] = Sha1::digest(metadata).into();
+        if actual_info_hash != expected_info_hash {
+            return Err("cached metadata does not match the expected info hash".into());
+        }
         Ok(())
     }
 }
 
 impl FileManager {
     pub async fn add_file(&mut self, mut file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        if self.files.contains_key(&file.id) {
+        if let Some(restored) = self.files.get(&file.id) {
+            Self::validate_restored_file(&file, restored)?;
             return Ok(());
         }
 
@@ -213,7 +406,7 @@ impl FileManager {
                     if file_item.id != file.id {
                         return Err("file id not match".into());
                     }
-                    // todo: 更新文件信息
+                    Self::validate_restored_file(&file, &file_item)?;
                     file = file_item;
                 }
                 Err(_e) => {}
@@ -225,6 +418,55 @@ impl FileManager {
 
         self.files.insert(file.id.clone(), file);
         self.save_data().await?;
+        Ok(())
+    }
+
+    fn validate_restored_file(
+        current: &FileItem,
+        restored: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if restored.id != current.id {
+            return Err("restored file info hash does not match".into());
+        }
+        if restored.metainfo.info != current.metainfo.info {
+            return Err("restored file metadata does not match".into());
+        }
+        if restored.dir_path != current.dir_path {
+            return Err("restored file download directory does not match".into());
+        }
+        if restored.total_size != current.total_size {
+            return Err("restored file total size does not match".into());
+        }
+        let piece_count = current.metainfo.info.pieces.len();
+        if restored.finished_pieces.len() != piece_count
+            || restored.verified_pieces.len() != piece_count
+        {
+            return Err("restored file piece state length does not match metadata".into());
+        }
+        if restored.finished_pieces != restored.verified_pieces {
+            return Err("restored finished and verified piece states differ".into());
+        }
+
+        let piece_length = u64::try_from(current.metainfo.info.piece_length)
+            .map_err(|_| "piece length must be positive")?;
+        let mut verified_bytes = 0_u64;
+        for (index, verified) in restored.verified_pieces.iter().enumerate() {
+            if *verified {
+                let piece_start = u64::try_from(index)?
+                    .checked_mul(piece_length)
+                    .ok_or("restored piece offset overflow")?;
+                let piece_size = current
+                    .total_size
+                    .saturating_sub(piece_start)
+                    .min(piece_length);
+                verified_bytes = verified_bytes
+                    .checked_add(piece_size)
+                    .ok_or("restored verified size overflow")?;
+            }
+        }
+        if restored.left != restored.total_size.saturating_sub(verified_bytes) {
+            return Err("restored left bytes do not match verified pieces".into());
+        }
         Ok(())
     }
 
@@ -450,6 +692,421 @@ mod tests {
 
     fn sha1(bytes: &[u8]) -> [u8; 20] {
         Sha1::digest(bytes).into()
+    }
+
+    #[tokio::test]
+    async fn file_manager_round_trips_verified_raw_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let metadata = b"d4:name5:hello7:privatei0ee";
+        let info_hash = sha1(metadata);
+
+        assert_eq!(manager.load_metadata(info_hash).await.unwrap(), None);
+        let path = manager.save_metadata(info_hash, metadata).await.unwrap();
+
+        assert_eq!(
+            path,
+            directory
+                .path()
+                .join(".rbittorrent")
+                .join(format!("{}.metadata", hex::encode(info_hash)))
+        );
+        assert_eq!(
+            manager.load_metadata(info_hash).await.unwrap(),
+            Some(metadata.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_loads_missing_task_manifest_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+
+        manager.load_data().await.unwrap();
+
+        assert!(manager.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_manager_accepts_consistent_restored_download_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(
+            directory.path(),
+            "resume.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"xyz")],
+            8,
+        );
+        let mut restored = single_file_item(
+            directory.path(),
+            "resume.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"xyz")],
+            8,
+        );
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.downloaded = 5;
+        restored.left = 3;
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_manager_rejects_inconsistent_restored_piece_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        let mut restored =
+            single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        restored.finished_pieces[0] = true;
+        manager.files.insert(current.id.clone(), restored);
+
+        assert_eq!(
+            manager.add_file(current).await.unwrap_err().to_string(),
+            "restored finished and verified piece states differ"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_does_not_require_downloaded_plus_left_to_equal_total() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        let mut restored =
+            single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        restored.downloaded = 8;
+        restored.left = 5;
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_manager_atomically_updates_one_task_without_losing_others() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut first = single_file_item(directory.path(), "first.bin", 5, vec![sha1(b"hello")], 5);
+        first.id = "first".to_string();
+        let mut second = single_file_item(directory.path(), "second.bin", 3, vec![sha1(b"xyz")], 3);
+        second.id = "second".to_string();
+        manager.save_file_state(&first).await.unwrap();
+        manager.save_file_state(&second).await.unwrap();
+
+        first.finished_pieces[0] = true;
+        first.verified_pieces[0] = true;
+        first.downloaded = 5;
+        first.left = 0;
+        first.status = FileDownloadStatus::Completed;
+        manager.save_file_state(&first).await.unwrap();
+
+        let files: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
+        assert_eq!(files.get("first"), Some(&first));
+        assert_eq!(files.get("second"), Some(&second));
+        let task_path = directory.path().join("first.bin.rbittorrent");
+        let saved_first: FileItem =
+            serde_json::from_slice(&tokio::fs::read(task_path).await.unwrap()).unwrap();
+        assert_eq!(saved_first, first);
+        assert!(!data_path.with_extension("json.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn file_manager_rejects_corrupt_metadata_on_save_and_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = sha1(b"expected");
+
+        assert_eq!(
+            manager
+                .save_metadata(info_hash, b"corrupt")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cached metadata does not match the expected info hash"
+        );
+
+        let path = manager.metadata_path(info_hash);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, b"corrupt").await.unwrap();
+        assert_eq!(
+            manager
+                .load_metadata(info_hash)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cached metadata does not match the expected info hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_loads_and_deduplicates_cached_peers() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [7; 20];
+        let path = manager.peers_path(info_hash);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let peers = vec![
+            CachedPeer {
+                peer: PeerInfo {
+                    peer_id: None,
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::Tracker,
+                last_successful_at: Some(10),
+            },
+            CachedPeer {
+                peer: PeerInfo {
+                    peer_id: Some([3; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::SuccessfulConnection,
+                last_successful_at: Some(20),
+            },
+            CachedPeer {
+                peer: PeerInfo {
+                    peer_id: None,
+                    ip: "::1".to_string(),
+                    port: 6882,
+                },
+                source: PeerSource::Explicit,
+                last_successful_at: None,
+            },
+        ];
+        tokio::fs::write(&path, serde_json::to_vec(&peers).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.load_peers(info_hash).await.unwrap(),
+            vec![
+                CachedPeer {
+                    peer: PeerInfo {
+                        peer_id: Some([3; 20]),
+                        ip: "127.0.0.1".to_string(),
+                        port: 6881,
+                    },
+                    source: PeerSource::Tracker,
+                    last_successful_at: Some(20),
+                },
+                peers[2].clone(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_rejects_invalid_cached_peer_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [8; 20];
+        let path = manager.peers_path(info_hash);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let invalid = vec![CachedPeer {
+            peer: PeerInfo {
+                peer_id: None,
+                ip: "not-an-ip".to_string(),
+                port: 6881,
+            },
+            source: PeerSource::Tracker,
+            last_successful_at: None,
+        }];
+        tokio::fs::write(path, serde_json::to_vec(&invalid).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.load_peers(info_hash).await.unwrap_err().to_string(),
+            "cached peer IP address is invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_atomically_saves_normalized_peer_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [9; 20];
+        let peers = vec![
+            CachedPeer {
+                peer: PeerInfo {
+                    peer_id: None,
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::Tracker,
+                last_successful_at: None,
+            },
+            CachedPeer {
+                peer: PeerInfo {
+                    peer_id: Some([4; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::SuccessfulConnection,
+                last_successful_at: Some(30),
+            },
+        ];
+
+        let path = manager.save_peers(info_hash, &peers).await.unwrap();
+
+        assert_eq!(path, manager.peers_path(info_hash));
+        assert!(!path.with_extension("peers.tmp").exists());
+        assert_eq!(
+            manager.load_peers(info_hash).await.unwrap(),
+            vec![CachedPeer {
+                peer: PeerInfo {
+                    peer_id: Some([4; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::Tracker,
+                last_successful_at: Some(30),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_does_not_replace_peer_cache_with_invalid_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [10; 20];
+        let valid = vec![CachedPeer {
+            peer: PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 6881,
+            },
+            source: PeerSource::Tracker,
+            last_successful_at: None,
+        }];
+        manager.save_peers(info_hash, &valid).await.unwrap();
+        let invalid = vec![CachedPeer {
+            peer: PeerInfo {
+                peer_id: None,
+                ip: "invalid".to_string(),
+                port: 6881,
+            },
+            source: PeerSource::Tracker,
+            last_successful_at: None,
+        }];
+
+        assert_eq!(
+            manager
+                .save_peers(info_hash, &invalid)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cached peer IP address is invalid"
+        );
+        assert_eq!(manager.load_peers(info_hash).await.unwrap(), valid);
+    }
+
+    #[tokio::test]
+    async fn file_manager_records_successful_peer_id_and_latest_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [11; 20];
+        manager
+            .save_peers(
+                info_hash,
+                &[CachedPeer {
+                    peer: PeerInfo {
+                        peer_id: None,
+                        ip: "127.0.0.1".to_string(),
+                        port: 6881,
+                    },
+                    source: PeerSource::Tracker,
+                    last_successful_at: Some(10),
+                }],
+            )
+            .await
+            .unwrap();
+
+        manager
+            .record_successful_peer(
+                info_hash,
+                PeerInfo {
+                    peer_id: Some([5; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        manager
+            .record_successful_peer(
+                info_hash,
+                PeerInfo {
+                    peer_id: Some([5; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                15,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.load_peers(info_hash).await.unwrap(),
+            vec![CachedPeer {
+                peer: PeerInfo {
+                    peer_id: Some([5; 20]),
+                    ip: "127.0.0.1".to_string(),
+                    port: 6881,
+                },
+                source: PeerSource::Tracker,
+                last_successful_at: Some(20),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_manager_records_previously_unknown_successful_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let info_hash = [12; 20];
+        let peer = PeerInfo {
+            peer_id: Some([6; 20]),
+            ip: "::1".to_string(),
+            port: 6882,
+        };
+
+        manager
+            .record_successful_peer(info_hash, peer.clone(), 30)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.load_peers(info_hash).await.unwrap(),
+            vec![CachedPeer {
+                peer,
+                source: PeerSource::SuccessfulConnection,
+                last_successful_at: Some(30),
+            }]
+        );
     }
 
     fn single_file_item(

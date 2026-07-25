@@ -3,6 +3,8 @@ pub mod bittorrent_value;
 pub mod file_manager;
 pub mod lifecycle;
 pub mod logging;
+pub mod magnet;
+pub mod magnet_bootstrap;
 pub mod metainfo;
 pub mod peer;
 pub mod tracker;

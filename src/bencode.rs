@@ -88,12 +88,17 @@ impl BencodeValue {
     }
 
     pub fn decode(encoded: &[u8]) -> Result<Self, Box<dyn Error>> {
-        let mut index = 0;
-        let value = Self::decode_inner(encoded, &mut index)?;
+        let (value, index) = Self::decode_prefix(encoded)?;
         if index != encoded.len() {
             return Err("trailing data after bencode value".into());
         }
         Ok(value)
+    }
+
+    pub fn decode_prefix(encoded: &[u8]) -> Result<(Self, usize), Box<dyn Error>> {
+        let mut index = 0;
+        let value = Self::decode_inner(encoded, &mut index)?;
+        Ok((value, index))
     }
 
     fn decode_inner(encoded: &[u8], index: &mut usize) -> Result<Self, Box<dyn Error>> {

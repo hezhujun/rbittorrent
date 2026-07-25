@@ -284,6 +284,69 @@
 - [x] 每个 `PeerSession` 独立保存远端扩展名称到消息 ID 的映射；重复握手增量新增/替换非零 ID、用零禁用，并保留未提及的已有映射。
 - [x] 与本地真实 WebTorrent peer 完成 BEP 10 实战：解析含两个有效映射的远端扩展握手，随后完成 1 MiB/64 pieces 下载；输出与源文件 SHA-256 均为 `40614ae33698d083e941b628ff1d436cbb32f8eadcde0d3fb9549471504ad14f`。
 
+## BEP 9：Peer Metadata 与 Magnet
+
+- [x] 解析 v1 magnet 必填 exact topic：从可重复 `xt` 中查找 `urn:btih:`，将 40 位十六进制值解码为原始 20 字节 info hash，并拒绝错误 scheme、缺失、长度或字符。
+- [x] 支持历史 magnet 使用的 32 字符 base32 btih：大小写不敏感，按 `A-Z,2-7` 将 160 bit 解码为原始 20 字节，并拒绝 padding 或非法字符。
+- [x] 解析可选显示名 `dn`、按出现顺序保留重复 tracker `tr`，并将重复 `x.pe` 校验/拆分为 hostname、IPv4 或 `[IPv6]` 与非零端口。
+- [x] 扩展 BEP 10 握手模型以编码/解析可选顶层 `metadata_size`；出现时必须是可表示为 bencode 整数的正 `u64`，缺省表示 peer 尚未提供 metadata 大小。
+- [x] 生产扩展握手声明本地 `ut_metadata=1` 接收 ID；该 ID 只用于接收，对外发送 request 仍使用远端独立声明的映射。
+- [x] 每个 peer session 保存远端 `metadata_size`；增量握手省略该字段时保留原值，并拒绝同一会话声明不同大小。
+- [x] peer session 使用远端声明的 `ut_metadata` ID 发送指定 piece 的 request，并根据远端 `metadata_size` 拒绝越界索引。
+- [x] peer session 按规划器依次发送全部 metadata requests；不预分配消息列表，并逐次等待异步写入形成 backpressure。
+- [x] peer session 等待本地 `ut_metadata` ID 上的 data/reject，跳过交错的无关 peer 消息，并将 data 交给 metadata 收集器。
+- [x] 组合批量 request、响应收集、原始字节拼装和 SHA-1 校验，形成完整的单 peer metadata 下载循环。
+- [x] 将验证后的原始 info 字典解析为现有 `MetainfoContent`，并将 magnet `tr` 按出现顺序转换为 tracker tiers。
+- [x] 将 magnet `x.pe` 与 tracker peers 合并为统一候选列表；显式 peers 优先，按 `(host, port)` 去重，并保留 tracker 提供的 peer id。
+- [x] 使用 magnet info hash、peer id 和监听端口向 `tr` 发出 started announce；总大小未知时以 `left=1` 表示仍需下载，并保留 tracker lifecycle 状态。
+- [x] 连接单个候选 peer，等待 `ut_metadata`/`metadata_size` 后下载并校验 metadata；在未知 piece 数阶段延迟处理提前到达的 Bitfield/Have。
+- [x] 按候选顺序串行获取 metadata；单个 peer 失败后继续下一个，成功即返回，全部失败时汇总各地址的错误原因。
+- [x] 在独立 `magnet_bootstrap` 模块组合 tracker announce、`x.pe`、peer failover、metadata 校验和 `Metainfo` 转换；tracker 失败时可回退显式 peer。
+- [x] CLI 识别 `.torrent` 路径或 magnet URI，并将带 `tr` 的 magnet bootstrap 结果接入现有文件下载生命周期。
+- [x] 新增无 tracker 的静态 peer 生命周期入口，复用 peer 服务和文件校验，同时不创建伪 tracker 响应或周期 announce。
+- [x] CLI 根据 bootstrap 结果选择 tracker 生命周期或仅 `x.pe` 的静态 peer 生命周期，并统一后续进度和错误输出。
+- [x] CLI 级本地集成测试验证仅 `x.pe` 的 magnet：真实进程先获取 metadata，再重连同一 mock peer 下载并校验文件。
+- [x] magnet bootstrap 在校验 info hash 后保留原始 `info` 字典字节，不通过解析/重编码重建 metadata，为后续声明大小和上传 metadata 做准备。
+- [x] 拥有且校验过完整 metadata 时，在 inbound/outbound 生产扩展握手中同时声明原始 `info` 字节长度；未持有 metadata 时省略 `metadata_size`。
+- [x] 根据远端 metadata request 从已验证的原始 `info` 字节切出对应 16 KiB block；无 metadata、空 metadata 或 piece 越界时生成同 piece 的 reject。
+- [x] PeerSession 处理发往本地 `ut_metadata` ID 的 request，并使用远端握手声明的独立 extension ID 发回 data/reject。
+- [x] 将校验后的原始 metadata 以 `Arc<[u8]>` 只读共享给生产 peer sessions；主消息循环自动处理 metadata request，且握手大小与实际响应来自同一份字节。
+- [x] 新增以 info hash 为文件名的原始 metadata 本地缓存；写入前和读取后均重新校验 SHA-1，并拒绝损坏或不匹配的缓存。
+
+### 断点续传与 peer 恢复
+
+- [x] 将 metadata 二进制缓存纳入 `FileManager` 的统一持久化接口；保留原始字节文件，避免 JSON 解码/重编码改变 info hash。
+- [x] magnet 启动时先读取并校验 metadata 缓存；命中后跳过 metadata peer 下载，未命中时正常下载并立即写入缓存。
+- [x] 定义按 info hash 隔离的 peer 缓存状态，保存 peer 地址、来源和最后成功时间；加载时拒绝非法地址并按 `(IP, port)` 去重。
+- [x] `FileManager` 保存 peer 缓存前统一校验并去重，使用临时文件加 rename 原子替换 JSON；无效新数据不会覆盖已有缓存。
+- [x] magnet bootstrap 将 tracker 与数值 IP `x.pe` 发现的 peers 合并进缓存；hostname 仍可用于当次 metadata 获取，但在生产连接器支持解析前不写恢复缓存。
+- [x] `FileManager` 可原子记录成功连接，补齐已有 peer id、保留来源并只推进较新的成功时间；未知 peer 以 `successful_connection` 来源新增。
+- [x] outbound 连接任务将握手确认的 peer 返回父调度器，由父循环串行持久化 peer id 与最后成功时间，避免并发读改写覆盖。
+- [x] magnet 恢复时按“缓存 peer、当前 `x.pe`、tracker peer”排序并去重；tracker 暂时失败时可用缓存/显式 peer 继续，成功时也将合并候选交给首次下载生命周期。
+- [x] peer session 调度器通过 watch channel 发布实时活跃任务数，在启动、结束和 shutdown 清理后更新；容量判断不使用缓存或候选 peer 数。
+- [x] 订阅活跃 session 数；低于目标并发数时向 tracker 重新查询并补充候选 peers。
+- [x] 单次 tracker 补充查询仅在活跃 session 数低于目标时执行；已启动 tracker 使用普通 announce，不重复发送 Started，并返回独立 peer 批次。
+- [x] tracker 补充 watcher 订阅活跃 session 数变化，跌破目标时顺序执行查询并通过 channel 发布 peer 批次；同一 watcher 最多一个请求 in-flight。
+- [x] outbound 批次消费者持续处理初始与 tracker 补充 peers，并维护本次运行已尝试地址集合，避免跨批次重复连接。
+- [x] tracker 生命周期并行运行周期 announce、活跃数补充 watcher 和 outbound 批次消费者，错误或 shutdown 统一收敛。
+- [x] 为补充查询增加 30 秒最小间隔和单次 in-flight 限制；活跃数下降与定时检查共享限流，初始 peers 全失败且计数保持 0 时也能补充查询。
+- [x] CLI 启动时加载 `FileManager.files.json`（不存在视为空），按 info hash 恢复已有 `FileItem` 或登记新任务；任务表创建状态目录并使用临时文件原子替换。
+- [x] 恢复已有 `FileItem` 时校验 info 内容、下载目录、总大小、piece 位图长度、finished/verified 一致性，并由 verified pieces 校验 `left`；不要求 tracker 统计 `downloaded + left = total_size`。
+- [x] 每个 piece 通过 SHA-1、写入文件并更新内存状态后，原子持久化最新 `finished_pieces`、`verified_pieces`、`downloaded` 和 `left`；普通消息和上传不触发任务快照。
+- [x] `FileManager::save_file_state` 可原子更新单个任务的全局 manifest 与任务旁状态文件，并保留 manifest 中其他任务。
+- [x] 重启集成测试：第一次只完成部分 pieces 并保存 metadata/peer/下载状态，第二次不重复下载已验证 pieces，并可先用缓存 peer 继续。
+- [x] 使用 `tools/bep03-lab` 的真实 HTTP tracker 与 WebTorrent seeder 完成两次启动实战：第一次在 1/64 pieces（16 KiB）时停止，第二次仅提供 `xt`，命中 metadata/peer 缓存并只下载剩余 63 pieces；最终 1 MiB 文件 SHA-256 为 `40614ae33698d083e941b628ff1d436cbb32f8eadcde0d3fb9549471504ad14f`，与源文件一致。
+- [x] 编码和解析不带尾随数据的 metadata request/reject：使用 peer 分配的 extension ID，校验非负 `u32` piece，并按规范忽略未知 msg_type。
+- [x] 编码和解析 metadata data：解析 bencode 字典前缀，并将其后字节原样保留为 metadata block；校验 `total_size` 为正整数。
+- [x] 校验 metadata data 分块边界：每个普通块必须为 16 KiB，最后一块必须等于剩余长度，且 `piece` 不能超出 `total_size`。
+- [x] 根据 `metadata_size` 计算 piece 数量并按序生成 request；规划器只保存下一个 piece 下标，不预先分配请求列表。
+- [x] 按 piece 索引乱序收集 metadata data，忽略内容相同的重复块、拒绝冲突块，并在全部到齐后按序拼装原始字节。
+- [x] 直接对拼装出的原始 info 字典字节计算 SHA-1，并与 magnet info hash 比较；不经过 bencode 解码/重编码。
+- [x] 从 magnet tracker/peer 发现开始取得 metadata，再进入现有 torrent 下载生命周期。
+- [x] 与局域网真实 peer `192.0.2.214:6881` 完成 magnet 实战：取得 124,117 字节 metadata，解析总大小 1,624,159,974 字节/6,196 pieces，并下载校验 3 个 256 KiB pieces（786,432 字节）；当前吞吐约 20–25 秒/piece，留待后续定位。
+- [x] 为实战吞吐诊断增加 choke/unchoke、每个 block 到达、piece 请求启动及 hash 校验落盘的 debug 时间线。
+- [x] CLI 级本地 HTTP tracker 集成测试验证 magnet `started` announce 使用 `left=1`、解析 compact peer，并完成 metadata 与文件下载。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单
@@ -291,6 +354,7 @@
 - 更大的读缓冲、并行哈希和内存预分配策略。
 - 多 peer 并行调度、稀有优先、endgame 优化。
 - 错误类型统一、模块重构和公共 API 美化。
+- 清理严格 `cargo clippy --all-targets -- -D warnings` 报告的历史 lint；当前包含旧模块的类型复杂度、参数数量、可简化控制流和 API 风格提示，不在 BEP 9 收尾中穿插重构。
 - 数据库/更复杂的任务持久化。
 
 这些项目可以记录问题，但在协议功能完成前不作为当前任务。

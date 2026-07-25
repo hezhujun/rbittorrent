@@ -4,9 +4,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use once_cell::sync::OnceCell;
 use rbittorrent::bencode::BencodeValue;
 use rbittorrent::bittorrent_value::BittorrentValue;
-use rbittorrent::file_manager::{FileDownloadStatus, FileItem};
-use rbittorrent::lifecycle::run_bep03_lifecycle;
+use rbittorrent::file_manager::{FileDownloadStatus, FileItem, FileManager};
+use rbittorrent::lifecycle::{run_bep03_lifecycle, run_static_peer_lifecycle};
 use rbittorrent::logging;
+use rbittorrent::magnet::MagnetLink;
+use rbittorrent::magnet_bootstrap::bootstrap_magnet;
 use rbittorrent::metainfo::{Metainfo, MetainfoFile};
 use rbittorrent::peer::session::bind_peer_listener;
 use rbittorrent::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
@@ -20,17 +22,19 @@ const MAX_OUTBOUND_SESSIONS: usize = 40;
 
 fn parse_arguments(
     mut arguments: impl Iterator<Item = String>,
-) -> Result<(PathBuf, PathBuf), String> {
-    let torrent_path = arguments
+) -> Result<(String, PathBuf), String> {
+    let source = arguments
         .next()
-        .ok_or("usage: rbittorrent <torrent-file> <download-directory>")?;
+        .ok_or("usage: rbittorrent <torrent-file|magnet-uri> <download-directory>")?;
     let download_directory = arguments
         .next()
-        .ok_or("usage: rbittorrent <torrent-file> <download-directory>")?;
+        .ok_or("usage: rbittorrent <torrent-file|magnet-uri> <download-directory>")?;
     if arguments.next().is_some() {
-        return Err("usage: rbittorrent <torrent-file> <download-directory>".to_string());
+        return Err(
+            "usage: rbittorrent <torrent-file|magnet-uri> <download-directory>".to_string(),
+        );
     }
-    Ok((torrent_path.into(), download_directory.into()))
+    Ok((source, download_directory.into()))
 }
 
 fn total_size(metainfo: &Metainfo) -> u64 {
@@ -41,7 +45,7 @@ fn total_size(metainfo: &Metainfo) -> u64 {
 }
 
 fn create_file_item(
-    torrent_path: &std::path::Path,
+    torrent_path: Option<&std::path::Path>,
     download_directory: &std::path::Path,
     metainfo: Metainfo,
     info_hash: [u8; 20],
@@ -51,7 +55,7 @@ fn create_file_item(
     FileItem {
         id: hex::encode(info_hash),
         metainfo,
-        metainfo_file_path: Some(torrent_path.to_string_lossy().into_owned()),
+        metainfo_file_path: torrent_path.map(|path| path.to_string_lossy().into_owned()),
         dir_path: Some(download_directory.to_string_lossy().into_owned()),
         status: FileDownloadStatus::Init,
         total_size,
@@ -85,10 +89,10 @@ fn create_peer_id() -> [u8; 20] {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (torrent_path, download_directory) = parse_arguments(std::env::args().skip(1))?;
+    let (source, download_directory) = parse_arguments(std::env::args().skip(1))?;
     tokio::fs::create_dir_all(&download_directory).await?;
     let _log_guard = logging::init(&download_directory)?;
-    if let Err(error) = run(torrent_path, download_directory).await {
+    if let Err(error) = run(source, download_directory).await {
         tracing::error!(%error, "download stopped with fatal error");
         return Err(error);
     }
@@ -96,22 +100,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(
-    torrent_path: PathBuf,
+    source: String,
     download_directory: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
-        torrent = %torrent_path.display(),
+        source = %source,
         download_directory = %download_directory.display(),
         "download starting"
     );
-    let encoded = tokio::fs::read(&torrent_path).await?;
-    let info_hash = Metainfo::calculate_info_hash(&encoded)?;
-    let metainfo = Metainfo::try_from(BittorrentValue::try_from(BencodeValue::decode(&encoded)?)?)?;
-    let mut tracker_tiers = metainfo.tracker_tiers();
-    let file = create_file_item(&torrent_path, &download_directory, metainfo, info_hash);
-
     let listener = bind_peer_listener("0.0.0.0".parse()?, &[6881, 6882, 6883, 0]).await?;
     let local_peer_id = create_peer_id();
+    let tracker = TrackerManager::new();
+    let mut file_manager = FileManager::new(
+        download_directory
+            .join(".rbittorrent/files.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    file_manager.load_data().await?;
+    let (
+        metainfo,
+        info_hash,
+        verified_metadata,
+        torrent_path,
+        mut tracker_tiers,
+        mut started_trackers,
+        bootstrap_response,
+        static_peers,
+    ) = if source.starts_with("magnet:") {
+        let magnet = MagnetLink::parse(&source)?;
+        let bootstrap = bootstrap_magnet(
+            &magnet,
+            &tracker,
+            &file_manager,
+            local_peer_id,
+            listener.local_addr()?.port(),
+            MAX_MESSAGE_LENGTH,
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        )
+        .await?;
+        let (tracker_tiers, started_trackers, response, static_peers) =
+            match bootstrap.tracker_announce {
+                Some(announce) => (
+                    announce.tracker_tiers,
+                    announce.started_trackers,
+                    Some(announce.response),
+                    Vec::new(),
+                ),
+                None => (
+                    Vec::new(),
+                    std::collections::HashSet::new(),
+                    None,
+                    bootstrap.peer_candidates,
+                ),
+            };
+        (
+            bootstrap.metainfo,
+            magnet.info_hash,
+            Some(bootstrap.raw_info),
+            None,
+            tracker_tiers,
+            started_trackers,
+            response,
+            static_peers,
+        )
+    } else {
+        let torrent_path = PathBuf::from(&source);
+        let encoded = tokio::fs::read(&torrent_path).await?;
+        let info_hash = Metainfo::calculate_info_hash(&encoded)?;
+        let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
+        let verified_metadata = encoded[info_start..info_end].to_vec();
+        let metainfo =
+            Metainfo::try_from(BittorrentValue::try_from(BencodeValue::decode(&encoded)?)?)?;
+        let tracker_tiers = metainfo.tracker_tiers();
+        (
+            metainfo,
+            info_hash,
+            Some(verified_metadata),
+            Some(torrent_path),
+            tracker_tiers,
+            std::collections::HashSet::new(),
+            None,
+            Vec::new(),
+        )
+    };
+    let file = create_file_item(
+        torrent_path.as_deref(),
+        &download_directory,
+        metainfo,
+        info_hash,
+    );
+    let file_id = file.id.clone();
+    file_manager.add_file(file).await?;
+    let file = file_manager
+        .files
+        .remove(&file_id)
+        .ok_or("file manager did not retain the download task")?;
+    let file_manager = std::sync::Arc::new(file_manager);
     let mut tracker_request = TrackerRequestParam {
         info_hash,
         peer_id: local_peer_id,
@@ -124,7 +211,7 @@ async fn run(
     };
     tracker_request.set_port_from_listener(&listener)?;
 
-    println!("torrent: {}", torrent_path.display());
+    println!("source: {source}");
     println!("download directory: {}", download_directory.display());
     println!("info hash: {}", hex::encode(info_hash));
     println!("peer listener: {}", listener.local_addr()?);
@@ -134,13 +221,18 @@ async fn run(
         "torrent initialized"
     );
 
-    let tracker = TrackerManager::new();
-    let mut started_trackers = std::collections::HashSet::new();
-    let (tracker_url, initial_response) = tracker
-        .request_tiers(&mut tracker_tiers, &tracker_request, &mut started_trackers)
-        .await?;
-    tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
-    if let TrackerResponse::Success(success) = &initial_response {
+    let initial_response = match (bootstrap_response, static_peers.is_empty()) {
+        (Some(response), _) => Some(response),
+        (None, true) => {
+            let (tracker_url, response) = tracker
+                .request_tiers(&mut tracker_tiers, &tracker_request, &mut started_trackers)
+                .await?;
+            tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
+            Some(response)
+        }
+        (None, false) => None,
+    };
+    if let Some(TrackerResponse::Success(success)) = &initial_response {
         tracing::info!(
             interval = success.interval,
             peers = success.peers.len(),
@@ -157,28 +249,55 @@ async fn run(
     });
 
     println!("download started; press Ctrl-C to stop");
-    let result = run_bep03_lifecycle(
-        &tracker,
-        &TokioTrackerSleeper,
-        tracker_tiers,
-        started_trackers,
-        &tracker_request,
-        initial_response,
-        &listener,
-        info_hash,
-        local_peer_id,
-        file,
-        MAX_MESSAGE_LENGTH,
-        Duration::from_secs(15),
-        Duration::from_secs(60),
-        MAX_INBOUND_SESSIONS,
-        MAX_OUTBOUND_SESSIONS,
-        Duration::from_secs(10),
-        shutdown,
-    )
-    .await?;
+    let (peer_service, outbound_failures) = match initial_response {
+        Some(initial_response) => {
+            let result = run_bep03_lifecycle(
+                std::sync::Arc::clone(&file_manager),
+                &tracker,
+                &TokioTrackerSleeper,
+                tracker_tiers,
+                started_trackers,
+                &tracker_request,
+                initial_response,
+                &listener,
+                info_hash,
+                local_peer_id,
+                verified_metadata,
+                file,
+                MAX_MESSAGE_LENGTH,
+                Duration::from_secs(15),
+                Duration::from_secs(60),
+                MAX_INBOUND_SESSIONS,
+                MAX_OUTBOUND_SESSIONS,
+                Duration::from_secs(10),
+                shutdown,
+            )
+            .await?;
+            (result.peer_service, result.outbound_failures)
+        }
+        None => {
+            let result = run_static_peer_lifecycle(
+                std::sync::Arc::clone(&file_manager),
+                static_peers,
+                &listener,
+                info_hash,
+                local_peer_id,
+                verified_metadata,
+                file,
+                MAX_MESSAGE_LENGTH,
+                Duration::from_secs(15),
+                Duration::from_secs(60),
+                MAX_INBOUND_SESSIONS,
+                MAX_OUTBOUND_SESSIONS,
+                Duration::from_secs(10),
+                shutdown,
+            )
+            .await?;
+            (result.peer_service, result.outbound_failures)
+        }
+    };
 
-    let file = &result.peer_service.shared.lock().await.file;
+    let file = &peer_service.shared.lock().await.file;
     println!(
         "stopped: downloaded {}/{} bytes, verified {}/{} pieces",
         file.downloaded,
@@ -200,7 +319,7 @@ async fn run(
         total_pieces = file.verified_pieces.len(),
         "download stopped"
     );
-    for failure in result.outbound_failures {
+    for failure in outbound_failures {
         eprintln!(
             "peer {}:{} failed: {}",
             failure.peer.ip, failure.peer.port, failure.error
@@ -232,7 +351,19 @@ mod tests {
                     .into_iter()
             )
             .unwrap(),
-            (PathBuf::from("test.torrent"), PathBuf::from("downloads"))
+            ("test.torrent".to_string(), PathBuf::from("downloads"))
+        );
+        assert_eq!(
+            parse_arguments(
+                ["magnet:?xt=urn:btih:hash", "downloads"]
+                    .map(str::to_string)
+                    .into_iter()
+            )
+            .unwrap(),
+            (
+                "magnet:?xt=urn:btih:hash".to_string(),
+                PathBuf::from("downloads")
+            )
         );
     }
 
@@ -250,7 +381,7 @@ mod tests {
         };
 
         let file = create_file_item(
-            std::path::Path::new("file.torrent"),
+            Some(std::path::Path::new("file.torrent")),
             std::path::Path::new("downloads"),
             metainfo,
             [3; 20],

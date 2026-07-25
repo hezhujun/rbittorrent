@@ -14,6 +14,9 @@ use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
 use crate::peer::handshake::Handshake;
 use crate::peer::message::{PeerMessage, PeerMessageReadError};
+use crate::peer::metadata::{
+    MetadataCollector, MetadataMessage, MetadataRequestPlan, UT_METADATA_EXTENSION_ID,
+};
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::state::PeerState;
 use crate::tracker::request_param::TrackerTransferStats;
@@ -95,7 +98,9 @@ pub struct PeerSession<S> {
     completed_piece: Option<(u32, Vec<u8>)>,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
+    defer_piece_availability: bool,
     remote_extensions: BTreeMap<Vec<u8>, u8>,
+    remote_metadata_size: Option<u64>,
     received_peer_message: bool,
     sent_peer_message: bool,
     max_message_length: usize,
@@ -112,6 +117,8 @@ pub struct PeerSessionStats {
 pub struct SharedDownloadState {
     pub file: FileItem,
     pub claims: PieceClaims,
+    verified_metadata: Option<std::sync::Arc<[u8]>>,
+    file_manager: Option<std::sync::Arc<FileManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
 }
 
@@ -238,18 +245,24 @@ impl SharedDownloadState {
         Self {
             file,
             claims,
+            verified_metadata: None,
+            file_manager: None,
             transfer_stats: None,
         }
     }
 
     fn new_with_transfer_stats(
         file: FileItem,
+        verified_metadata: Option<std::sync::Arc<[u8]>>,
+        file_manager: Option<std::sync::Arc<FileManager>>,
         transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     ) -> Self {
         let claims = PieceClaims::new(&file.finished_pieces);
         Self {
             file,
             claims,
+            verified_metadata,
+            file_manager,
             transfer_stats: Some(transfer_stats),
         }
     }
@@ -274,7 +287,9 @@ where
             completed_piece: None,
             peer_piece_availability: None,
             initial_bitfield: None,
+            defer_piece_availability: false,
             remote_extensions: BTreeMap::new(),
+            remote_metadata_size: None,
             received_peer_message: false,
             sent_peer_message: false,
             max_message_length,
@@ -290,6 +305,111 @@ where
         self.remote_extensions.get(name).copied()
     }
 
+    pub fn remote_metadata_size(&self) -> Option<u64> {
+        self.remote_metadata_size
+    }
+
+    pub async fn request_metadata_piece(&mut self, piece: u32) -> Result<(), Box<dyn Error>> {
+        let extension_id = self
+            .remote_extension_id(b"ut_metadata")
+            .ok_or("peer does not support ut_metadata")?;
+        let metadata_size = self
+            .remote_metadata_size
+            .ok_or("peer did not provide metadata_size")?;
+        let request = MetadataRequestPlan::new(metadata_size)?.request(piece)?;
+        self.send(&request.encode(extension_id)).await
+    }
+
+    pub async fn request_all_metadata_pieces(&mut self) -> Result<u32, Box<dyn Error>> {
+        let extension_id = self
+            .remote_extension_id(b"ut_metadata")
+            .ok_or("peer does not support ut_metadata")?;
+        let metadata_size = self
+            .remote_metadata_size
+            .ok_or("peer did not provide metadata_size")?;
+        let mut plan = MetadataRequestPlan::new(metadata_size)?;
+        let mut sent = 0;
+        while let Some(request) = plan.next_request() {
+            self.send(&request.encode(extension_id)).await?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    pub async fn receive_metadata_response(
+        &mut self,
+        collector: &mut MetadataCollector,
+    ) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        loop {
+            let message = self.receive_next().await?;
+            if !matches!(
+                &message,
+                PeerMessage::Extended {
+                    extension_id: UT_METADATA_EXTENSION_ID,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let Some(message) = MetadataMessage::decode(&message, UT_METADATA_EXTENSION_ID)? else {
+                continue;
+            };
+            return match message {
+                MetadataMessage::Data { .. } => collector.add_message(message),
+                MetadataMessage::Reject { piece } => {
+                    Err(format!("peer rejected metadata piece {piece}").into())
+                }
+                MetadataMessage::Request { .. } => {
+                    Err("received metadata request while waiting for a response".into())
+                }
+            };
+        }
+    }
+
+    pub async fn respond_to_metadata_request(
+        &mut self,
+        message: &PeerMessage,
+        verified_metadata: Option<&[u8]>,
+    ) -> Result<bool, Box<dyn Error>> {
+        if !matches!(
+            message,
+            PeerMessage::Extended {
+                extension_id: UT_METADATA_EXTENSION_ID,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let Some(request) = MetadataMessage::decode(message, UT_METADATA_EXTENSION_ID)? else {
+            return Ok(false);
+        };
+        if !matches!(request, MetadataMessage::Request { .. }) {
+            return Ok(false);
+        }
+        let remote_extension_id = self
+            .remote_extension_id(b"ut_metadata")
+            .ok_or("peer requested metadata without advertising ut_metadata")?;
+        let response = request.response_for_request(verified_metadata)?;
+        self.send(&response.encode(remote_extension_id)).await?;
+        Ok(true)
+    }
+
+    pub async fn download_metadata(
+        &mut self,
+        expected_info_hash: [u8; 20],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let metadata_size = self
+            .remote_metadata_size
+            .ok_or("peer did not provide metadata_size")?;
+        let mut collector = MetadataCollector::new(metadata_size, expected_info_hash)?;
+        self.request_all_metadata_pieces().await?;
+        loop {
+            if let Some(metadata) = self.receive_metadata_response(&mut collector).await? {
+                return Ok(metadata);
+            }
+        }
+    }
+
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
         let message = read_non_keepalive(
             &mut self.stream,
@@ -301,6 +421,21 @@ where
             return Err("bitfield must be the first peer message".into());
         }
         self.state.apply_received_message(&message);
+        match &message {
+            PeerMessage::Choke => tracing::debug!("peer choked this session"),
+            PeerMessage::Unchoke => tracing::debug!("peer unchoked this session"),
+            PeerMessage::Piece {
+                piece_index,
+                begin,
+                block,
+            } => tracing::debug!(
+                piece_index,
+                begin,
+                block_length = block.len(),
+                "received piece block"
+            ),
+            _ => {}
+        }
         if matches!(
             &message,
             PeerMessage::Extended {
@@ -308,7 +443,17 @@ where
                 ..
             }
         ) {
-            let extensions = ExtendedHandshake::decode_message(&message)?.extensions;
+            let handshake = ExtendedHandshake::decode_message(&message)?;
+            if let Some(metadata_size) = handshake.metadata_size {
+                if self
+                    .remote_metadata_size
+                    .is_some_and(|current| current != metadata_size)
+                {
+                    return Err("peer changed metadata_size during the session".into());
+                }
+                self.remote_metadata_size = Some(metadata_size);
+            }
+            let extensions = handshake.extensions;
             let changed_extensions = extensions.len();
             for (name, id) in extensions {
                 if id == 0 {
@@ -320,10 +465,15 @@ where
             tracing::debug!(
                 changed_extensions,
                 active_extensions = self.remote_extensions.len(),
+                remote_metadata_size = ?self.remote_metadata_size,
                 "peer extended handshake applied"
             );
         }
         match &message {
+            PeerMessage::Bitfield { bytes } if self.defer_piece_availability => {
+                self.initial_bitfield = Some(bytes.clone());
+            }
+            PeerMessage::Have { .. } if self.defer_piece_availability => {}
             PeerMessage::Bitfield { bytes } => self
                 .peer_piece_availability
                 .as_mut()
@@ -414,6 +564,12 @@ where
             return Err("completed piece must be taken before starting another download".into());
         }
 
+        tracing::debug!(
+            piece_index = plan.piece_index,
+            piece_length = plan.piece_length,
+            request_count = plan.requests.len(),
+            "starting piece download"
+        );
         for request in &plan.requests {
             request.write_to(&mut self.stream).await?;
         }
@@ -541,6 +697,11 @@ where
             self.completed_piece = Some((piece_index, piece));
             return Err(error);
         }
+        tracing::debug!(
+            piece_index,
+            piece_length = piece.len(),
+            "piece hash verified and persisted"
+        );
         Ok(Some(piece_index))
     }
 
@@ -711,12 +872,20 @@ where
                     return Err(error_message.into());
                 }
             };
+            let verified_metadata = {
+                let shared = shared.lock().await;
+                shared.verified_metadata.clone()
+            };
+            self.respond_to_metadata_request(&message, verified_metadata.as_deref())
+                .await?;
 
             let (downloaded, uploaded, transfer_stats) = {
                 let mut shared = shared.lock().await;
                 let SharedDownloadState {
                     file,
                     claims,
+                    verified_metadata: _,
+                    file_manager,
                     transfer_stats,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
@@ -729,6 +898,9 @@ where
                         return Err(error);
                     }
                 };
+                if downloaded && let Some(file_manager) = file_manager {
+                    file_manager.save_file_state(file).await?;
+                }
                 let transfer_stats = (downloaded || uploaded)
                     .then(|| {
                         transfer_stats.as_ref().map(|sender| {
@@ -864,6 +1036,7 @@ pub async fn connect_peer_session(
     peer: &PeerInfo,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     connection_timeout: Duration,
@@ -879,6 +1052,7 @@ pub async fn connect_peer_session(
         info_hash,
         local_peer_id,
         peer.peer_id,
+        local_metadata_size,
         Some(local_verified_pieces),
         false,
         handshake_timeout,
@@ -892,10 +1066,79 @@ pub async fn connect_peer_session(
     Ok((remote_handshake, session))
 }
 
+pub async fn download_metadata_from_peer(
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        info_hash,
+        local_peer_id,
+        peer.peer_id,
+        None,
+        None,
+        false,
+        handshake_timeout,
+    )
+    .await?;
+    if !remote_handshake.supports_extension_protocol() {
+        return Err("peer does not support the extension protocol".into());
+    }
+
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.defer_piece_availability = true;
+    while session.remote_extension_id(b"ut_metadata").is_none()
+        || session.remote_metadata_size().is_none()
+    {
+        session.receive_next().await?;
+    }
+    session.download_metadata(info_hash).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_metadata_from_candidates(
+    peers: &[PeerInfo],
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if peers.is_empty() {
+        return Err("no metadata peer candidates".into());
+    }
+    let mut failures = Vec::new();
+    for peer in peers {
+        match download_metadata_from_peer(
+            peer,
+            info_hash,
+            local_peer_id,
+            max_message_length,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await
+        {
+            Ok(metadata) => return Ok(metadata),
+            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+        }
+    }
+    Err(format!("all metadata peers failed: {}", failures.join("; ")).into())
+}
+
 pub async fn accept_peer_session(
     mut stream: TcpStream,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -905,6 +1148,7 @@ pub async fn accept_peer_session(
         &mut stream,
         info_hash,
         local_peer_id,
+        local_metadata_size,
         local_verified_pieces,
         handshake_timeout,
     )
@@ -921,6 +1165,7 @@ pub async fn accept_next_peer_session(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -931,6 +1176,7 @@ pub async fn accept_next_peer_session(
         stream,
         info_hash,
         local_peer_id,
+        local_metadata_size,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -944,6 +1190,7 @@ pub async fn accept_peer_sessions_until_shutdown(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -995,6 +1242,7 @@ pub async fn accept_peer_sessions_until_shutdown(
                     stream,
                     info_hash,
                     local_peer_id,
+                    local_metadata_size,
                     local_verified_pieces,
                     max_message_length,
                     handshake_timeout,
@@ -1027,6 +1275,7 @@ pub async fn run_peer_sessions<S>(
     mut accepted_peers: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<S>)>,
     shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
     max_concurrent_sessions: usize,
+    active_sessions: tokio::sync::watch::Sender<usize>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<PeerSessionTaskResult>, String>
 where
@@ -1048,6 +1297,7 @@ where
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
                         results.push(peer_session_task_result(joined));
+                        active_sessions.send_replace(tasks.len());
                     }
                 }
             }
@@ -1073,10 +1323,12 @@ where
                         result,
                     }
                 });
+                active_sessions.send_replace(tasks.len());
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(joined) = joined {
                     results.push(peer_session_task_result(joined));
+                    active_sessions.send_replace(tasks.len());
                 }
             }
         }
@@ -1084,6 +1336,7 @@ where
 
     while let Some(joined) = tasks.join_next().await {
         results.push(peer_session_task_result(joined));
+        active_sessions.send_replace(tasks.len());
     }
     Ok(results)
 }
@@ -1152,10 +1405,13 @@ pub async fn run_inbound_peer_service(
         uploaded: file.uploaded,
         left: file.left,
     });
+    let (active_sessions, _) = tokio::sync::watch::channel(0);
     let service = run_peer_service(
         listener,
         info_hash,
         local_peer_id,
+        None,
+        None,
         file,
         max_message_length,
         handshake_timeout,
@@ -1165,6 +1421,7 @@ pub async fn run_inbound_peer_service(
         accepted_receiver,
         session_slots,
         transfer_stats,
+        active_sessions,
         shutdown,
     );
     let (feed_result, service_result) = tokio::join!(feed_initial, service);
@@ -1177,6 +1434,8 @@ pub async fn run_peer_service(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    verified_metadata: Option<Vec<u8>>,
+    file_manager: Option<std::sync::Arc<FileManager>>,
     file: FileItem,
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -1186,16 +1445,28 @@ pub async fn run_peer_service(
     accepted_receiver: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
+    active_sessions: tokio::sync::watch::Sender<usize>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
+    let verified_metadata = verified_metadata.map(std::sync::Arc::<[u8]>::from);
+    let local_metadata_size = verified_metadata
+        .as_ref()
+        .map(|metadata| u64::try_from(metadata.len()))
+        .transpose()?;
     let local_verified_pieces = file.verified_pieces.clone();
     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(
-        SharedDownloadState::new_with_transfer_stats(file, transfer_stats),
+        SharedDownloadState::new_with_transfer_stats(
+            file,
+            verified_metadata,
+            file_manager,
+            transfer_stats,
+        ),
     ));
     let accept = accept_peer_sessions_until_shutdown(
         listener,
         info_hash,
         local_peer_id,
+        local_metadata_size,
         &local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -1208,6 +1479,7 @@ pub async fn run_peer_service(
         accepted_receiver,
         std::sync::Arc::clone(&shared),
         max_scheduled_sessions,
+        active_sessions,
         shutdown.clone(),
     );
 
@@ -1285,6 +1557,7 @@ where
         peer_id,
         None,
         None,
+        None,
         true,
         handshake_timeout,
     )
@@ -1311,6 +1584,7 @@ async fn exchange_handshake_and_initial_messages<S>(
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     expected_peer_id: Option<[u8; 20]>,
+    local_metadata_size: Option<u64>,
     local_verified_pieces: Option<&[bool]>,
     send_interested: bool,
     handshake_timeout: Duration,
@@ -1346,12 +1620,12 @@ where
         .await?;
     }
     if remote_handshake.supports_extension_protocol() {
-        ExtendedHandshake {
-            extensions: BTreeMap::new(),
+        let extended_handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID)]),
+            metadata_size: local_metadata_size,
         }
-        .encode_message()
-        .write_to(stream)
-        .await?;
+        .encode_message()?;
+        extended_handshake.write_to(stream).await?;
     }
     if send_interested {
         let interested = PeerMessage::Interested;
@@ -1365,6 +1639,7 @@ async fn exchange_inbound_handshake_and_initial_messages<S>(
     stream: &mut S,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
     local_verified_pieces: &[bool],
     handshake_timeout: Duration,
 ) -> Result<(Handshake, PeerState), Box<dyn Error>>
@@ -1394,12 +1669,12 @@ where
         .await?;
     }
     if remote_handshake.supports_extension_protocol() {
-        ExtendedHandshake {
-            extensions: BTreeMap::new(),
+        let extended_handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID)]),
+            metadata_size: local_metadata_size,
         }
-        .encode_message()
-        .write_to(stream)
-        .await?;
+        .encode_message()?;
+        extended_handshake.write_to(stream).await?;
     }
     Ok((remote_handshake, PeerState::default()))
 }
@@ -1716,6 +1991,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[true, false, true],
                 64,
                 Duration::from_secs(1),
@@ -1762,6 +2038,7 @@ mod tests {
                 stream,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                Some(12_345),
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -1786,7 +2063,8 @@ mod tests {
         assert_eq!(
             ExtendedHandshake::decode_message(&local_extended).unwrap(),
             ExtendedHandshake {
-                extensions: BTreeMap::new(),
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID,)]),
+                metadata_size: Some(12_345),
             }
         );
 
@@ -1805,6 +2083,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -1851,6 +2130,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -1897,6 +2177,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -1934,6 +2215,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -1970,6 +2252,7 @@ mod tests {
                 &listener,
                 INFO_HASH,
                 LOCAL_PEER_ID,
+                None,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -2029,6 +2312,7 @@ mod tests {
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
+            None,
             &[],
             64,
             Duration::from_secs(1),
@@ -2043,7 +2327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_tracker_peer_uses_peer_id_from_remote_handshake() {
+    async fn outbound_peer_receives_local_metadata_size_in_extended_handshake() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let peer = PeerInfo {
@@ -2055,22 +2339,33 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
             assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
-            Handshake {
+            let mut remote_handshake = Handshake {
                 reserved: [0; 8],
                 info_hash: INFO_HASH,
                 peer_id: REMOTE_PEER_ID,
-            }
-            .write_to(&mut stream)
-            .await
-            .unwrap();
+            };
+            remote_handshake.enable_extension_protocol();
+            remote_handshake.write_to(&mut stream).await.unwrap();
+            let extended = PeerMessage::read_from(&mut stream, 128).await.unwrap();
+            assert_eq!(
+                ExtendedHandshake::decode_message(&extended).unwrap(),
+                ExtendedHandshake {
+                    extensions: BTreeMap::from([(
+                        b"ut_metadata".to_vec(),
+                        UT_METADATA_EXTENSION_ID,
+                    )]),
+                    metadata_size: Some(12_345),
+                }
+            );
         });
 
         let (remote_handshake, _session) = connect_peer_session(
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
+            Some(12_345),
             &[],
-            64,
+            128,
             Duration::from_secs(1),
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -2128,6 +2423,7 @@ mod tests {
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
+            None,
             &[true, false, true, false],
             64,
             Duration::from_secs(1),
@@ -2167,31 +2463,523 @@ mod tests {
         session.configure_piece_availability(1).unwrap();
         let first = ExtendedHandshake {
             extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 3), (b"ut_pex".to_vec(), 4)]),
+            metadata_size: Some(32_769),
         }
-        .encode_message();
+        .encode_message()
+        .unwrap();
         first.write_to(&mut peer).await.unwrap();
 
         assert_eq!(session.receive_next().await.unwrap(), first);
         assert_eq!(session.remote_extension_id(b"ut_metadata"), Some(3));
         assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
+        assert_eq!(session.remote_metadata_size(), Some(32_769));
 
         let update = ExtendedHandshake {
             extensions: BTreeMap::from([
                 (b"LT_metadata".to_vec(), 9),
                 (b"ut_metadata".to_vec(), 0),
             ]),
+            metadata_size: None,
         }
-        .encode_message();
+        .encode_message()
+        .unwrap();
         update.write_to(&mut peer).await.unwrap();
 
         assert_eq!(session.receive_next().await.unwrap(), update);
         assert_eq!(session.remote_extension_id(b"ut_metadata"), None);
         assert_eq!(session.remote_extension_id(b"ut_pex"), Some(4));
         assert_eq!(session.remote_extension_id(b"LT_metadata"), Some(9));
+        assert_eq!(session.remote_metadata_size(), Some(32_769));
 
         let bitfield = PeerMessage::Bitfield { bytes: vec![0x80] };
         bitfield.write_to(&mut peer).await.unwrap();
         assert_eq!(session.receive_next().await.unwrap(), bitfield);
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_changed_remote_metadata_size() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        for metadata_size in [10, 11] {
+            ExtendedHandshake {
+                extensions: BTreeMap::new(),
+                metadata_size: Some(metadata_size),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        }
+
+        session.receive_next().await.unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "peer changed metadata_size during the session"
+        );
+        assert_eq!(session.remote_metadata_size(), Some(10));
+    }
+
+    #[tokio::test]
+    async fn peer_session_sends_metadata_request_with_remote_extension_id() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+            metadata_size: Some(16_385),
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        session.request_metadata_piece(1).await.unwrap();
+
+        let request = PeerMessage::read_from(&mut peer, 128).await.unwrap();
+        assert_eq!(
+            request,
+            crate::peer::metadata::MetadataMessage::Request { piece: 1 }.encode(7)
+        );
+        assert_eq!(
+            session
+                .request_metadata_piece(2)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "metadata request piece is outside metadata_size"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_requires_remote_metadata_capability_before_requesting() {
+        let (client, _peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+
+        assert_eq!(
+            session
+                .request_metadata_piece(0)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "peer does not support ut_metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_sends_all_planned_metadata_requests_in_order() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 9)]),
+            metadata_size: Some(16_385),
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        assert_eq!(session.request_all_metadata_pieces().await.unwrap(), 2);
+
+        for piece in 0..2 {
+            let request = PeerMessage::read_from(&mut peer, 128).await.unwrap();
+            assert_eq!(
+                request,
+                crate::peer::metadata::MetadataMessage::Request { piece }.encode(9)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_session_receives_metadata_data_through_collector() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let expected_metadata = b"abc".to_vec();
+        let expected_info_hash = sha1::Sha1::digest(&expected_metadata).into();
+        let mut collector = MetadataCollector::new(3, expected_info_hash).unwrap();
+
+        PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+        MetadataMessage::Data {
+            piece: 0,
+            total_size: 3,
+            block: expected_metadata.clone(),
+        }
+        .encode(UT_METADATA_EXTENSION_ID)
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            session
+                .receive_metadata_response(&mut collector)
+                .await
+                .unwrap(),
+            Some(expected_metadata)
+        );
+        assert!(!session.state.peer_choking);
+    }
+
+    #[tokio::test]
+    async fn peer_session_reports_rejected_metadata_piece() {
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let mut collector = MetadataCollector::new(1, [0; 20]).unwrap();
+        MetadataMessage::Reject { piece: 4 }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session
+                .receive_metadata_response(&mut collector)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "peer rejected metadata piece 4"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_responds_to_metadata_request_with_remote_extension_id() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+            metadata_size: None,
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let request = MetadataMessage::Request { piece: 0 }.encode(UT_METADATA_EXTENSION_ID);
+        assert!(
+            session
+                .respond_to_metadata_request(&request, Some(b"raw-info"))
+                .await
+                .unwrap()
+        );
+
+        let response = PeerMessage::read_from(&mut peer, 256).await.unwrap();
+        assert_eq!(
+            MetadataMessage::decode(&response, 7).unwrap(),
+            Some(MetadataMessage::Data {
+                piece: 0,
+                total_size: 8,
+                block: b"raw-info".to_vec(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_metadata_request_when_metadata_is_unavailable() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let request = MetadataMessage::Request { piece: 3 }.encode(UT_METADATA_EXTENSION_ID);
+        assert!(
+            session
+                .respond_to_metadata_request(&request, None)
+                .await
+                .unwrap()
+        );
+
+        let response = PeerMessage::read_from(&mut peer, 256).await.unwrap();
+        assert_eq!(
+            MetadataMessage::decode(&response, 9).unwrap(),
+            Some(MetadataMessage::Reject { piece: 3 })
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_session_downloads_and_verifies_complete_metadata() {
+        let (client, mut peer) = tokio::io::duplex(512);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let metadata = b"d4:name5:hello7:privatei0ee".to_vec();
+        let info_hash = Sha1::digest(&metadata).into();
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 6)]),
+            metadata_size: Some(metadata.len() as u64),
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let peer_task = tokio::spawn({
+            let metadata = metadata.clone();
+            async move {
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 256).await.unwrap(),
+                    MetadataMessage::Request { piece: 0 }.encode(6)
+                );
+                MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata,
+                }
+                .encode(UT_METADATA_EXTENSION_ID)
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+            }
+        });
+
+        assert_eq!(
+            session.download_metadata(info_hash).await.unwrap(),
+            metadata
+        );
+        peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_session_metadata_download_rejects_wrong_magnet_hash() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 8)]),
+            metadata_size: Some(3),
+        }
+        .encode_message()
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let peer_task = tokio::spawn(async move {
+            PeerMessage::read_from(&mut peer, 128).await.unwrap();
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: 3,
+                block: b"bad".to_vec(),
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        });
+
+        assert_eq!(
+            session
+                .download_metadata([0; 20])
+                .await
+                .unwrap_err()
+                .to_string(),
+            "downloaded metadata does not match the magnet info hash"
+        );
+        peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_peer_connection_downloads_metadata_after_early_bitfield() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let metadata = b"d4:name5:hello7:privatei0ee".to_vec();
+        let info_hash = Sha1::digest(&metadata).into();
+        let peer_task = tokio::spawn({
+            let metadata = metadata.clone();
+            async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+                let mut remote_handshake = Handshake {
+                    reserved: [0; 8],
+                    info_hash,
+                    peer_id: REMOTE_PEER_ID,
+                };
+                remote_handshake.enable_extension_protocol();
+                remote_handshake.write_to(&mut stream).await.unwrap();
+                assert_eq!(local_handshake.info_hash, info_hash);
+                PeerMessage::read_from(&mut stream, 256).await.unwrap();
+                PeerMessage::Bitfield { bytes: vec![0x80] }
+                    .write_to(&mut stream)
+                    .await
+                    .unwrap();
+                ExtendedHandshake {
+                    extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                    metadata_size: Some(metadata.len() as u64),
+                }
+                .encode_message()
+                .unwrap()
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+                assert_eq!(
+                    PeerMessage::read_from(&mut stream, 256).await.unwrap(),
+                    MetadataMessage::Request { piece: 0 }.encode(7)
+                );
+                MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata,
+                }
+                .encode(UT_METADATA_EXTENSION_ID)
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            }
+        });
+        let peer = PeerInfo {
+            peer_id: Some(REMOTE_PEER_ID),
+            ip: address.ip().to_string(),
+            port: address.port(),
+        };
+
+        assert_eq!(
+            download_metadata_from_peer(
+                &peer,
+                info_hash,
+                LOCAL_PEER_ID,
+                256,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+            metadata
+        );
+        peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_peer_candidates_fall_back_after_failure() {
+        let unsupported_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let unsupported_address = unsupported_listener.local_addr().unwrap();
+        let working_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let working_address = working_listener.local_addr().unwrap();
+        let metadata = b"d4:name5:hello7:privatei0ee".to_vec();
+        let info_hash = Sha1::digest(&metadata).into();
+
+        let unsupported_task = tokio::spawn(async move {
+            let (mut stream, _) = unsupported_listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: [3; 20],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        let working_task = tokio::spawn({
+            let metadata = metadata.clone();
+            async move {
+                let (mut stream, _) = working_listener.accept().await.unwrap();
+                Handshake::read_from(&mut stream).await.unwrap();
+                let mut handshake = Handshake {
+                    reserved: [0; 8],
+                    info_hash,
+                    peer_id: [4; 20],
+                };
+                handshake.enable_extension_protocol();
+                handshake.write_to(&mut stream).await.unwrap();
+                PeerMessage::read_from(&mut stream, 256).await.unwrap();
+                ExtendedHandshake {
+                    extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 5)]),
+                    metadata_size: Some(metadata.len() as u64),
+                }
+                .encode_message()
+                .unwrap()
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+                PeerMessage::read_from(&mut stream, 256).await.unwrap();
+                MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata,
+                }
+                .encode(UT_METADATA_EXTENSION_ID)
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            }
+        });
+        let peers = vec![
+            PeerInfo {
+                peer_id: Some([3; 20]),
+                ip: unsupported_address.ip().to_string(),
+                port: unsupported_address.port(),
+            },
+            PeerInfo {
+                peer_id: Some([4; 20]),
+                ip: working_address.ip().to_string(),
+                port: working_address.port(),
+            },
+        ];
+
+        assert_eq!(
+            download_metadata_from_candidates(
+                &peers,
+                info_hash,
+                LOCAL_PEER_ID,
+                256,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+            metadata
+        );
+        unsupported_task.await.unwrap();
+        working_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_peer_candidates_require_at_least_one_peer() {
+        assert_eq!(
+            download_metadata_from_candidates(
+                &[],
+                [0; 20],
+                LOCAL_PEER_ID,
+                256,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "no metadata peer candidates"
+        );
     }
 
     #[tokio::test]
@@ -2221,6 +3009,7 @@ mod tests {
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
+            None,
             &[false; 4],
             64,
             Duration::from_secs(1),
@@ -2265,6 +3054,7 @@ mod tests {
             &peer,
             INFO_HASH,
             LOCAL_PEER_ID,
+            None,
             &[],
             64,
             Duration::from_secs(1),
@@ -3999,6 +4789,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_session_loop_automatically_serves_metadata_request() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let (transfer_stats, _) = tokio::sync::watch::channel(TrackerTransferStats {
+            downloaded: 0,
+            uploaded: 0,
+            left: 5,
+        });
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::new_with_transfer_stats(
+            file,
+            Some(std::sync::Arc::from(b"raw-info".as_slice())),
+            None,
+            transfer_stats,
+        ));
+        let (client, mut mock_peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let runner = session.run_with_shared_state(&shared, shutdown);
+        let peer = async {
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: None,
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+            MetadataMessage::Request { piece: 0 }
+                .encode(UT_METADATA_EXTENSION_ID)
+                .write_to(&mut mock_peer)
+                .await
+                .unwrap();
+
+            let response = PeerMessage::read_from(&mut mock_peer, 256).await.unwrap();
+            assert_eq!(
+                MetadataMessage::decode(&response, 7).unwrap(),
+                Some(MetadataMessage::Data {
+                    piece: 0,
+                    total_size: 8,
+                    block: b"raw-info".to_vec(),
+                })
+            );
+            shutdown_sender.send(true).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(runner, peer);
+
+        assert_eq!(result.unwrap().received_messages, 2);
+    }
+
+    #[tokio::test]
+    async fn shared_session_loop_saves_state_after_verified_piece_is_persisted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let file_manager = std::sync::Arc::new(FileManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let shared = tokio::sync::Mutex::new(SharedDownloadState {
+            claims: PieceClaims::new(&file.finished_pieces),
+            file,
+            verified_metadata: None,
+            file_manager: Some(std::sync::Arc::clone(&file_manager)),
+            transfer_stats: None,
+        });
+        let (client, mut mock_peer) = tokio::io::duplex(1024);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            256,
+            Duration::from_secs(1),
+        );
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        {
+            let mut state = shared.lock().await;
+            let SharedDownloadState { file, claims, .. } = &mut *state;
+            assert_eq!(
+                session
+                    .start_next_claimed_piece(file, claims)
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+        }
+        PeerMessage::read_from(&mut mock_peer, 256).await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let peer = tokio::spawn(async move {
+            loop {
+                if PeerMessage::read_from(&mut mock_peer, 256).await.unwrap()
+                    == (PeerMessage::Have { piece_index: 0 })
+                {
+                    break;
+                }
+            }
+            drop(mock_peer);
+        });
+        let result = session
+            .run_with_shared_state(&shared, shutdown)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+
+        assert_eq!(result.downloaded_pieces, 1);
+        let mut restored_manager = FileManager::new(file_manager.data_path.clone());
+        restored_manager.load_data().await.unwrap();
+        let restored = restored_manager.files.get("upload").unwrap();
+        assert_eq!(restored.finished_pieces, vec![true]);
+        assert_eq!(restored.verified_pieces, vec![true]);
+        assert_eq!(restored.downloaded, 5);
+        assert_eq!(restored.left, 0);
+    }
+
+    #[tokio::test]
     async fn session_admission_permit_is_released_only_when_session_drops() {
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let permit = std::sync::Arc::clone(&slots).acquire_owned().await.unwrap();
@@ -4059,8 +4989,13 @@ mod tests {
         drop(accepted_sender);
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let scheduler = run_peer_sessions(accepted_receiver, shared, 2, shutdown);
+        let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(accepted_receiver, shared, 2, active_sessions, shutdown);
         let peers = async {
+            active_session_count
+                .wait_for(|count| *count == 2)
+                .await
+                .unwrap();
             PeerMessage::Interested
                 .write_to(&mut responsive_peer)
                 .await
@@ -4082,6 +5017,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|result| result.result.is_ok()));
+        assert_eq!(*active_session_count.borrow(), 0);
     }
 
     #[tokio::test]
@@ -4129,7 +5065,8 @@ mod tests {
         drop(accepted_sender);
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let scheduler = run_peer_sessions(accepted_receiver, shared, 1, shutdown);
+        let (active_sessions, _) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(accepted_receiver, shared, 1, active_sessions, shutdown);
         let peers = async {
             PeerMessage::Interested
                 .write_to(&mut second_peer)
@@ -4174,7 +5111,8 @@ mod tests {
         )>(1);
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let error = run_peer_sessions(receiver, shared, 0, shutdown)
+        let (active_sessions, _) = tokio::sync::watch::channel(0);
+        let error = run_peer_sessions(receiver, shared, 0, active_sessions, shutdown)
             .await
             .unwrap_err();
 
@@ -4202,7 +5140,8 @@ mod tests {
             .unwrap();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
 
-        let scheduler = run_peer_sessions(receiver, shared, 1, shutdown);
+        let (active_sessions, _) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(receiver, shared, 1, active_sessions, shutdown);
         let stopper = async {
             tokio::task::yield_now().await;
             stop.send(true).unwrap();

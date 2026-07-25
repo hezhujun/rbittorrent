@@ -9,25 +9,34 @@ pub const EXTENDED_HANDSHAKE_ID: u8 = 0;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ExtendedHandshake {
     pub extensions: BTreeMap<Vec<u8>, u8>,
+    pub metadata_size: Option<u64>,
 }
 
 impl ExtendedHandshake {
-    pub fn encode_message(&self) -> PeerMessage {
+    pub fn encode_message(&self) -> Result<PeerMessage, Box<dyn Error>> {
         let extensions = self
             .extensions
             .iter()
             .map(|(name, id)| (name.clone(), BencodeValue::Integer(i64::from(*id))))
             .collect();
-        let payload = BencodeValue::Dict(BTreeMap::from([(
-            b"m".to_vec(),
-            BencodeValue::Dict(extensions),
-        )]))
-        .encode();
+        let mut fields = BTreeMap::from([(b"m".to_vec(), BencodeValue::Dict(extensions))]);
+        if let Some(metadata_size) = self.metadata_size {
+            if metadata_size == 0 {
+                return Err("metadata_size must be positive".into());
+            }
+            let metadata_size = i64::try_from(metadata_size)
+                .map_err(|_| "metadata_size exceeds the bencode integer range")?;
+            fields.insert(
+                b"metadata_size".to_vec(),
+                BencodeValue::Integer(metadata_size),
+            );
+        }
+        let payload = BencodeValue::Dict(fields).encode();
 
-        PeerMessage::Extended {
+        Ok(PeerMessage::Extended {
             extension_id: EXTENDED_HANDSHAKE_ID,
             payload,
-        }
+        })
     }
 
     pub fn decode_message(message: &PeerMessage) -> Result<Self, Box<dyn Error>> {
@@ -60,8 +69,22 @@ impl ExtendedHandshake {
                 .collect::<Result<_, Box<dyn Error>>>()?,
             Some(_) => return Err("extended handshake m field must be a dictionary".into()),
         };
+        let metadata_size = match fields.remove(b"metadata_size".as_slice()) {
+            None => None,
+            Some(BencodeValue::Integer(size)) => {
+                let size = u64::try_from(size).map_err(|_| "metadata_size must be positive")?;
+                if size == 0 {
+                    return Err("metadata_size must be positive".into());
+                }
+                Some(size)
+            }
+            Some(_) => return Err("metadata_size must be an integer".into()),
+        };
 
-        Ok(Self { extensions })
+        Ok(Self {
+            extensions,
+            metadata_size,
+        })
     }
 }
 
@@ -73,9 +96,10 @@ mod tests {
     fn extended_handshake_encodes_and_decodes_raw_extension_names_and_ids() {
         let handshake = ExtendedHandshake {
             extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 1), (vec![0xff, b'x'], 0)]),
+            metadata_size: Some(31_235),
         };
 
-        let message = handshake.encode_message();
+        let message = handshake.encode_message().unwrap();
 
         assert_eq!(
             ExtendedHandshake::decode_message(&message).unwrap(),
@@ -101,8 +125,28 @@ mod tests {
             ExtendedHandshake::decode_message(&message).unwrap(),
             ExtendedHandshake {
                 extensions: BTreeMap::new(),
+                metadata_size: None,
             }
         );
+    }
+
+    #[test]
+    fn extended_handshake_rejects_invalid_metadata_size() {
+        for payload in [
+            b"d13:metadata_sizei0ee".as_slice(),
+            b"d13:metadata_sizei-1ee".as_slice(),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert_eq!(
+                ExtendedHandshake::decode_message(&message)
+                    .unwrap_err()
+                    .to_string(),
+                "metadata_size must be positive"
+            );
+        }
     }
 
     #[test]
