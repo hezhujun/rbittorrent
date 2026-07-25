@@ -16,8 +16,8 @@
 - metainfo：单文件/多文件 torrent 的解析和生成、piece SHA-1 计算。
 - HTTP tracker：请求参数模型、请求发送、非紧凑 peer 列表响应的部分解析。
 - 文件管理：下载任务持久化、piece 到文件区间映射、piece 的读写骨架。
-- 测试基线：`cargo test` 当前为 173 个测试通过（166 个单元测试、7 个集成测试）。
-- 格式基线：`cargo fmt --check` 当前不通过，差异来自初始化前已有的 Rust 源码；后续在不混淆协议改动的前提下单独格式化。
+- 测试基线：`cargo test` 当前为 463 个测试通过。
+- 格式基线：`cargo fmt --check` 当前通过。
 
 ### BEP 03 尚未完成
 
@@ -385,7 +385,7 @@
 
 ## 多 Torrent 并发下载
 
-状态：进行中；该能力面向后续 Web 服务，CLI 保持一次只传一个 torrent。
+状态：已完成；该能力面向后续 Web 服务，CLI 保持一次只传一个 torrent。
 
 - [x] 保持 CLI 的 `rbittorrent <source> <download-directory>` 单任务接口不变，多任务能力不通过一次传入多个 CLI 参数暴露。
 - [x] 对共享任务 manifest 的原子读改写增加进程内串行化；两个独立 `RuntimeDataManager` 并发保存不同任务时，两条记录和任务旁状态均不会互相覆盖。

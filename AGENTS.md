@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11 和 BEP 53 已完成；BEP 5 暂缓，当前实现多 torrent 并发下载。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11 和 BEP 53 已完成；多 torrent 并发下载也已完成，BEP 5 暂缓。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 53 已在独立的 `bep53` 分支完成并提交；当前在 `codex/multi-torrent` 分支为后续 Web 服务实现进程内多任务下载。CLI 继续保持单 source 接口。运行级 manifest/cache 职责已命名为 `RuntimeDataManager`。完整单 torrent 入口已拆为 `prepare_torrent` 与 `run_prepared_torrent`；`TorrentTaskManager::start_prepared`、runner 和 peer lifecycle 共享 entry 中唯一的 `SharedDownloadState`/`FileManager`，`start_torrent` 可直接从 source 准备并启动。两个本地 magnet peer 的双 torrent 并发下载集成测试已通过；下一步收尾 review 并提交多任务实现。
+详细状态和路线见 `docs/learning-roadmap.md`。BEP 53 和多 torrent 并发下载均已完成并提交；当前分支为 `codex/multi-torrent`。CLI 保持单 source 接口，未来 Web 服务可通过 `TorrentTaskManager::start_torrent` 管理多个任务。manager、runner 和 peer lifecycle 共享每个任务唯一的 `SharedDownloadState`/`FileManager`；两个本地 magnet peer 的并发下载、独立停止和共享 manifest 测试均已通过。BEP 5 暂不开始，等待确定下一学习或产品阶段。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
