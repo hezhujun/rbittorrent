@@ -7,4 +7,6 @@ pub mod magnet;
 pub mod magnet_bootstrap;
 pub mod metainfo;
 pub mod peer;
+pub mod task_manager;
+pub mod torrent_runner;
 pub mod tracker;

@@ -115,7 +115,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
-        match tracker_protocol(tracker)? {
+        let protocol =
+            tracker_protocol(tracker).map_err(|error| std::io::Error::other(error.to_string()))?;
+        match protocol {
             TrackerProtocol::Http => self.request_http(tracker, request).await,
             TrackerProtocol::Udp => {
                 let client = self.udp_client_for_tracker(tracker).await;

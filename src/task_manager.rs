@@ -1,0 +1,445 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tokio::sync::{Mutex, watch};
+
+use crate::file_manager::FileManager;
+use crate::peer::session::SharedDownloadState;
+use crate::torrent_runner::{PreparedTorrent, prepare_torrent, run_prepared_torrent};
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentTaskStatus {
+    Running,
+    Stopping,
+    Stopped,
+    Completed,
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct TorrentTaskSnapshot {
+    pub id: String,
+    pub status: TorrentTaskStatus,
+}
+
+struct TorrentTaskEntry {
+    status: TorrentTaskStatus,
+    shutdown: watch::Sender<bool>,
+    _shutdown_receiver: watch::Receiver<bool>,
+    shared_state: Arc<Mutex<SharedDownloadState>>,
+}
+
+#[derive(Clone, Default)]
+pub struct TorrentTaskManager {
+    tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
+}
+
+impl TorrentTaskManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn start<F, Fut>(
+        &self,
+        id: String,
+        file_manager: FileManager,
+        task: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(Arc<Mutex<SharedDownloadState>>, watch::Sender<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let (shutdown, _) = watch::channel(false);
+        let shared_state = Arc::new(Mutex::new(SharedDownloadState::from_file_manager(
+            file_manager,
+        )));
+        self.start_shared(id, shared_state, shutdown, task).await
+    }
+
+    pub async fn start_prepared(&self, prepared: PreparedTorrent) -> Result<String, String> {
+        let shared_state = Arc::clone(&prepared.input.shared_state);
+        let id = shared_state.lock().await.file_manager.file().id.clone();
+        let (shutdown, _) = watch::channel(false);
+        self.start_shared(
+            id.clone(),
+            shared_state,
+            shutdown,
+            move |_, shutdown| async move {
+                run_prepared_torrent(prepared, shutdown)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn start_torrent(
+        &self,
+        source: String,
+        download_directory: PathBuf,
+    ) -> Result<String, String> {
+        let prepared = prepare_torrent(source, download_directory)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.start_prepared(prepared).await
+    }
+
+    async fn start_shared<F, Fut>(
+        &self,
+        id: String,
+        shared_state: Arc<Mutex<SharedDownloadState>>,
+        shutdown: watch::Sender<bool>,
+        task: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(Arc<Mutex<SharedDownloadState>>, watch::Sender<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        {
+            let mut tasks = self.tasks.lock().await;
+            if matches!(
+                tasks.get(&id).map(|entry| &entry.status),
+                Some(TorrentTaskStatus::Running | TorrentTaskStatus::Stopping)
+            ) {
+                return Err("torrent task is already active".to_string());
+            }
+            tasks.insert(
+                id.clone(),
+                TorrentTaskEntry {
+                    status: TorrentTaskStatus::Running,
+                    shutdown: shutdown.clone(),
+                    _shutdown_receiver: shutdown.subscribe(),
+                    shared_state: Arc::clone(&shared_state),
+                },
+            );
+        }
+
+        let tasks = Arc::clone(&self.tasks);
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let result = task(shared_state, task_shutdown).await;
+            let mut tasks = tasks.lock().await;
+            let Some(entry) = tasks.get_mut(&id) else {
+                return;
+            };
+            entry.status = match result {
+                Ok(()) if entry.status == TorrentTaskStatus::Stopping => TorrentTaskStatus::Stopped,
+                Ok(()) => TorrentTaskStatus::Completed,
+                Err(error) => TorrentTaskStatus::Failed { error },
+            };
+        });
+        Ok(())
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<(), String> {
+        let mut tasks = self.tasks.lock().await;
+        let entry = tasks
+            .get_mut(id)
+            .ok_or_else(|| "torrent task was not found".to_string())?;
+        if entry.status != TorrentTaskStatus::Running {
+            return Err("torrent task is not running".to_string());
+        }
+        entry.status = TorrentTaskStatus::Stopping;
+        entry
+            .shutdown
+            .send(true)
+            .map_err(|_| "torrent task shutdown receiver was dropped".to_string())
+    }
+
+    pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
+        self.tasks
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| TorrentTaskSnapshot {
+                id: id.to_string(),
+                status: entry.status.clone(),
+            })
+    }
+
+    pub async fn shared_state(&self, id: &str) -> Option<Arc<Mutex<SharedDownloadState>>> {
+        self.tasks
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| Arc::clone(&entry.shared_state))
+    }
+
+    pub async fn list(&self) -> Vec<TorrentTaskSnapshot> {
+        let tasks = self.tasks.lock().await;
+        let mut snapshots = tasks
+            .iter()
+            .map(|(id, entry)| TorrentTaskSnapshot {
+                id: id.clone(),
+                status: entry.status.clone(),
+            })
+            .collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| left.id.cmp(&right.id));
+        snapshots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_manager::{FileDownloadStatus, FileItem};
+    use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use once_cell::sync::OnceCell;
+    use tempfile::tempdir;
+
+    fn file_manager(id: &str) -> FileManager {
+        FileManager::new(FileItem {
+            id: id.to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                info: MetainfoContent {
+                    name: format!("{id}.bin"),
+                    piece_length: 1,
+                    pieces: vec![[0; 20]],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: None,
+            status: FileDownloadStatus::Init,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        })
+    }
+
+    async fn wait_for_status(manager: &TorrentTaskManager, id: &str, expected: TorrentTaskStatus) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if manager.get(id).await.map(|task| task.status.clone()) == Some(expected.clone()) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_runs_and_stops_multiple_tasks_independently() {
+        let manager = TorrentTaskManager::new();
+        let second_finished = Arc::new(tokio::sync::Notify::new());
+        manager
+            .start(
+                "first".to_string(),
+                file_manager("first"),
+                |_, shutdown| async move {
+                    let mut shutdown = shutdown.subscribe();
+                    if !*shutdown.borrow() {
+                        shutdown
+                            .changed()
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if !*shutdown.borrow() {
+                        return Err("shutdown signal was false".to_string());
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .start("second".to_string(), file_manager("second"), {
+                let second_finished = Arc::clone(&second_finished);
+                move |shared_state, _| async move {
+                    second_finished.notified().await;
+                    shared_state.lock().await.file_manager.file_mut().downloaded = 1;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.list().await,
+            vec![
+                TorrentTaskSnapshot {
+                    id: "first".to_string(),
+                    status: TorrentTaskStatus::Running,
+                },
+                TorrentTaskSnapshot {
+                    id: "second".to_string(),
+                    status: TorrentTaskStatus::Running,
+                },
+            ]
+        );
+        manager.stop("first").await.unwrap();
+        wait_for_status(&manager, "first", TorrentTaskStatus::Stopped).await;
+        assert_eq!(
+            manager.get("second").await.unwrap().status,
+            TorrentTaskStatus::Running
+        );
+        assert_eq!(
+            manager
+                .shared_state("second")
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .file_manager
+                .file()
+                .id,
+            "second"
+        );
+
+        second_finished.notify_one();
+        wait_for_status(&manager, "second", TorrentTaskStatus::Completed).await;
+        assert_eq!(
+            manager
+                .shared_state("second")
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .file_manager
+                .file()
+                .downloaded,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_rejects_duplicate_active_task_and_records_failure() {
+        let manager = TorrentTaskManager::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        manager
+            .start("same".to_string(), file_manager("same"), {
+                let release = Arc::clone(&release);
+                move |_, _| async move {
+                    release.notified().await;
+                    Err("peer failed".to_string())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager
+                .start(
+                    "same".to_string(),
+                    file_manager("replacement"),
+                    |_, _| async { Ok(()) },
+                )
+                .await
+                .unwrap_err(),
+            "torrent task is already active"
+        );
+        release.notify_one();
+        wait_for_status(
+            &manager,
+            "same",
+            TorrentTaskStatus::Failed {
+                error: "peer failed".to_string(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn manager_starts_prepared_torrent_with_the_same_shared_state() {
+        let manager = TorrentTaskManager::new();
+        let temp_dir = tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let shared_state = Arc::new(Mutex::new(SharedDownloadState::from_file_manager(
+            file_manager("prepared"),
+        )));
+        let prepared = PreparedTorrent {
+            input: crate::torrent_runner::TorrentTaskInput {
+                runtime_data_manager: Arc::new(crate::file_manager::RuntimeDataManager::new(
+                    temp_dir
+                        .path()
+                        .join(".rbittorrent/files.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                )),
+                tracker: crate::tracker::tracker_manager::TrackerManager::new(),
+                tracker_tiers: Vec::new(),
+                started_trackers: std::collections::HashSet::new(),
+                bootstrap_response: None,
+                static_peers: vec![crate::tracker::response::PeerInfo {
+                    peer_id: None,
+                    ip: "not-an-ip".to_string(),
+                    port: 6881,
+                }],
+                listener,
+                info_hash: [0; 20],
+                local_peer_id: [1; 20],
+                verified_metadata: None,
+                shared_state: Arc::clone(&shared_state),
+            },
+            listener_address: "127.0.0.1:0".parse().unwrap(),
+        };
+
+        assert_eq!(manager.start_prepared(prepared).await.unwrap(), "prepared");
+        let managed = manager.shared_state("prepared").await.unwrap();
+        assert!(Arc::ptr_eq(&managed, &shared_state));
+
+        manager.stop("prepared").await.unwrap();
+        wait_for_status(&manager, "prepared", TorrentTaskStatus::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn manager_starts_torrent_from_source_and_does_not_register_invalid_source() {
+        let manager = TorrentTaskManager::new();
+        let download_dir = tempdir().unwrap();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tools/bep03-lab/bep03-fixture.torrent")
+            .to_string_lossy()
+            .into_owned();
+
+        let id = manager
+            .start_torrent(source, download_dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .shared_state(&id)
+                .await
+                .unwrap()
+                .lock()
+                .await
+                .file_manager
+                .file()
+                .id,
+            id
+        );
+
+        let invalid_manager = TorrentTaskManager::new();
+        let error = invalid_manager
+            .start_torrent(
+                download_dir
+                    .path()
+                    .join("missing.torrent")
+                    .to_string_lossy()
+                    .into_owned(),
+                download_dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("No such file") || error.contains("not found"));
+        assert!(invalid_manager.list().await.is_empty());
+    }
+}

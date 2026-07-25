@@ -474,7 +474,9 @@ where
 {
     for exponent in 0..=MAX_RETRY_EXPONENT {
         let attempt = connect_udp_tracker(transport, tracker, transaction_id);
-        if let Some(result) = timeout.timeout(retry_delay(exponent)?, attempt).await {
+        let delay =
+            retry_delay(exponent).map_err(|error| std::io::Error::other(error.to_string()))?;
+        if let Some(result) = timeout.timeout(delay, attempt).await {
             return result;
         }
     }
@@ -517,7 +519,9 @@ where
 {
     for exponent in 0..=MAX_RETRY_EXPONENT {
         let attempt = announce_udp_tracker(transport, tracker, request);
-        if let Some(result) = timeout.timeout(retry_delay(exponent)?, attempt).await {
+        let delay =
+            retry_delay(exponent).map_err(|error| std::io::Error::other(error.to_string()))?;
+        if let Some(result) = timeout.timeout(delay, attempt).await {
             return result;
         }
     }

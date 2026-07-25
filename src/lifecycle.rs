@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::file_manager::{FileItem, FileManager};
+use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, connect_peer_session_with_listen_port, run_peer_service,
+    PeerServiceResult, PeerSession, SharedDownloadState, connect_peer_session_with_listen_port,
+    run_peer_service_with_shared_state,
 };
 use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
@@ -103,18 +104,22 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
         };
         let interval_elapsed = last_request
             .is_none_or(|last: tokio::time::Instant| last.elapsed() >= minimum_interval);
-        if should_check
-            && interval_elapsed
-            && let Some(peers) = request_tracker_peers_if_below_target(
+        let current_active_sessions = *active_sessions.borrow();
+        let peers = if should_check && interval_elapsed {
+            request_tracker_peers_if_below_target(
                 tracker_manager,
                 &mut tracker_tiers,
                 &mut started_trackers,
                 &tracker_request,
-                *active_sessions.borrow(),
+                current_active_sessions,
                 target_sessions,
             )
-            .await?
-        {
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))?
+        } else {
+            None
+        };
+        if let Some(peers) = peers {
             last_request = Some(tokio::time::Instant::now());
             peer_batches
                 .send(peers)
@@ -126,7 +131,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_tracker_peers(
-    file_manager: std::sync::Arc<FileManager>,
+    file_manager: std::sync::Arc<RuntimeDataManager>,
     peers: Vec<PeerInfo>,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
@@ -236,7 +241,7 @@ async fn connect_tracker_peers(
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_peer_batches(
-    file_manager: std::sync::Arc<FileManager>,
+    file_manager: std::sync::Arc<RuntimeDataManager>,
     mut peer_batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
     local_listener: std::net::SocketAddr,
     info_hash: [u8; 20],
@@ -388,7 +393,7 @@ fn spawn_outbound_connect(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bep03_lifecycle<C, S>(
-    file_manager: std::sync::Arc<FileManager>,
+    file_manager: std::sync::Arc<RuntimeDataManager>,
     tracker_manager: &TrackerManager<C>,
     sleeper: &S,
     tracker_tiers: Vec<Vec<String>>,
@@ -400,6 +405,7 @@ pub async fn run_bep03_lifecycle<C, S>(
     local_peer_id: [u8; 20],
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
+    shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
     max_message_length: usize,
     handshake_timeout: Duration,
     message_timeout: Duration,
@@ -433,11 +439,21 @@ where
             uploaded: tracker_request.uploaded,
             left: tracker_request.left,
         });
+    let download_state_manager = std::sync::Arc::clone(&file_manager);
+    let shared_state = shared_state.unwrap_or_else(|| {
+        std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(
+            file.clone(),
+        )))
+    });
+    shared_state.lock().await.configure_service(
+        verified_metadata.clone().map(std::sync::Arc::<[u8]>::from),
+        Some(std::sync::Arc::clone(&download_state_manager)),
+        transfer_stats_sender.clone(),
+    );
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(tracker_peers).await?;
     let pex_peer_batches = peer_batch_sender.clone();
-    let download_state_manager = std::sync::Arc::clone(&file_manager);
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
         peer_batch_receiver,
@@ -455,7 +471,7 @@ where
         outbound_session_slots,
         shutdown.subscribe(),
     ));
-    let replenishment = watch_tracker_peer_replenishment(
+    let replenishment_lifecycle = watch_tracker_peer_replenishment(
         tracker_manager,
         tracker_tiers.clone(),
         started_trackers.clone(),
@@ -466,7 +482,7 @@ where
         peer_batch_sender,
         shutdown.subscribe(),
     );
-    let periodic_tracker = tracker_manager.run_periodic_announces(
+    let periodic_tracker_lifecycle = tracker_manager.run_periodic_announces(
         tracker_tiers,
         started_trackers,
         tracker_request,
@@ -475,17 +491,25 @@ where
         transfer_stats_receiver,
         shutdown.subscribe(),
     );
+    let replenishment = async {
+        replenishment_lifecycle
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let periodic_tracker = async {
+        periodic_tracker_lifecycle
+            .await
+            .map_err(|error| error.to_string())
+    };
     let tracker = async {
         let (latest, ()) = tokio::try_join!(periodic_tracker, replenishment)?;
-        Ok::<TrackerResponse, Box<dyn Error>>(latest)
+        Ok::<TrackerResponse, String>(latest)
     };
-    let peers = run_peer_service(
+    let peer_lifecycle = run_peer_service_with_shared_state(
         listener,
         info_hash,
         local_peer_id,
-        verified_metadata,
-        Some(download_state_manager),
-        file,
+        shared_state,
         max_message_length,
         handshake_timeout,
         message_timeout,
@@ -493,11 +517,11 @@ where
         accepted_sender,
         accepted_receiver,
         inbound_session_slots,
-        transfer_stats_sender,
         active_sessions_sender,
         Some(pex_peer_batches),
         shutdown.subscribe(),
     );
+    let peers = async { peer_lifecycle.await.map_err(|error| error.to_string()) };
     tokio::pin!(tracker);
     tokio::pin!(peers);
 
@@ -505,7 +529,10 @@ where
         biased;
         tracker_result = &mut tracker => {
             let _ = shutdown.send(true);
-            (tracker_result, peers.await)
+            (
+                tracker_result,
+                peers.await,
+            )
         }
         peer_result = &mut peers => {
             let _ = shutdown.send(true);
@@ -515,21 +542,23 @@ where
     let outbound_failures = connector.await??;
 
     Ok(Bep03LifecycleResult {
-        latest_tracker_response: latest_tracker_response?,
-        peer_service: peer_service?,
+        latest_tracker_response: latest_tracker_response
+            .map_err(|error| std::io::Error::other(error))?,
+        peer_service: peer_service.map_err(std::io::Error::other)?,
         outbound_failures,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_static_peer_lifecycle(
-    file_manager: std::sync::Arc<FileManager>,
+    file_manager: std::sync::Arc<RuntimeDataManager>,
     peers: Vec<PeerInfo>,
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
+    shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
     max_message_length: usize,
     handshake_timeout: Duration,
     message_timeout: Duration,
@@ -555,8 +584,18 @@ pub async fn run_static_peer_lifecycle(
             uploaded: file.uploaded,
             left: file.left,
         });
-    let (active_sessions_sender, _active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let download_state_manager = std::sync::Arc::clone(&file_manager);
+    let shared_state = shared_state.unwrap_or_else(|| {
+        std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(
+            file.clone(),
+        )))
+    });
+    shared_state.lock().await.configure_service(
+        verified_metadata.clone().map(std::sync::Arc::<[u8]>::from),
+        Some(std::sync::Arc::clone(&download_state_manager)),
+        transfer_stats_sender.clone(),
+    );
+    let (active_sessions_sender, _active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(peers).await?;
     let pex_peer_batches = peer_batch_sender.clone();
@@ -577,13 +616,11 @@ pub async fn run_static_peer_lifecycle(
         outbound_session_slots,
         shutdown.subscribe(),
     ));
-    let peer_service = run_peer_service(
+    let peer_service = run_peer_service_with_shared_state(
         listener,
         info_hash,
         local_peer_id,
-        verified_metadata,
-        Some(download_state_manager),
-        file,
+        shared_state,
         max_message_length,
         handshake_timeout,
         message_timeout,
@@ -591,17 +628,17 @@ pub async fn run_static_peer_lifecycle(
         accepted_sender,
         accepted_receiver,
         inbound_session_slots,
-        transfer_stats_sender,
         active_sessions_sender,
         Some(pex_peer_batches),
         shutdown.subscribe(),
     )
     .await;
+    let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
     let outbound_failures = connector.await??;
 
     Ok(StaticPeerLifecycleResult {
-        peer_service: peer_service?,
+        peer_service: peer_service.map_err(std::io::Error::other)?,
         outbound_failures,
     })
 }
@@ -727,7 +764,7 @@ mod tests {
             urls: Arc::clone(&tracker_urls),
         });
         let (shutdown, _) = tokio::sync::watch::channel(true);
-        let file_manager = Arc::new(FileManager::new(
+        let file_manager = Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -748,6 +785,7 @@ mod tests {
             [2; 20],
             None,
             file,
+            None,
             64,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -786,7 +824,7 @@ mod tests {
         let (connected, _receiver) = tokio::sync::mpsc::channel(1);
         let session_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let temp_dir = tempfile::tempdir().unwrap();
-        let file_manager = Arc::new(FileManager::new(
+        let file_manager = Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -825,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn outbound_batch_connector_does_not_retry_address_from_later_batch() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let file_manager = Arc::new(FileManager::new(
+        let file_manager = Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -1055,7 +1093,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = stop.send(true);
         });
-        let file_manager = Arc::new(FileManager::new(
+        let file_manager = Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -1075,6 +1113,7 @@ mod tests {
             [2; 20],
             None,
             file,
+            None,
             64,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -1184,7 +1223,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             stop.send(true).unwrap();
         });
-        let file_manager = Arc::new(FileManager::new(
+        let file_manager = Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -1206,6 +1245,7 @@ mod tests {
                 local_peer_id,
                 None,
                 file,
+                None,
                 1024,
                 Duration::from_secs(1),
                 Duration::from_secs(1),

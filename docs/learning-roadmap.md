@@ -383,6 +383,24 @@
 - [x] 对已存在任务以逐 piece OR 合并新增选择，不取消旧选择；新增项直接进入当前唯一的普通下载队列，并原子更新 manifest 与任务旁状态文件。
 - [x] 用本地多文件 magnet metadata 和 TCP peer 完成 CLI 级两次启动测试：首次 `so=0` 只请求并落盘 piece/file 0，第二次从缓存恢复并以 `so=1` 追加选择，只请求剩余 piece/file 1。
 
+## 多 Torrent 并发下载
+
+状态：进行中；该能力面向后续 Web 服务，CLI 保持一次只传一个 torrent。
+
+- [x] 保持 CLI 的 `rbittorrent <source> <download-directory>` 单任务接口不变，多任务能力不通过一次传入多个 CLI 参数暴露。
+- [x] 对共享任务 manifest 的原子读改写增加进程内串行化；两个独立 `RuntimeDataManager` 并发保存不同任务时，两条记录和任务旁状态均不会互相覆盖。
+- [x] 将原 `FileManager` 的 manifest、任务状态、metadata cache 和 peer cache 职责改名为 `RuntimeDataManager`；`FileManager` 改为拥有单个 `FileItem` 的任务文件管理器。
+- [x] `SharedDownloadState` 改为拥有 `FileManager` 而非裸 `FileItem`；`TorrentTaskManager` entry 与任务 runner 共享同一个 `SharedDownloadState`，避免为 manager 和 peer lifecycle 分别保存任务状态。
+- [x] 提取接收既有 `SharedDownloadState` 的 `run_peer_service_with_shared_state`，允许未来 Web 任务把 manager 中的同一实例直接交给 peer service。
+- [x] 提取 `run_torrent_task` 单 torrent lifecycle runner，统一初始 tracker announce、tracker/static peer lifecycle 分流和结果类型；CLI 已改为调用该入口。
+- [x] 将 source 解析、magnet bootstrap、listener 初始化和任务恢复移入 `run_torrent`；CLI 只保留参数、日志、Ctrl-C 和结果展示。
+- [x] 将完整 runner 再拆为 `prepare_torrent` 与 `run_prepared_torrent`；准备结果拥有 listener、恢复后的 `FileItem` 和 tracker/peer 上下文，只能按 Rust 所有权移动启动一次。
+- [x] `TorrentTaskManager::start_prepared` 可直接启动准备结果；manager、runner 和 peer lifecycle 共享同一个 `Arc<Mutex<SharedDownloadState>>`，测试用 `Arc::ptr_eq` 验证没有复制任务状态。
+- [x] 增加 `TorrentTaskManager::start_torrent(source, download_directory)`；准备成功后按 info hash 登记并启动，准备失败不会留下半初始化任务。
+- [x] 用两个本地 magnet peer 完成服务层双 torrent 并发下载集成测试；验证两份内容落盘、manager 中两份任务独立完成校验和停止，共享 manifest 保留两条任务状态。
+- [x] 增加进程内 `TorrentTaskManager`，每个任务持有独立 `Arc<Mutex<SharedDownloadState>>`（状态内含单任务 `FileManager`）；支持启动、查询、排序列出和停止，拒绝重复活动 ID，并保留 completed/stopped/failed 终态。
+- [x] 用两个本地 peer 完成服务层双 torrent 同时下载测试，并验证共享 manifest 保留两个任务。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单

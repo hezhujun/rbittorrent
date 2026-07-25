@@ -10,6 +10,8 @@ use crate::metainfo::{Metainfo, MetainfoFile};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
 
+static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerSource {
@@ -218,12 +220,12 @@ impl FileItem {
     }
 }
 
-pub struct FileManager {
+pub struct RuntimeDataManager {
     pub data_path: String,
     pub files: HashMap<String, FileItem>,
 }
 
-impl FileManager {
+impl RuntimeDataManager {
     pub fn new(data_path: String) -> Self {
         Self {
             data_path,
@@ -249,6 +251,7 @@ impl FileManager {
     }
 
     pub async fn save_data(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
         let path = Path::new(&self.data_path);
         let state_directory = path
             .parent()
@@ -262,6 +265,7 @@ impl FileManager {
     }
 
     pub async fn save_file_state(&self, file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
         let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -422,7 +426,7 @@ impl FileManager {
     }
 }
 
-impl FileManager {
+impl RuntimeDataManager {
     pub async fn add_file(&mut self, mut file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(restored) = self.files.get(&file.id) {
             Self::validate_restored_file(&file, restored)?;
@@ -539,17 +543,45 @@ impl FileManager {
     }
 
     pub async fn remove_file(&mut self, file_id: &str) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.files.contains_key(file_id) {
+        self.files.remove(file_id);
+        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let path = Path::new(&self.data_path);
+        let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if files.remove(file_id).is_none() {
             return Ok(());
         }
-
-        self.files.remove(file_id);
-        self.save_data().await?;
+        let state_directory = path
+            .parent()
+            .ok_or("file manager data path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+        let temporary_path = path.with_extension("json.tmp");
+        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&files)?).await?;
+        tokio::fs::rename(temporary_path, path).await?;
         Ok(())
     }
 }
 
+pub struct FileManager {
+    file: FileItem,
+}
+
 impl FileManager {
+    pub fn new(file: FileItem) -> Self {
+        Self { file }
+    }
+
+    pub fn file(&self) -> &FileItem {
+        &self.file
+    }
+
+    pub fn file_mut(&mut self) -> &mut FileItem {
+        &mut self.file
+    }
+
     pub async fn read_piece_from_file(
         file: &FileItem,
         piece_idx: u64,
@@ -757,6 +789,20 @@ impl FileManager {
     }
 }
 
+impl std::ops::Deref for FileManager {
+    type Target = FileItem;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for FileManager {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.file
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,7 +835,7 @@ mod tests {
     async fn file_manager_round_trips_verified_raw_metadata() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let metadata = b"d4:name5:hello7:privatei0ee";
         let info_hash = sha1(metadata);
 
@@ -813,7 +859,7 @@ mod tests {
     async fn file_manager_loads_missing_task_manifest_as_empty() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
 
         manager.load_data().await.unwrap();
 
@@ -824,7 +870,7 @@ mod tests {
     async fn file_manager_accepts_consistent_restored_download_state() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let current = single_file_item(
             directory.path(),
             "resume.bin",
@@ -852,7 +898,7 @@ mod tests {
     async fn file_manager_merges_new_piece_selection_into_existing_task() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let mut restored = single_file_item(
             directory.path(),
             "resume.bin",
@@ -902,7 +948,7 @@ mod tests {
     async fn file_manager_merges_selection_restored_from_task_sidecar() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let mut restored = single_file_item(
             directory.path(),
             "resume.bin",
@@ -932,7 +978,7 @@ mod tests {
     async fn file_manager_rejects_inconsistent_restored_piece_state() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
         let mut restored =
             single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
@@ -949,7 +995,7 @@ mod tests {
     async fn file_manager_does_not_require_downloaded_plus_left_to_equal_total() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let mut manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
         let mut restored =
             single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
@@ -964,7 +1010,7 @@ mod tests {
     async fn file_manager_atomically_updates_one_task_without_losing_others() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let mut first = single_file_item(directory.path(), "first.bin", 5, vec![sha1(b"hello")], 5);
         first.id = "first".to_string();
         let mut second = single_file_item(directory.path(), "second.bin", 3, vec![sha1(b"xyz")], 3);
@@ -991,10 +1037,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_runtime_data_managers_do_not_overwrite_each_others_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let first_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let second_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut first = single_file_item(directory.path(), "first.bin", 5, vec![sha1(b"hello")], 5);
+        first.id = "first".to_string();
+        let mut second =
+            single_file_item(directory.path(), "second.bin", 5, vec![sha1(b"world")], 5);
+        second.id = "second".to_string();
+
+        let (first_result, second_result) = tokio::join!(
+            first_manager.save_file_state(&first),
+            second_manager.save_file_state(&second),
+        );
+        first_result.unwrap();
+        second_result.unwrap();
+
+        let persisted: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(data_path).await.unwrap()).unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted["first"].metainfo.info.name, "first.bin");
+        assert_eq!(persisted["second"].metainfo.info.name, "second.bin");
+    }
+
+    #[tokio::test]
+    async fn removing_task_from_stale_manager_preserves_newer_manifest_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut stale_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut first = single_file_item(directory.path(), "first.bin", 5, vec![sha1(b"hello")], 5);
+        first.id = "first".to_string();
+        let mut second =
+            single_file_item(directory.path(), "second.bin", 5, vec![sha1(b"world")], 5);
+        second.id = "second".to_string();
+
+        stale_manager.files.insert(first.id.clone(), first.clone());
+        stale_manager.save_file_state(&first).await.unwrap();
+        current_manager.save_file_state(&second).await.unwrap();
+        stale_manager.remove_file("first").await.unwrap();
+
+        let persisted: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(data_path).await.unwrap()).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted["second"], second);
+    }
+
+    #[tokio::test]
     async fn file_manager_rejects_corrupt_metadata_on_save_and_load() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = sha1(b"expected");
 
         assert_eq!(
@@ -1025,7 +1120,7 @@ mod tests {
     async fn file_manager_loads_and_deduplicates_cached_peers() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [7; 20];
         let path = manager.peers_path(info_hash);
         tokio::fs::create_dir_all(path.parent().unwrap())
@@ -1085,7 +1180,7 @@ mod tests {
     async fn file_manager_rejects_invalid_cached_peer_address() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [8; 20];
         let path = manager.peers_path(info_hash);
         tokio::fs::create_dir_all(path.parent().unwrap())
@@ -1114,7 +1209,7 @@ mod tests {
     async fn file_manager_atomically_saves_normalized_peer_cache() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [9; 20];
         let peers = vec![
             CachedPeer {
@@ -1159,7 +1254,7 @@ mod tests {
     async fn file_manager_does_not_replace_peer_cache_with_invalid_data() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [10; 20];
         let valid = vec![CachedPeer {
             peer: PeerInfo {
@@ -1196,7 +1291,7 @@ mod tests {
     async fn file_manager_records_successful_peer_id_and_latest_time() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [11; 20];
         manager
             .save_peers(
@@ -1257,7 +1352,7 @@ mod tests {
     async fn file_manager_records_previously_unknown_successful_peer() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
-        let manager = FileManager::new(data_path.to_string_lossy().into_owned());
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         let info_hash = [12; 20];
         let peer = PeerInfo {
             peer_id: Some([6; 20]),

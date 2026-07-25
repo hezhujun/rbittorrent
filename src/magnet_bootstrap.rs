@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::Duration;
 
-use crate::file_manager::{CachedPeer, FileManager, PeerSource};
+use crate::file_manager::{CachedPeer, PeerSource, RuntimeDataManager};
 use crate::magnet::{MagnetLink, MagnetTrackerAnnounce};
 use crate::metainfo::Metainfo;
 use crate::peer::session::download_metadata_from_candidates;
@@ -24,7 +24,7 @@ pub struct MagnetBootstrapResult {
 pub async fn bootstrap_magnet<C: TrackerHttpClient>(
     magnet: &MagnetLink,
     tracker_manager: &TrackerManager<C>,
-    file_manager: &FileManager,
+    file_manager: &RuntimeDataManager,
     local_peer_id: [u8; 20],
     listener_port: u16,
     max_message_length: usize,
@@ -220,7 +220,7 @@ mod tests {
             select_only: None,
         };
         let cache_directory = tempfile::tempdir().unwrap();
-        let file_manager = FileManager::new(
+        let file_manager = RuntimeDataManager::new(
             cache_directory
                 .path()
                 .join(".rbittorrent/files.json")
@@ -285,7 +285,7 @@ mod tests {
         .encode();
         let info_hash = Sha1::digest(&raw_info).into();
         let cache_directory = tempfile::tempdir().unwrap();
-        let file_manager = FileManager::new(
+        let file_manager = RuntimeDataManager::new(
             cache_directory
                 .path()
                 .join(".rbittorrent/files.json")
@@ -376,7 +376,7 @@ mod tests {
         .encode();
         let info_hash = Sha1::digest(&raw_info).into();
         let cache_directory = tempfile::tempdir().unwrap();
-        let file_manager = FileManager::new(
+        let file_manager = RuntimeDataManager::new(
             cache_directory
                 .path()
                 .join(".rbittorrent/files.json")

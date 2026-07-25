@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::file_manager::{FileItem, FileManager};
+use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
@@ -124,10 +124,10 @@ pub struct PeerSessionStats {
 }
 
 pub struct SharedDownloadState {
-    pub file: FileItem,
+    pub file_manager: FileManager,
     pub claims: PieceClaims,
     verified_metadata: Option<std::sync::Arc<[u8]>>,
-    file_manager: Option<std::sync::Arc<FileManager>>,
+    runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
 }
 
@@ -204,6 +204,10 @@ async fn report_download_progress(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
+        if *shutdown.borrow() {
+            eprintln!();
+            return;
+        }
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -216,7 +220,7 @@ async fn report_download_progress(
                 let progress = {
                     let shared = shared.lock().await;
                     DownloadProgress::from_file(
-                        &shared.file,
+                        &shared.file_manager,
                         previous_downloaded,
                         previous_uploaded,
                     )
@@ -257,28 +261,43 @@ async fn report_download_progress(
 
 impl SharedDownloadState {
     pub fn new(file: FileItem) -> Self {
-        let claims = PieceClaims::new(&file.finished_pieces);
+        Self::from_file_manager(FileManager::new(file))
+    }
+
+    pub fn from_file_manager(file_manager: FileManager) -> Self {
+        let claims = PieceClaims::new(&file_manager.finished_pieces);
         Self {
-            file,
+            file_manager,
             claims,
             verified_metadata: None,
-            file_manager: None,
+            runtime_data_manager: None,
             transfer_stats: None,
         }
+    }
+
+    pub(crate) fn configure_service(
+        &mut self,
+        verified_metadata: Option<std::sync::Arc<[u8]>>,
+        runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
+        transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
+    ) {
+        self.verified_metadata = verified_metadata;
+        self.runtime_data_manager = runtime_data_manager;
+        self.transfer_stats = Some(transfer_stats);
     }
 
     fn new_with_transfer_stats(
         file: FileItem,
         verified_metadata: Option<std::sync::Arc<[u8]>>,
-        file_manager: Option<std::sync::Arc<FileManager>>,
+        runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
         transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     ) -> Self {
         let claims = PieceClaims::new(&file.finished_pieces);
         Self {
-            file,
+            file_manager: FileManager::new(file),
             claims,
             verified_metadata,
-            file_manager,
+            runtime_data_manager,
             transfer_stats: Some(transfer_stats),
         }
     }
@@ -1090,14 +1109,14 @@ where
             let (downloaded, uploaded, transfer_stats) = {
                 let mut shared = shared.lock().await;
                 let SharedDownloadState {
-                    file,
+                    file_manager,
                     claims,
                     verified_metadata: _,
-                    file_manager,
+                    runtime_data_manager,
                     transfer_stats,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
-                    .process_received_with_claims(&message, file, claims)
+                    .process_received_with_claims(&message, file_manager, claims)
                     .await
                 {
                     Ok(result) => result,
@@ -1106,8 +1125,8 @@ where
                         return Err(error);
                     }
                 };
-                if downloaded && let Some(file_manager) = file_manager {
-                    file_manager.save_file_state(file).await?;
+                if downloaded && let Some(runtime_data_manager) = runtime_data_manager {
+                    runtime_data_manager.save_file_state(file_manager).await?;
                 }
                 let transfer_stats = (downloaded || uploaded)
                     .then(|| {
@@ -1115,9 +1134,9 @@ where
                             (
                                 sender.clone(),
                                 TrackerTransferStats {
-                                    downloaded: file.downloaded,
-                                    uploaded: file.uploaded,
-                                    left: file.left,
+                                    downloaded: file_manager.downloaded,
+                                    uploaded: file_manager.uploaded,
+                                    left: file_manager.left,
                                 },
                             )
                         })
@@ -1766,7 +1785,7 @@ pub async fn run_peer_service(
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     verified_metadata: Option<Vec<u8>>,
-    file_manager: Option<std::sync::Arc<FileManager>>,
+    file_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     file: FileItem,
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -1781,11 +1800,6 @@ pub async fn run_peer_service(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
     let verified_metadata = verified_metadata.map(std::sync::Arc::<[u8]>::from);
-    let local_metadata_size = verified_metadata
-        .as_ref()
-        .map(|metadata| u64::try_from(metadata.len()))
-        .transpose()?;
-    let local_verified_pieces = file.verified_pieces.clone();
     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(
         SharedDownloadState::new_with_transfer_stats(
             file,
@@ -1794,19 +1808,70 @@ pub async fn run_peer_service(
             transfer_stats,
         ),
     ));
-    let accept = accept_peer_sessions_until_shutdown(
+    run_peer_service_with_shared_state(
         listener,
         info_hash,
         local_peer_id,
-        local_metadata_size,
-        &local_verified_pieces,
+        shared,
         max_message_length,
         handshake_timeout,
         message_timeout,
+        max_scheduled_sessions,
         accepted_sender,
+        accepted_receiver,
         session_slots,
-        shutdown.clone(),
-    );
+        active_sessions,
+        peer_batches,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_peer_service_with_shared_state(
+    listener: &TcpListener,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_scheduled_sessions: usize,
+    accepted_sender: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    accepted_receiver: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    active_sessions: tokio::sync::watch::Sender<usize>,
+    peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<PeerServiceResult, Box<dyn Error>> {
+    let (local_metadata_size, local_verified_pieces) = {
+        let state = shared.lock().await;
+        (
+            state
+                .verified_metadata
+                .as_ref()
+                .map(|metadata| u64::try_from(metadata.len()))
+                .transpose()?,
+            state.file_manager.verified_pieces.clone(),
+        )
+    };
+    let accept = async {
+        accept_peer_sessions_until_shutdown(
+            listener,
+            info_hash,
+            local_peer_id,
+            local_metadata_size,
+            &local_verified_pieces,
+            max_message_length,
+            handshake_timeout,
+            message_timeout,
+            accepted_sender,
+            session_slots,
+            shutdown.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    };
     let schedule = run_peer_sessions(
         accepted_receiver,
         std::sync::Arc::clone(&shared),
@@ -1820,7 +1885,7 @@ pub async fn run_peer_service(
     let (accepted_count, sessions, ()) = tokio::join!(accept, schedule, progress);
 
     Ok(PeerServiceResult {
-        accepted_count: accepted_count?,
+        accepted_count: accepted_count.map_err(std::io::Error::other)?,
         sessions: sessions.map_err(|error| -> Box<dyn Error> { error.into() })?,
         shared,
     })
@@ -5493,7 +5558,7 @@ mod tests {
         file.status = FileDownloadStatus::Downloading;
         file.downloaded = 0;
         file.left = 5;
-        let file_manager = std::sync::Arc::new(FileManager::new(
+        let file_manager = std::sync::Arc::new(RuntimeDataManager::new(
             temp_dir
                 .path()
                 .join(".rbittorrent/files.json")
@@ -5502,9 +5567,9 @@ mod tests {
         ));
         let shared = tokio::sync::Mutex::new(SharedDownloadState {
             claims: PieceClaims::new(&file.finished_pieces),
-            file,
+            file_manager: FileManager::new(file),
             verified_metadata: None,
-            file_manager: Some(std::sync::Arc::clone(&file_manager)),
+            runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
         });
         let (client, mut mock_peer) = tokio::io::duplex(1024);
@@ -5526,10 +5591,14 @@ mod tests {
             .unwrap();
         {
             let mut state = shared.lock().await;
-            let SharedDownloadState { file, claims, .. } = &mut *state;
+            let SharedDownloadState {
+                file_manager,
+                claims,
+                ..
+            } = &mut *state;
             assert_eq!(
                 session
-                    .start_next_claimed_piece(file, claims)
+                    .start_next_claimed_piece(file_manager, claims)
                     .await
                     .unwrap(),
                 Some(0)
@@ -5563,7 +5632,7 @@ mod tests {
         peer.await.unwrap();
 
         assert_eq!(result.downloaded_pieces, 1);
-        let mut restored_manager = FileManager::new(file_manager.data_path.clone());
+        let mut restored_manager = RuntimeDataManager::new(file_manager.data_path.clone());
         restored_manager.load_data().await.unwrap();
         let restored = restored_manager.files.get("upload").unwrap();
         assert_eq!(restored.finished_pieces, vec![true]);
