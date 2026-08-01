@@ -95,6 +95,16 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
     message_timeout: Duration,
 ) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
     let mut cached_peers = file_manager.load_peers(magnet.info_hash).await?;
+    let explicit_endpoints: std::collections::HashSet<_> = magnet
+        .peers
+        .iter()
+        .map(|peer| (peer.host.as_str(), peer.port))
+        .collect();
+    for cached in &mut cached_peers {
+        if explicit_endpoints.contains(&(cached.peer.ip.as_str(), cached.peer.port)) {
+            cached.peer.peer_id = None;
+        }
+    }
     let cached_candidates: Vec<PeerInfo> = cached_peers
         .iter()
         .map(|cached| cached.peer.clone())
@@ -425,7 +435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn magnet_bootstrap_uses_cached_metadata_without_a_peer() {
+    async fn magnet_bootstrap_explicit_peer_overrides_cached_peer_id() {
         let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
             (b"length".to_vec(), crate::bencode::BencodeValue::Integer(3)),
             (
@@ -476,7 +486,7 @@ mod tests {
             trackers: vec!["http://offline.example/announce".to_string()],
             peers: vec![crate::magnet::MagnetPeer {
                 host: "127.0.0.1".to_string(),
-                port: 7001,
+                port: 7000,
             }],
             select_only: None,
         };
@@ -499,18 +509,11 @@ mod tests {
         assert_eq!(result.raw_info, raw_info);
         assert_eq!(
             result.peer_candidates,
-            vec![
-                PeerInfo {
-                    peer_id: Some([8; 20]),
-                    ip: "127.0.0.1".to_string(),
-                    port: 7000,
-                },
-                PeerInfo {
-                    peer_id: None,
-                    ip: "127.0.0.1".to_string(),
-                    port: 7001,
-                },
-            ]
+            vec![PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 7000,
+            }]
         );
         assert!(result.tracker_announce.is_none());
     }

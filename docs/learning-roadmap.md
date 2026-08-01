@@ -521,6 +521,8 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 删除仅被自身单元测试调用的阻塞式 `iterative_find_node`、专用结果类型和重复 UDP mock；保留 runtime 使用的纯 `next_get_peers_candidate` shortlist/XOR helper，收敛与 timeout 后继续由 actor 测试覆盖。
 - [x] 在 `tools/bep05-lab` 增加本地实战探针：启动本地 DHT server 与两个 runtime，执行 `discover_and_announce → discover`，打印原始阶段结果并断言第二个节点发现公布 peer；不依赖公网 bootstrap。
 - [x] 给 `tools/bep05-lab` 增加负向实战：使用错误 token 发送 `announce_peer`，确认 server 返回 KRPC protocol error，且 peer store 不记录该地址；合法 peer 仍保留。
+- [x] 在真实 magnet + 局域网 `x.pe` 下载中修复恢复阻塞：当前显式端点清除同地址缓存旧 peer ID，避免动态 peer ID 被误当作 tracker 身份约束；静态 peer 会话结束且活跃数归零后按 1 秒退避重新入队，同时保留 tracker/PEX 候选的生命周期内去重。回归测试覆盖旧 ID 覆盖和同一 mock peer 二次连接；实战从 2 pieces 自动恢复的完整下载继续验证。
+- [x] 修复 PEX session loop 的 wire 读取 cancellation-safety：原 1 秒 PEX tick 会取消已读入部分长度前缀/payload 的 `receive_next` future，导致下一轮从帧中间解析并随机报超长消息或错误 `PORT` 长度；现在固定单个读取 future 跨 tick/PEX event 存活，完整帧结束后再发送待处理 PEX。分段 frame 回归测试先稳定复现再通过，14 个 PEX 相关测试与 3 个静态生命周期测试通过；真实 magnet 最终下载并校验 4,649,386,210/4,649,386,210 字节、4,435/4,435 pieces，中途一次静默会话由静态 peer 自动重连恢复，修复后未再出现 wire 帧错位。
 - [x] 对照 BEP 5 原文和当前路线完成审查：发现 KRPC `v`、BT `PORT` 扩展、torrent `nodes`、bucket refresh、启动 self lookup 与路由持久化尚未覆盖；BEP 32 和公网 bootstrap 边界已明确，BEP 5 暂不提交。
 
 测试速度优化（不缩短生产 timeout）：

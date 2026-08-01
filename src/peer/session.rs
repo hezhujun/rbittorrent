@@ -1033,28 +1033,34 @@ where
                 self.release_current_claim(&mut shared.claims)?;
                 return Ok(stats);
             }
-            let received = tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        let mut shared = shared.lock().await;
-                        self.release_current_claim(&mut shared.claims)?;
-                        return Ok(stats);
-                    }
-                    continue;
-                }
-                _ = pex_interval.tick(), if pex_events.is_some() => {
-                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
-                        .await?;
-                    continue;
-                }
-                event = async {
-                    match &mut pex_events {
-                        Some(receiver) => receiver.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match event {
+            let mut send_pending_pex = false;
+            let received = {
+                let receive = self.receive_next();
+                tokio::pin!(receive);
+                loop {
+                    let outcome = tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break None;
+                            }
+                            continue;
+                        }
+                        received = &mut receive => {
+                            break Some(received.map_err(classify_peer_session_error));
+                        }
+                        _ = pex_interval.tick(), if pex_events.is_some() => {
+                            send_pending_pex = true;
+                            continue;
+                        }
+                        event = async {
+                            match &mut pex_events {
+                                Some(receiver) => receiver.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => event,
+                    };
+                    match outcome {
                         Ok(PexPeerEvent::Connected(address, flags)) => {
                             if registered_pex_address != Some(address) {
                                 pex_queue.connected(address, flags);
@@ -1070,16 +1076,18 @@ where
                             pex_events = None;
                         }
                     }
-                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
-                        .await?;
-                    continue;
+                    send_pending_pex = true;
                 }
-                received = async {
-                    self.receive_next()
-                        .await
-                        .map_err(classify_peer_session_error)
-                } => received,
             };
+            let Some(received) = received else {
+                let mut shared = shared.lock().await;
+                self.release_current_claim(&mut shared.claims)?;
+                return Ok(stats);
+            };
+            if send_pending_pex {
+                self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                    .await?;
+            }
             let message = match received {
                 Ok(message) => message,
                 Err((connection_closed, error_message)) => {
@@ -5793,6 +5801,45 @@ mod tests {
         let (result, ()) = tokio::join!(runner, probe);
 
         assert_eq!(result.unwrap(), PeerSessionStats::default());
+    }
+
+    #[tokio::test]
+    async fn pex_tick_does_not_cancel_partially_read_peer_frame() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(3));
+        session.configure_piece_availability(1).unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let encoded = PeerMessage::Have { piece_index: 0 }.encode();
+
+        let runner = session.run_with_shared_state_and_pex(
+            &shared,
+            None,
+            None,
+            shutdown,
+            Some(("127.0.0.1:6881".parse().unwrap(), PexPeerRegistry::new())),
+        );
+        let peer = async {
+            mock_peer.write_all(&encoded[..2]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            mock_peer.write_all(&encoded[2..]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(mock_peer);
+        };
+
+        let (result, ()) = tokio::join!(runner, peer);
+
+        assert_eq!(
+            result.unwrap(),
+            PeerSessionStats {
+                received_messages: 1,
+                downloaded_pieces: 0,
+                uploaded_blocks: 0,
+            }
+        );
     }
 
     #[tokio::test]

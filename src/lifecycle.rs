@@ -15,6 +15,7 @@ use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, TrackerSleeper};
 
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
+const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Bep03LifecycleResult {
     pub latest_tracker_response: TrackerResponse,
@@ -259,6 +260,7 @@ async fn connect_peer_batches(
     max_outbound_sessions: usize,
     connected: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    deduplicate_for_lifecycle: bool,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<OutboundPeerFailure>, String> {
     let mut attempted = std::collections::HashSet::new();
@@ -280,7 +282,9 @@ async fn connect_peer_batches(
         let peers = batch
             .into_iter()
             .filter(|peer| !is_local_listener_peer(peer, local_listener))
-            .filter(|peer| attempted.insert((peer.ip.clone(), peer.port)))
+            .filter(|peer| {
+                !deduplicate_for_lifecycle || attempted.insert((peer.ip.clone(), peer.port))
+            })
             .collect();
         let mut batch_failures = connect_tracker_peers(
             std::sync::Arc::clone(&file_manager),
@@ -302,6 +306,39 @@ async fn connect_peer_batches(
         )
         .await?;
         failures.append(&mut batch_failures);
+    }
+}
+
+async fn watch_static_peer_reconnect(
+    peers: Vec<PeerInfo>,
+    active_sessions: tokio::sync::watch::Receiver<usize>,
+    retry_interval: Duration,
+    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    if retry_interval.is_zero() {
+        return Err("static peer reconnect interval must be positive".to_string());
+    }
+    let mut interval = tokio::time::interval(retry_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = interval.tick() => {
+                if *active_sessions.borrow() == 0 {
+                    peer_batches
+                        .send(peers.clone())
+                        .await
+                        .map_err(|_| "outbound peer batch receiver is closed".to_string())?;
+                }
+            }
+        }
     }
 }
 
@@ -479,6 +516,7 @@ where
         max_outbound_sessions,
         accepted_sender.clone(),
         outbound_session_slots,
+        true,
         shutdown.subscribe(),
     ));
     let replenishment_lifecycle = watch_tracker_peer_replenishment(
@@ -609,9 +647,9 @@ pub async fn run_static_peer_lifecycle(
         Some(std::sync::Arc::clone(&download_state_manager)),
         transfer_stats_sender.clone(),
     );
-    let (active_sessions_sender, _active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
+    let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
-    peer_batch_sender.send(peers).await?;
+    peer_batch_sender.send(peers.clone()).await?;
     let pex_peer_batches = peer_batch_sender.clone();
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -629,6 +667,14 @@ pub async fn run_static_peer_lifecycle(
         max_outbound_sessions,
         accepted_sender.clone(),
         outbound_session_slots,
+        false,
+        shutdown.subscribe(),
+    ));
+    let reconnect = tokio::spawn(watch_static_peer_reconnect(
+        peers,
+        active_sessions_receiver,
+        STATIC_PEER_RECONNECT_INTERVAL,
+        peer_batch_sender,
         shutdown.subscribe(),
     ));
     let peer_service = run_peer_service_with_shared_state(
@@ -652,6 +698,7 @@ pub async fn run_static_peer_lifecycle(
     .await;
     let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
+    reconnect.await??;
     let outbound_failures = connector.await??;
 
     Ok(StaticPeerLifecycleResult {
@@ -987,6 +1034,7 @@ mod tests {
             1,
             connected,
             session_slots,
+            true,
             shutdown,
         )
         .await
@@ -1361,5 +1409,105 @@ mod tests {
         introduced_peer.await.unwrap();
         assert_eq!(result.outbound_failures.len(), 0);
         assert_eq!(result.peer_service.sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn static_peer_lifecycle_reconnects_after_session_ends() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileItem {
+            id: "static-reconnect".to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer_address = peer_listener.local_addr().unwrap();
+        let service_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let info_hash = [1; 20];
+        let local_peer_id = [2; 20];
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let stop = shutdown.clone();
+
+        let peer = tokio::spawn(async move {
+            for connection in 0..2 {
+                let (mut stream, _) = peer_listener.accept().await.unwrap();
+                Handshake::read_from(&mut stream).await.unwrap();
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash,
+                    peer_id: [3 + connection; 20],
+                }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+                if connection == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else {
+                    stop.send(true).unwrap();
+                }
+            }
+        });
+        let file_manager = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_static_peer_lifecycle(
+                file_manager,
+                vec![PeerInfo {
+                    peer_id: None,
+                    ip: peer_address.ip().to_string(),
+                    port: peer_address.port(),
+                }],
+                &service_listener,
+                info_hash,
+                local_peer_id,
+                None,
+                None,
+                None,
+                file,
+                None,
+                1024,
+                Duration::from_secs(1),
+                Duration::from_millis(50),
+                1,
+                1,
+                Duration::from_secs(1),
+                shutdown,
+            ),
+        )
+        .await
+        .expect("static lifecycle did not reconnect the peer")
+        .unwrap();
+
+        peer.await.unwrap();
+        assert_eq!(result.outbound_failures.len(), 0);
+        assert_eq!(result.peer_service.sessions.len(), 1);
     }
 }
