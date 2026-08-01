@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use super::krpc::KrpcMessage;
 
@@ -13,7 +13,7 @@ pub enum TransactionError {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PendingTransaction {
-    pub remote: SocketAddrV4,
+    pub remote: SocketAddr,
     pub transaction_id: Vec<u8>,
     pub deadline_seconds: u64,
 }
@@ -21,16 +21,17 @@ pub struct PendingTransaction {
 #[derive(Debug, Clone, Default)]
 pub struct TransactionManager {
     next_id: u16,
-    pending: HashMap<(SocketAddrV4, Vec<u8>), PendingTransaction>,
+    pending: HashMap<(SocketAddr, Vec<u8>), PendingTransaction>,
 }
 
 impl TransactionManager {
-    pub fn begin(
+    pub fn begin<A: Into<SocketAddr>>(
         &mut self,
-        remote: SocketAddrV4,
+        remote: A,
         now_seconds: u64,
         timeout_seconds: u64,
     ) -> Result<Vec<u8>, TransactionError> {
+        let remote = remote.into();
         for _ in 0..=u16::MAX {
             let transaction_id = self.next_id.to_be_bytes().to_vec();
             self.next_id = self.next_id.wrapping_add(1);
@@ -51,16 +52,16 @@ impl TransactionManager {
         Err(TransactionError::CapacityExhausted)
     }
 
-    pub fn complete(
+    pub fn complete<A: Into<SocketAddr>>(
         &mut self,
-        remote: SocketAddrV4,
+        remote: A,
         message: &KrpcMessage,
         now_seconds: u64,
     ) -> Result<PendingTransaction, TransactionError> {
         if !is_response(message) {
             return Err(TransactionError::NotResponse);
         }
-        let key = (remote, message.transaction_id().to_vec());
+        let key = (remote.into(), message.transaction_id().to_vec());
         let Some(pending) = self.pending.remove(&key) else {
             return Err(TransactionError::Unknown);
         };
@@ -77,9 +78,9 @@ impl TransactionManager {
         before - self.pending.len()
     }
 
-    pub fn cancel(&mut self, remote: SocketAddrV4, transaction_id: &[u8]) -> bool {
+    pub fn cancel<A: Into<SocketAddr>>(&mut self, remote: A, transaction_id: &[u8]) -> bool {
         self.pending
-            .remove(&(remote, transaction_id.to_vec()))
+            .remove(&(remote.into(), transaction_id.to_vec()))
             .is_some()
     }
 
@@ -101,7 +102,7 @@ fn is_response(message: &KrpcMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
 
@@ -140,7 +141,27 @@ mod tests {
         assert_eq!(manager.pending_len(), 1);
         assert_eq!(
             manager.complete(remote(1), &message, 11).unwrap().remote,
-            remote(1)
+            SocketAddr::V4(remote(1))
+        );
+        assert_eq!(manager.pending_len(), 0);
+    }
+
+    #[test]
+    fn ipv6_response_requires_matching_remote_and_transaction_id() {
+        let mut manager = TransactionManager::default();
+        let remote = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let wrong_remote = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0);
+        let transaction_id = manager.begin(remote, 10, 5).unwrap();
+        let message = response(transaction_id);
+
+        assert_eq!(
+            manager.complete(wrong_remote, &message, 11),
+            Err(TransactionError::Unknown)
+        );
+        assert_eq!(manager.pending_len(), 1);
+        assert_eq!(
+            manager.complete(remote, &message, 11).unwrap().remote,
+            SocketAddr::V6(remote)
         );
         assert_eq!(manager.pending_len(), 0);
     }

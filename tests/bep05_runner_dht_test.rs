@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rbittorrent::bencode::BencodeValue;
 use rbittorrent::dht::compact::CompactNode;
-use rbittorrent::dht::krpc::KrpcMessage;
+use rbittorrent::dht::krpc::{KrpcMessage, NodeWant};
 use rbittorrent::dht::runtime::spawn_dht_runtime;
 use rbittorrent::file_manager::RuntimeDataManager;
 use rbittorrent::task_manager::{TorrentTaskManager, TorrentTaskStatus};
@@ -44,13 +44,16 @@ async fn magnet_runner_uses_optional_dht_runtime_candidates() {
                 KrpcMessage::FindNodeQuery { .. } => KrpcMessage::FindNodeResponse {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: server_id,
+                    families: NodeWant::IPV4,
                     nodes: Vec::new(),
+                    nodes6: Vec::new(),
                 },
                 KrpcMessage::GetPeersQuery { .. } => KrpcMessage::GetPeersResponseValues {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: server_id,
                     token: b"token".to_vec(),
                     values: vec![discovered_peer],
+                    values6: Vec::new(),
                 },
                 KrpcMessage::AnnouncePeerQuery {
                     port,

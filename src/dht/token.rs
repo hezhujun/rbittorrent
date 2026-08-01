@@ -62,7 +62,7 @@ fn token_for(address: IpAddr, secret: [u8; 20]) -> Token {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
 
@@ -77,6 +77,19 @@ mod tests {
         assert!(manager.validate(FIRST_IP, &token, 0));
         assert!(!manager.validate(SECOND_IP, &token, 0));
         assert!(!manager.validate(FIRST_IP, &[0; 19], 0));
+    }
+
+    #[test]
+    fn ipv6_token_uses_the_complete_source_address() {
+        let first = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        let second = IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap());
+        let mut manager = TokenManager::from_secret([7; 20], 0);
+
+        let token = manager.issue(first, 0);
+
+        assert!(manager.validate(first, &token, 0));
+        assert!(!manager.validate(second, &token, 0));
+        assert!(!manager.validate(FIRST_IP, &token, 0));
     }
 
     #[test]

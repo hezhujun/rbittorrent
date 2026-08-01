@@ -4,7 +4,7 @@ use std::net::SocketAddrV4;
 
 use crate::bencode::BencodeValue;
 
-use super::krpc::{KrpcErrorCode, KrpcMessage, NodeId};
+use super::krpc::{KrpcErrorCode, KrpcMessage, NodeId, NodeWant};
 use super::peer_store::PeerStore;
 use super::routing::RoutingTable;
 use super::token::TokenManager;
@@ -47,10 +47,11 @@ impl DhtService {
                 transaction_id,
                 node_id: self.local_node_id,
             },
-            KrpcMessage::FindNodeQuery { target, .. } => KrpcMessage::find_node_response(
+            KrpcMessage::FindNodeQuery { target, want, .. } => KrpcMessage::find_node_response(
                 transaction_id,
                 self.local_node_id,
                 *target,
+                want.unwrap_or(NodeWant::IPV4),
                 &self.routing_table,
                 now_seconds,
             ),
@@ -176,6 +177,73 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_selects_node_response_fields_from_want() {
+        let source = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50000);
+        let mut service = DhtService::new(LOCAL_ID, 0);
+
+        for (want, expected) in [
+            (None, NodeWant::IPV4),
+            (Some(NodeWant::IPV6), NodeWant::IPV6),
+            (Some(NodeWant::BOTH), NodeWant::BOTH),
+        ] {
+            let find = service.dispatch_query(
+                &KrpcMessage::FindNodeQuery {
+                    transaction_id: b"fn".to_vec(),
+                    node_id: REMOTE_ID,
+                    target: INFO_HASH,
+                    want,
+                },
+                source,
+                0,
+            );
+            let encoded = find.encode().unwrap();
+            assert_eq!(
+                encoded.windows(9).any(|bytes| bytes == b"5:nodes0:"),
+                expected.ipv4
+            );
+            assert_eq!(
+                encoded.windows(10).any(|bytes| bytes == b"6:nodes60:"),
+                expected.ipv6
+            );
+            let KrpcMessage::FindNodeResponse {
+                families,
+                nodes,
+                nodes6,
+                ..
+            } = find
+            else {
+                panic!("expected find_node response");
+            };
+            assert_eq!(families, expected);
+            assert!(nodes.is_empty());
+            assert!(nodes6.is_empty());
+
+            let get_peers = service.dispatch_query(
+                &KrpcMessage::GetPeersQuery {
+                    transaction_id: b"gp".to_vec(),
+                    node_id: REMOTE_ID,
+                    info_hash: INFO_HASH,
+                    want,
+                },
+                source,
+                0,
+            );
+            let KrpcMessage::GetPeersResponseNodes {
+                families,
+                nodes,
+                nodes6,
+                ..
+            } = get_peers
+            else {
+                panic!("expected get_peers node response");
+            };
+            assert_eq!(families, expected);
+            assert!(nodes.is_empty());
+            assert!(nodes6.is_empty());
+        }
+    }
+
+    #[test]
     fn get_peers_token_can_authorize_following_announce() {
         let source = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 50000);
         let mut service = DhtService::new(LOCAL_ID, 0);
@@ -183,6 +251,7 @@ mod tests {
             transaction_id: b"gp".to_vec(),
             node_id: REMOTE_ID,
             info_hash: INFO_HASH,
+            want: None,
         };
         let response = service.dispatch_query(&get_peers, source, 0);
         let KrpcMessage::GetPeersResponseNodes { token, .. } = response else {

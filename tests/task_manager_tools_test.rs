@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use rbittorrent::bencode::BencodeValue;
 use rbittorrent::task_manager::{TorrentTaskManager, TorrentTaskStatus};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -16,9 +17,15 @@ impl Drop for ToolProcess {
 #[tokio::test]
 async fn manager_starts_torrent_source_with_udp_tracker_tool() {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tcp_reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tracker_port = tcp_reservation.local_addr().unwrap().port();
+    let udp_reservation =
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, tracker_port)).unwrap();
+    drop(udp_reservation);
+    drop(tcp_reservation);
     let mut tracker = tokio::process::Command::new("node")
         .arg(project.join("tools/bep03-lab/tracker.mjs"))
-        .env("TRACKER_PORT", "8101")
+        .env("TRACKER_PORT", tracker_port.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -33,7 +40,9 @@ async fn manager_starts_torrent_source_with_udp_tracker_tool() {
                 .await
                 .expect("read tracker output")
                 .expect("tracker exited before becoming ready");
-            if line.contains("UDP tracker: udp://127.0.0.1:8101/announce") {
+            if line.contains(&format!(
+                "UDP tracker: udp://127.0.0.1:{tracker_port}/announce"
+            )) {
                 break;
             }
         }
@@ -44,10 +53,25 @@ async fn manager_starts_torrent_source_with_udp_tracker_tool() {
 
     let manager = TorrentTaskManager::new();
     let download_dir = tempfile::tempdir().unwrap();
-    let source = project
-        .join("tools/bep03-lab/bep15-fixture.torrent")
-        .to_string_lossy()
-        .into_owned();
+    let fixture = tokio::fs::read(project.join("tools/bep03-lab/bep15-fixture.torrent"))
+        .await
+        .unwrap();
+    let BencodeValue::Dict(mut torrent) = BencodeValue::decode(&fixture).unwrap() else {
+        panic!("BEP 15 fixture must be a bencoded dictionary")
+    };
+    let announce = format!("udp://127.0.0.1:{tracker_port}/announce").into_bytes();
+    torrent.insert(b"announce".to_vec(), BencodeValue::String(announce.clone()));
+    torrent.insert(
+        b"announce-list".to_vec(),
+        BencodeValue::List(vec![BencodeValue::List(vec![BencodeValue::String(
+            announce,
+        )])]),
+    );
+    let source_path = download_dir.path().join("bep15-dynamic-port.torrent");
+    tokio::fs::write(&source_path, BencodeValue::Dict(torrent).encode())
+        .await
+        .unwrap();
+    let source = source_path.to_string_lossy().into_owned();
     let id = manager
         .start_torrent(source, download_dir.path().to_path_buf())
         .await

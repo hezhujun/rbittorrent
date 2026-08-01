@@ -10,14 +10,15 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
-use crate::dht::compact::CompactNode;
-use crate::dht::runtime::{DhtRuntimeHandle, RoutingNodeSnapshot, spawn_dht_runtime};
+use crate::dht::compact::{CompactNode, CompactNode6};
+use crate::dht::runtime::{
+    DhtRuntimeHandle, DhtRuntimeState, RoutingNodeSnapshot, RoutingNodeSnapshot6,
+    spawn_dht_runtime, spawn_dht_runtime_with_ipv6_seeds,
+};
 use crate::file_manager::{FileDownloadStatus, FileItem, FileManager, RuntimeDataManager};
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::magnet::MagnetLink;
-use crate::magnet_bootstrap::{
-    MagnetDhtDiscovery, bootstrap_magnet_with_dht, discover_magnet_peers_from_dht,
-};
+use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
 use crate::peer::session::PeerServiceResult;
 use crate::peer::session::{SharedDownloadState, bind_peer_listener};
@@ -39,6 +40,7 @@ pub struct TorrentTaskInput {
     pub dht_runtime: Option<DhtRuntimeHandle>,
     pub initial_dht_candidates: Vec<std::net::SocketAddr>,
     pub initial_verified_dht_nodes: Vec<CompactNode>,
+    pub initial_verified_dht_nodes6: Vec<CompactNode6>,
     pub initial_dht_candidate_failures: Vec<DhtCandidateFailure>,
     pub verified_metadata: Option<Vec<u8>>,
     pub shared_state: Arc<tokio::sync::Mutex<SharedDownloadState>>,
@@ -51,6 +53,7 @@ pub struct TorrentTaskResult {
     pub outbound_failures: Vec<OutboundPeerFailure>,
     pub dht_candidates: Vec<std::net::SocketAddr>,
     pub verified_dht_nodes: Vec<CompactNode>,
+    pub verified_dht_nodes6: Vec<CompactNode6>,
     pub dht_candidate_failures: Vec<DhtCandidateFailure>,
 }
 
@@ -64,6 +67,7 @@ pub struct DhtCandidateFailure {
 struct DhtCandidateCollection {
     candidates: Vec<std::net::SocketAddr>,
     verified_nodes: Vec<CompactNode>,
+    verified_nodes6: Vec<CompactNode6>,
     failures: Vec<DhtCandidateFailure>,
 }
 
@@ -75,6 +79,7 @@ pub struct PreparedTorrent {
 pub struct DhtRuntimeConfig {
     pub socket: UdpSocket,
     pub seeds: Vec<CompactNode>,
+    pub seeds6: Vec<CompactNode6>,
     pub query_timeout: Duration,
 }
 
@@ -102,6 +107,57 @@ fn merge_dht_seeds(
     merged
 }
 
+fn merge_dht_seeds6(
+    explicit: impl IntoIterator<Item = CompactNode6>,
+    persisted: impl IntoIterator<Item = RoutingNodeSnapshot6>,
+) -> Vec<CompactNode6> {
+    let mut node_ids = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut merged = Vec::new();
+    for node in explicit
+        .into_iter()
+        .chain(persisted.into_iter().map(|node| CompactNode6 {
+            id: node.id,
+            address: node.address,
+        }))
+    {
+        if node_ids.contains(&node.id) || addresses.contains(&node.address) {
+            continue;
+        }
+        node_ids.insert(node.id);
+        addresses.insert(node.address);
+        merged.push(node);
+    }
+    merged
+}
+
+async fn spawn_configured_dht_runtime(
+    runtime: DhtRuntimeConfig,
+    local_node_id: [u8; 20],
+    persisted_seeds: Vec<RoutingNodeSnapshot>,
+    persisted_seeds6: Vec<RoutingNodeSnapshot6>,
+) -> Result<(DhtRuntimeHandle, tokio::task::JoinHandle<DhtRuntimeState>), std::io::Error> {
+    let seeds = merge_dht_seeds(runtime.seeds, persisted_seeds);
+    let seeds6 = merge_dht_seeds6(runtime.seeds6, persisted_seeds6);
+    if seeds6.is_empty() {
+        return Ok(spawn_dht_runtime(
+            runtime.socket,
+            local_node_id,
+            seeds,
+            runtime.query_timeout,
+        ));
+    }
+    let socket6 = UdpSocket::bind("[::]:0").await?;
+    Ok(spawn_dht_runtime_with_ipv6_seeds(
+        runtime.socket,
+        socket6,
+        local_node_id,
+        seeds,
+        seeds6,
+        runtime.query_timeout,
+    ))
+}
+
 async fn persist_dht_routing_snapshot(
     runtime: &DhtRuntimeHandle,
     runtime_data_manager: &RuntimeDataManager,
@@ -116,6 +172,23 @@ async fn persist_dht_routing_snapshot(
         .map_err(std::io::Error::other)?;
     runtime_data_manager
         .save_dht_routing_snapshot(&snapshot)
+        .await
+}
+
+async fn persist_dht_routing_snapshot6(
+    runtime: &DhtRuntimeHandle,
+    runtime_data_manager: &RuntimeDataManager,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let snapshot = runtime
+        .routing_snapshot6_at(now_seconds)
+        .await
+        .map_err(std::io::Error::other)?;
+    runtime_data_manager
+        .save_dht_routing_snapshot6(&snapshot)
         .await
 }
 
@@ -211,17 +284,39 @@ async fn prepare_torrent_with_discovery(
         let dht_discovery = match dht_runtime.take() {
             Some(DhtDiscoverySource::Direct(runtime)) => {
                 let persisted_seeds = runtime_data_manager.load_dht_routing_snapshot().await?;
-                let seeds = merge_dht_seeds(runtime.seeds, persisted_seeds);
-                let (handle, task) =
-                    spawn_dht_runtime(runtime.socket, local_peer_id, seeds, runtime.query_timeout);
-                let discovery = discover_magnet_peers_from_dht(&magnet, &handle)
+                let persisted_seeds6 = runtime_data_manager.load_dht_routing_snapshot6().await?;
+                let (handle, task) = spawn_configured_dht_runtime(
+                    runtime,
+                    local_peer_id,
+                    persisted_seeds,
+                    persisted_seeds6,
+                )
+                .await?;
+                let result = handle
+                    .discover_and_announce(magnet.info_hash, listener_address.port())
                     .await
                     .map_err(std::io::Error::other)?;
+                if !result.announce.failures.is_empty() {
+                    tracing::warn!(
+                        failures = result.announce.failures.len(),
+                        "some direct DHT announce_peer requests failed"
+                    );
+                }
+                if !result.announce6.failures.is_empty() {
+                    tracing::warn!(
+                        failures = result.announce6.failures.len(),
+                        "some direct IPv6 DHT announce_peer requests failed"
+                    );
+                }
+                let discovery = MagnetDhtDiscovery::from_lookup(result.discovery);
                 let persistence =
                     persist_dht_routing_snapshot(&handle, &runtime_data_manager).await;
+                let persistence6 =
+                    persist_dht_routing_snapshot6(&handle, &runtime_data_manager).await;
                 drop(handle);
                 task.await?;
                 persistence?;
+                persistence6?;
                 Some(discovery)
             }
             Some(DhtDiscoverySource::Shared(runtime)) => {
@@ -233,6 +328,12 @@ async fn prepare_torrent_with_discovery(
                     tracing::warn!(
                         failures = result.announce.failures.len(),
                         "some DHT announce_peer requests failed"
+                    );
+                }
+                if !result.announce6.failures.is_empty() {
+                    tracing::warn!(
+                        failures = result.announce6.failures.len(),
+                        "some IPv6 DHT announce_peer requests failed"
                     );
                 }
                 Some(MagnetDhtDiscovery::from_lookup(result.discovery))
@@ -362,6 +463,7 @@ async fn prepare_torrent_with_discovery(
             dht_runtime: shared_dht_runtime,
             initial_dht_candidates: initial_dht_collection.candidates,
             initial_verified_dht_nodes: initial_dht_collection.verified_nodes,
+            initial_verified_dht_nodes6: initial_dht_collection.verified_nodes6,
             initial_dht_candidate_failures: initial_dht_collection.failures,
             verified_metadata,
             shared_state,
@@ -386,6 +488,7 @@ pub async fn run_torrent_task(
 ) -> Result<TorrentTaskResult, Box<dyn Error>> {
     let mut initial_dht_candidates = std::mem::take(&mut input.initial_dht_candidates);
     let mut initial_verified_dht_nodes = std::mem::take(&mut input.initial_verified_dht_nodes);
+    let mut initial_verified_dht_nodes6 = std::mem::take(&mut input.initial_verified_dht_nodes6);
     let mut initial_dht_candidate_failures =
         std::mem::take(&mut input.initial_dht_candidate_failures);
     let (dht_candidates, dht_candidate_collector) =
@@ -487,11 +590,13 @@ pub async fn run_torrent_task(
         None => DhtCandidateCollection {
             candidates: Vec::new(),
             verified_nodes: Vec::new(),
+            verified_nodes6: Vec::new(),
             failures: Vec::new(),
         },
     };
     initial_dht_candidates.append(&mut dht_collection.candidates);
     initial_verified_dht_nodes.append(&mut dht_collection.verified_nodes);
+    initial_verified_dht_nodes6.append(&mut dht_collection.verified_nodes6);
     initial_dht_candidate_failures.append(&mut dht_collection.failures);
 
     Ok(TorrentTaskResult {
@@ -501,6 +606,7 @@ pub async fn run_torrent_task(
         outbound_failures,
         dht_candidates: initial_dht_candidates,
         verified_dht_nodes: initial_verified_dht_nodes,
+        verified_dht_nodes6: initial_verified_dht_nodes6,
         dht_candidate_failures: initial_dht_candidate_failures,
     })
 }
@@ -516,6 +622,7 @@ fn start_dht_candidate_collector(
         let collector = tokio::spawn(async move {
             let mut candidates = Vec::new();
             let mut verified_nodes = Vec::new();
+            let mut verified_nodes6 = Vec::new();
             let mut failures = Vec::new();
             let mut seen = HashSet::new();
             while let Some(candidate) = receiver.recv().await {
@@ -523,24 +630,31 @@ fn start_dht_candidate_collector(
                     continue;
                 }
                 candidates.push(candidate);
-                let std::net::SocketAddr::V4(address) = candidate else {
-                    failures.push(DhtCandidateFailure {
-                        address: candidate,
-                        error: "IPv6 DHT candidates require BEP 32".to_string(),
-                    });
-                    continue;
-                };
-                match verify_dht_candidate(&runtime, address).await {
-                    Ok(node) => verified_nodes.push(node),
-                    Err(error) => failures.push(DhtCandidateFailure {
-                        address: candidate,
-                        error,
-                    }),
+                match candidate {
+                    std::net::SocketAddr::V4(address) => {
+                        match verify_dht_candidate(&runtime, address).await {
+                            Ok(node) => verified_nodes.push(node),
+                            Err(error) => failures.push(DhtCandidateFailure {
+                                address: candidate,
+                                error,
+                            }),
+                        }
+                    }
+                    std::net::SocketAddr::V6(address) => {
+                        match verify_dht_candidate6(&runtime, address).await {
+                            Ok(node) => verified_nodes6.push(node),
+                            Err(error) => failures.push(DhtCandidateFailure {
+                                address: candidate,
+                                error,
+                            }),
+                        }
+                    }
                 }
             }
             DhtCandidateCollection {
                 candidates,
                 verified_nodes,
+                verified_nodes6,
                 failures,
             }
         });
@@ -564,6 +678,21 @@ async fn verify_dht_candidate(
     };
     runtime.record_verified_node(node).await?;
     Ok(node)
+}
+
+async fn verify_dht_candidate6(
+    runtime: &DhtRuntimeHandle,
+    address: std::net::SocketAddrV6,
+) -> Result<CompactNode6, String> {
+    let crate::dht::krpc::KrpcMessage::PingResponse { node_id, .. } =
+        runtime.ping6(address).await?
+    else {
+        return Err("IPv6 DHT ping returned an unexpected message".to_string());
+    };
+    Ok(CompactNode6 {
+        id: node_id,
+        address,
+    })
 }
 
 async fn bootstrap_metainfo_nodes<R: MetainfoNodeResolver>(
@@ -713,6 +842,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_ipv6_seeds_win_over_persisted_conflicts() {
+        let address = |port| std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0);
+        let explicit = CompactNode6 {
+            id: [1; 20],
+            address: address(7001),
+        };
+        let unique = RoutingNodeSnapshot6 {
+            id: [4; 20],
+            address: address(7004),
+        };
+
+        let merged = merge_dht_seeds6(
+            [explicit],
+            [
+                RoutingNodeSnapshot6 {
+                    id: explicit.id,
+                    address: address(7002),
+                },
+                RoutingNodeSnapshot6 {
+                    id: [3; 20],
+                    address: explicit.address,
+                },
+                unique,
+            ],
+        );
+
+        assert_eq!(
+            merged,
+            [
+                explicit,
+                CompactNode6 {
+                    id: unique.id,
+                    address: unique.address,
+                },
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn direct_runtime_persists_current_good_routing_nodes_before_shutdown() {
         let directory = tempfile::tempdir().unwrap();
@@ -741,6 +909,135 @@ mod tests {
                 address: node.address,
             }]
         );
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_runtime_persists_verified_ipv6_routing_nodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let socket4 = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let socket6 = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let std::net::SocketAddr::V6(server_address) = server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = crate::dht::runtime::spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let ping_handle = handle.clone();
+        let waiting = tokio::spawn(async move { ping_handle.ping6(server_address).await });
+        let mut buffer = [0; 2048];
+        let (size, source) = server.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+        server
+            .send_to(
+                &KrpcMessage::PingResponse {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: [6; 20],
+                }
+                .encode()
+                .unwrap(),
+                source,
+            )
+            .await
+            .unwrap();
+        waiting.await.unwrap().unwrap();
+
+        let path = persist_dht_routing_snapshot6(&handle, &manager)
+            .await
+            .unwrap();
+
+        assert_eq!(path, manager.dht_routing6_path());
+        assert_eq!(
+            manager.load_dht_routing_snapshot6().await.unwrap(),
+            [RoutingNodeSnapshot6 {
+                id: [6; 20],
+                address: server_address,
+            }]
+        );
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_runtime_binds_ipv6_socket_only_when_ipv6_seeds_are_configured() {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let config = DhtRuntimeConfig {
+            socket,
+            seeds: Vec::new(),
+            seeds6: vec![CompactNode6 {
+                id: [6; 20],
+                address: std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 6881, 0, 0),
+            }],
+            query_timeout: Duration::from_secs(1),
+        };
+
+        let (handle, runtime) =
+            spawn_configured_dht_runtime(config, [1; 20], Vec::new(), Vec::new())
+                .await
+                .unwrap();
+
+        assert!(handle.local_address6().is_some());
+        drop(handle);
+        runtime.await.unwrap();
+
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let config = DhtRuntimeConfig {
+            socket,
+            seeds: Vec::new(),
+            seeds6: Vec::new(),
+            query_timeout: Duration::from_secs(1),
+        };
+        let (handle, runtime) =
+            spawn_configured_dht_runtime(config, [1; 20], Vec::new(), Vec::new())
+                .await
+                .unwrap();
+
+        assert_eq!(handle.local_address6(), None);
+        drop(handle);
+        runtime.await.unwrap();
+
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let config = DhtRuntimeConfig {
+            socket,
+            seeds: Vec::new(),
+            seeds6: Vec::new(),
+            query_timeout: Duration::from_secs(1),
+        };
+        let persisted6 = RoutingNodeSnapshot6 {
+            id: [6; 20],
+            address: std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 6881, 0, 0),
+        };
+        let (handle, runtime) =
+            spawn_configured_dht_runtime(config, [1; 20], Vec::new(), vec![persisted6])
+                .await
+                .unwrap();
+
+        assert!(handle.local_address6().is_some());
         drop(handle);
         runtime.await.unwrap();
     }
@@ -784,8 +1081,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_runtime_task_pings_unique_ipv4_dht_candidates() {
+    async fn shared_runtime_task_pings_unique_dual_stack_dht_candidates() {
         let actor_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let actor_socket6 = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let mock_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -796,6 +1096,14 @@ mod tests {
             std::net::SocketAddr::V6(_) => unreachable!(),
         };
         let remote_node_id = [9; 20];
+        let mock_socket6 = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mock_address6 = match mock_socket6.local_addr().unwrap() {
+            std::net::SocketAddr::V6(address) => address,
+            std::net::SocketAddr::V4(_) => unreachable!(),
+        };
+        let remote_node_id6 = [8; 20];
         let mock = tokio::spawn(async move {
             let mut buffer = [0; 2048];
             let (length, source) = mock_socket.recv_from(&mut buffer).await.unwrap();
@@ -812,19 +1120,41 @@ mod tests {
             .unwrap();
             mock_socket.send_to(&response, source).await.unwrap();
         });
-        let (handle, runtime) =
-            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let mock6 = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (length, source) = mock_socket6.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::PingQuery { transaction_id, .. } =
+                KrpcMessage::decode(&buffer[..length]).unwrap()
+            else {
+                panic!("IPv6 candidate verification must send ping")
+            };
+            let response = KrpcMessage::PingResponse {
+                transaction_id,
+                node_id: remote_node_id6,
+            }
+            .encode()
+            .unwrap();
+            mock_socket6.send_to(&response, source).await.unwrap();
+        });
+        let (handle, runtime) = crate::dht::runtime::spawn_dht_runtime_with_ipv6(
+            actor_socket,
+            actor_socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
         let (sender, collector) = start_dht_candidate_collector(Some(handle.clone()));
         let sender = sender.unwrap();
         sender.send(mock_address.into()).unwrap();
         sender.send(mock_address.into()).unwrap();
-        sender.send("[::1]:49002".parse().unwrap()).unwrap();
+        sender.send(mock_address6.into()).unwrap();
+        sender.send(mock_address6.into()).unwrap();
         drop(sender);
 
         let collected = collector.unwrap().await.unwrap();
         assert_eq!(
             collected.candidates,
-            vec![mock_address.into(), "[::1]:49002".parse().unwrap()]
+            vec![mock_address.into(), mock_address6.into()]
         );
         assert_eq!(
             collected.verified_nodes,
@@ -833,20 +1163,20 @@ mod tests {
                 address: mock_address,
             }]
         );
-        assert_eq!(collected.failures.len(), 1);
         assert_eq!(
-            collected.failures[0].address,
-            "[::1]:49002".parse().unwrap()
+            collected.verified_nodes6,
+            vec![CompactNode6 {
+                id: remote_node_id6,
+                address: mock_address6,
+            }]
         );
-        assert_eq!(
-            collected.failures[0].error,
-            "IPv6 DHT candidates require BEP 32"
-        );
+        assert!(collected.failures.is_empty());
         assert_eq!(
             handle.node_health(remote_node_id).await.unwrap(),
             Some(crate::dht::routing::NodeHealth::Good)
         );
         mock.await.unwrap();
+        mock6.await.unwrap();
 
         let (sender, collector) = start_dht_candidate_collector(None);
         assert!(sender.is_none());
@@ -960,6 +1290,7 @@ mod tests {
                         node_id: seed_node_id,
                         token: b"token".to_vec(),
                         values: vec![expected_peer],
+                        values6: Vec::new(),
                     }
                     .encode()
                     .unwrap(),

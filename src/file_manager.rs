@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-use crate::dht::runtime::RoutingNodeSnapshot;
+use crate::dht::runtime::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
 use crate::metainfo::{Metainfo, MetainfoFile};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
@@ -315,6 +315,13 @@ impl RuntimeDataManager {
         state_directory.join("dht-routing.json")
     }
 
+    pub fn dht_routing6_path(&self) -> PathBuf {
+        let state_directory = Path::new(&self.data_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        state_directory.join("dht-routing6.json")
+    }
+
     pub async fn save_dht_routing_snapshot(
         &self,
         snapshot: &[RoutingNodeSnapshot],
@@ -359,6 +366,55 @@ impl RuntimeDataManager {
             }
             if !addresses.insert(node.address) {
                 return Err("DHT routing snapshot contains duplicate node address".into());
+            }
+        }
+        snapshot.sort_by_key(|node| (node.id, node.address));
+        Ok(snapshot)
+    }
+
+    pub async fn save_dht_routing_snapshot6(
+        &self,
+        snapshot: &[RoutingNodeSnapshot6],
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
+        let snapshot = Self::normalize_dht_routing_snapshot6(snapshot.to_vec())?;
+        let path = self.dht_routing6_path();
+        let state_directory = path
+            .parent()
+            .ok_or("IPv6 DHT routing snapshot path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+        let temporary_path = path.with_extension("routing.tmp");
+        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&snapshot)?).await?;
+        tokio::fs::rename(&temporary_path, &path).await?;
+        Ok(path)
+    }
+
+    pub async fn load_dht_routing_snapshot6(
+        &self,
+    ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
+        let encoded = match tokio::fs::read(self.dht_routing6_path()).await {
+            Ok(encoded) => encoded,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let snapshot: Vec<RoutingNodeSnapshot6> = serde_json::from_slice(&encoded)?;
+        Self::normalize_dht_routing_snapshot6(snapshot)
+    }
+
+    fn normalize_dht_routing_snapshot6(
+        mut snapshot: Vec<RoutingNodeSnapshot6>,
+    ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
+        let mut node_ids = HashSet::new();
+        let mut addresses = HashSet::new();
+        for node in &snapshot {
+            if node.address.port() == 0 {
+                return Err("IPv6 DHT routing node port must be positive".into());
+            }
+            if !node_ids.insert(node.id) {
+                return Err("IPv6 DHT routing snapshot contains duplicate node ID".into());
+            }
+            if !addresses.insert(node.address) {
+                return Err("IPv6 DHT routing snapshot contains duplicate node address".into());
             }
         }
         snapshot.sort_by_key(|node| (node.id, node.address));
@@ -1349,6 +1405,82 @@ mod tests {
         assert!(
             manager
                 .load_dht_routing_snapshot()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_routing_snapshot_uses_separate_atomic_file_and_validates_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let address = |port| std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0);
+        let snapshot = vec![
+            RoutingNodeSnapshot6 {
+                id: [3; 20],
+                address: address(7003),
+            },
+            RoutingNodeSnapshot6 {
+                id: [2; 20],
+                address: address(7002),
+            },
+        ];
+
+        let path = manager.save_dht_routing_snapshot6(&snapshot).await.unwrap();
+
+        assert_eq!(
+            path,
+            directory.path().join(".rbittorrent/dht-routing6.json")
+        );
+        assert_eq!(
+            manager.load_dht_routing_snapshot6().await.unwrap(),
+            vec![snapshot[1], snapshot[0]]
+        );
+        assert!(!path.with_extension("routing.tmp").exists());
+        assert!(
+            manager
+                .load_dht_routing_snapshot()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let duplicate = [
+            RoutingNodeSnapshot6 {
+                id: [2; 20],
+                address: address(7002),
+            },
+            RoutingNodeSnapshot6 {
+                id: [2; 20],
+                address: address(7003),
+            },
+        ];
+        assert_eq!(
+            manager
+                .save_dht_routing_snapshot6(&duplicate)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "IPv6 DHT routing snapshot contains duplicate node ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_ipv6_routing_snapshot_loads_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        assert!(
+            manager
+                .load_dht_routing_snapshot6()
                 .await
                 .unwrap()
                 .is_empty()

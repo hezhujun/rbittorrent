@@ -38,6 +38,11 @@ impl MagnetDhtDiscovery {
                 ip: peer.ip().to_string(),
                 port: peer.port(),
             })
+            .chain(lookup.peers6.iter().map(|peer| PeerInfo {
+                peer_id: None,
+                ip: peer.ip().to_string(),
+                port: peer.port(),
+            }))
             .collect();
         Self {
             peer_candidates,
@@ -50,7 +55,12 @@ pub async fn discover_magnet_peers_from_dht(
     magnet: &MagnetLink,
     runtime: &DhtRuntimeHandle,
 ) -> Result<MagnetDhtDiscovery, String> {
-    let lookup = runtime.discover(magnet.info_hash).await?;
+    let (lookup4, lookup6) = tokio::join!(
+        runtime.discover(magnet.info_hash),
+        runtime.discover6(magnet.info_hash)
+    );
+    let lookup =
+        crate::dht::lookup::merge_get_peers_results(magnet.info_hash, [lookup4?, lookup6?]);
     Ok(MagnetDhtDiscovery::from_lookup(lookup))
 }
 
@@ -223,7 +233,7 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use sha1::{Digest, Sha1};
     use tokio::net::{TcpListener, UdpSocket};
@@ -241,6 +251,38 @@ mod tests {
         fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
             async { Err("tracker should not be called".into()) }
         }
+    }
+
+    #[test]
+    fn dht_lookup_converts_ipv4_and_ipv6_peers_into_candidates() {
+        let peer4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 6881);
+        let peer6 = SocketAddrV6::new("2001:db8::7".parse::<Ipv6Addr>().unwrap(), 6882, 0, 0);
+
+        let discovery = MagnetDhtDiscovery::from_lookup(GetPeersResult {
+            peers: vec![peer4],
+            peers6: vec![peer6],
+            tokens: Vec::new(),
+            tokens6: Vec::new(),
+            closest_nodes: Vec::new(),
+            closest_nodes6: Vec::new(),
+            queried_nodes: 1,
+        });
+
+        assert_eq!(
+            discovery.peer_candidates,
+            [
+                PeerInfo {
+                    peer_id: None,
+                    ip: "198.51.100.7".to_owned(),
+                    port: 6881,
+                },
+                PeerInfo {
+                    peer_id: None,
+                    ip: "2001:db8::7".to_owned(),
+                    port: 6882,
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -267,6 +309,7 @@ mod tests {
                         node_id: server_id,
                         token: b"token".to_vec(),
                         values: vec![discovered_peer],
+                        values6: Vec::new(),
                     }
                     .encode()
                     .unwrap(),
@@ -305,6 +348,107 @@ mod tests {
             }]
         );
         assert_eq!(discovery.lookup.tokens.len(), 1);
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn magnet_dht_discovery_merges_ipv4_and_ipv6_runtime_lookups() {
+        use crate::dht::compact::{CompactNode, CompactNode6};
+        use crate::dht::krpc::{KrpcMessage, NodeWant};
+        use crate::dht::runtime::spawn_dht_runtime_with_ipv6_seeds;
+
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let server4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(address4) = server4.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let SocketAddr::V6(address6) = server6.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let peer4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 6881);
+        let peer6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0);
+        let mock4 = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (size, source) = server4.recv_from(&mut buffer).await.unwrap();
+            let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+            server4
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: [4; 20],
+                        token: b"v4".to_vec(),
+                        values: vec![peer4],
+                        values6: Vec::new(),
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+        let mock6 = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (size, source) = server6.recv_from(&mut buffer).await.unwrap();
+            let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+            assert!(matches!(
+                query,
+                KrpcMessage::GetPeersQuery {
+                    want: Some(NodeWant::IPV6),
+                    ..
+                }
+            ));
+            server6
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: [6; 20],
+                        token: b"v6".to_vec(),
+                        values: Vec::new(),
+                        values6: vec![peer6],
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6_seeds(
+            socket4,
+            socket6,
+            [1; 20],
+            vec![CompactNode {
+                id: [4; 20],
+                address: address4,
+            }],
+            vec![CompactNode6 {
+                id: [6; 20],
+                address: address6,
+            }],
+            Duration::from_secs(1),
+        );
+        let magnet = MagnetLink {
+            info_hash: [7; 20],
+            display_name: None,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+
+        let discovery = discover_magnet_peers_from_dht(&magnet, &handle)
+            .await
+            .unwrap();
+
+        mock4.await.unwrap();
+        mock6.await.unwrap();
+        assert_eq!(discovery.lookup.peers, [peer4]);
+        assert_eq!(discovery.lookup.peers6, [peer6]);
+        assert_eq!(discovery.lookup.queried_nodes, 2);
+        assert_eq!(discovery.peer_candidates.len(), 2);
         drop(handle);
         assert_eq!(runtime.await.unwrap().transactions.pending_len(), 0);
     }
@@ -382,8 +526,11 @@ mod tests {
                     std::net::SocketAddr::V4(address) => address,
                     std::net::SocketAddr::V6(_) => unreachable!(),
                 }],
+                peers6: Vec::new(),
                 tokens: Vec::new(),
+                tokens6: Vec::new(),
                 closest_nodes: Vec::new(),
+                closest_nodes6: Vec::new(),
                 queried_nodes: 1,
             },
         };

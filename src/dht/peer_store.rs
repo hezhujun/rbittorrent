@@ -82,6 +82,7 @@ impl PeerStore {
         let KrpcMessage::GetPeersQuery {
             transaction_id,
             info_hash,
+            want,
             ..
         } = message
         else {
@@ -97,21 +98,29 @@ impl PeerStore {
                 node_id: local_node_id,
                 token,
                 values: peers.to_vec(),
+                values6: Vec::new(),
             });
         }
-        let nodes = routing_table
-            .closest_good_nodes(*info_hash, now_seconds)
-            .into_iter()
-            .map(|node| CompactNode {
-                id: node.id,
-                address: node.address,
-            })
-            .collect();
+        let families = want.unwrap_or(super::krpc::NodeWant::IPV4);
+        let nodes = if families.ipv4 {
+            routing_table
+                .closest_good_nodes(*info_hash, now_seconds)
+                .into_iter()
+                .map(|node| CompactNode {
+                    id: node.id,
+                    address: node.address,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(KrpcMessage::GetPeersResponseNodes {
             transaction_id: transaction_id.clone(),
             node_id: local_node_id,
             token,
+            families,
             nodes,
+            nodes6: Vec::new(),
         })
     }
 }
@@ -226,6 +235,7 @@ mod tests {
             transaction_id: b"xy".to_vec(),
             node_id: [2; 20],
             info_hash: INFO_HASH,
+            want: None,
         };
 
         let response = store
@@ -244,6 +254,7 @@ mod tests {
             node_id,
             token,
             values,
+            ..
         } = response
         else {
             panic!("expected peer values");
@@ -275,6 +286,7 @@ mod tests {
             transaction_id: b"xy".to_vec(),
             node_id: [2; 20],
             info_hash: INFO_HASH,
+            want: None,
         };
 
         let response = store

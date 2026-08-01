@@ -9,18 +9,21 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior};
 
-use super::compact::CompactNode;
+use super::compact::{CompactNode, CompactNode6};
 use super::id::compare_distance;
-use super::krpc::{KrpcErrorCode, KrpcMessage, NodeId};
+use super::krpc::{KrpcErrorCode, KrpcMessage, NodeId, NodeWant};
 use super::lookup::{
-    AnnounceFailure, AnnounceFailureKind, AnnounceResult, AnnounceToken, FindNodeResult,
-    GetPeersResult,
+    AnnounceFailure, AnnounceFailure6, AnnounceFailureKind, AnnounceResult, AnnounceResult6,
+    AnnounceToken, AnnounceToken6, FindNodeResult, FindNodeResult6, GetPeersResult,
+    single_get_peers_result6,
 };
 use super::peer_store::PeerStore;
+use super::peer_store6::PeerStore6;
 use super::routing::{
     BUCKET_REFRESH_INTERVAL_SECONDS, BUCKET_SIZE, BucketRange, BucketRefreshPlan, NodeHealth,
     RoutingTable, RoutingTableInsertResult,
 };
+use super::routing6::RoutingTable6;
 use super::token::TokenManager;
 use super::transaction::TransactionManager;
 
@@ -28,13 +31,17 @@ use super::transaction::TransactionManager;
 pub struct DhtRuntimeHandle {
     requests: mpsc::Sender<RuntimeRequest>,
     seeds: Arc<Vec<CompactNode>>,
+    seeds6: Arc<Vec<CompactNode6>>,
     local_address: SocketAddrV4,
+    local_address6: Option<std::net::SocketAddrV6>,
 }
 
 #[derive(Debug)]
 pub struct DhtRuntimeState {
     pub routing_table: RoutingTable,
+    pub routing_table6: RoutingTable6,
     pub peer_store: PeerStore,
+    pub peer_store6: PeerStore6,
     pub token_manager: TokenManager,
     pub transactions: TransactionManager,
     pub maintenance_ticks: u64,
@@ -65,6 +72,7 @@ impl BucketRefreshConfig {
 pub struct DiscoveryAndAnnounceResult {
     pub discovery: GetPeersResult,
     pub announce: AnnounceResult,
+    pub announce6: AnnounceResult6,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -89,10 +97,22 @@ pub struct RoutingNodeSnapshot {
     pub address: SocketAddrV4,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RoutingNodeSnapshot6 {
+    pub id: NodeId,
+    pub address: std::net::SocketAddrV6,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct BucketRefreshResult {
     pub plan: BucketRefreshPlan,
     pub lookup: FindNodeResult,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct BucketRefreshResult6 {
+    pub plan: BucketRefreshPlan,
+    pub lookup: FindNodeResult6,
 }
 
 enum RuntimeRequest {
@@ -102,6 +122,12 @@ enum RuntimeRequest {
         entry: AnnounceToken,
         response: oneshot::Sender<Result<(), AnnounceFailureKind>>,
     },
+    AnnounceToNode6 {
+        info_hash: NodeId,
+        peer_port: u16,
+        entry: AnnounceToken6,
+        response: oneshot::Sender<Result<(), AnnounceFailureKind>>,
+    },
     Maintain {
         response: oneshot::Sender<MaintenanceResult>,
     },
@@ -109,13 +135,27 @@ enum RuntimeRequest {
         remote: SocketAddrV4,
         response: oneshot::Sender<Result<KrpcMessage, String>>,
     },
+    Ping6 {
+        remote: std::net::SocketAddrV6,
+        response: oneshot::Sender<Result<KrpcMessage, String>>,
+    },
     GetPeersFrom {
         remote: SocketAddrV4,
         info_hash: NodeId,
         response: oneshot::Sender<Result<KrpcMessage, String>>,
     },
+    GetPeersFrom6 {
+        remote: std::net::SocketAddrV6,
+        info_hash: NodeId,
+        response: oneshot::Sender<Result<KrpcMessage, String>>,
+    },
     FindNodeFrom {
         remote: SocketAddrV4,
+        target: NodeId,
+        response: oneshot::Sender<Result<KrpcMessage, String>>,
+    },
+    FindNodeFrom6 {
+        remote: std::net::SocketAddrV6,
         target: NodeId,
         response: oneshot::Sender<Result<KrpcMessage, String>>,
     },
@@ -131,7 +171,17 @@ enum RuntimeRequest {
         now_seconds: u64,
         response: oneshot::Sender<Vec<BucketRefreshPlan>>,
     },
+    PlanBucketRefreshes6 {
+        now_seconds: u64,
+        response: oneshot::Sender<Vec<BucketRefreshPlan>>,
+    },
     RecordBucketRefresh {
+        range: BucketRange,
+        successful_responses: usize,
+        now_seconds: u64,
+        response: oneshot::Sender<bool>,
+    },
+    RecordBucketRefresh6 {
         range: BucketRange,
         successful_responses: usize,
         now_seconds: u64,
@@ -141,9 +191,17 @@ enum RuntimeRequest {
         target: NodeId,
         response: oneshot::Sender<Vec<CompactNode>>,
     },
+    RoutingSeeds6 {
+        target: NodeId,
+        response: oneshot::Sender<Vec<CompactNode6>>,
+    },
     RoutingSnapshot {
         now_seconds: u64,
         response: oneshot::Sender<Vec<RoutingNodeSnapshot>>,
+    },
+    RoutingSnapshot6 {
+        now_seconds: u64,
+        response: oneshot::Sender<Vec<RoutingNodeSnapshot6>>,
     },
 }
 
@@ -152,7 +210,7 @@ enum ResponseWaiter {
     GetPeersCaller(oneshot::Sender<Result<KrpcMessage, String>>),
     FindNodeCaller(oneshot::Sender<Result<KrpcMessage, String>>),
     AnnounceCaller {
-        node: CompactNode,
+        node_id: NodeId,
         response: oneshot::Sender<Result<(), AnnounceFailureKind>>,
     },
     Maintenance {
@@ -161,18 +219,21 @@ enum ResponseWaiter {
     },
 }
 
+type ResponseKey = (SocketAddr, Vec<u8>);
+
 struct MaintenanceBatch {
     remaining: usize,
     result: MaintenanceResult,
     response: Option<oneshot::Sender<MaintenanceResult>>,
 }
 
-pub fn classify_incoming_datagram(
+pub fn classify_incoming_datagram<A: Into<SocketAddr>>(
     encoded: &[u8],
-    source: std::net::SocketAddrV4,
+    source: A,
     transactions: &mut TransactionManager,
     now_seconds: u64,
 ) -> IncomingKrpc {
+    let source = source.into();
     let message = match KrpcMessage::decode(encoded) {
         Ok(message) => message,
         Err(error) => {
@@ -212,9 +273,19 @@ impl DhtRuntimeHandle {
         self.local_address
     }
 
+    pub fn local_address6(&self) -> Option<std::net::SocketAddrV6> {
+        self.local_address6
+    }
+
     pub async fn discover(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
         Ok(self
             .get_peers_iterative(info_hash, self.seeds.iter().copied())
+            .await)
+    }
+
+    pub async fn discover6(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
+        Ok(self
+            .get_peers_iterative6(info_hash, self.seeds6.iter().copied())
             .await)
     }
 
@@ -223,8 +294,35 @@ impl DhtRuntimeHandle {
         info_hash: NodeId,
         peer_port: u16,
     ) -> Result<DiscoveryAndAnnounceResult, String> {
-        self.discover_and_announce_from(info_hash, peer_port, self.seeds.iter().copied())
-            .await
+        let (discovery4, discovery6) =
+            tokio::join!(self.discover(info_hash), self.discover6(info_hash));
+        let discovery =
+            super::lookup::merge_get_peers_results(info_hash, [discovery4?, discovery6?]);
+        let mut announce = AnnounceResult {
+            successful_nodes: Vec::new(),
+            failures: Vec::new(),
+        };
+        for entry in discovery.tokens.iter().cloned() {
+            match self.announce_to_node(info_hash, peer_port, entry).await {
+                Ok(node) => announce.successful_nodes.push(node),
+                Err(failure) => announce.failures.push(failure),
+            }
+        }
+        let mut announce6 = AnnounceResult6 {
+            successful_nodes: Vec::new(),
+            failures: Vec::new(),
+        };
+        for entry in discovery.tokens6.iter().cloned() {
+            match self.announce_to_node6(info_hash, peer_port, entry).await {
+                Ok(node) => announce6.successful_nodes.push(node),
+                Err(failure) => announce6.failures.push(failure),
+            }
+        }
+        Ok(DiscoveryAndAnnounceResult {
+            discovery,
+            announce,
+            announce6,
+        })
     }
 
     pub async fn discover_and_announce_from(
@@ -247,6 +345,10 @@ impl DhtRuntimeHandle {
         Ok(DiscoveryAndAnnounceResult {
             discovery,
             announce,
+            announce6: AnnounceResult6 {
+                successful_nodes: Vec::new(),
+                failures: Vec::new(),
+            },
         })
     }
 
@@ -265,6 +367,17 @@ impl DhtRuntimeHandle {
         let (response, receiver) = oneshot::channel();
         self.requests
             .send(RuntimeRequest::Ping { remote, response })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())?
+    }
+
+    pub async fn ping6(&self, remote: std::net::SocketAddrV6) -> Result<KrpcMessage, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::Ping6 { remote, response })
             .await
             .map_err(|_| "DHT runtime has stopped".to_owned())?;
         receiver
@@ -291,6 +404,26 @@ impl DhtRuntimeHandle {
             .map_err(|_| "DHT runtime stopped before replying".to_owned())?
     }
 
+    pub async fn get_peers_from6(
+        &self,
+        remote: std::net::SocketAddrV6,
+        info_hash: NodeId,
+    ) -> Result<GetPeersResult, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::GetPeersFrom6 {
+                remote,
+                info_hash,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        let response = receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())??;
+        single_get_peers_result6(info_hash, remote, response)
+    }
+
     pub async fn find_node_from(
         &self,
         remote: SocketAddrV4,
@@ -299,6 +432,25 @@ impl DhtRuntimeHandle {
         let (response, receiver) = oneshot::channel();
         self.requests
             .send(RuntimeRequest::FindNodeFrom {
+                remote,
+                target,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())?
+    }
+
+    pub async fn find_node_from6(
+        &self,
+        remote: std::net::SocketAddrV6,
+        target: NodeId,
+    ) -> Result<KrpcMessage, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::FindNodeFrom6 {
                 remote,
                 target,
                 response,
@@ -334,6 +486,36 @@ impl DhtRuntimeHandle {
             Ok(Ok(())) => Ok(node),
             Ok(Err(kind)) => Err(AnnounceFailure { node, kind }),
             Err(error) => Err(AnnounceFailure {
+                node,
+                kind: AnnounceFailureKind::Io(error.to_string()),
+            }),
+        }
+    }
+
+    pub async fn announce_to_node6(
+        &self,
+        info_hash: NodeId,
+        peer_port: u16,
+        entry: AnnounceToken6,
+    ) -> Result<CompactNode6, AnnounceFailure6> {
+        let node = entry.node;
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::AnnounceToNode6 {
+                info_hash,
+                peer_port,
+                entry,
+                response,
+            })
+            .await
+            .map_err(|error| AnnounceFailure6 {
+                node,
+                kind: AnnounceFailureKind::Io(error.to_string()),
+            })?;
+        match receiver.await {
+            Ok(Ok(())) => Ok(node),
+            Ok(Err(kind)) => Err(AnnounceFailure6 { node, kind }),
+            Err(error) => Err(AnnounceFailure6 {
                 node,
                 kind: AnnounceFailureKind::Io(error.to_string()),
             }),
@@ -400,8 +582,45 @@ impl DhtRuntimeHandle {
         }
         successful_results.push(GetPeersResult {
             peers: Vec::new(),
+            peers6: Vec::new(),
             tokens: Vec::new(),
+            tokens6: Vec::new(),
             closest_nodes: candidates.into_values().collect(),
+            closest_nodes6: Vec::new(),
+            queried_nodes: 0,
+        });
+        let mut merged = super::lookup::merge_get_peers_results(info_hash, successful_results);
+        merged.queried_nodes = queried.len();
+        merged
+    }
+
+    pub async fn get_peers_iterative6(
+        &self,
+        info_hash: NodeId,
+        seeds: impl IntoIterator<Item = CompactNode6>,
+    ) -> GetPeersResult {
+        let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
+        let mut queried = HashSet::new();
+        let mut successful_results = Vec::new();
+        while let Some(candidate) =
+            super::lookup::next_lookup_candidate6(info_hash, &candidates, &queried)
+        {
+            queried.insert(candidate.id);
+            let Ok(result) = self.get_peers_from6(candidate.address, info_hash).await else {
+                continue;
+            };
+            for node in &result.closest_nodes6 {
+                candidates.entry(node.id).or_insert(*node);
+            }
+            successful_results.push(result);
+        }
+        successful_results.push(GetPeersResult {
+            peers: Vec::new(),
+            peers6: Vec::new(),
+            tokens: Vec::new(),
+            tokens6: Vec::new(),
+            closest_nodes: Vec::new(),
+            closest_nodes6: candidates.into_values().collect(),
             queried_nodes: 0,
         });
         let mut merged = super::lookup::merge_get_peers_results(info_hash, successful_results);
@@ -440,6 +659,43 @@ impl DhtRuntimeHandle {
         closest_nodes.truncate(BUCKET_SIZE);
         FindNodeResult {
             closest_nodes,
+            queried_nodes: queried.len(),
+            successful_responses,
+        }
+    }
+
+    pub async fn find_node_iterative6(
+        &self,
+        target: NodeId,
+        seeds: impl IntoIterator<Item = CompactNode6>,
+    ) -> FindNodeResult6 {
+        let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
+        let mut queried = HashSet::new();
+        let mut successful_responses = 0;
+        while let Some(candidate) =
+            super::lookup::next_lookup_candidate6(target, &candidates, &queried)
+        {
+            queried.insert(candidate.id);
+            let Ok(KrpcMessage::FindNodeResponse {
+                node_id, nodes6, ..
+            }) = self.find_node_from6(candidate.address, target).await
+            else {
+                continue;
+            };
+            successful_responses += 1;
+            candidates.entry(node_id).or_insert(CompactNode6 {
+                id: node_id,
+                address: candidate.address,
+            });
+            for node in nodes6 {
+                candidates.entry(node.id).or_insert(node);
+            }
+        }
+        let mut closest_nodes6: Vec<_> = candidates.into_values().collect();
+        closest_nodes6.sort_by(|left, right| compare_distance(target, left.id, right.id));
+        closest_nodes6.truncate(BUCKET_SIZE);
+        FindNodeResult6 {
+            closest_nodes6,
             queried_nodes: queried.len(),
             successful_responses,
         }
@@ -487,6 +743,23 @@ impl DhtRuntimeHandle {
             .map_err(|_| "DHT runtime stopped before replying".to_owned())
     }
 
+    pub async fn plan_bucket_refreshes6_at(
+        &self,
+        now_seconds: u64,
+    ) -> Result<Vec<BucketRefreshPlan>, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::PlanBucketRefreshes6 {
+                now_seconds,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())
+    }
+
     pub async fn routing_snapshot_at(
         &self,
         now_seconds: u64,
@@ -494,6 +767,23 @@ impl DhtRuntimeHandle {
         let (response, receiver) = oneshot::channel();
         self.requests
             .send(RuntimeRequest::RoutingSnapshot {
+                now_seconds,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())
+    }
+
+    pub async fn routing_snapshot6_at(
+        &self,
+        now_seconds: u64,
+    ) -> Result<Vec<RoutingNodeSnapshot6>, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RoutingSnapshot6 {
                 now_seconds,
                 response,
             })
@@ -533,6 +823,38 @@ impl DhtRuntimeHandle {
         Ok(result)
     }
 
+    pub async fn refresh_bucket6(
+        &self,
+        plan: BucketRefreshPlan,
+    ) -> Result<FindNodeResult6, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RoutingSeeds6 {
+                target: plan.target,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        let seeds = receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())?;
+        let result = self.find_node_iterative6(plan.target, seeds).await;
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RecordBucketRefresh6 {
+                range: plan.range,
+                successful_responses: result.successful_responses,
+                now_seconds: unix_time_seconds(),
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())?;
+        Ok(result)
+    }
+
     pub async fn refresh_stale_buckets_at(
         &self,
         now_seconds: u64,
@@ -544,6 +866,28 @@ impl DhtRuntimeHandle {
             results.push(BucketRefreshResult { plan, lookup });
         }
         Ok(results)
+    }
+
+    pub async fn refresh_stale_buckets6_at(
+        &self,
+        now_seconds: u64,
+    ) -> Result<Vec<BucketRefreshResult6>, String> {
+        let plans = self.plan_bucket_refreshes6_at(now_seconds).await?;
+        let mut results = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let lookup = self.refresh_bucket6(plan).await?;
+            results.push(BucketRefreshResult6 { plan, lookup });
+        }
+        Ok(results)
+    }
+
+    pub async fn refresh_stale_buckets_both_at(
+        &self,
+        now_seconds: u64,
+    ) -> Result<(Vec<BucketRefreshResult>, Vec<BucketRefreshResult6>), String> {
+        let results4 = self.refresh_stale_buckets_at(now_seconds).await?;
+        let results6 = self.refresh_stale_buckets6_at(now_seconds).await?;
+        Ok((results4, results6))
     }
 }
 
@@ -588,6 +932,67 @@ pub fn spawn_dht_runtime_with_options(
     maintenance: Option<MaintenanceConfig>,
     bucket_refresh: Option<BucketRefreshConfig>,
 ) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
+    spawn_dht_runtime_with_sockets(
+        socket,
+        None,
+        local_node_id,
+        seeds,
+        Vec::new(),
+        query_timeout,
+        maintenance,
+        bucket_refresh,
+    )
+}
+
+pub fn spawn_dht_runtime_with_ipv6(
+    socket: UdpSocket,
+    socket6: UdpSocket,
+    local_node_id: NodeId,
+    seeds: Vec<CompactNode>,
+    query_timeout: Duration,
+) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
+    spawn_dht_runtime_with_sockets(
+        socket,
+        Some(socket6),
+        local_node_id,
+        seeds,
+        Vec::new(),
+        query_timeout,
+        None,
+        Some(BucketRefreshConfig::bep5_default()),
+    )
+}
+
+pub fn spawn_dht_runtime_with_ipv6_seeds(
+    socket: UdpSocket,
+    socket6: UdpSocket,
+    local_node_id: NodeId,
+    seeds: Vec<CompactNode>,
+    seeds6: Vec<CompactNode6>,
+    query_timeout: Duration,
+) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
+    spawn_dht_runtime_with_sockets(
+        socket,
+        Some(socket6),
+        local_node_id,
+        seeds,
+        seeds6,
+        query_timeout,
+        None,
+        Some(BucketRefreshConfig::bep5_default()),
+    )
+}
+
+fn spawn_dht_runtime_with_sockets(
+    socket: UdpSocket,
+    socket6: Option<UdpSocket>,
+    local_node_id: NodeId,
+    seeds: Vec<CompactNode>,
+    seeds6: Vec<CompactNode6>,
+    query_timeout: Duration,
+    maintenance: Option<MaintenanceConfig>,
+    bucket_refresh: Option<BucketRefreshConfig>,
+) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
     let local_address = match socket
         .local_addr()
         .expect("bound DHT UDP socket must have a local address")
@@ -595,14 +1000,26 @@ pub fn spawn_dht_runtime_with_options(
         SocketAddr::V4(address) => address,
         SocketAddr::V6(_) => panic!("BEP 5 runtime requires an IPv4 UDP socket"),
     };
+    let local_address6 = socket6.as_ref().map(|socket| {
+        match socket
+            .local_addr()
+            .expect("bound BEP 32 UDP socket must have a local address")
+        {
+            SocketAddr::V6(address) => address,
+            SocketAddr::V4(_) => panic!("BEP 32 runtime requires an IPv6 UDP socket"),
+        }
+    });
     let (requests, mut receiver) = mpsc::channel::<RuntimeRequest>(16);
     let startup_seeds = seeds.clone();
     let handle_seeds = Arc::new(seeds);
-    let (timeout_events, mut timeout_receiver) =
-        mpsc::unbounded_channel::<(SocketAddrV4, Vec<u8>)>();
+    let handle_seeds6 = Arc::new(seeds6);
+    let (timeout_events, mut timeout_receiver) = mpsc::unbounded_channel::<ResponseKey>();
     let task = tokio::spawn(async move {
+        let socket6 = socket6;
         let mut routing_table = RoutingTable::new(local_node_id);
+        let mut routing_table6 = RoutingTable6::new(local_node_id);
         let mut peer_store = PeerStore::default();
+        let mut peer_store6 = PeerStore6::default();
         let mut token_manager = TokenManager::new(unix_time_seconds());
         let mut transactions = TransactionManager::default();
         let mut interval = maintenance.map(|config| {
@@ -615,9 +1032,10 @@ pub fn spawn_dht_runtime_with_options(
         }
         let mut maintenance_ticks = 0;
         let mut served_queries = 0;
-        let mut response_waiters: HashMap<(SocketAddrV4, Vec<u8>), ResponseWaiter> = HashMap::new();
+        let mut response_waiters: HashMap<ResponseKey, ResponseWaiter> = HashMap::new();
         let mut pending_maintenance_nodes = HashSet::new();
         let mut receive_buffer = [0; 2048];
+        let mut receive_buffer6 = [0; 2048];
         loop {
             tokio::select! {
                 biased;
@@ -649,11 +1067,60 @@ pub fn spawn_dht_runtime_with_options(
                     .await
                     {
                         Ok(transaction_id) => {
-                            let key = (entry.node.address, transaction_id);
+                            let key = (SocketAddr::V4(entry.node.address), transaction_id);
                             response_waiters.insert(
                                 key.clone(),
                                 ResponseWaiter::AnnounceCaller {
-                                    node: entry.node,
+                                    node_id: entry.node.id,
+                                    response,
+                                },
+                            );
+                            let timeout_events = timeout_events.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(query_timeout).await;
+                                let _ = timeout_events.send(key);
+                            });
+                        }
+                        Err(error) => {
+                            let _ = response
+                                .send(Err(AnnounceFailureKind::Io(error.to_string())));
+                        }
+                    }
+                }
+                RuntimeRequest::AnnounceToNode6 {
+                    info_hash,
+                    peer_port,
+                    entry,
+                    response,
+                } => {
+                    let Some(socket6) = socket6.as_ref() else {
+                        let _ = response.send(Err(AnnounceFailureKind::Io(
+                            "DHT runtime has no IPv6 socket".to_owned(),
+                        )));
+                        continue;
+                    };
+                    match super::udp::send_registered_query(
+                        socket6,
+                        &mut transactions,
+                        entry.node.address,
+                        KrpcMessage::AnnouncePeerQuery {
+                            transaction_id: Vec::new(),
+                            node_id: local_node_id,
+                            info_hash,
+                            port: peer_port,
+                            implied_port: false,
+                            token: entry.token,
+                        },
+                        query_timeout,
+                    )
+                    .await
+                    {
+                        Ok(transaction_id) => {
+                            let key = (SocketAddr::V6(entry.node.address), transaction_id);
+                            response_waiters.insert(
+                                key.clone(),
+                                ResponseWaiter::AnnounceCaller {
+                                    node_id: entry.node.id,
                                     response,
                                 },
                             );
@@ -675,21 +1142,28 @@ pub fn spawn_dht_runtime_with_options(
                         result: MaintenanceResult::default(),
                         response: Some(response),
                     }));
-                    let result = schedule_maintenance(
+                    let now_seconds = unix_time_seconds();
+                    let mut result = schedule_maintenance(
                         &socket,
                         &mut transactions,
                         &mut routing_table,
-                        &mut peer_store,
                         &mut response_waiters,
                         &mut pending_maintenance_nodes,
                         &timeout_events,
                         local_node_id,
                         query_timeout,
-                        unix_time_seconds(),
-                        maintenance.map(|config| config.peer_ttl.as_secs()),
+                        now_seconds,
                         Some(batch.clone()),
                     )
                     .await;
+                    if let Some(config) = maintenance {
+                        result.expired_peers = cleanup_peer_stores(
+                            &mut peer_store,
+                            &mut peer_store6,
+                            now_seconds,
+                            config.peer_ttl.as_secs(),
+                        );
+                    }
                     finish_scheduling_maintenance(&batch, result);
                 }
                 RuntimeRequest::Ping { remote, response } => {
@@ -706,7 +1180,39 @@ pub fn spawn_dht_runtime_with_options(
                     .await
                     {
                         Ok(transaction_id) => {
-                            let key = (remote, transaction_id);
+                            let key = (SocketAddr::V4(remote), transaction_id);
+                            response_waiters
+                                .insert(key.clone(), ResponseWaiter::PingCaller(response));
+                            let timeout_events = timeout_events.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(query_timeout).await;
+                                let _ = timeout_events.send(key);
+                            });
+                        }
+                        Err(error) => {
+                            let _ = response.send(Err(error.to_string()));
+                        }
+                    }
+                }
+                RuntimeRequest::Ping6 { remote, response } => {
+                    let Some(socket6) = socket6.as_ref() else {
+                        let _ = response.send(Err("DHT runtime has no IPv6 socket".to_owned()));
+                        continue;
+                    };
+                    match super::udp::send_registered_query(
+                        socket6,
+                        &mut transactions,
+                        remote,
+                        KrpcMessage::PingQuery {
+                            transaction_id: Vec::new(),
+                            node_id: local_node_id,
+                        },
+                        query_timeout,
+                    )
+                    .await
+                    {
+                        Ok(transaction_id) => {
+                            let key = (SocketAddr::V6(remote), transaction_id);
                             response_waiters
                                 .insert(key.clone(), ResponseWaiter::PingCaller(response));
                             let timeout_events = timeout_events.clone();
@@ -733,13 +1239,52 @@ pub fn spawn_dht_runtime_with_options(
                             transaction_id: Vec::new(),
                             node_id: local_node_id,
                             info_hash,
+                            want: None,
                         },
                         query_timeout,
                     )
                     .await
                     {
                         Ok(transaction_id) => {
-                            let key = (remote, transaction_id);
+                            let key = (SocketAddr::V4(remote), transaction_id);
+                            response_waiters
+                                .insert(key.clone(), ResponseWaiter::GetPeersCaller(response));
+                            let timeout_events = timeout_events.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(query_timeout).await;
+                                let _ = timeout_events.send(key);
+                            });
+                        }
+                        Err(error) => {
+                            let _ = response.send(Err(error.to_string()));
+                        }
+                    }
+                }
+                RuntimeRequest::GetPeersFrom6 {
+                    remote,
+                    info_hash,
+                    response,
+                } => {
+                    let Some(socket6) = socket6.as_ref() else {
+                        let _ = response.send(Err("DHT runtime has no IPv6 socket".to_owned()));
+                        continue;
+                    };
+                    match super::udp::send_registered_query(
+                        socket6,
+                        &mut transactions,
+                        remote,
+                        KrpcMessage::GetPeersQuery {
+                            transaction_id: Vec::new(),
+                            node_id: local_node_id,
+                            info_hash,
+                            want: Some(NodeWant::IPV6),
+                        },
+                        query_timeout,
+                    )
+                    .await
+                    {
+                        Ok(transaction_id) => {
+                            let key = (SocketAddr::V6(remote), transaction_id);
                             response_waiters
                                 .insert(key.clone(), ResponseWaiter::GetPeersCaller(response));
                             let timeout_events = timeout_events.clone();
@@ -766,13 +1311,52 @@ pub fn spawn_dht_runtime_with_options(
                             transaction_id: Vec::new(),
                             node_id: local_node_id,
                             target,
+                            want: None,
                         },
                         query_timeout,
                     )
                     .await
                     {
                         Ok(transaction_id) => {
-                            let key = (remote, transaction_id);
+                            let key = (SocketAddr::V4(remote), transaction_id);
+                            response_waiters
+                                .insert(key.clone(), ResponseWaiter::FindNodeCaller(response));
+                            let timeout_events = timeout_events.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(query_timeout).await;
+                                let _ = timeout_events.send(key);
+                            });
+                        }
+                        Err(error) => {
+                            let _ = response.send(Err(error.to_string()));
+                        }
+                    }
+                }
+                RuntimeRequest::FindNodeFrom6 {
+                    remote,
+                    target,
+                    response,
+                } => {
+                    let Some(socket6) = socket6.as_ref() else {
+                        let _ = response.send(Err("DHT runtime has no IPv6 socket".to_owned()));
+                        continue;
+                    };
+                    match super::udp::send_registered_query(
+                        socket6,
+                        &mut transactions,
+                        remote,
+                        KrpcMessage::FindNodeQuery {
+                            transaction_id: Vec::new(),
+                            node_id: local_node_id,
+                            target,
+                            want: Some(NodeWant::IPV6),
+                        },
+                        query_timeout,
+                    )
+                    .await
+                    {
+                        Ok(transaction_id) => {
+                            let key = (SocketAddr::V6(remote), transaction_id);
                             response_waiters
                                 .insert(key.clone(), ResponseWaiter::FindNodeCaller(response));
                             let timeout_events = timeout_events.clone();
@@ -811,6 +1395,14 @@ pub fn spawn_dht_runtime_with_options(
                         .plan_stale_bucket_refreshes(now_seconds, rand::random::<[u8; 20]>);
                     let _ = response.send(plans);
                 }
+                RuntimeRequest::PlanBucketRefreshes6 {
+                    now_seconds,
+                    response,
+                } => {
+                    let plans = routing_table6
+                        .plan_stale_bucket_refreshes(now_seconds, rand::random::<[u8; 20]>);
+                    let _ = response.send(plans);
+                }
                 RuntimeRequest::RecordBucketRefresh {
                     range,
                     successful_responses,
@@ -824,11 +1416,35 @@ pub fn spawn_dht_runtime_with_options(
                     );
                     let _ = response.send(recorded);
                 }
+                RuntimeRequest::RecordBucketRefresh6 {
+                    range,
+                    successful_responses,
+                    now_seconds,
+                    response,
+                } => {
+                    let recorded = routing_table6.record_bucket_refresh(
+                        range,
+                        successful_responses,
+                        now_seconds,
+                    );
+                    let _ = response.send(recorded);
+                }
                 RuntimeRequest::RoutingSeeds { target, response } => {
                     let seeds = routing_table
                         .closest_good_nodes(target, unix_time_seconds())
                         .into_iter()
                         .map(|node| CompactNode {
+                            id: node.id,
+                            address: node.address,
+                        })
+                        .collect();
+                    let _ = response.send(seeds);
+                }
+                RuntimeRequest::RoutingSeeds6 { target, response } => {
+                    let seeds = routing_table6
+                        .closest_good_nodes(target, unix_time_seconds())
+                        .into_iter()
+                        .map(|node| CompactNode6 {
                             id: node.id,
                             address: node.address,
                         })
@@ -849,24 +1465,45 @@ pub fn spawn_dht_runtime_with_options(
                         .collect();
                     let _ = response.send(snapshot);
                 }
+                RuntimeRequest::RoutingSnapshot6 {
+                    now_seconds,
+                    response,
+                } => {
+                    let snapshot = routing_table6
+                        .good_nodes(now_seconds)
+                        .into_iter()
+                        .map(|node| RoutingNodeSnapshot6 {
+                            id: node.id,
+                            address: node.address,
+                        })
+                        .collect();
+                    let _ = response.send(snapshot);
+                }
                     }
                 }
                 _ = wait_for_maintenance_tick(&mut interval) => {
+                    let now_seconds = unix_time_seconds();
                     schedule_maintenance(
                         &socket,
                         &mut transactions,
                         &mut routing_table,
-                        &mut peer_store,
                         &mut response_waiters,
                         &mut pending_maintenance_nodes,
                         &timeout_events,
                         local_node_id,
                         query_timeout,
-                        unix_time_seconds(),
-                        maintenance.map(|config| config.peer_ttl.as_secs()),
+                        now_seconds,
                         None,
                     )
                     .await;
+                    if let Some(config) = maintenance {
+                        cleanup_peer_stores(
+                            &mut peer_store,
+                            &mut peer_store6,
+                            now_seconds,
+                            config.peer_ttl.as_secs(),
+                        );
+                    }
                     maintenance_ticks += 1;
                 }
                 received = socket.recv_from(&mut receive_buffer) => {
@@ -881,7 +1518,10 @@ pub fn spawn_dht_runtime_with_options(
                     );
                     match incoming {
                         IncomingKrpc::MatchedResponse(response) => {
-                            let key = (source, response.transaction_id().to_vec());
+                            let key = (
+                                SocketAddr::V4(source),
+                                response.transaction_id().to_vec(),
+                            );
                             if let Some(waiter) = response_waiters.remove(&key) {
                                 match waiter {
                                     ResponseWaiter::PingCaller(waiter) => {
@@ -925,12 +1565,12 @@ pub fn spawn_dht_runtime_with_options(
                                         }
                                     },
                                     ResponseWaiter::AnnounceCaller {
-                                        node,
+                                        node_id: expected_node_id,
                                         response: waiter,
                                     } => {
                                         let result = match response {
                                             KrpcMessage::PingResponse { node_id, .. }
-                                                if node_id == node.id =>
+                                                if node_id == expected_node_id =>
                                             {
                                                 Ok(())
                                             }
@@ -982,6 +1622,240 @@ pub fn spawn_dht_runtime_with_options(
                         }
                     }
                 }
+                received = receive_optional_datagram(socket6.as_ref(), &mut receive_buffer6) => {
+                    let Some((size, SocketAddr::V6(source))) = received else {
+                        continue;
+                    };
+                    let incoming = classify_incoming_datagram(
+                        &receive_buffer6[..size],
+                        source,
+                        &mut transactions,
+                        unix_time_seconds(),
+                    );
+                    match incoming {
+                        IncomingKrpc::MatchedResponse(response) => {
+                            let key = (
+                                SocketAddr::V6(source),
+                                response.transaction_id().to_vec(),
+                            );
+                            if let Some(waiter) = response_waiters.remove(&key) {
+                                match waiter {
+                                    ResponseWaiter::PingCaller(waiter) => {
+                                        if let KrpcMessage::PingResponse { node_id, .. } = &response {
+                                            routing_table6.record_response_from(
+                                                *node_id,
+                                                source,
+                                                unix_time_seconds(),
+                                            );
+                                        }
+                                        let _ = waiter.send(Ok(response));
+                                    }
+                                    ResponseWaiter::GetPeersCaller(waiter) => match response {
+                                        response @ (KrpcMessage::GetPeersResponseNodes {
+                                            node_id,
+                                            ..
+                                        }
+                                        | KrpcMessage::GetPeersResponseValues {
+                                            node_id,
+                                            ..
+                                        }) => {
+                                            routing_table6.record_response_from(
+                                                node_id,
+                                                source,
+                                                unix_time_seconds(),
+                                            );
+                                            let _ = waiter.send(Ok(response));
+                                        }
+                                        response @ KrpcMessage::Error { .. } => {
+                                            let _ = waiter.send(Ok(response));
+                                        }
+                                        _ => {
+                                            let _ = waiter.send(Err(
+                                                "unexpected response to IPv6 get_peers".to_owned(),
+                                            ));
+                                        }
+                                    },
+                                    ResponseWaiter::FindNodeCaller(waiter) => match response {
+                                        response @ KrpcMessage::FindNodeResponse {
+                                            node_id,
+                                            ..
+                                        } => {
+                                            routing_table6.record_response_from(
+                                                node_id,
+                                                source,
+                                                unix_time_seconds(),
+                                            );
+                                            let _ = waiter.send(Ok(response));
+                                        }
+                                        response @ KrpcMessage::Error { .. } => {
+                                            let _ = waiter.send(Ok(response));
+                                        }
+                                        _ => {
+                                            let _ = waiter.send(Err(
+                                                "unexpected response to IPv6 find_node".to_owned(),
+                                            ));
+                                        }
+                                    },
+                                    ResponseWaiter::AnnounceCaller {
+                                        node_id: expected_node_id,
+                                        response: waiter,
+                                    } => {
+                                        let result = match response {
+                                            KrpcMessage::PingResponse { node_id, .. }
+                                                if node_id == expected_node_id =>
+                                            {
+                                                Ok(())
+                                            }
+                                            KrpcMessage::Error { code, .. } => {
+                                                Err(AnnounceFailureKind::Krpc(code))
+                                            }
+                                            _ => Err(AnnounceFailureKind::UnexpectedResponse),
+                                        };
+                                        let _ = waiter.send(result);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        IncomingKrpc::Query(KrpcMessage::PingQuery {
+                            transaction_id,
+                            node_id,
+                        }) => {
+                            routing_table6.record_query(
+                                node_id,
+                                source,
+                                unix_time_seconds(),
+                            );
+                            let response = KrpcMessage::PingResponse {
+                                transaction_id,
+                                node_id: local_node_id,
+                            };
+                            let Ok(encoded) = response.encode() else {
+                                continue;
+                            };
+                            let Some(socket6) = socket6.as_ref() else {
+                                continue;
+                            };
+                            if socket6.send_to(&encoded, source).await.is_ok() {
+                                served_queries += 1;
+                            }
+                        }
+                        IncomingKrpc::Query(KrpcMessage::FindNodeQuery {
+                            transaction_id,
+                            node_id,
+                            target,
+                            ..
+                        }) => {
+                            let now_seconds = unix_time_seconds();
+                            routing_table6.record_query(node_id, source, now_seconds);
+                            let nodes6 = routing_table6
+                                .closest_good_nodes(target, now_seconds)
+                                .into_iter()
+                                .map(|node| CompactNode6 {
+                                    id: node.id,
+                                    address: node.address,
+                                })
+                                .collect();
+                            let response = KrpcMessage::FindNodeResponse {
+                                transaction_id,
+                                node_id: local_node_id,
+                                families: NodeWant::IPV6,
+                                nodes: Vec::new(),
+                                nodes6,
+                            };
+                            let Ok(encoded) = response.encode() else {
+                                continue;
+                            };
+                            let Some(socket6) = socket6.as_ref() else {
+                                continue;
+                            };
+                            if socket6.send_to(&encoded, source).await.is_ok() {
+                                served_queries += 1;
+                            }
+                        }
+                        IncomingKrpc::Query(KrpcMessage::GetPeersQuery {
+                            transaction_id,
+                            node_id,
+                            info_hash,
+                            ..
+                        }) => {
+                            let now_seconds = unix_time_seconds();
+                            routing_table6.record_query(node_id, source, now_seconds);
+                            let token = token_manager
+                                .issue(std::net::IpAddr::V6(*source.ip()), now_seconds)
+                                .to_vec();
+                            let peers6 = peer_store6.peers(info_hash);
+                            let response = if peers6.is_empty() {
+                                let nodes6 = routing_table6
+                                    .closest_good_nodes(info_hash, now_seconds)
+                                    .into_iter()
+                                    .map(|node| CompactNode6 {
+                                        id: node.id,
+                                        address: node.address,
+                                    })
+                                    .collect();
+                                KrpcMessage::GetPeersResponseNodes {
+                                    transaction_id,
+                                    node_id: local_node_id,
+                                    token,
+                                    families: NodeWant::IPV6,
+                                    nodes: Vec::new(),
+                                    nodes6,
+                                }
+                            } else {
+                                KrpcMessage::GetPeersResponseValues {
+                                    transaction_id,
+                                    node_id: local_node_id,
+                                    token,
+                                    values: Vec::new(),
+                                    values6: peers6.to_vec(),
+                                }
+                            };
+                            let Ok(encoded) = response.encode() else {
+                                continue;
+                            };
+                            let Some(socket6) = socket6.as_ref() else {
+                                continue;
+                            };
+                            if socket6.send_to(&encoded, source).await.is_ok() {
+                                served_queries += 1;
+                            }
+                        }
+                        IncomingKrpc::Query(message @ KrpcMessage::AnnouncePeerQuery {
+                            node_id, ..
+                        }) => {
+                            let now_seconds = unix_time_seconds();
+                            routing_table6.record_query(node_id, source, now_seconds);
+                            let transaction_id = message.transaction_id().to_vec();
+                            let response = match peer_store6.handle_announce(
+                                &message,
+                                source,
+                                &mut token_manager,
+                                now_seconds,
+                            ) {
+                                Ok(()) => KrpcMessage::announce_peer_response(
+                                    transaction_id,
+                                    local_node_id,
+                                ),
+                                Err(_) => KrpcMessage::Error {
+                                    transaction_id,
+                                    code: KrpcErrorCode::Protocol,
+                                    message: "invalid announce_peer token".to_owned(),
+                                },
+                            };
+                            let Ok(encoded) = response.encode() else {
+                                continue;
+                            };
+                            let Some(socket6) = socket6.as_ref() else {
+                                continue;
+                            };
+                            if socket6.send_to(&encoded, source).await.is_ok() {
+                                served_queries += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Some((remote, transaction_id)) = timeout_receiver.recv() => {
                     let key = (remote, transaction_id);
                     if let Some(waiter) = response_waiters.remove(&key) {
@@ -1007,9 +1881,12 @@ pub fn spawn_dht_runtime_with_options(
                 }
             }
         }
+        drop(socket6);
         DhtRuntimeState {
             routing_table,
+            routing_table6,
             peer_store,
+            peer_store6,
             token_manager,
             transactions,
             maintenance_ticks,
@@ -1020,7 +1897,9 @@ pub fn spawn_dht_runtime_with_options(
     let handle = DhtRuntimeHandle {
         requests,
         seeds: handle_seeds,
+        seeds6: handle_seeds6,
         local_address,
+        local_address6,
     };
     if !startup_seeds.is_empty() {
         let startup_handle = handle.clone();
@@ -1037,6 +1916,7 @@ pub fn spawn_dht_runtime_with_options(
         );
         let weak_requests = handle.requests.downgrade();
         let driver_seeds = handle.seeds.clone();
+        let driver_seeds6 = handle.seeds6.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(config.interval);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1049,10 +1929,12 @@ pub fn spawn_dht_runtime_with_options(
                 let driver_handle = DhtRuntimeHandle {
                     requests,
                     seeds: driver_seeds.clone(),
+                    seeds6: driver_seeds6.clone(),
                     local_address,
+                    local_address6,
                 };
                 if driver_handle
-                    .refresh_stale_buckets_at(unix_time_seconds())
+                    .refresh_stale_buckets_both_at(unix_time_seconds())
                     .await
                     .is_err()
                 {
@@ -1126,11 +2008,13 @@ async fn serve_classified_incoming(
         KrpcMessage::FindNodeQuery {
             transaction_id,
             target,
+            want,
             ..
         } => KrpcMessage::find_node_response(
             transaction_id,
             local_node_id,
             target,
+            want.unwrap_or(NodeWant::IPV4),
             routing_table,
             now_seconds,
         ),
@@ -1172,18 +2056,26 @@ async fn wait_for_maintenance_tick(interval: &mut Option<Interval>) {
     }
 }
 
+async fn receive_optional_datagram(
+    socket: Option<&UdpSocket>,
+    buffer: &mut [u8],
+) -> Option<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buffer).await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
 async fn schedule_maintenance(
     socket: &UdpSocket,
     transactions: &mut TransactionManager,
     routing_table: &mut RoutingTable,
-    peer_store: &mut PeerStore,
-    response_waiters: &mut HashMap<(SocketAddrV4, Vec<u8>), ResponseWaiter>,
+    response_waiters: &mut HashMap<ResponseKey, ResponseWaiter>,
     pending_nodes: &mut HashSet<NodeId>,
-    timeout_events: &mpsc::UnboundedSender<(SocketAddrV4, Vec<u8>)>,
+    timeout_events: &mpsc::UnboundedSender<ResponseKey>,
     local_node_id: NodeId,
     query_timeout: Duration,
     now_seconds: u64,
-    peer_ttl_seconds: Option<u64>,
     batch: Option<Arc<Mutex<MaintenanceBatch>>>,
 ) -> MaintenanceResult {
     let nodes = routing_table.questionable_nodes(now_seconds);
@@ -1206,7 +2098,7 @@ async fn schedule_maintenance(
         .await
         {
             Ok(transaction_id) => {
-                let key = (node.address, transaction_id);
+                let key = (SocketAddr::V4(node.address), transaction_id);
                 response_waiters.insert(
                     key.clone(),
                     ResponseWaiter::Maintenance {
@@ -1230,10 +2122,17 @@ async fn schedule_maintenance(
             }
         }
     }
-    if let Some(peer_ttl_seconds) = peer_ttl_seconds {
-        result.expired_peers = peer_store.cleanup_expired(now_seconds, peer_ttl_seconds);
-    }
     result
+}
+
+fn cleanup_peer_stores(
+    peer_store: &mut PeerStore,
+    peer_store6: &mut PeerStore6,
+    now_seconds: u64,
+    ttl_seconds: u64,
+) -> usize {
+    peer_store.cleanup_expired(now_seconds, ttl_seconds)
+        + peer_store6.cleanup_expired(now_seconds, ttl_seconds)
 }
 
 fn finish_scheduling_maintenance(
@@ -1278,7 +2177,7 @@ fn unix_time_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
     use crate::dht::krpc::KrpcMessage;
@@ -1306,10 +2205,738 @@ mod tests {
 
         assert_eq!(handle.local_address(), expected);
         assert_eq!(cloned.local_address(), expected);
+        assert_eq!(handle.local_address6(), None);
+        assert_eq!(cloned.local_address6(), None);
 
         drop(handle);
         drop(cloned);
         runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_can_own_ipv4_and_ipv6_sockets_across_clones() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(expected6) = socket6.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let cloned = handle.clone();
+
+        assert_eq!(handle.local_address6(), Some(expected6));
+        assert_eq!(cloned.local_address6(), Some(expected6));
+
+        drop(handle);
+        drop(cloned);
+        tokio::time::timeout(Duration::from_secs(1), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn actor_ipv6_ping_waiter_ignores_wrong_source_then_accepts_target() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let target = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(target_address) = target.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let rogue = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let mock = tokio::spawn(async move {
+            let mut request = [0; 2048];
+            let (size, actor_source) = target.recv_from(&mut request).await.unwrap();
+            let query = KrpcMessage::decode(&request[..size]).unwrap();
+            assert!(matches!(
+                query,
+                KrpcMessage::PingQuery { node_id, .. } if node_id == [1; 20]
+            ));
+            let response = KrpcMessage::PingResponse {
+                transaction_id: query.transaction_id().to_vec(),
+                node_id: [2; 20],
+            }
+            .encode()
+            .unwrap();
+            rogue.send_to(&response, actor_source).await.unwrap();
+            target.send_to(&response, actor_source).await.unwrap();
+        });
+
+        let response = handle.ping6(target_address).await.unwrap();
+
+        mock.await.unwrap();
+        assert!(matches!(
+            response,
+            KrpcMessage::PingResponse { node_id, .. } if node_id == [2; 20]
+        ));
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().pending_response_waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn actor_ipv6_get_peers_uses_n6_waiter_and_converts_values_and_token() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let target = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(target_address) = target.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let mock = tokio::spawn(async move {
+            let mut request = [0; 2048];
+            let (size, actor_source) = target.recv_from(&mut request).await.unwrap();
+            let query = KrpcMessage::decode(&request[..size]).unwrap();
+            assert!(matches!(
+                query,
+                KrpcMessage::GetPeersQuery {
+                    node_id,
+                    info_hash,
+                    want: Some(NodeWant::IPV6),
+                    ..
+                } if node_id == [1; 20] && info_hash == [3; 20]
+            ));
+            target
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: [2; 20],
+                        token: b"token6".to_vec(),
+                        values: Vec::new(),
+                        values6: vec![peer],
+                    }
+                    .encode()
+                    .unwrap(),
+                    actor_source,
+                )
+                .await
+                .unwrap();
+        });
+
+        let result = handle
+            .get_peers_from6(target_address, [3; 20])
+            .await
+            .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(result.peers6, [peer]);
+        assert_eq!(result.tokens6.len(), 1);
+        assert_eq!(result.tokens6[0].node.address, target_address);
+        assert_eq!(result.tokens6[0].token, b"token6");
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().pending_response_waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn actor_ipv6_get_peers_rejects_an_unexpected_response_type() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let target = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(target_address) = target.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let mock = tokio::spawn(async move {
+            let mut request = [0; 2048];
+            let (size, actor_source) = target.recv_from(&mut request).await.unwrap();
+            let query = KrpcMessage::decode(&request[..size]).unwrap();
+            target
+                .send_to(
+                    &KrpcMessage::PingResponse {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: [2; 20],
+                    }
+                    .encode()
+                    .unwrap(),
+                    actor_source,
+                )
+                .await
+                .unwrap();
+        });
+
+        let error = handle
+            .get_peers_from6(target_address, [3; 20])
+            .await
+            .unwrap_err();
+
+        mock.await.unwrap();
+        assert_eq!(error, "unexpected response to IPv6 get_peers");
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().pending_response_waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn actor_ipv6_iterative_get_peers_follows_closer_node_and_merges_results() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let first_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let second_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let node = |distance, socket: &UdpSocket| {
+            let mut id = [0; 20];
+            id[19] = distance;
+            CompactNode6 {
+                id,
+                address: match socket.local_addr().unwrap() {
+                    SocketAddr::V6(address) => address,
+                    SocketAddr::V4(_) => unreachable!(),
+                },
+            }
+        };
+        let first = node(8, &first_server);
+        let second = node(2, &second_server);
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let lookup_handle = handle.clone();
+        let waiting =
+            tokio::spawn(async move { lookup_handle.get_peers_iterative6([0; 20], [first]).await });
+        let mut request = [0; 2048];
+
+        let (size, actor_source) = first_server.recv_from(&mut request).await.unwrap();
+        let query = KrpcMessage::decode(&request[..size]).unwrap();
+        assert!(matches!(
+            query,
+            KrpcMessage::GetPeersQuery {
+                want: Some(NodeWant::IPV6),
+                ..
+            }
+        ));
+        first_server
+            .send_to(
+                &KrpcMessage::GetPeersResponseNodes {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: first.id,
+                    token: b"first".to_vec(),
+                    families: NodeWant::IPV6,
+                    nodes: Vec::new(),
+                    nodes6: vec![second],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+        let (size, actor_source) = second_server.recv_from(&mut request).await.unwrap();
+        let query = KrpcMessage::decode(&request[..size]).unwrap();
+        second_server
+            .send_to(
+                &KrpcMessage::GetPeersResponseValues {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: second.id,
+                    token: b"second".to_vec(),
+                    values: Vec::new(),
+                    values6: vec![peer],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        let result = waiting.await.unwrap();
+        assert_eq!(result.peers6, [peer]);
+        assert_eq!(result.queried_nodes, 2);
+        assert_eq!(result.closest_nodes6, [second, first]);
+        assert_eq!(
+            result
+                .tokens6
+                .iter()
+                .map(|token| (token.node, token.token.as_slice()))
+                .collect::<Vec<_>>(),
+            [(second, b"second".as_slice()), (first, b"first".as_slice())]
+        );
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert_eq!(state.pending_response_waiters, 0);
+        assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn actor_ipv6_iterative_get_peers_continues_after_timeout() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let silent_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let responding_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let node = |distance, socket: &UdpSocket| {
+            let mut id = [0; 20];
+            id[19] = distance;
+            CompactNode6 {
+                id,
+                address: match socket.local_addr().unwrap() {
+                    SocketAddr::V6(address) => address,
+                    SocketAddr::V4(_) => unreachable!(),
+                },
+            }
+        };
+        let silent = node(1, &silent_server);
+        let responding = node(2, &responding_server);
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_millis(20),
+        );
+        let lookup_handle = handle.clone();
+        let waiting = tokio::spawn(async move {
+            lookup_handle
+                .get_peers_iterative6([0; 20], [silent, responding])
+                .await
+        });
+        let mut request = [0; 2048];
+
+        silent_server.recv_from(&mut request).await.unwrap();
+        let (size, actor_source) = tokio::time::timeout(
+            Duration::from_secs(1),
+            responding_server.recv_from(&mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let query = KrpcMessage::decode(&request[..size]).unwrap();
+        responding_server
+            .send_to(
+                &KrpcMessage::GetPeersResponseValues {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: responding.id,
+                    token: b"responding".to_vec(),
+                    values: Vec::new(),
+                    values6: vec![peer],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        let result = waiting.await.unwrap();
+        assert_eq!(result.peers6, [peer]);
+        assert_eq!(result.queried_nodes, 2);
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert_eq!(state.pending_response_waiters, 0);
+        assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn configured_ipv6_seed_drives_discover6() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let seed_socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(seed_address) = seed_socket.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let seed = CompactNode6 {
+            id: [2; 20],
+            address: seed_address,
+        };
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6_seeds(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            vec![seed],
+            Duration::from_secs(1),
+        );
+        let discover_handle = handle.clone();
+        let waiting = tokio::spawn(async move { discover_handle.discover6([3; 20]).await });
+        let mut request = [0; 2048];
+        let (size, actor_source) = seed_socket.recv_from(&mut request).await.unwrap();
+        let query = KrpcMessage::decode(&request[..size]).unwrap();
+        assert!(matches!(
+            query,
+            KrpcMessage::GetPeersQuery {
+                info_hash,
+                want: Some(NodeWant::IPV6),
+                ..
+            } if info_hash == [3; 20]
+        ));
+        seed_socket
+            .send_to(
+                &KrpcMessage::GetPeersResponseValues {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: seed.id,
+                    token: b"seed".to_vec(),
+                    values: Vec::new(),
+                    values6: vec![peer],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        let result = waiting.await.unwrap().unwrap();
+        assert_eq!(result.peers6, [peer]);
+        assert_eq!(result.queried_nodes, 1);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discover6_with_no_configured_seeds_returns_empty_immediately() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+
+        let result = handle.discover6([3; 20]).await.unwrap();
+
+        assert!(result.peers6.is_empty());
+        assert_eq!(result.queried_nodes, 0);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv6_socket_answers_ping_and_rejects_invalid_announce_token() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let target = handle.local_address6().unwrap();
+        let ping = KrpcMessage::PingQuery {
+            transaction_id: b"p6".to_vec(),
+            node_id: [2; 20],
+        }
+        .encode()
+        .unwrap();
+        client.send_to(&ping, target).await.unwrap();
+        let mut response = [0; 2048];
+        let (size, source) =
+            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(source, SocketAddr::V6(target));
+        assert_eq!(
+            KrpcMessage::decode(&response[..size]).unwrap(),
+            KrpcMessage::PingResponse {
+                transaction_id: b"p6".to_vec(),
+                node_id: [1; 20],
+            }
+        );
+
+        let unsupported = KrpcMessage::AnnouncePeerQuery {
+            transaction_id: b"a6".to_vec(),
+            node_id: [2; 20],
+            info_hash: [3; 20],
+            port: 6881,
+            implied_port: false,
+            token: b"not-valid".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        client.send_to(&unsupported, target).await.unwrap();
+        let (size, _) = client.recv_from(&mut response).await.unwrap();
+        assert!(matches!(
+            KrpcMessage::decode(&response[..size]).unwrap(),
+            KrpcMessage::Error {
+                transaction_id,
+                code: KrpcErrorCode::Protocol,
+                ..
+            } if transaction_id == b"a6"
+        ));
+
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().served_queries, 2);
+    }
+
+    #[tokio::test]
+    async fn ipv6_get_peers_returns_announced_values6() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(client_address) = client.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let target = handle.local_address6().unwrap();
+        let info_hash = [7; 20];
+        let mut buffer = [0; 2048];
+        let get_peers = |transaction_id: &[u8]| {
+            KrpcMessage::GetPeersQuery {
+                transaction_id: transaction_id.to_vec(),
+                node_id: [3; 20],
+                info_hash,
+                want: Some(NodeWant::IPV6),
+            }
+            .encode()
+            .unwrap()
+        };
+
+        client.send_to(&get_peers(b"miss"), target).await.unwrap();
+        let (size, _) = client.recv_from(&mut buffer).await.unwrap();
+        let KrpcMessage::GetPeersResponseNodes { token, .. } =
+            KrpcMessage::decode(&buffer[..size]).unwrap()
+        else {
+            panic!("expected miss response");
+        };
+        let announce = KrpcMessage::AnnouncePeerQuery {
+            transaction_id: b"a6".to_vec(),
+            node_id: [3; 20],
+            info_hash,
+            port: 6881,
+            implied_port: false,
+            token,
+        }
+        .encode()
+        .unwrap();
+        client.send_to(&announce, target).await.unwrap();
+        let (size, _) = client.recv_from(&mut buffer).await.unwrap();
+        assert!(matches!(
+            KrpcMessage::decode(&buffer[..size]).unwrap(),
+            KrpcMessage::PingResponse { transaction_id, .. } if transaction_id == b"a6"
+        ));
+
+        client.send_to(&get_peers(b"hit"), target).await.unwrap();
+        let (size, _) = client.recv_from(&mut buffer).await.unwrap();
+        let KrpcMessage::GetPeersResponseValues {
+            values, values6, ..
+        } = KrpcMessage::decode(&buffer[..size]).unwrap()
+        else {
+            panic!("expected values response");
+        };
+        let mut announced = client_address;
+        announced.set_port(6881);
+        assert!(values.is_empty());
+        assert_eq!(values6, [announced]);
+
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert_eq!(state.peer_store6.peers(info_hash), [announced]);
+        assert_eq!(state.served_queries, 3);
+    }
+
+    #[tokio::test]
+    async fn ipv6_find_node_returns_closest_verified_nodes6_and_allows_empty_table() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let verified_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(verified_address) = verified_server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let target = handle.local_address6().unwrap();
+        let query = |transaction_id: &[u8]| {
+            KrpcMessage::FindNodeQuery {
+                transaction_id: transaction_id.to_vec(),
+                node_id: [3; 20],
+                target: [2; 20],
+                want: Some(NodeWant::IPV6),
+            }
+            .encode()
+            .unwrap()
+        };
+        let mut response = [0; 2048];
+
+        client.send_to(&query(b"empty"), target).await.unwrap();
+        let (size, _) = client.recv_from(&mut response).await.unwrap();
+        assert_eq!(
+            KrpcMessage::decode(&response[..size]).unwrap(),
+            KrpcMessage::FindNodeResponse {
+                transaction_id: b"empty".to_vec(),
+                node_id: [1; 20],
+                families: NodeWant::IPV6,
+                nodes: Vec::new(),
+                nodes6: Vec::new(),
+            }
+        );
+
+        let ping_handle = handle.clone();
+        let waiting = tokio::spawn(async move { ping_handle.ping6(verified_address).await });
+        let (size, actor_source) = verified_server.recv_from(&mut response).await.unwrap();
+        let ping = KrpcMessage::decode(&response[..size]).unwrap();
+        verified_server
+            .send_to(
+                &KrpcMessage::PingResponse {
+                    transaction_id: ping.transaction_id().to_vec(),
+                    node_id: [2; 20],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+        waiting.await.unwrap().unwrap();
+
+        client.send_to(&query(b"filled"), target).await.unwrap();
+        let (size, _) = client.recv_from(&mut response).await.unwrap();
+        assert_eq!(
+            KrpcMessage::decode(&response[..size]).unwrap(),
+            KrpcMessage::FindNodeResponse {
+                transaction_id: b"filled".to_vec(),
+                node_id: [1; 20],
+                families: NodeWant::IPV6,
+                nodes: Vec::new(),
+                nodes6: vec![CompactNode6 {
+                    id: [2; 20],
+                    address: verified_address,
+                }],
+            }
+        );
+        assert_eq!(
+            handle
+                .routing_snapshot6_at(unix_time_seconds())
+                .await
+                .unwrap(),
+            [RoutingNodeSnapshot6 {
+                id: [2; 20],
+                address: verified_address,
+            }]
+        );
+
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert!(
+            state
+                .routing_table6
+                .buckets()
+                .iter()
+                .flat_map(|bucket| bucket.nodes())
+                .any(|node| node.id == [2; 20])
+        );
+        assert_eq!(state.served_queries, 2);
+    }
+
+    #[tokio::test]
+    async fn ipv6_get_peers_miss_returns_nodes6_and_ip_bound_token() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(client_address) = client.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let verified_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(verified_address) = verified_server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let target = handle.local_address6().unwrap();
+        let ping_handle = handle.clone();
+        let waiting = tokio::spawn(async move { ping_handle.ping6(verified_address).await });
+        let mut response = [0; 2048];
+        let (size, actor_source) = verified_server.recv_from(&mut response).await.unwrap();
+        let ping = KrpcMessage::decode(&response[..size]).unwrap();
+        verified_server
+            .send_to(
+                &KrpcMessage::PingResponse {
+                    transaction_id: ping.transaction_id().to_vec(),
+                    node_id: [2; 20],
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+        waiting.await.unwrap().unwrap();
+
+        let query = KrpcMessage::GetPeersQuery {
+            transaction_id: b"g6".to_vec(),
+            node_id: [3; 20],
+            info_hash: [2; 20],
+            want: Some(NodeWant::IPV6),
+        }
+        .encode()
+        .unwrap();
+        client.send_to(&query, target).await.unwrap();
+        let (size, _) = client.recv_from(&mut response).await.unwrap();
+        let KrpcMessage::GetPeersResponseNodes {
+            token,
+            families,
+            nodes,
+            nodes6,
+            ..
+        } = KrpcMessage::decode(&response[..size]).unwrap()
+        else {
+            panic!("expected IPv6 get_peers nodes response");
+        };
+
+        assert_eq!(families, NodeWant::IPV6);
+        assert!(nodes.is_empty());
+        assert_eq!(
+            nodes6,
+            [CompactNode6 {
+                id: [2; 20],
+                address: verified_address,
+            }]
+        );
+        drop(handle);
+        let mut state = runtime.await.unwrap();
+        assert!(state.token_manager.validate(
+            IpAddr::V6(*client_address.ip()),
+            &token,
+            unix_time_seconds(),
+        ));
+        assert_eq!(state.served_queries, 1);
     }
 
     #[tokio::test]
@@ -1366,7 +2993,9 @@ mod tests {
                 &KrpcMessage::FindNodeResponse {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: seed.id,
+                    families: NodeWant::IPV4,
                     nodes: Vec::new(),
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -1493,7 +3122,9 @@ mod tests {
             &KrpcMessage::FindNodeResponse {
                 transaction_id: query.transaction_id().to_vec(),
                 node_id: seed_node.id,
+                families: NodeWant::IPV4,
                 nodes: Vec::new(),
+                nodes6: Vec::new(),
             }
             .encode()
             .unwrap(),
@@ -1505,6 +3136,124 @@ mod tests {
         let result = refresh.await.unwrap().unwrap();
         assert_eq!(result.queried_nodes, 1);
         assert_eq!(result.closest_nodes, vec![seed_node]);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv6_bucket_refresh_uses_good_ipv6_routing_nodes() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let seed_socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(seed_address) = seed_socket.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let seed_id = [2; 20];
+        let target = [7; 20];
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        assert!(
+            handle
+                .refresh_stale_buckets6_at(unix_time_seconds())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let ping_handle = handle.clone();
+        let ping = tokio::spawn(async move { ping_handle.ping6(seed_address).await });
+        let mut buffer = [0; 2048];
+        let (length, actor_source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+        seed_socket
+            .send_to(
+                &KrpcMessage::PingResponse {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: seed_id,
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+        ping.await.unwrap().unwrap();
+
+        let refresh_handle = handle.clone();
+        let refresh = tokio::spawn(async move {
+            refresh_handle
+                .refresh_bucket6(BucketRefreshPlan {
+                    range: BucketRange::root(),
+                    target,
+                })
+                .await
+        });
+        let (length, actor_source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+        assert!(matches!(
+            &query,
+            KrpcMessage::FindNodeQuery { target: value, want, .. }
+                if *value == target && *want == Some(NodeWant::IPV6)
+        ));
+        seed_socket
+            .send_to(
+                &KrpcMessage::FindNodeResponse {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: seed_id,
+                    families: NodeWant::IPV6,
+                    nodes: Vec::new(),
+                    nodes6: Vec::new(),
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        let result = refresh.await.unwrap().unwrap();
+        assert_eq!(result.queried_nodes, 1);
+        assert_eq!(result.successful_responses, 1);
+        assert_eq!(result.closest_nodes6.len(), 1);
+        assert_eq!(result.closest_nodes6[0].id, seed_id);
+
+        let coordinator_handle = handle.clone();
+        let coordinator = tokio::spawn(async move {
+            coordinator_handle
+                .refresh_stale_buckets_both_at(u64::MAX)
+                .await
+        });
+        let (length, actor_source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+        let coordinator_target = match &query {
+            KrpcMessage::FindNodeQuery { target, .. } => *target,
+            message => panic!("expected IPv6 find_node query, got {message:?}"),
+        };
+        seed_socket
+            .send_to(
+                &KrpcMessage::FindNodeResponse {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: seed_id,
+                    families: NodeWant::IPV6,
+                    nodes: Vec::new(),
+                    nodes6: Vec::new(),
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+        let (results4, results6) = coordinator.await.unwrap().unwrap();
+        assert!(results4.is_empty());
+        assert_eq!(results6.len(), 1);
+        assert_eq!(results6[0].plan.target, coordinator_target);
+        assert_eq!(results6[0].lookup.successful_responses, 1);
         drop(handle);
         runtime.await.unwrap();
     }
@@ -1547,7 +3296,9 @@ mod tests {
                 &KrpcMessage::FindNodeResponse {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: seed.id,
+                    families: NodeWant::IPV4,
                     nodes: Vec::new(),
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -1607,6 +3358,34 @@ mod tests {
             classify_incoming_datagram(b"not bencode", source, &mut transactions, 11),
             IncomingKrpc::Ignored
         );
+    }
+
+    #[test]
+    fn incoming_datagram_classifier_matches_an_ipv6_response() {
+        let source = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let other_source = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0);
+        let mut transactions = TransactionManager::default();
+        let transaction_id = transactions.begin(source, 10, 5).unwrap();
+        let response = KrpcMessage::PingResponse {
+            transaction_id,
+            node_id: [3; 20],
+        };
+
+        assert_eq!(
+            classify_incoming_datagram(
+                &response.encode().unwrap(),
+                other_source,
+                &mut transactions,
+                11
+            ),
+            IncomingKrpc::Ignored
+        );
+        assert_eq!(transactions.pending_len(), 1);
+        assert_eq!(
+            classify_incoming_datagram(&response.encode().unwrap(), source, &mut transactions, 11),
+            IncomingKrpc::MatchedResponse(response)
+        );
+        assert_eq!(transactions.pending_len(), 0);
     }
 
     #[tokio::test]
@@ -1670,6 +3449,7 @@ mod tests {
                     node_id: seed_id,
                     token: b"token".to_vec(),
                     values: Vec::new(),
+                    values6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -1696,6 +3476,7 @@ mod tests {
             transaction_id: b"fn".to_vec(),
             node_id: [2; 20],
             target: seed_id,
+            want: None,
         };
         client
             .send_to(&query.encode().unwrap(), actor_address)
@@ -1713,10 +3494,12 @@ mod tests {
             KrpcMessage::FindNodeResponse {
                 transaction_id: b"fn".to_vec(),
                 node_id: local_node_id,
+                families: NodeWant::IPV4,
                 nodes: vec![CompactNode {
                     id: seed_id,
                     address: seed_address,
                 }],
+                nodes6: Vec::new(),
             }
         );
         drop(handle);
@@ -1743,6 +3526,7 @@ mod tests {
                     node_id: seed_id,
                     token: b"seed-token".to_vec(),
                     values: Vec::new(),
+                    values6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -1774,6 +3558,7 @@ mod tests {
             transaction_id: b"gp".to_vec(),
             node_id: [2; 20],
             info_hash,
+            want: None,
         };
         client
             .send_to(&query.encode().unwrap(), actor_address)
@@ -1845,6 +3630,7 @@ mod tests {
             transaction_id: b"gp".to_vec(),
             node_id: [4; 20],
             info_hash,
+            want: None,
         };
 
         assert!(
@@ -1901,6 +3687,7 @@ mod tests {
             transaction_id: b"gp".to_vec(),
             node_id: [2; 20],
             info_hash,
+            want: None,
         };
         client
             .send_to(&get_peers.encode().unwrap(), actor_address)
@@ -2000,6 +3787,7 @@ mod tests {
             transaction_id: b"g1".to_vec(),
             node_id: [2; 20],
             info_hash,
+            want: None,
         };
         client
             .send_to(&get_peers.encode().unwrap(), actor_address)
@@ -2038,6 +3826,7 @@ mod tests {
             transaction_id: b"g2".to_vec(),
             node_id: [3; 20],
             info_hash,
+            want: None,
         };
         client
             .send_to(&get_peers.encode().unwrap(), actor_address)
@@ -2753,6 +4542,7 @@ mod tests {
                 node_id: seed_node_id,
                 token: b"token".to_vec(),
                 values: vec![peer],
+                values6: Vec::new(),
             }
             .encode()
             .unwrap(),
@@ -2834,7 +4624,9 @@ mod tests {
         let response = KrpcMessage::FindNodeResponse {
             transaction_id: query.transaction_id().to_vec(),
             node_id: seed_node_id,
+            families: NodeWant::IPV4,
             nodes: vec![returned_node],
+            nodes6: Vec::new(),
         };
         imposter
             .send_to(&response.encode().unwrap(), actor_source)
@@ -2903,7 +4695,9 @@ mod tests {
                 &KrpcMessage::FindNodeResponse {
                     transaction_id: first_query.transaction_id().to_vec(),
                     node_id: first_node.id,
+                    families: NodeWant::IPV4,
                     nodes: vec![second_node],
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3039,7 +4833,9 @@ mod tests {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: first.id,
                     token: b"first".to_vec(),
+                    families: NodeWant::IPV4,
                     nodes: vec![second],
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3056,6 +4852,7 @@ mod tests {
                     node_id: second.id,
                     token: b"second".to_vec(),
                     values: vec![peer, peer],
+                    values6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3120,7 +4917,9 @@ mod tests {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: first.id,
                     token: b"first".to_vec(),
+                    families: NodeWant::IPV4,
                     nodes: vec![second],
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3136,7 +4935,9 @@ mod tests {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: second.id,
                     token: b"second".to_vec(),
+                    families: NodeWant::IPV4,
                     nodes: vec![silent, third],
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3158,6 +4959,7 @@ mod tests {
                     node_id: third.id,
                     token: b"third".to_vec(),
                     values: vec![peer, peer],
+                    values6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3235,7 +5037,9 @@ mod tests {
                     KrpcMessage::FindNodeResponse {
                         transaction_id,
                         node_id: seed_node_id,
+                        families: NodeWant::IPV4,
                         nodes: Vec::new(),
+                        nodes6: Vec::new(),
                     }
                 }
                 KrpcMessage::GetPeersQuery { transaction_id, .. } => {
@@ -3244,6 +5048,7 @@ mod tests {
                         node_id: seed_node_id,
                         token: b"token".to_vec(),
                         values: vec![peer],
+                        values6: Vec::new(),
                     }
                 }
                 message => panic!("unexpected startup/discovery query: {message:?}"),
@@ -3315,7 +5120,9 @@ mod tests {
                         &KrpcMessage::FindNodeResponse {
                             transaction_id,
                             node_id: seed_node_id,
+                            families: NodeWant::IPV4,
                             nodes: Vec::new(),
+                            nodes6: Vec::new(),
                         }
                         .encode()
                         .unwrap(),
@@ -3331,6 +5138,7 @@ mod tests {
                             node_id: seed_node_id,
                             token: token.clone(),
                             values: Vec::new(),
+                            values6: Vec::new(),
                         }
                         .encode()
                         .unwrap(),
@@ -3398,6 +5206,94 @@ mod tests {
         let state = runtime.await.unwrap();
         assert_eq!(state.served_queries, 2);
         assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_discover_and_announce_keeps_ipv6_discovery_results() {
+        let socket4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let seed6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(seed_address6) = seed6.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let seed_node = CompactNode6 {
+            id: [9; 20],
+            address: seed_address6,
+        };
+        let peer6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 51413, 0, 0);
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6_seeds(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            vec![seed_node],
+            Duration::from_secs(1),
+        );
+        let info_hash = [7; 20];
+        let mock = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (size, source) = seed6.recv_from(&mut buffer).await.unwrap();
+            let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+            assert!(matches!(
+                &query,
+                KrpcMessage::GetPeersQuery {
+                    info_hash: value,
+                    want: Some(NodeWant::IPV6),
+                    ..
+                } if *value == info_hash
+            ));
+            seed6
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: seed_node.id,
+                        token: b"token6".to_vec(),
+                        values: Vec::new(),
+                        values6: vec![peer6],
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+            let (size, source) = seed6.recv_from(&mut buffer).await.unwrap();
+            let announce = KrpcMessage::decode(&buffer[..size]).unwrap();
+            assert!(matches!(
+                &announce,
+                KrpcMessage::AnnouncePeerQuery {
+                    info_hash: value,
+                    port: 6881,
+                    implied_port: false,
+                    token,
+                    ..
+                } if *value == info_hash && token == b"token6"
+            ));
+            seed6
+                .send_to(
+                    &KrpcMessage::announce_peer_response(
+                        announce.transaction_id().to_vec(),
+                        seed_node.id,
+                    )
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+
+        let result = handle.discover_and_announce(info_hash, 6881).await.unwrap();
+
+        assert_eq!(result.discovery.peers6, [peer6]);
+        assert_eq!(result.discovery.tokens6.len(), 1);
+        assert!(result.announce.successful_nodes.is_empty());
+        assert!(result.announce.failures.is_empty());
+        assert_eq!(result.announce6.successful_nodes, [seed_node]);
+        assert!(result.announce6.failures.is_empty());
+        mock.await.unwrap();
+        drop(handle);
+        runtime.await.unwrap();
     }
 
     #[tokio::test]
@@ -3508,7 +5404,9 @@ mod tests {
                 &KrpcMessage::FindNodeResponse {
                     transaction_id: query.transaction_id().to_vec(),
                     node_id: node.id,
+                    families: NodeWant::IPV4,
                     nodes: Vec::new(),
+                    nodes6: Vec::new(),
                 }
                 .encode()
                 .unwrap(),
@@ -3553,6 +5451,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipv6_announce_requires_an_ipv6_runtime_socket() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (handle, runtime) =
+            spawn_dht_runtime(socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let node = CompactNode6 {
+            id: [9; 20],
+            address: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0),
+        };
+
+        let failure = handle
+            .announce_to_node6(
+                [7; 20],
+                51413,
+                AnnounceToken6 {
+                    node,
+                    token: b"token6".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(failure.node, node);
+        assert_eq!(
+            failure.kind,
+            AnnounceFailureKind::Io("DHT runtime has no IPv6 socket".to_owned())
+        );
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cloned_handles_share_one_socket_and_serialize_discovery_requests() {
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3579,6 +5508,7 @@ mod tests {
                                 Ipv4Addr::new(198, 51, 100, info_hash[19]),
                                 6881,
                             )],
+                            values6: Vec::new(),
                         }
                         .encode()
                         .unwrap(),
@@ -3664,6 +5594,7 @@ mod tests {
                 transaction_id: b"get".to_vec(),
                 node_id: peer_node_id,
                 info_hash,
+                want: None,
             }
             .encode()
             .unwrap(),
@@ -3722,5 +5653,35 @@ mod tests {
         assert!(state.peer_store.peers(info_hash).is_empty());
         assert_eq!(state.pending_response_waiters, 0);
         assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[test]
+    fn maintenance_cleanup_counts_ipv4_and_ipv6_peers_at_same_ttl_boundary() {
+        let source4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000);
+        let source6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_001, 0, 0);
+        let mut tokens = TokenManager::from_secret([3; 20], 100);
+        let mut store4 = PeerStore::default();
+        let mut store6 = PeerStore6::default();
+        let announce = |info_hash, token| KrpcMessage::AnnouncePeerQuery {
+            transaction_id: b"announce".to_vec(),
+            node_id: [2; 20],
+            info_hash,
+            port: 6881,
+            implied_port: false,
+            token,
+        };
+        let token4 = tokens.issue(IpAddr::V4(*source4.ip()), 100).to_vec();
+        let token6 = tokens.issue(IpAddr::V6(*source6.ip()), 100).to_vec();
+        store4
+            .handle_announce(&announce([4; 20], token4), source4, &mut tokens, 100)
+            .unwrap();
+        store6
+            .handle_announce(&announce([6; 20], token6), source6, &mut tokens, 100)
+            .unwrap();
+
+        assert_eq!(cleanup_peer_stores(&mut store4, &mut store6, 160, 60), 0);
+        assert_eq!(cleanup_peer_stores(&mut store4, &mut store6, 161, 60), 2);
+        assert!(store4.peers([4; 20]).is_empty());
+        assert!(store6.peers([6; 20]).is_empty());
     }
 }

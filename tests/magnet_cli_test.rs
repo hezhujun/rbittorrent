@@ -10,7 +10,7 @@ use rbittorrent::peer::message::PeerMessage;
 use rbittorrent::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
 
 const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
@@ -157,6 +157,232 @@ async fn cli_downloads_file_from_x_pe_magnet() {
     child.wait().await.unwrap();
     peer_task.await.unwrap();
     assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
+}
+
+#[tokio::test]
+async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
+    use std::net::{Ipv6Addr, SocketAddr};
+
+    use rbittorrent::dht::krpc::{KrpcMessage, NodeWant};
+
+    let piece = b"ipv6";
+    let raw_info = BencodeValue::Dict(BTreeMap::from([
+        (
+            b"length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"name".to_vec(),
+            BencodeValue::String(b"ipv6-dht.bin".to_vec()),
+        ),
+        (
+            b"piece length".to_vec(),
+            BencodeValue::Integer(piece.len() as i64),
+        ),
+        (
+            b"pieces".to_vec(),
+            BencodeValue::String(Sha1::digest(piece).to_vec()),
+        ),
+    ]))
+    .encode();
+    let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+
+    let peer_listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V6(peer_address) = peer_listener.local_addr().unwrap() else {
+        unreachable!();
+    };
+    let peer_task = tokio::spawn({
+        let raw_info = raw_info.clone();
+        async move {
+            let (mut metadata_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut metadata_stream).await.unwrap();
+            let mut metadata_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            metadata_handshake.enable_extension_protocol();
+            metadata_handshake
+                .write_to(&mut metadata_stream)
+                .await
+                .unwrap();
+            PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(raw_info.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut metadata_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: raw_info.len() as u64,
+                block: raw_info,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+
+            let (mut file_stream, _) = peer_listener.accept().await.unwrap();
+            Handshake::read_from(&mut file_stream).await.unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut file_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut file_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: piece.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut file_stream)
+            .await
+            .unwrap();
+        }
+    });
+
+    let dht_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V6(dht_address) = dht_server.local_addr().unwrap() else {
+        unreachable!();
+    };
+    let dht_node_id = [9; 20];
+    let dht_task = tokio::spawn(async move {
+        let mut buffer = [0; 2048];
+        let (size, source) = dht_server.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+        assert!(matches!(
+            &query,
+            KrpcMessage::GetPeersQuery {
+                info_hash: query_hash,
+                want: Some(NodeWant::IPV6),
+                ..
+            } if *query_hash == info_hash
+        ));
+        dht_server
+            .send_to(
+                &KrpcMessage::GetPeersResponseValues {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: dht_node_id,
+                    token: b"token6".to_vec(),
+                    values: Vec::new(),
+                    values6: vec![peer_address],
+                }
+                .encode()
+                .unwrap(),
+                source,
+            )
+            .await
+            .unwrap();
+        let (size, source) =
+            tokio::time::timeout(Duration::from_secs(2), dht_server.recv_from(&mut buffer))
+                .await
+                .expect("direct IPv6 DHT runtime must announce after discovery")
+                .unwrap();
+        let announce = KrpcMessage::decode(&buffer[..size]).unwrap();
+        assert!(matches!(
+            &announce,
+            KrpcMessage::AnnouncePeerQuery {
+                info_hash: query_hash,
+                port,
+                implied_port: false,
+                token,
+                ..
+            } if *query_hash == info_hash && *port > 0 && token == b"token6"
+        ));
+        dht_server
+            .send_to(
+                &KrpcMessage::announce_peer_response(
+                    announce.transaction_id().to_vec(),
+                    dht_node_id,
+                )
+                .encode()
+                .unwrap(),
+                source,
+            )
+            .await
+            .unwrap();
+    });
+
+    let download_directory = tempfile::tempdir().unwrap();
+    let magnet = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
+    let seed6 = format!("{}@{}", hex::encode(dht_node_id), dht_address);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .arg(magnet)
+        .arg(download_directory.path())
+        .arg("--dht-seed6")
+        .arg(seed6)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let output_path = download_directory.path().join("ipv6-dht.bin");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(piece) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("IPv6 DHT magnet download timed out");
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    dht_task.await.unwrap();
+    peer_task.await.unwrap();
+    assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
+    let peer_cache_path = download_directory
+        .path()
+        .join(".rbittorrent")
+        .join(format!("{}.peers.json", hex::encode(info_hash)));
+    let cached: Vec<CachedPeer> =
+        serde_json::from_slice(&tokio::fs::read(peer_cache_path).await.unwrap()).unwrap();
+    assert!(cached.iter().any(|cached| {
+        cached.peer.ip == Ipv6Addr::LOCALHOST.to_string()
+            && cached.peer.port == peer_address.port()
+            && cached.peer.peer_id == Some(REMOTE_PEER_ID)
+            && cached.source == PeerSource::Dht
+            && cached.last_successful_at.is_some()
+    }));
 }
 
 #[tokio::test]

@@ -414,6 +414,7 @@ mod tests {
                 dht_runtime: None,
                 initial_dht_candidates: Vec::new(),
                 initial_verified_dht_nodes: Vec::new(),
+                initial_verified_dht_nodes6: Vec::new(),
                 initial_dht_candidate_failures: Vec::new(),
                 verified_metadata: None,
                 shared_state: Arc::clone(&shared_state),

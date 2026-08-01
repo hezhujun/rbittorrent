@@ -1,12 +1,13 @@
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 
-use super::krpc::KrpcMessage;
+use super::krpc::{KrpcMessage, NodeId, NodeWant};
+use super::lookup::{GetPeersResult, single_get_peers_result6};
 use super::service::DhtService;
 use super::transaction::{TransactionError, TransactionManager};
 
@@ -121,13 +122,14 @@ pub async fn send_query(
     }
 }
 
-pub async fn send_registered_query(
+pub async fn send_registered_query<A: Into<SocketAddr>>(
     socket: &UdpSocket,
     transactions: &mut TransactionManager,
-    remote: SocketAddrV4,
+    remote: A,
     mut query: KrpcMessage,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    let remote = remote.into();
     if !matches!(
         query,
         KrpcMessage::PingQuery { .. }
@@ -154,6 +156,47 @@ pub async fn send_registered_query(
     Ok(transaction_id)
 }
 
+pub async fn get_peers_once6(
+    socket: &UdpSocket,
+    remote: SocketAddrV6,
+    local_node_id: NodeId,
+    info_hash: NodeId,
+    transaction_id: Vec<u8>,
+    timeout: Duration,
+) -> io::Result<GetPeersResult> {
+    let query = KrpcMessage::GetPeersQuery {
+        transaction_id: transaction_id.clone(),
+        node_id: local_node_id,
+        info_hash,
+        want: Some(NodeWant::IPV6),
+    };
+    let encoded = query
+        .encode()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    socket.send_to(&encoded, remote).await?;
+
+    let mut buffer = [0; MAX_KRPC_DATAGRAM_SIZE];
+    let (size, source) = tokio::time::timeout(timeout, socket.recv_from(&mut buffer))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPv6 KRPC query timed out"))??;
+    if source != SocketAddr::V6(remote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPv6 KRPC response source does not match query target",
+        ));
+    }
+    let response = KrpcMessage::decode(&buffer[..size])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if response.transaction_id() != transaction_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPv6 KRPC response transaction id does not match query",
+        ));
+    }
+    single_get_peers_result6(info_hash, remote, response)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 fn unix_time_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -163,7 +206,7 @@ fn unix_time_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
     use crate::dht::krpc::{KrpcMessage, NodeId};
@@ -171,6 +214,109 @@ mod tests {
 
     const LOCAL_ID: NodeId = [9; 20];
     const REMOTE_ID: NodeId = [1; 20];
+
+    #[tokio::test]
+    async fn ipv6_get_peers_sends_n6_and_preserves_the_responder_token() {
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(server_address) = server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0);
+        let mock = tokio::spawn(async move {
+            let mut request = [0; MAX_KRPC_DATAGRAM_SIZE];
+            let (size, source) = server.recv_from(&mut request).await.unwrap();
+            assert_eq!(
+                KrpcMessage::decode(&request[..size]).unwrap(),
+                KrpcMessage::GetPeersQuery {
+                    transaction_id: b"g6".to_vec(),
+                    node_id: LOCAL_ID,
+                    info_hash: [2; 20],
+                    want: Some(NodeWant::IPV6),
+                }
+            );
+            server
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: b"g6".to_vec(),
+                        node_id: REMOTE_ID,
+                        token: b"token6".to_vec(),
+                        values: Vec::new(),
+                        values6: vec![peer],
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+
+        let result = get_peers_once6(
+            &client,
+            server_address,
+            LOCAL_ID,
+            [2; 20],
+            b"g6".to_vec(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(result.peers6, [peer]);
+        assert_eq!(result.tokens6.len(), 1);
+        assert_eq!(result.tokens6[0].node.id, REMOTE_ID);
+        assert_eq!(result.tokens6[0].node.address, server_address);
+        assert_eq!(result.tokens6[0].token, b"token6");
+        assert_eq!(result.queried_nodes, 1);
+    }
+
+    #[tokio::test]
+    async fn ipv6_get_peers_rejects_a_wrong_transaction_id() {
+        let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let server = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V6(server_address) = server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let mock = tokio::spawn(async move {
+            let mut request = [0; MAX_KRPC_DATAGRAM_SIZE];
+            let (_, source) = server.recv_from(&mut request).await.unwrap();
+            server
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id: b"wrong".to_vec(),
+                        node_id: REMOTE_ID,
+                        token: Vec::new(),
+                        values: Vec::new(),
+                        values6: Vec::new(),
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+
+        let error = get_peers_once6(
+            &client,
+            server_address,
+            LOCAL_ID,
+            [2; 20],
+            b"g6".to_vec(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+        mock.await.unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "IPv6 KRPC response transaction id does not match query"
+        );
+    }
 
     #[tokio::test]
     async fn one_datagram_is_dispatched_and_replied_to_its_source() {

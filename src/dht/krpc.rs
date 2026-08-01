@@ -1,15 +1,40 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{SocketAddrV4, SocketAddrV6};
 
 use crate::bencode::BencodeValue;
+use crate::compact::{COMPACT_IPV4_LEN, COMPACT_IPV6_LEN, decode_ipv6, encode_ipv6};
 
-use super::compact::{CompactNode, decode_nodes, decode_peer, encode_nodes, encode_peer};
+use super::compact::{
+    CompactNode, CompactNode6, decode_nodes, decode_nodes6, decode_peer, encode_nodes,
+    encode_nodes6, encode_peer,
+};
 use super::routing::RoutingTable;
 
 pub type NodeId = [u8; 20];
 pub const CLIENT_VERSION: &[u8; 4] = b"RB01";
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct NodeWant {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+impl NodeWant {
+    pub const IPV4: Self = Self {
+        ipv4: true,
+        ipv6: false,
+    };
+    pub const IPV6: Self = Self {
+        ipv4: false,
+        ipv6: true,
+    };
+    pub const BOTH: Self = Self {
+        ipv4: true,
+        ipv6: true,
+    };
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[repr(i64)]
@@ -53,28 +78,35 @@ pub enum KrpcMessage {
         transaction_id: Vec<u8>,
         node_id: NodeId,
         target: NodeId,
+        want: Option<NodeWant>,
     },
     FindNodeResponse {
         transaction_id: Vec<u8>,
         node_id: NodeId,
+        families: NodeWant,
         nodes: Vec<CompactNode>,
+        nodes6: Vec<CompactNode6>,
     },
     GetPeersQuery {
         transaction_id: Vec<u8>,
         node_id: NodeId,
         info_hash: NodeId,
+        want: Option<NodeWant>,
     },
     GetPeersResponseNodes {
         transaction_id: Vec<u8>,
         node_id: NodeId,
         token: Vec<u8>,
+        families: NodeWant,
         nodes: Vec<CompactNode>,
+        nodes6: Vec<CompactNode6>,
     },
     GetPeersResponseValues {
         transaction_id: Vec<u8>,
         node_id: NodeId,
         token: Vec<u8>,
         values: Vec<SocketAddrV4>,
+        values6: Vec<SocketAddrV6>,
     },
     AnnouncePeerQuery {
         transaction_id: Vec<u8>,
@@ -139,21 +171,28 @@ impl KrpcMessage {
         transaction_id: Vec<u8>,
         node_id: NodeId,
         target: NodeId,
+        families: NodeWant,
         routing_table: &RoutingTable,
         now_seconds: u64,
     ) -> Self {
-        let nodes = routing_table
-            .closest_good_nodes(target, now_seconds)
-            .into_iter()
-            .map(|node| CompactNode {
-                id: node.id,
-                address: node.address,
-            })
-            .collect();
+        let nodes = if families.ipv4 {
+            routing_table
+                .closest_good_nodes(target, now_seconds)
+                .into_iter()
+                .map(|node| CompactNode {
+                    id: node.id,
+                    address: node.address,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self::FindNodeResponse {
             transaction_id,
             node_id,
+            families,
             nodes,
+            nodes6: Vec::new(),
         }
     }
 
@@ -202,70 +241,64 @@ impl KrpcMessage {
                 transaction_id,
                 node_id,
                 target,
-            } => (
-                transaction_id,
-                b"q".as_slice(),
-                b"a".as_slice(),
-                BTreeMap::from([
+                want,
+            } => {
+                let mut arguments = BTreeMap::from([
                     (b"id".to_vec(), BencodeValue::String(node_id.to_vec())),
                     (b"target".to_vec(), BencodeValue::String(target.to_vec())),
-                ]),
-            ),
+                ]);
+                encode_want(&mut arguments, *want);
+                (transaction_id, b"q".as_slice(), b"a".as_slice(), arguments)
+            }
             Self::FindNodeResponse {
                 transaction_id,
                 node_id,
+                families,
                 nodes,
-            } => (
-                transaction_id,
-                b"r".as_slice(),
-                b"r".as_slice(),
-                BTreeMap::from([
-                    (b"id".to_vec(), BencodeValue::String(node_id.to_vec())),
-                    (
-                        b"nodes".to_vec(),
-                        BencodeValue::String(encode_nodes(nodes)?),
-                    ),
-                ]),
-            ),
+                nodes6,
+            } => {
+                let mut response =
+                    BTreeMap::from([(b"id".to_vec(), BencodeValue::String(node_id.to_vec()))]);
+                encode_node_fields(&mut response, *families, nodes, nodes6)?;
+                (transaction_id, b"r".as_slice(), b"r".as_slice(), response)
+            }
             Self::GetPeersQuery {
                 transaction_id,
                 node_id,
                 info_hash,
-            } => (
-                transaction_id,
-                b"q".as_slice(),
-                b"a".as_slice(),
-                BTreeMap::from([
+                want,
+            } => {
+                let mut arguments = BTreeMap::from([
                     (b"id".to_vec(), BencodeValue::String(node_id.to_vec())),
                     (
                         b"info_hash".to_vec(),
                         BencodeValue::String(info_hash.to_vec()),
                     ),
-                ]),
-            ),
+                ]);
+                encode_want(&mut arguments, *want);
+                (transaction_id, b"q".as_slice(), b"a".as_slice(), arguments)
+            }
             Self::GetPeersResponseNodes {
                 transaction_id,
                 node_id,
                 token,
+                families,
                 nodes,
-            } => (
-                transaction_id,
-                b"r".as_slice(),
-                b"r".as_slice(),
-                BTreeMap::from([
+                nodes6,
+            } => {
+                let mut response = BTreeMap::from([
                     (b"id".to_vec(), BencodeValue::String(node_id.to_vec())),
-                    (
-                        b"nodes".to_vec(),
-                        BencodeValue::String(encode_nodes(nodes)?),
-                    ),
                     (b"token".to_vec(), BencodeValue::String(token.clone())),
-                ]),
-            ),
+                ]);
+                encode_node_fields(&mut response, *families, nodes, nodes6)?;
+                (transaction_id, b"r".as_slice(), b"r".as_slice(), response)
+            }
             Self::GetPeersResponseValues {
                 transaction_id,
                 node_id,
                 token,
                 values,
+                values6,
             } => (
                 transaction_id,
                 b"r".as_slice(),
@@ -282,6 +315,10 @@ impl KrpcMessage {
                                     encode_peer(*address)
                                         .map(|encoded| BencodeValue::String(encoded.to_vec()))
                                 })
+                                .chain(values6.iter().map(|address| {
+                                    encode_ipv6(*address)
+                                        .map(|encoded| BencodeValue::String(encoded.to_vec()))
+                                }))
                                 .collect::<Result<Vec<_>, _>>()?,
                         ),
                     ),
@@ -369,6 +406,7 @@ impl KrpcMessage {
                             transaction_id,
                             node_id,
                             target,
+                            want: decode_want(arguments)?,
                         })
                     }
                     b"get_peers" => {
@@ -381,6 +419,7 @@ impl KrpcMessage {
                             transaction_id,
                             node_id,
                             info_hash,
+                            want: decode_want(arguments)?,
                         })
                     }
                     b"announce_peer" => {
@@ -427,34 +466,49 @@ impl KrpcMessage {
                 if let Some(token) = response.get(b"token".as_slice()) {
                     let token = expect_bytes(token, "get_peers token")?.to_vec();
                     if let Some(values) = response.get(b"values".as_slice()) {
-                        let values = expect_list(values, "get_peers values")?
-                            .iter()
-                            .map(|value| decode_peer(expect_bytes(value, "compact peer")?))
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut values4 = Vec::new();
+                        let mut values6 = Vec::new();
+                        for value in expect_list(values, "get_peers values")? {
+                            let encoded = expect_bytes(value, "compact peer")?;
+                            match encoded.len() {
+                                COMPACT_IPV4_LEN => values4.push(decode_peer(encoded)?),
+                                COMPACT_IPV6_LEN => values6.push(decode_ipv6(encoded)?),
+                                _ => {
+                                    return Err(invalid_data(
+                                        "compact peer must contain exactly 6 or 18 bytes",
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
                         Ok(Self::GetPeersResponseValues {
                             transaction_id,
                             node_id,
                             token,
-                            values,
+                            values: values4,
+                            values6,
                         })
                     } else {
-                        let nodes = decode_nodes(expect_bytes(
-                            required(response, b"nodes", "get_peers nodes")?,
-                            "get_peers nodes",
-                        )?)?;
+                        let (families, nodes, nodes6) = decode_node_fields(response, "get_peers")?;
                         Ok(Self::GetPeersResponseNodes {
                             transaction_id,
                             node_id,
                             token,
+                            families,
                             nodes,
+                            nodes6,
                         })
                     }
-                } else if let Some(nodes) = response.get(b"nodes".as_slice()) {
-                    let nodes = decode_nodes(expect_bytes(nodes, "find_node nodes")?)?;
+                } else if response.contains_key(b"nodes".as_slice())
+                    || response.contains_key(b"nodes6".as_slice())
+                {
+                    let (families, nodes, nodes6) = decode_node_fields(response, "find_node")?;
                     Ok(Self::FindNodeResponse {
                         transaction_id,
                         node_id,
+                        families,
                         nodes,
+                        nodes6,
                     })
                 } else {
                     Ok(Self::PingResponse {
@@ -481,6 +535,97 @@ impl KrpcMessage {
             _ => Err(invalid_data("unsupported KRPC message type").into()),
         }
     }
+}
+
+fn encode_node_fields(
+    response: &mut BTreeMap<Vec<u8>, BencodeValue>,
+    families: NodeWant,
+    nodes: &[CompactNode],
+    nodes6: &[CompactNode6],
+) -> Result<(), Box<dyn Error>> {
+    if !families.ipv4 && !nodes.is_empty() {
+        return Err(invalid_data("IPv4 nodes require the nodes response family").into());
+    }
+    if !families.ipv6 && !nodes6.is_empty() {
+        return Err(invalid_data("IPv6 nodes require the nodes6 response family").into());
+    }
+    if !families.ipv4 && !families.ipv6 {
+        return Err(invalid_data("node response must include nodes or nodes6").into());
+    }
+    if families.ipv4 {
+        response.insert(
+            b"nodes".to_vec(),
+            BencodeValue::String(encode_nodes(nodes)?),
+        );
+    }
+    if families.ipv6 {
+        response.insert(
+            b"nodes6".to_vec(),
+            BencodeValue::String(encode_nodes6(nodes6)?),
+        );
+    }
+    Ok(())
+}
+
+fn decode_node_fields(
+    response: &BTreeMap<Vec<u8>, BencodeValue>,
+    message: &str,
+) -> Result<(NodeWant, Vec<CompactNode>, Vec<CompactNode6>), Box<dyn Error>> {
+    let families = NodeWant {
+        ipv4: response.contains_key(b"nodes".as_slice()),
+        ipv6: response.contains_key(b"nodes6".as_slice()),
+    };
+    let nodes = response
+        .get(b"nodes".as_slice())
+        .map(|value| decode_nodes(expect_bytes(value, &format!("{message} nodes"))?))
+        .transpose()?
+        .unwrap_or_default();
+    let nodes6 = response
+        .get(b"nodes6".as_slice())
+        .map(|value| decode_nodes6(expect_bytes(value, &format!("{message} nodes6"))?))
+        .transpose()?
+        .unwrap_or_default();
+    if !response.contains_key(b"nodes".as_slice()) && !response.contains_key(b"nodes6".as_slice()) {
+        return Err(invalid_data(format!("missing {message} nodes or nodes6")).into());
+    }
+    Ok((families, nodes, nodes6))
+}
+
+fn encode_want(arguments: &mut BTreeMap<Vec<u8>, BencodeValue>, want: Option<NodeWant>) {
+    let Some(want) = want else {
+        return;
+    };
+    let mut flags = Vec::new();
+    if want.ipv4 {
+        flags.push(BencodeValue::String(b"n4".to_vec()));
+    }
+    if want.ipv6 {
+        flags.push(BencodeValue::String(b"n6".to_vec()));
+    }
+    if !flags.is_empty() {
+        arguments.insert(b"want".to_vec(), BencodeValue::List(flags));
+    }
+}
+
+fn decode_want(
+    arguments: &BTreeMap<Vec<u8>, BencodeValue>,
+) -> Result<Option<NodeWant>, Box<dyn Error>> {
+    let Some(value) = arguments.get(b"want".as_slice()) else {
+        return Ok(None);
+    };
+    let flags = expect_list(value, "want")?;
+    if flags.is_empty() {
+        return Err(invalid_data("want must contain at least one flag").into());
+    }
+    let mut want = NodeWant::default();
+    for flag in flags {
+        match expect_bytes(flag, "want flag")? {
+            b"n4" => want.ipv4 = true,
+            b"n6" => want.ipv6 = true,
+            _ => {}
+        }
+    }
+    Ok(Some(want))
 }
 
 fn required<'a>(
@@ -548,7 +693,7 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use crate::dht::routing::DhtNode;
 
@@ -642,6 +787,7 @@ mod tests {
             transaction_id: vec![0, 0xff],
             node_id: QUERY_NODE_ID,
             target: [0x80; 20],
+            want: None,
         };
         let encoded = query.encode().unwrap();
 
@@ -657,10 +803,12 @@ mod tests {
         let response = KrpcMessage::FindNodeResponse {
             transaction_id: b"aa".to_vec(),
             node_id: RESPONSE_NODE_ID,
+            families: NodeWant::IPV4,
             nodes: vec![CompactNode {
                 id: QUERY_NODE_ID,
                 address: SocketAddrV4::new(Ipv4Addr::new(10, 20, 30, 40), 6881),
             }],
+            nodes6: Vec::new(),
         };
         let encoded = response.encode().unwrap();
 
@@ -668,6 +816,70 @@ mod tests {
         assert!(encoded.windows(26).any(|bytes| {
             bytes[..20] == QUERY_NODE_ID && bytes[20..] == [10, 20, 30, 40, 0x1a, 0xe1]
         }));
+    }
+
+    #[test]
+    fn node_responses_round_trip_ipv4_ipv6_or_both_families() {
+        let node4 = CompactNode {
+            id: QUERY_NODE_ID,
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881),
+        };
+        let node6 = CompactNode6 {
+            id: RESPONSE_NODE_ID,
+            address: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0),
+        };
+        for response in [
+            KrpcMessage::FindNodeResponse {
+                transaction_id: b"v4".to_vec(),
+                node_id: RESPONSE_NODE_ID,
+                families: NodeWant::IPV4,
+                nodes: vec![node4],
+                nodes6: Vec::new(),
+            },
+            KrpcMessage::FindNodeResponse {
+                transaction_id: b"v6".to_vec(),
+                node_id: RESPONSE_NODE_ID,
+                families: NodeWant::IPV6,
+                nodes: Vec::new(),
+                nodes6: vec![node6],
+            },
+            KrpcMessage::GetPeersResponseNodes {
+                transaction_id: b"both".to_vec(),
+                node_id: RESPONSE_NODE_ID,
+                token: b"token".to_vec(),
+                families: NodeWant::BOTH,
+                nodes: vec![node4],
+                nodes6: vec![node6],
+            },
+        ] {
+            assert_eq!(
+                KrpcMessage::decode(&response.encode().unwrap()).unwrap(),
+                response
+            );
+        }
+
+        let mismatched = KrpcMessage::FindNodeResponse {
+            transaction_id: b"bad".to_vec(),
+            node_id: RESPONSE_NODE_ID,
+            families: NodeWant::IPV6,
+            nodes: vec![node4],
+            nodes6: Vec::new(),
+        };
+        assert_eq!(
+            mismatched.encode().unwrap_err().to_string(),
+            "IPv4 nodes require the nodes response family"
+        );
+        let missing = KrpcMessage::FindNodeResponse {
+            transaction_id: b"none".to_vec(),
+            node_id: RESPONSE_NODE_ID,
+            families: NodeWant::default(),
+            nodes: Vec::new(),
+            nodes6: Vec::new(),
+        };
+        assert_eq!(
+            missing.encode().unwrap_err().to_string(),
+            "node response must include nodes or nodes6"
+        );
     }
 
     #[test]
@@ -688,8 +900,14 @@ mod tests {
             100,
         );
 
-        let response =
-            KrpcMessage::find_node_response(b"aa".to_vec(), QUERY_NODE_ID, [0; 20], &table, 100);
+        let response = KrpcMessage::find_node_response(
+            b"aa".to_vec(),
+            QUERY_NODE_ID,
+            [0; 20],
+            NodeWant::IPV4,
+            &table,
+            100,
+        );
 
         let KrpcMessage::FindNodeResponse { nodes, .. } = response else {
             panic!("expected find_node response");
@@ -724,6 +942,7 @@ mod tests {
             transaction_id: b"aa".to_vec(),
             node_id: QUERY_NODE_ID,
             info_hash: [0xff; 20],
+            want: None,
         };
 
         assert_eq!(
@@ -733,15 +952,77 @@ mod tests {
     }
 
     #[test]
+    fn find_node_and_get_peers_want_flags_round_trip_and_ignore_unknown_flags() {
+        let want = Some(NodeWant {
+            ipv4: true,
+            ipv6: true,
+        });
+        for query in [
+            KrpcMessage::FindNodeQuery {
+                transaction_id: b"aa".to_vec(),
+                node_id: QUERY_NODE_ID,
+                target: [3; 20],
+                want,
+            },
+            KrpcMessage::GetPeersQuery {
+                transaction_id: b"bb".to_vec(),
+                node_id: QUERY_NODE_ID,
+                info_hash: [4; 20],
+                want,
+            },
+        ] {
+            let encoded = query.encode().unwrap();
+            assert!(encoded.windows(15).any(|bytes| bytes == b"4:wantl2:n42:n6"));
+            assert_eq!(KrpcMessage::decode(&encoded).unwrap(), query);
+        }
+
+        let encoded = b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wantl6:future2:n6ee1:q9:find_node1:t2:aa1:y1:qe";
+        assert_eq!(
+            KrpcMessage::decode(encoded).unwrap(),
+            KrpcMessage::FindNodeQuery {
+                transaction_id: b"aa".to_vec(),
+                node_id: QUERY_NODE_ID,
+                target: RESPONSE_NODE_ID,
+                want: Some(NodeWant {
+                    ipv4: false,
+                    ipv6: true,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn want_rejects_empty_non_list_or_non_string_flags() {
+        for (encoded, expected) in [
+            (
+                b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wantlee1:q9:find_node1:t2:aa1:y1:qe".as_slice(),
+                "want must contain at least one flag",
+            ),
+            (
+                b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234564:want2:n6e1:q9:get_peers1:t2:aa1:y1:qe".as_slice(),
+                "want must be a list",
+            ),
+            (
+                b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234564:wantli1eee1:q9:get_peers1:t2:aa1:y1:qe".as_slice(),
+                "want flag must be a byte string",
+            ),
+        ] {
+            assert_eq!(KrpcMessage::decode(encoded).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
     fn get_peers_response_round_trips_nodes_or_peer_values() {
         let nodes_response = KrpcMessage::GetPeersResponseNodes {
             transaction_id: b"aa".to_vec(),
             node_id: RESPONSE_NODE_ID,
             token: vec![0, 0xff],
+            families: NodeWant::IPV4,
             nodes: vec![CompactNode {
                 id: QUERY_NODE_ID,
                 address: SocketAddrV4::new(Ipv4Addr::new(10, 20, 30, 40), 6881),
             }],
+            nodes6: Vec::new(),
         };
         let values_response = KrpcMessage::GetPeersResponseValues {
             transaction_id: b"bb".to_vec(),
@@ -751,6 +1032,7 @@ mod tests {
                 SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 51413),
                 SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 6881),
             ],
+            values6: vec![SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0)],
         };
 
         assert_eq!(
@@ -760,6 +1042,41 @@ mod tests {
         assert_eq!(
             KrpcMessage::decode(&values_response.encode().unwrap()).unwrap(),
             values_response
+        );
+
+        let peer4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 6881);
+        let peer6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6882, 0, 0);
+        let ipv6_first = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"r".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"id".to_vec(),
+                        BencodeValue::String(RESPONSE_NODE_ID.to_vec()),
+                    ),
+                    (b"token".to_vec(), BencodeValue::String(b"mixed".to_vec())),
+                    (
+                        b"values".to_vec(),
+                        BencodeValue::List(vec![
+                            BencodeValue::String(encode_ipv6(peer6).unwrap().to_vec()),
+                            BencodeValue::String(encode_peer(peer4).unwrap().to_vec()),
+                        ]),
+                    ),
+                ])),
+            ),
+            (b"t".to_vec(), BencodeValue::String(b"cc".to_vec())),
+            (b"y".to_vec(), BencodeValue::String(b"r".to_vec())),
+        ]))
+        .encode();
+        assert_eq!(
+            KrpcMessage::decode(&ipv6_first).unwrap(),
+            KrpcMessage::GetPeersResponseValues {
+                transaction_id: b"cc".to_vec(),
+                node_id: RESPONSE_NODE_ID,
+                token: b"mixed".to_vec(),
+                values: vec![peer4],
+                values6: vec![peer6],
+            }
         );
     }
 
@@ -777,11 +1094,11 @@ mod tests {
         );
         assert_eq!(
             KrpcMessage::decode(missing_result).unwrap_err().to_string(),
-            "missing get_peers nodes"
+            "missing get_peers nodes or nodes6"
         );
         assert_eq!(
             KrpcMessage::decode(truncated_peer).unwrap_err().to_string(),
-            "compact IPv4 contact must contain exactly 6 bytes"
+            "compact peer must contain exactly 6 or 18 bytes"
         );
     }
 
