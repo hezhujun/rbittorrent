@@ -3,7 +3,11 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use tokio::fs::{File, read_dir};
 use tokio::io::{AsyncReadExt, BufReader};
 
@@ -39,6 +43,78 @@ pub fn parse_announce_list(
                     _ => Err("announce-list URL must be a string".into()),
                 })
                 .collect()
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetainfoNode {
+    pub host: String,
+    pub port: u16,
+}
+
+pub type MetainfoNodeResolveFuture =
+    Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
+
+pub trait MetainfoNodeResolver {
+    fn resolve(&self, host: String, port: u16) -> MetainfoNodeResolveFuture;
+}
+
+pub struct TokioMetainfoNodeResolver;
+
+impl MetainfoNodeResolver for TokioMetainfoNodeResolver {
+    fn resolve(&self, host: String, port: u16) -> MetainfoNodeResolveFuture {
+        Box::pin(async move {
+            Ok(tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .collect())
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct MetainfoNodeResolutionFailure {
+    pub node: MetainfoNode,
+    pub error: String,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct MetainfoNodeResolution {
+    pub addresses: Vec<SocketAddrV4>,
+    pub failures: Vec<MetainfoNodeResolutionFailure>,
+}
+
+pub fn parse_nodes(
+    value: BittorrentValue,
+) -> Result<Vec<MetainfoNode>, Box<dyn std::error::Error>> {
+    let BittorrentValue::List(nodes) = value else {
+        return Err("nodes must be a list".into());
+    };
+    nodes
+        .into_iter()
+        .map(|node| {
+            let BittorrentValue::List(mut fields) = node else {
+                return Err("each nodes entry must be a list".into());
+            };
+            if fields.len() != 2 {
+                return Err("each nodes entry must contain host and port".into());
+            }
+            let port = match fields.pop().unwrap() {
+                BittorrentValue::Integer(port) => u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or("node port must be between 1 and 65535")?,
+                _ => return Err("node port must be an integer".into()),
+            };
+            let host = match fields.pop().unwrap() {
+                BittorrentValue::String(host) => host,
+                BittorrentValue::Bytes(host) => String::from_utf8(host)?,
+                _ => return Err("node host must be a string".into()),
+            };
+            if host.is_empty() {
+                return Err("node host must not be empty".into());
+            }
+            Ok(MetainfoNode { host, port })
         })
         .collect()
 }
@@ -302,6 +378,8 @@ pub struct Metainfo {
     pub announce: String,
     #[serde(default)]
     pub announce_list: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub nodes: Option<Vec<MetainfoNode>>,
     pub info: MetainfoContent,
 }
 
@@ -311,15 +389,18 @@ impl TryFrom<BittorrentValue> for Metainfo {
     fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
         match value {
             BittorrentValue::Dict(mut value) => {
-                let announce = match value.remove("announce").ok_or("announce not found")? {
-                    BittorrentValue::String(value) => value,
-                    BittorrentValue::Bytes(value) => String::from_utf8(value)?,
-                    _ => {
+                let nodes = value.remove("nodes").map(parse_nodes).transpose()?;
+                let announce = match value.remove("announce") {
+                    Some(BittorrentValue::String(value)) => value,
+                    Some(BittorrentValue::Bytes(value)) => String::from_utf8(value)?,
+                    Some(_) => {
                         return Err(Box::new(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "announce must be a string",
                         )));
                     }
+                    None if nodes.is_some() => String::new(),
+                    None => return Err("announce not found".into()),
                 };
 
                 let announce_list = value
@@ -332,6 +413,7 @@ impl TryFrom<BittorrentValue> for Metainfo {
                 Ok(Self {
                     announce,
                     announce_list,
+                    nodes,
                     info,
                 })
             }
@@ -342,10 +424,10 @@ impl TryFrom<BittorrentValue> for Metainfo {
 
 impl From<Metainfo> for BittorrentValue {
     fn from(value: Metainfo) -> Self {
-        let mut dict = BTreeMap::from([
-            ("announce".to_string(), Self::String(value.announce)),
-            ("info".to_string(), value.info.into()),
-        ]);
+        let mut dict = BTreeMap::from([("info".to_string(), value.info.into())]);
+        if !value.announce.is_empty() {
+            dict.insert("announce".to_string(), Self::String(value.announce));
+        }
         if let Some(tiers) = value.announce_list {
             dict.insert(
                 "announce-list".to_string(),
@@ -357,11 +439,77 @@ impl From<Metainfo> for BittorrentValue {
                 ),
             );
         }
+        if let Some(nodes) = value.nodes {
+            dict.insert(
+                "nodes".to_string(),
+                Self::List(
+                    nodes
+                        .into_iter()
+                        .map(|node| {
+                            Self::List(vec![
+                                Self::String(node.host),
+                                Self::Integer(i64::from(node.port)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
         Self::Dict(dict)
     }
 }
 
 impl Metainfo {
+    pub fn ipv4_node_addresses(&self) -> Vec<SocketAddrV4> {
+        let mut seen = HashSet::new();
+        self.nodes
+            .iter()
+            .flatten()
+            .filter_map(|node| {
+                node.host
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .map(|ip| SocketAddrV4::new(ip, node.port))
+            })
+            .filter(|address| seen.insert(*address))
+            .collect()
+    }
+
+    pub async fn resolve_ipv4_node_addresses<R: MetainfoNodeResolver>(
+        &self,
+        resolver: &R,
+    ) -> MetainfoNodeResolution {
+        let mut result = MetainfoNodeResolution::default();
+        let mut seen = HashSet::new();
+        for node in self.nodes.iter().flatten() {
+            if let Ok(ip) = node.host.parse::<IpAddr>() {
+                if let IpAddr::V4(ip) = ip {
+                    let address = SocketAddrV4::new(ip, node.port);
+                    if seen.insert(address) {
+                        result.addresses.push(address);
+                    }
+                }
+                continue;
+            }
+            match resolver.resolve(node.host.clone(), node.port).await {
+                Ok(addresses) => {
+                    for address in addresses {
+                        if let SocketAddr::V4(address) = address
+                            && seen.insert(address)
+                        {
+                            result.addresses.push(address);
+                        }
+                    }
+                }
+                Err(error) => result.failures.push(MetainfoNodeResolutionFailure {
+                    node: node.clone(),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        result
+    }
+
     pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
         self.tracker_tiers_with_rng(&mut rand::rng())
     }
@@ -369,6 +517,7 @@ impl Metainfo {
     fn tracker_tiers_with_rng<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Vec<Vec<String>> {
         let mut tiers = match &self.announce_list {
             Some(tiers) => tiers.clone(),
+            None if self.announce.is_empty() => Vec::new(),
             None => vec![vec![self.announce.clone()]],
         };
         for tier in &mut tiers {
@@ -423,6 +572,7 @@ impl Metainfo {
         Ok(Self {
             announce,
             announce_list: None,
+            nodes: None,
             info,
         })
     }
@@ -489,6 +639,7 @@ impl Metainfo {
         Ok(Self {
             announce,
             announce_list: None,
+            nodes: None,
             info,
         })
     }
@@ -1159,6 +1310,219 @@ mod tests {
     }
 
     #[test]
+    fn metainfo_nodes_preserve_host_and_valid_port() {
+        let nodes = parse_nodes(BittorrentValue::List(vec![
+            BittorrentValue::List(vec![
+                BittorrentValue::Bytes(b"router.example".to_vec()),
+                BittorrentValue::Integer(6881),
+            ]),
+            BittorrentValue::List(vec![
+                BittorrentValue::String("192.0.2.10".to_string()),
+                BittorrentValue::Integer(49_001),
+            ]),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            nodes,
+            vec![
+                MetainfoNode {
+                    host: "router.example".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "192.0.2.10".to_string(),
+                    port: 49_001,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn metainfo_nodes_reject_invalid_shape_host_and_port() {
+        for value in [
+            BittorrentValue::String("not-a-list".to_string()),
+            BittorrentValue::List(vec![BittorrentValue::String("not-an-entry".to_string())]),
+            BittorrentValue::List(vec![BittorrentValue::List(vec![BittorrentValue::String(
+                "router.example".to_string(),
+            )])]),
+            BittorrentValue::List(vec![BittorrentValue::List(vec![
+                BittorrentValue::String(String::new()),
+                BittorrentValue::Integer(6881),
+            ])]),
+            BittorrentValue::List(vec![BittorrentValue::List(vec![
+                BittorrentValue::String("router.example".to_string()),
+                BittorrentValue::Integer(0),
+            ])]),
+            BittorrentValue::List(vec![BittorrentValue::List(vec![
+                BittorrentValue::String("router.example".to_string()),
+                BittorrentValue::Integer(65_536),
+            ])]),
+        ] {
+            assert!(parse_nodes(value).is_err());
+        }
+    }
+
+    #[test]
+    fn metainfo_nodes_support_trackerless_parse_and_encode_without_announce() {
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("test.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(1)),
+        ]));
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "nodes".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::List(vec![
+                    BittorrentValue::String("router.example".to_string()),
+                    BittorrentValue::Integer(6881),
+                ])]),
+            ),
+            ("info".to_string(), info),
+        ]));
+
+        let metainfo = Metainfo::try_from(value).unwrap();
+        assert!(metainfo.announce.is_empty());
+        assert_eq!(metainfo.tracker_tiers(), Vec::<Vec<String>>::new());
+        assert_eq!(
+            metainfo.nodes,
+            Some(vec![MetainfoNode {
+                host: "router.example".to_string(),
+                port: 6881,
+            }])
+        );
+
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(metainfo) else {
+            panic!("metainfo must encode as a dictionary")
+        };
+        assert!(!encoded.contains_key("announce"));
+        assert!(encoded.contains_key("nodes"));
+    }
+
+    #[test]
+    fn metainfo_nodes_extract_unique_ipv4_literal_addresses() {
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: Some(vec![
+                MetainfoNode {
+                    host: "192.0.2.10".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "router.example".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "2001:db8::1".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "192.0.2.10".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "192.0.2.10".to_string(),
+                    port: 6882,
+                },
+            ]),
+            info: MetainfoContent {
+                name: "test.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+
+        assert_eq!(
+            metainfo.ipv4_node_addresses(),
+            vec![
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 6881),
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 6882),
+            ]
+        );
+    }
+
+    struct RecordingNodeResolver {
+        calls: std::sync::Mutex<Vec<(String, u16)>>,
+    }
+
+    impl MetainfoNodeResolver for RecordingNodeResolver {
+        fn resolve(&self, host: String, port: u16) -> MetainfoNodeResolveFuture {
+            self.calls.lock().unwrap().push((host.clone(), port));
+            Box::pin(async move {
+                match host.as_str() {
+                    "router.example" => Ok(vec![
+                        "[2001:db8::10]:6881".parse().unwrap(),
+                        "192.0.2.11:6881".parse().unwrap(),
+                        "192.0.2.10:6881".parse().unwrap(),
+                    ]),
+                    _ => Err(std::io::Error::other("host not found")),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn metainfo_nodes_resolve_dns_to_unique_ipv4_without_resolving_ip_literals() {
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: Some(vec![
+                MetainfoNode {
+                    host: "192.0.2.10".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "2001:db8::1".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "router.example".to_string(),
+                    port: 6881,
+                },
+                MetainfoNode {
+                    host: "missing.example".to_string(),
+                    port: 6882,
+                },
+            ]),
+            info: MetainfoContent {
+                name: "test.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+        let resolver = RecordingNodeResolver {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let result = metainfo.resolve_ipv4_node_addresses(&resolver).await;
+
+        assert_eq!(
+            result.addresses,
+            vec![
+                "192.0.2.10:6881".parse().unwrap(),
+                "192.0.2.11:6881".parse().unwrap(),
+            ]
+        );
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures[0].node.host, "missing.example");
+        assert_eq!(result.failures[0].error, "host not found");
+        assert_eq!(
+            *resolver.calls.lock().unwrap(),
+            vec![
+                ("router.example".to_string(), 6881),
+                ("missing.example".to_string(), 6882),
+            ]
+        );
+    }
+
+    #[test]
     fn metainfo_parses_and_encodes_optional_announce_list() {
         let announce_list = BittorrentValue::List(vec![
             BittorrentValue::List(vec![BittorrentValue::Bytes(
@@ -1218,11 +1582,13 @@ mod tests {
                 vec!["http://primary/announce".to_string()],
                 vec!["http://backup/announce".to_string()],
             ]),
+            nodes: None,
             info: info.clone(),
         };
         let bep03 = Metainfo {
             announce: "http://only/announce".to_string(),
             announce_list: None,
+            nodes: None,
             info,
         };
 
@@ -1249,6 +1615,7 @@ mod tests {
                 vec!["a".to_string(), "b".to_string(), "c".to_string()],
                 vec!["d".to_string(), "e".to_string()],
             ]),
+            nodes: None,
             info: MetainfoContent {
                 name: "test.bin".to_string(),
                 piece_length: 1,
@@ -1422,6 +1789,7 @@ mod tests {
         let metainfo = Metainfo {
             announce: "http://tracker.test.com/announce".to_string(),
             announce_list: None,
+            nodes: None,
             info: MetainfoContent {
                 name: "myfile.bin".to_string(),
                 piece_length: 8192,
@@ -1450,6 +1818,7 @@ mod tests {
         let original = Metainfo {
             announce: "udp://tracker.opentrackr.org:1337".to_string(),
             announce_list: None,
+            nodes: None,
             info: MetainfoContent {
                 name: "ubuntu.iso".to_string(),
                 piece_length: 524288,
@@ -1468,6 +1837,7 @@ mod tests {
         let original = Metainfo {
             announce: "http://tracker.example.com/announce".to_string(),
             announce_list: None,
+            nodes: None,
             info: MetainfoContent {
                 name: "my_folder".to_string(),
                 piece_length: 262144,
@@ -2033,6 +2403,7 @@ mod tests {
         let original = Metainfo {
             announce: "http://tracker.example.com/announce".to_string(),
             announce_list: None,
+            nodes: None,
             info: MetainfoContent {
                 name: "ubuntu 22.04 LTS".to_string(),
                 piece_length: 524288,

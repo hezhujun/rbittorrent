@@ -5,6 +5,8 @@ pub const HANDSHAKE_LENGTH: usize = 68;
 pub const PROTOCOL_NAME: &[u8; 19] = b"BitTorrent protocol";
 const EXTENSION_PROTOCOL_BYTE: usize = 5;
 const EXTENSION_PROTOCOL_MASK: u8 = 0x10;
+const DHT_BYTE: usize = 7;
+const DHT_MASK: u8 = 0x01;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Handshake {
@@ -20,6 +22,14 @@ impl Handshake {
 
     pub fn enable_extension_protocol(&mut self) {
         self.reserved[EXTENSION_PROTOCOL_BYTE] |= EXTENSION_PROTOCOL_MASK;
+    }
+
+    pub fn supports_dht(&self) -> bool {
+        self.reserved[DHT_BYTE] & DHT_MASK != 0
+    }
+
+    pub fn enable_dht(&mut self) {
+        self.reserved[DHT_BYTE] |= DHT_MASK;
     }
 
     pub fn encode(&self) -> [u8; HANDSHAKE_LENGTH] {
@@ -129,6 +139,27 @@ mod tests {
             Handshake::decode(&handshake.encode())
                 .unwrap()
                 .supports_extension_protocol()
+        );
+    }
+
+    #[test]
+    fn handshake_checks_and_enables_bep5_reserved_bit_without_changing_other_bits() {
+        let mut handshake = Handshake {
+            reserved: [0x80, 0, 0, 0, 0, 0x12, 0, 0x80],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!handshake.supports_dht());
+
+        handshake.enable_dht();
+
+        assert!(handshake.supports_dht());
+        assert_eq!(handshake.reserved, [0x80, 0, 0, 0, 0, 0x12, 0, 0x81]);
+        assert!(handshake.supports_extension_protocol());
+        assert!(
+            Handshake::decode(&handshake.encode())
+                .unwrap()
+                .supports_dht()
         );
     }
 

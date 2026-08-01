@@ -1,22 +1,25 @@
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
+use crate::dht::runtime::RoutingNodeSnapshot;
 use crate::metainfo::{Metainfo, MetainfoFile};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
 
 static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerSource {
     Tracker,
     Explicit,
+    Dht,
     SuccessfulConnection,
 }
 
@@ -303,6 +306,63 @@ impl RuntimeDataManager {
             .parent()
             .unwrap_or_else(|| Path::new(""));
         state_directory.join(format!("{}.peers.json", hex::encode(info_hash)))
+    }
+
+    pub fn dht_routing_path(&self) -> PathBuf {
+        let state_directory = Path::new(&self.data_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        state_directory.join("dht-routing.json")
+    }
+
+    pub async fn save_dht_routing_snapshot(
+        &self,
+        snapshot: &[RoutingNodeSnapshot],
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
+        let snapshot = Self::normalize_dht_routing_snapshot(snapshot.to_vec())?;
+        let path = self.dht_routing_path();
+        let state_directory = path
+            .parent()
+            .ok_or("DHT routing snapshot path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+
+        let temporary_path = path.with_extension("routing.tmp");
+        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&snapshot)?).await?;
+        tokio::fs::rename(&temporary_path, &path).await?;
+        Ok(path)
+    }
+
+    pub async fn load_dht_routing_snapshot(
+        &self,
+    ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
+        let encoded = match tokio::fs::read(self.dht_routing_path()).await {
+            Ok(encoded) => encoded,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let snapshot: Vec<RoutingNodeSnapshot> = serde_json::from_slice(&encoded)?;
+        Self::normalize_dht_routing_snapshot(snapshot)
+    }
+
+    fn normalize_dht_routing_snapshot(
+        mut snapshot: Vec<RoutingNodeSnapshot>,
+    ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
+        let mut node_ids = HashSet::new();
+        let mut addresses = HashSet::new();
+        for node in &snapshot {
+            if node.address.port() == 0 {
+                return Err("DHT routing node port must be positive".into());
+            }
+            if !node_ids.insert(node.id) {
+                return Err("DHT routing snapshot contains duplicate node ID".into());
+            }
+            if !addresses.insert(node.address) {
+                return Err("DHT routing snapshot contains duplicate node address".into());
+            }
+        }
+        snapshot.sort_by_key(|node| (node.id, node.address));
+        Ok(snapshot)
     }
 
     pub async fn load_peers(
@@ -1251,6 +1311,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_data_manager_atomically_saves_dht_routing_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let snapshot = vec![
+            RoutingNodeSnapshot {
+                id: [2; 20],
+                address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7002),
+            },
+            RoutingNodeSnapshot {
+                id: [3; 20],
+                address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7003),
+            },
+        ];
+
+        let path = manager.save_dht_routing_snapshot(&snapshot).await.unwrap();
+
+        assert_eq!(path, directory.path().join(".rbittorrent/dht-routing.json"));
+        assert_eq!(
+            serde_json::from_slice::<Vec<RoutingNodeSnapshot>>(
+                &tokio::fs::read(&path).await.unwrap()
+            )
+            .unwrap(),
+            snapshot
+        );
+        assert_eq!(manager.load_dht_routing_snapshot().await.unwrap(), snapshot);
+        assert!(!path.with_extension("routing.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn missing_dht_routing_snapshot_loads_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+
+        assert!(
+            manager
+                .load_dht_routing_snapshot()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn dht_routing_snapshot_rejects_duplicate_node_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let invalid = vec![
+            RoutingNodeSnapshot {
+                id: [2; 20],
+                address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7002),
+            },
+            RoutingNodeSnapshot {
+                id: [2; 20],
+                address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7003),
+            },
+        ];
+        let path = manager.dht_routing_path();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, serde_json::to_vec(&invalid).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager
+                .load_dht_routing_snapshot()
+                .await
+                .unwrap_err()
+                .to_string(),
+            "DHT routing snapshot contains duplicate node ID"
+        );
+    }
+
+    #[tokio::test]
     async fn file_manager_does_not_replace_peer_cache_with_invalid_data() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
@@ -1387,6 +1525,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: name.to_string(),
                     piece_length,
@@ -1424,6 +1563,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: "piece.bin".to_string(),
                     piece_length: 5,
@@ -1541,6 +1681,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: "bundle".to_string(),
                     piece_length: 5,

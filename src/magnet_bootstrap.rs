@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::time::Duration;
 
+use crate::dht::lookup::GetPeersResult;
+use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{CachedPeer, PeerSource, RuntimeDataManager};
 use crate::magnet::{MagnetLink, MagnetTrackerAnnounce};
 use crate::metainfo::Metainfo;
@@ -20,11 +22,71 @@ pub struct MagnetBootstrapResult {
     pub tracker_announce: Option<MagnetTrackerAnnounce>,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MagnetDhtDiscovery {
+    pub peer_candidates: Vec<PeerInfo>,
+    pub lookup: GetPeersResult,
+}
+
+impl MagnetDhtDiscovery {
+    pub fn from_lookup(lookup: GetPeersResult) -> Self {
+        let peer_candidates = lookup
+            .peers
+            .iter()
+            .map(|peer| PeerInfo {
+                peer_id: None,
+                ip: peer.ip().to_string(),
+                port: peer.port(),
+            })
+            .collect();
+        Self {
+            peer_candidates,
+            lookup,
+        }
+    }
+}
+
+pub async fn discover_magnet_peers_from_dht(
+    magnet: &MagnetLink,
+    runtime: &DhtRuntimeHandle,
+) -> Result<MagnetDhtDiscovery, String> {
+    let lookup = runtime.discover(magnet.info_hash).await?;
+    Ok(MagnetDhtDiscovery::from_lookup(lookup))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_magnet<C: TrackerHttpClient>(
     magnet: &MagnetLink,
     tracker_manager: &TrackerManager<C>,
     file_manager: &RuntimeDataManager,
+    local_peer_id: [u8; 20],
+    listener_port: u16,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
+    bootstrap_magnet_with_dht(
+        magnet,
+        tracker_manager,
+        file_manager,
+        None,
+        local_peer_id,
+        listener_port,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
+    magnet: &MagnetLink,
+    tracker_manager: &TrackerManager<C>,
+    file_manager: &RuntimeDataManager,
+    dht_discovery: Option<&MagnetDhtDiscovery>,
     local_peer_id: [u8; 20],
     listener_port: u16,
     max_message_length: usize,
@@ -58,6 +120,9 @@ pub async fn bootstrap_magnet<C: TrackerHttpClient>(
     };
     let mut peer_candidates = cached_candidates;
     peer_candidates.extend(magnet.peer_candidates(&tracker_peers));
+    if let Some(discovery) = dht_discovery {
+        peer_candidates.extend(discovery.peer_candidates.iter().cloned());
+    }
     let mut seen = std::collections::HashSet::new();
     peer_candidates.retain(|peer| seen.insert((peer.ip.clone(), peer.port)));
     if let Some(TrackerResponse::Success(success)) = tracker_announce
@@ -77,6 +142,19 @@ pub async fn bootstrap_magnet<C: TrackerHttpClient>(
                 last_successful_at: None,
             }),
     );
+    if let Some(discovery) = dht_discovery {
+        cached_peers.extend(
+            discovery
+                .peer_candidates
+                .iter()
+                .cloned()
+                .map(|peer| CachedPeer {
+                    peer,
+                    source: PeerSource::Dht,
+                    last_successful_at: None,
+                }),
+        );
+    }
     cached_peers.extend(
         magnet
             .peers
@@ -135,9 +213,10 @@ pub async fn bootstrap_magnet<C: TrackerHttpClient>(
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use sha1::{Digest, Sha1};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, UdpSocket};
     use url::Url;
 
     use super::*;
@@ -155,7 +234,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn magnet_bootstrap_uses_explicit_peer_and_builds_metainfo() {
+    async fn dht_discovery_converts_compact_values_into_metadata_peer_candidates() {
+        use crate::dht::compact::CompactNode;
+        use crate::dht::runtime::spawn_dht_runtime;
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server_address = match server.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let discovered_peer = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 6881);
+        let server_id = [9; 20];
+        let mock = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (size, source) = server.recv_from(&mut buffer).await.unwrap();
+            let query = crate::dht::krpc::KrpcMessage::decode(&buffer[..size]).unwrap();
+            server
+                .send_to(
+                    &crate::dht::krpc::KrpcMessage::GetPeersResponseValues {
+                        transaction_id: query.transaction_id().to_vec(),
+                        node_id: server_id,
+                        token: b"token".to_vec(),
+                        values: vec![discovered_peer],
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+        let magnet = MagnetLink {
+            info_hash: [7; 20],
+            display_name: None,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+        let (handle, runtime) = spawn_dht_runtime(
+            client,
+            [1; 20],
+            vec![CompactNode {
+                id: server_id,
+                address: server_address,
+            }],
+            Duration::from_secs(1),
+        );
+        let discovery = discover_magnet_peers_from_dht(&magnet, &handle)
+            .await
+            .unwrap();
+
+        mock.await.unwrap();
+        assert_eq!(
+            discovery.peer_candidates,
+            [PeerInfo {
+                peer_id: None,
+                ip: "198.51.100.7".to_owned(),
+                port: 6881,
+            }]
+        );
+        assert_eq!(discovery.lookup.tokens.len(), 1);
+        drop(handle);
+        assert_eq!(runtime.await.unwrap().transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn magnet_bootstrap_uses_dht_peer_and_builds_metainfo() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
@@ -213,11 +358,24 @@ mod tests {
             info_hash,
             display_name: None,
             trackers: Vec::new(),
-            peers: vec![crate::magnet::MagnetPeer {
-                host: address.ip().to_string(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+        let dht_discovery = MagnetDhtDiscovery {
+            peer_candidates: vec![PeerInfo {
+                peer_id: None,
+                ip: address.ip().to_string(),
                 port: address.port(),
             }],
-            select_only: None,
+            lookup: GetPeersResult {
+                peers: vec![match address {
+                    std::net::SocketAddr::V4(address) => address,
+                    std::net::SocketAddr::V6(_) => unreachable!(),
+                }],
+                tokens: Vec::new(),
+                closest_nodes: Vec::new(),
+                queried_nodes: 1,
+            },
         };
         let cache_directory = tempfile::tempdir().unwrap();
         let file_manager = RuntimeDataManager::new(
@@ -228,10 +386,11 @@ mod tests {
                 .into_owned(),
         );
 
-        let result = bootstrap_magnet(
+        let result = bootstrap_magnet_with_dht(
             &magnet,
             &TrackerManager::with_client(UnusedTrackerClient),
             &file_manager,
+            Some(&dht_discovery),
             [3; 20],
             6881,
             512,
@@ -258,7 +417,7 @@ mod tests {
                     ip: address.ip().to_string(),
                     port: address.port(),
                 },
-                source: PeerSource::Explicit,
+                source: PeerSource::Dht,
                 last_successful_at: None,
             }]
         );

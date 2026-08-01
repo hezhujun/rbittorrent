@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use crate::bittorrent_value::BittorrentValue;
+use crate::compact::decode_ipv4_list;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CompactPeerInfo {
@@ -17,16 +18,12 @@ pub fn parse_compact_ipv4_peers(
         return Err("compact peer list length must be divisible by 6".into());
     }
 
-    encoded
-        .chunks_exact(6)
+    decode_ipv4_list(encoded)?
+        .into_iter()
         .map(|peer| {
-            let port = u16::from_be_bytes([peer[4], peer[5]]);
-            if port == 0 {
-                return Err("compact peer port must be positive".into());
-            }
             Ok(CompactPeerInfo {
-                ip: Ipv4Addr::new(peer[0], peer[1], peer[2], peer[3]),
-                port,
+                ip: *peer.ip(),
+                port: peer.port(),
             })
         })
         .collect()

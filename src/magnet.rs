@@ -125,6 +125,7 @@ impl MagnetLink {
         Ok(Metainfo {
             announce,
             announce_list,
+            nodes: None,
             info,
         })
     }

@@ -45,6 +45,9 @@ pub enum PeerMessage {
         begin: u32,
         length: u32,
     },
+    Port {
+        port: u16,
+    },
     Extended {
         extension_id: u8,
         payload: Vec<u8>,
@@ -107,6 +110,12 @@ impl PeerMessage {
                 encoded.extend_from_slice(&piece_index.to_be_bytes());
                 encoded.extend_from_slice(&begin.to_be_bytes());
                 encoded.extend_from_slice(&length.to_be_bytes());
+                encoded
+            }
+            Self::Port { port } => {
+                let mut encoded = 3_u32.to_be_bytes().to_vec();
+                encoded.push(9);
+                encoded.extend_from_slice(&port.to_be_bytes());
                 encoded
             }
             Self::Extended {
@@ -197,6 +206,16 @@ impl PeerMessage {
                     begin,
                     length,
                 })
+            }
+            9 => {
+                if length != 3 {
+                    return Err("port message length prefix must be 3".into());
+                }
+                let port = u16::from_be_bytes(encoded[5..7].try_into()?);
+                if port == 0 {
+                    return Err("DHT port must be greater than zero".into());
+                }
+                Ok(Self::Port { port })
             }
             20 => {
                 if length < 2 {
@@ -305,7 +324,7 @@ mod tests {
             "state peer message length prefix must be 1"
         );
         assert_eq!(
-            PeerMessage::decode(&[0, 0, 0, 1, 9])
+            PeerMessage::decode(&[0, 0, 0, 1, 10])
                 .unwrap_err()
                 .to_string(),
             "unsupported peer message id"
@@ -439,6 +458,35 @@ mod tests {
             PeerMessage::decode(&encoded).unwrap_err().to_string(),
             "cancel message length prefix must be 13"
         );
+    }
+
+    #[test]
+    fn port_encodes_and_decodes_udp_port_in_network_byte_order() {
+        let message = PeerMessage::Port { port: 0x1a_e1 };
+
+        let encoded = message.encode();
+
+        assert_eq!(encoded, vec![0, 0, 0, 3, 9, 0x1a, 0xe1]);
+        assert_eq!(PeerMessage::decode(&encoded).unwrap(), message);
+    }
+
+    #[test]
+    fn port_rejects_wrong_payload_length_or_zero_port() {
+        for (encoded, expected_error) in [
+            (
+                [0, 0, 0, 1, 9].as_slice(),
+                "port message length prefix must be 3",
+            ),
+            (
+                [0, 0, 0, 3, 9, 0, 0].as_slice(),
+                "DHT port must be greater than zero",
+            ),
+        ] {
+            assert_eq!(
+                PeerMessage::decode(encoded).unwrap_err().to_string(),
+                expected_error
+            );
+        }
     }
 
     #[test]

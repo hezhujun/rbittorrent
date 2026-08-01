@@ -62,13 +62,14 @@ impl TrackerSleeper for TokioTrackerSleeper {
 }
 
 pub struct ReqwestTrackerHttpClient {
-    client: Client,
+    client: std::sync::OnceLock<Client>,
 }
 
 impl TrackerHttpClient for ReqwestTrackerHttpClient {
     fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+        let client = self.client.get_or_init(Client::new).clone();
         async move {
-            let response = self.client.get(url).send().await?;
+            let response = client.get(url).send().await?;
             Ok(response.bytes().await?.to_vec())
         }
     }
@@ -83,7 +84,7 @@ impl TrackerManager<ReqwestTrackerHttpClient> {
     pub fn new() -> Self {
         Self {
             http_client: ReqwestTrackerHttpClient {
-                client: Client::new(),
+                client: std::sync::OnceLock::new(),
             },
             udp_clients: AsyncMutex::new(HashMap::new()),
         }

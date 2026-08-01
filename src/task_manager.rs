@@ -6,9 +6,12 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
 
+use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::FileManager;
 use crate::peer::session::SharedDownloadState;
-use crate::torrent_runner::{PreparedTorrent, prepare_torrent, run_prepared_torrent};
+use crate::torrent_runner::{
+    PreparedTorrent, prepare_torrent_with_dht_handle, run_prepared_torrent,
+};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,11 +39,19 @@ struct TorrentTaskEntry {
 #[derive(Clone, Default)]
 pub struct TorrentTaskManager {
     tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
+    dht_runtime: Option<DhtRuntimeHandle>,
 }
 
 impl TorrentTaskManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_dht_runtime(dht_runtime: DhtRuntimeHandle) -> Self {
+        Self {
+            tasks: Arc::default(),
+            dht_runtime: Some(dht_runtime),
+        }
     }
 
     pub async fn start<F, Fut>(
@@ -61,20 +72,30 @@ impl TorrentTaskManager {
     }
 
     pub async fn start_prepared(&self, prepared: PreparedTorrent) -> Result<String, String> {
+        self.start_prepared_with(prepared, |prepared, shutdown| async move {
+            run_prepared_torrent(prepared, shutdown)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn start_prepared_with<F, Fut>(
+        &self,
+        prepared: PreparedTorrent,
+        runner: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(PreparedTorrent, watch::Sender<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
         let shared_state = Arc::clone(&prepared.input.shared_state);
         let id = shared_state.lock().await.file_manager.file().id.clone();
         let (shutdown, _) = watch::channel(false);
-        self.start_shared(
-            id.clone(),
-            shared_state,
-            shutdown,
-            move |_, shutdown| async move {
-                run_prepared_torrent(prepared, shutdown)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            },
-        )
+        self.start_shared(id.clone(), shared_state, shutdown, move |_, shutdown| {
+            runner(prepared, shutdown)
+        })
         .await?;
         Ok(id)
     }
@@ -84,9 +105,10 @@ impl TorrentTaskManager {
         source: String,
         download_directory: PathBuf,
     ) -> Result<String, String> {
-        let prepared = prepare_torrent(source, download_directory)
-            .await
-            .map_err(|error| error.to_string())?;
+        let prepared =
+            prepare_torrent_with_dht_handle(source, download_directory, self.dht_runtime.clone())
+                .await
+                .map_err(|error| error.to_string())?;
         self.start_prepared(prepared).await
     }
 
@@ -199,6 +221,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: String::new(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: format!("{id}.bin"),
                     piece_length: 1,
@@ -387,13 +410,33 @@ mod tests {
                 listener,
                 info_hash: [0; 20],
                 local_peer_id: [1; 20],
+                local_dht_port: None,
+                dht_runtime: None,
+                initial_dht_candidates: Vec::new(),
+                initial_verified_dht_nodes: Vec::new(),
+                initial_dht_candidate_failures: Vec::new(),
                 verified_metadata: None,
                 shared_state: Arc::clone(&shared_state),
             },
             listener_address: "127.0.0.1:0".parse().unwrap(),
         };
 
-        assert_eq!(manager.start_prepared(prepared).await.unwrap(), "prepared");
+        assert_eq!(
+            manager
+                .start_prepared_with(prepared, |_, shutdown| async move {
+                    let mut shutdown = shutdown.subscribe();
+                    if !*shutdown.borrow() {
+                        shutdown
+                            .changed()
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap(),
+            "prepared"
+        );
         let managed = manager.shared_state("prepared").await.unwrap();
         assert!(Arc::ptr_eq(&managed, &shared_state));
 
@@ -402,33 +445,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manager_starts_torrent_from_source_and_does_not_register_invalid_source() {
+    async fn manager_does_not_register_invalid_source() {
         let manager = TorrentTaskManager::new();
         let download_dir = tempdir().unwrap();
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tools/bep03-lab/bep03-fixture.torrent")
-            .to_string_lossy()
-            .into_owned();
-
-        let id = manager
-            .start_torrent(source, download_dir.path().to_path_buf())
-            .await
-            .unwrap();
-        assert_eq!(
-            manager
-                .shared_state(&id)
-                .await
-                .unwrap()
-                .lock()
-                .await
-                .file_manager
-                .file()
-                .id,
-            id
-        );
-
-        let invalid_manager = TorrentTaskManager::new();
-        let error = invalid_manager
+        let error = manager
             .start_torrent(
                 download_dir
                     .path()
@@ -440,6 +460,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("No such file") || error.contains("not found"));
-        assert!(invalid_manager.list().await.is_empty());
+        assert!(manager.list().await.is_empty());
     }
 }

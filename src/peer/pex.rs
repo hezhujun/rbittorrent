@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::bencode::BencodeValue;
+use crate::compact::{
+    decode_ipv4 as decode_compact_ipv4_contact, encode_ipv4 as encode_compact_ipv4_contact,
+};
 use crate::peer::message::PeerMessage;
 
 const COMPACT_IPV4_CONTACT_LEN: usize = 6;
@@ -356,14 +359,8 @@ fn decode_compact_ipv4(
     encoded
         .chunks_exact(COMPACT_IPV4_CONTACT_LEN)
         .map(|contact| {
-            let port = u16::from_be_bytes([contact[4], contact[5]]);
-            if port == 0 {
-                return Err(format!("{field_name} contact port must be positive").into());
-            }
-            Ok(SocketAddrV4::new(
-                Ipv4Addr::new(contact[0], contact[1], contact[2], contact[3]),
-                port,
-            ))
+            decode_compact_ipv4_contact(contact)
+                .map_err(|_| format!("{field_name} contact port must be positive").into())
         })
         .collect()
 }
@@ -371,11 +368,10 @@ fn decode_compact_ipv4(
 fn encode_compact_ipv4(contacts: &[SocketAddrV4]) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut encoded = Vec::with_capacity(contacts.len() * COMPACT_IPV4_CONTACT_LEN);
     for contact in contacts {
-        if contact.port() == 0 {
-            return Err("PEX contact port must be positive".into());
-        }
-        encoded.extend_from_slice(&contact.ip().octets());
-        encoded.extend_from_slice(&contact.port().to_be_bytes());
+        encoded.extend_from_slice(
+            &encode_compact_ipv4_contact(*contact)
+                .map_err(|_| "PEX contact port must be positive")?,
+        );
     }
     Ok(encoded)
 }
@@ -415,7 +411,7 @@ fn encode_compact_ipv6(contacts: &[SocketAddrV6]) -> Result<Vec<u8>, Box<dyn Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv6Addr, SocketAddrV6};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
     #[test]
     fn pex_contacts_encode_and_decode_ipv4_ipv6_addresses_and_flags() {

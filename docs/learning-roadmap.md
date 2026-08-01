@@ -401,6 +401,135 @@
 - [x] 增加进程内 `TorrentTaskManager`，每个任务持有独立 `Arc<Mutex<SharedDownloadState>>`（状态内含单任务 `FileManager`）；支持启动、查询、排序列出和停止，拒绝重复活动 ID，并保留 completed/stopped/failed 终态。
 - [x] 用两个本地 peer 完成服务层双 torrent 同时下载测试，并验证共享 manifest 保留两个任务。
 
+## BEP 5：DHT
+
+状态：进行中；在独立 `bep05` 分支实现。核心 IPv4 DHT/KRPC、查询、announce、
+actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP 5 原文范围，
+因此尚未收尾提交。
+
+完成度审查：
+
+- [x] KRPC query/response/error 主动携带顶层二进制客户端版本 `v = "RB01"`；解码不依赖该字段，并兼容缺失或未知二进制版本。
+- [x] 为 BT 标准握手增加 DHT reserved bit API：检查或设置 `reserved[7] & 0x01`，开启时不覆盖 BEP 10 或其他 reserved bits，并通过 wire 往返保留。
+- [x] 在统一 `PeerMessage` codec 中编解码 `PORT`：帧为四字节大端长度 `3`、消息 ID `0x09`、两字节大端 UDP 端口；拒绝错误长度和零端口。
+- [x] 为 outbound session 握手入口增加可选本地 DHT UDP 端口：配置时声明 BEP 5 能力，且仅在远端也声明能力后发送 `PORT`；无配置或远端不支持时不发送，并保持 bitfield 仍先于其他 peer message。
+- [x] `DhtRuntimeHandle` 在 actor 取得 socket 所有权前保存实际 IPv4 UDP 绑定地址，并通过 `local_address()` 向所有 clone 暴露同一地址；IPv6 socket 在 BEP 5 runtime 启动边界明确拒绝。
+- [x] `TorrentTaskInput` 保存可选 `local_dht_port`：共享且长驻的 runtime 使用实际绑定端口；无 DHT 或 discovery 后退出的 Direct 临时 actor 保持 `None`，避免公布已关闭端口。
+- [x] 将任务中的 DHT UDP 端口经 tracker/static lifecycle 传入生产 outbound connector；本地 mock peer 验证握手声明 DHT 能力并发送实际 `PORT`。
+- [x] 将任务中的 DHT UDP 端口传入生产 inbound accept loop；本地 mock peer 验证服务端握手声明 DHT 能力，并只向声明能力的远端发送实际 `PORT`。
+- [x] `PeerSession` 按 wire 顺序缓存 codec 已校验的远端 `PORT`，并通过 `take_received_dht_port()` 一次性取出，避免连续消息覆盖尚未消费的端口。
+- [x] 生产 session loop 可将远端 TCP IP 与收到的 `PORT` 组合成 UDP `SocketAddr`，通过独立无界 channel 上报；channel 关闭不终止 BT 会话，且不误用 TCP 临时源端口。
+- [x] `TorrentTaskInput` 保留共享 `DhtRuntimeHandle`；这类任务为 session loop 创建 DHT 候选 channel 并并发收集地址到 `TorrentTaskResult`，无共享 runtime 的任务不创建 collector。
+- [x] 任务候选消费者按地址去重，使用共享 runtime ping IPv4 候选；只将合法 `PingResponse` 记录为已验证 `CompactNode`，KRPC/超时/runtime 错误不终止 BT 会话，IPv6 明确留给 BEP 32。
+- [x] runtime 提供“记录已验证节点”actor 请求；`PORT` 候选 ping 成功后由 actor 调用 `record_response_from` 串行写入路由表，并可通过 `node_health()` 观察为 `Good`。
+- [x] 解析并编码 trackerless torrent 顶层 `nodes = [[host, port], ...]`：host 接受 UTF-8 字节/文本，port 限定 `1..=65535`；有 `nodes` 时允许省略 `announce`，tracker tiers 为空。
+- [x] `Metainfo::ipv4_node_addresses()` 将 `nodes` 中的 IPv4 字面 host 转为 `SocketAddrV4`，按首次出现顺序对完整 IP+port 去重；DNS host 与 IPv6 不误判且原值仍保留。
+- [x] 可替换的异步 `MetainfoNodeResolver` 只解析 DNS host；IPv4 字面量直接使用、IPv6 字面量/解析结果暂时过滤，完整地址去重，单 host 失败单独返回而不丢弃其他结果；生产实现使用 Tokio DNS。
+- [x] 共享 runtime 在 torrent 初始化时逐个 ping 已解析的顶层 `nodes` 地址；合法响应复用 `PORT` 候选验证函数，经 actor 记录为 `Good` 路由节点，单节点失败继续其他 seed，不触发 `get_peers`，也不自动加入公共 router。
+- [x] 仅以已验证 torrent `nodes` 为起点对当前 info hash 执行迭代 `get_peers`；返回 IPv4 peers 转为 `PeerInfo`，与已有静态候选按 IP+port 去重合并，不使用公共 seeds，也不执行 `announce_peer`。
+- [x] torrent-nodes discovery 保留响应 tokens，并只向对应响应节点发送 `announce_peer`，公布当前任务 TCP 监听端口；单节点 announce 失败不丢弃已发现 peers，magnet 路径继续复用默认 seeds 行为。
+- [x] routing bucket 维护可选 `last_changed_at`：新增、替换坏节点和 split 时更新；同 node 地址、查询或响应健康状态刷新不改变成员集合时间。
+- [x] `RoutingTable::stale_buckets(now)` 选择恰好或超过 15 分钟未变化的 bucket；健康/地址刷新不重置窗口，未来时间戳不下溢，未变化过的初始空 bucket 暂不选择。
+- [x] `refresh_target_from_entropy` 用 bucket 固定前缀覆盖输入 target 的对应位，其余位保留调用方熵，确保 target 位于该 bucket 的 160-bit 范围且单元测试可确定。
+- [x] `plan_stale_bucket_refreshes` 为每个 stale bucket 消费一次可注入熵并生成 `(range, target)`；无 stale bucket 不取熵，计划生成不修改 `last_changed_at`。
+- [x] `DhtRuntimeHandle::plan_bucket_refreshes_at(now)` 通过 actor 在内部路由表上使用随机 160-bit 熵生成 plans；无 stale bucket 返回空，规划本身不重置变化时间，也不发送 UDP。
+- [x] actor 支持单节点 `find_node_from(remote, target)` waiter：请求携带本地 ID/target，只接受来源和 transaction 匹配的 `FindNodeResponse` 或 KRPC error，超时清理 pending，合法响应者记为 `Good`。
+- [x] `find_node_iterative(target, seeds)` 按 XOR shortlist 顺序查询未访问候选；合法响应者和返回 nodes 按 ID 去重加入候选，失败/超时跳过，最终返回距离排序且限制 K 个的节点与查询计数。
+- [x] `refresh_bucket(plan)` 通过 actor 读取 target 附近的当前 `Good` 路由节点快照，并以其为显式 seeds 执行 `find_node_iterative`；无额外公共 seed，尚不重置 bucket 时间。
+- [x] 为 `FindNodeResult` 增加 `successful_responses`，与 `queried_nodes` 分别统计合法响应和已尝试候选；KRPC error、超时或非法响应不计为成功。
+- [x] `record_bucket_refresh(range, successful_responses, now)` 仅在至少收到一个合法响应且原 range 仍精确存在时更新对应 bucket 时间；`refresh_bucket` lookup 完成后经 actor 回写，旧 plan 不会误更新 split 后的新 bucket，暂不接入周期 timer。
+- [x] DHT runtime 配置 seeds 非空时派生一次启动 lookup，复用 `find_node_iterative` 以自身 node ID 为 target；空 seeds 不发 UDP，合法响应继续经 actor 记录路由节点。
+- [x] `routing_snapshot_at(now)` 通过 actor 导出当前所有 Good 路由节点；专用 `RoutingNodeSnapshot` 保留原始 20-byte node ID 和 IPv4 地址、支持 serde，并按 node ID/地址稳定排序，暂不写文件。
+- [x] `RuntimeDataManager::save_dht_routing_snapshot` 将快照以 pretty JSON 保存到状态目录的 `dht-routing.json`；独立写锁串行化共享 runtime 写入，同目录临时文件经 rename 替换目标，暂不读取。
+- [x] `RuntimeDataManager::load_dht_routing_snapshot` 在文件缺失时返回空；JSON 解码后复用边界校验，拒绝零端口、重复 node ID 和重复 endpoint，并稳定排序；保存入口也拒绝同类无效数据。
+- [x] Direct runtime 启动前读取快照并与显式 seeds 合并；显式项优先，后续相同 node ID 或 endpoint 跳过，合并结果仅进入启动 self lookup，合法响应前不会成为 Good。
+- [x] Direct runtime 完成 magnet discovery 后、关闭前通过 actor 导出并原子保存最终 Good 路由快照；即使保存失败也先 drop handle 并等待 actor 退出，再传播错误。
+- [x] `refresh_stale_buckets_at(now)` 先快照当前 stale plans，再顺序复用 `refresh_bucket`；返回每个 `BucketRefreshPlan` 与 `FindNodeResult` 的关联结果，无 stale bucket 时不发 UDP。
+- [x] 可配置周期 refresh 驱动在完整 interval 后开始 tick，顺序等待 `refresh_stale_buckets_at(now)`，不会与自身前一轮重叠；仅持有 request channel weak sender，不阻止 actor 在外部 handle 释放后退出，目前默认关闭。
+- [x] 普通 `spawn_dht_runtime` 默认使用 `BucketRefreshConfig::bep5_default()`，按 routing stale window 的 15 分钟周期启用 refresh；options API 传 `None` 仍可显式关闭。
+- [x] BEP 5 分支收尾审计与验证：`tools/bep05-lab` 正负实战通过；589 个 lib 测试与 `tests/` 下 10 个集成 target 全部通过；旧 mock 已按消息类型处理启动 self `find_node`，runner 集成显式停止任务以释放共享 runtime。
+- [x] IPv6 compact peer/node 与 IPv6 DHT 交互属于后续 BEP 32，不计入 BEP 5 收尾。
+- [x] 公网 bootstrap 是部署时提供初始 seed 的配置选择；当前继续暂缓，不作为本地 BEP 5 wire 实现的完成阻塞项。
+
+- [x] 实现 KRPC envelope 与 `ping` query/response 的二进制编解码；transaction ID 保持原始字节，node ID 必须恰好 20 字节。
+- [x] 实现 IPv4 compact peer（6 字节）和 compact node（26 字节）编解码。
+- [x] 实现 160-bit XOR distance、节点健康分类和单个 K=8 bucket：15 分钟 good window、两次失败判定 bad、满桶仅替换 bad node。
+- [x] 实现基于共享前缀的 `BucketRange`，可覆盖完整 160-bit ID 空间、判断 node 归属并按下一位二分范围。
+- [x] 将 `BucketRange` 接入 `RoutingTable`：满桶时仅对包含本地 node ID 的范围分裂，并把已有 node 重新分配到两个子 bucket；远端满桶保持不分裂。
+- [x] 为 `RoutingTable` 增加按完整 160-bit XOR distance 排序的查询：跨 bucket 过滤出 good node，并返回目标附近最多 K=8 个节点。
+- [x] 实现 KRPC `find_node` query/response 编解码：`target` 严格保持 20 字节，`nodes` 使用连续 26 字节 compact node；response 可由路由表的最近 good node 查询生成。
+- [x] 实现 KRPC `get_peers` query，以及包含原始字节 `token`、并以枚举保证 `values`/`nodes` 二选一的 response 编解码；`info_hash` 保持严格 20 字节。
+- [x] 实现基于请求方 IP 与 SHA-1(`IP || secret`) 的 token 生成和校验；secret 每 5 分钟轮换，并接受当前与上一代 secret，跳过多个周期时不保留过期 secret。
+- [x] 实现 `announce_peer` query 编解码：校验 20 字节 `info_hash`、原始 token、1–65535 端口及可选 0/1 `implied_port`；提供按来源地址解析最终 peer 地址的方法，并复用 wire 上不可区分的 ID-only 成功响应。
+- [x] 将 token 校验与 `announce_peer` 处理连接到内存 `PeerStore`：无效 token 不写入；根据 `implied_port` 保存最终 IPv4 地址；按 info hash 隔离并去重。
+- [x] 实现纯内存 `get_peers` 请求处理：签发绑定来源 IP 的 token；peer store 命中时返回 `values`，未命中时以 info hash 为 XOR 目标从路由表返回最近 good `nodes`。
+- [x] 实现 KRPC error message 编解码：`e` 严格为 `[code, message]`，支持 201 Generic、202 Server、203 Protocol、204 Method Unknown，transaction ID 保持原始字节。
+- [x] 实现纯内存 `DhtService` dispatcher：统一持有路由表、token manager 和 peer store，分发四类 query、回显 transaction ID，并把 bad token 映射为 203 Protocol Error。
+- [x] 实现原始 KRPC datagram 处理边界：宽松预读原始 transaction ID 与 query 名，严格解码成功后交给 dispatcher；malformed packet 映射为 203，未知 query method 映射为 204，完全不可解析时使用空 transaction ID。
+- [x] 实现只处理单个 IPv4 datagram 的本地 UDP DHT server：`recv_from → handle_query_datagram → send_to`；模块内测试验证真实来源地址、响应目标和原始 transaction ID。
+- [x] 实现可由 `watch` shutdown signal 停止的长驻 UDP receive loop；逐个处理 query、统计数据报并在退出时归还服务状态，模块测试验证 malformed datagram 返回 error 后仍可继续响应 ping。
+- [x] 实现纯状态 outbound KRPC `TransactionManager`：分配 2 字节大端 transaction ID，以 `(remote, transaction ID)` 登记截止时间；只允许 response/error 完成匹配，并支持单项超时和批量过期清理。
+- [x] 实现单次 outbound UDP query：登记并写入 transaction ID、发送 query，忽略 malformed、来源/ID 不匹配及非 response 数据报；返回匹配 response/error，发送失败或 timeout 时取消 pending transaction。
+- [x] 实现从显式 seed 开始的串行迭代 `find_node`：持续查询当前最近 K=8 中尚未访问的候选，合并响应节点并更新路由表；最近 shortlist 全部访问后收敛，单节点 timeout 不终止查找。
+- [x] 实现串行迭代 `get_peers`：按 info hash 收敛最近 K 候选，`nodes` 扩展候选集，`values` 收集并去重 peer；保留每个响应节点地址及其原始 token，响应者写入路由表并标记 good。
+- [x] 使用迭代 `get_peers` 保存的 `(node, token)` 逐个发送 `announce_peer`；token 仅发回签发节点，单节点失败不中止批次，并分别汇总成功、KRPC error、意外响应、I/O error 与 timeout。
+- [x] 增加显式 seed 的本地端到端 BEP 5 集成测试：客户端 A 从节点 B 获取 token 并 announce，客户端 C 随后通过同一 seed 的 get_peers 获得 A 的 compact peer；验证三次 UDP 交互和服务端 peer store。
+- [x] 实现本地 UDP DHT 服务、transaction 匹配和串行迭代查询。
+- [x] 增加 trackerless magnet 的显式 DHT seed 发现接口：迭代查询 magnet info hash，将 compact peer 转为现有 metadata `PeerInfo` 候选，同时保留 lookup token/节点结果供后续 announce。
+- [x] 将预先完成的 DHT discovery 作为可选输入注入 `bootstrap_magnet`：与 cached/explicit/tracker 候选按 `(IP, port)` 合并去重，以 `PeerSource::Dht` 缓存；无 tracker、无 `x.pe` 的 magnet 已通过本地 DHT metadata peer 完成 bootstrap。
+- [x] 在 torrent runner 的 magnet 路径增加可选 `DhtRuntimeConfig`（已绑定 UDP socket、显式 seeds、query timeout）；bootstrap 前执行 discovery，结果进入现有 static peer 候选；原 `prepare_torrent`/CLI 默认传 `None`，行为不变。
+- [x] 定义可克隆 `DhtRuntimeHandle` 与单 actor runtime：actor 独占一个 UDP socket、路由表和 transaction manager，多任务通过 channel 提交 `discover(info_hash)`，请求串行执行以避免并发 `recv_from` 抢响应；最后一个 handle 释放后归还 runtime 状态。
+- [x] 让 `TorrentTaskManager` 可选持有共享 `DhtRuntimeHandle`；`start_torrent` 将 handle 克隆给 runner，magnet 通过 actor discovery 后注入 bootstrap。普通 torrent、`TorrentTaskManager::new()` 与 CLI 的无 handle 路径保持不变。
+- [x] 让共享 DHT runtime 支持原子 `discover_and_announce(info_hash, peer_port)` 请求：discovery 保存的 token 仅发回签发节点；使用任务实际 TCP listener 端口且 `implied_port=false`，避免误公布 DHT UDP 端口；announce 部分失败仅记录，不丢弃发现结果。
+- [x] 为共享 runtime 增加一次可请求的 maintenance tick：仅扫描 questionable node 并串行 ping；node ID 匹配的响应刷新为 good，timeout/KRPC error/异常响应记录失败，连续两次失败变为 bad。
+- [x] 在 actor 中增加可选 maintenance interval：定时 tick 与 discovery 请求在同一 `tokio::select!` 循环串行使用 socket，missed tick 采用 Skip；最后 handle 释放后优先检测 channel 关闭并退出，返回维护次数。
+- [x] 为 peer store 增加 `last_announced_at` 与参数化 TTL cleanup：重复 announce 刷新时间，年龄恰好等于 TTL 仍保留，超过后删除地址、时间戳及空 info-hash 分组；BEP 5 未规定固定 TTL，暂不写死策略。
+- [x] 将 peer store cleanup 接入共享 actor 的可选 maintenance interval，并用 `MaintenanceConfig` 明确 interval 与 peer TTL；路由 ping 与 peer cleanup 在同一 tick 执行，结果分别统计。
+- [x] 增加 actor 入站 KRPC 数据报的纯分类器：严格解码后区分 query、来源地址与 transaction ID 均匹配的 response/error，以及 malformed/未知响应；只有匹配响应会完成 pending transaction。
+- [x] 将纯分类器接入 actor 的 `recv_from` 分支：actor 空闲时可在自有 socket 上响应 IPv4 `ping` query，回显原始 transaction ID 和本地 node ID，并统计成功响应数；迭代查询仍暂时自行等待响应。
+- [x] 将 actor 入站 query 处理扩展到 `find_node`：复用 actor 持有的 routing table，按 target 的 XOR 距离返回最多 K=8 个 good nodes；本地 UDP 测试先经 discovery 验证 seed，再确认 compact node 响应。
+- [x] 将 actor 入站 query 处理扩展到 `get_peers` miss：actor 独占 token manager，复用 peer store 与 routing table；以来源 IP 签发 token，并按 info hash 的 XOR 距离返回最近 good nodes。
+- [x] 覆盖 actor 入站 `get_peers` 的 peer store hit：测试通过合法 token/announce handler 受控写入 peer，再以本地 UDP 验证响应切换为 compact `values`；KRPC 枚举保证不会同时携带 `nodes`。
+- [x] 将 actor 入站 query 处理扩展到 `announce_peer`：用同一 actor 的 token manager 校验来源 IP 绑定 token，显式端口成功时写入 peer store 并返回 ID-only response；无效 token 不写入并返回 203 Protocol Error。
+- [x] 覆盖 actor 入站 `announce_peer` 的 `implied_port=1` 路径：消息仍携带合法 port，但保存时改用 UDP 来源端口；随后通过同一 actor 的 `get_peers values` 验证 compact peer 地址。
+- [x] 复用 `DhtService` 的宽松 envelope 预读，让 actor 对可提取 transaction ID 的 malformed query 返回 203，对未知 query method 返回 204；非 query 或完全不可解析的数据报继续静默忽略。
+- [x] 收到合法入站 query 时，将请求方 node ID 与 UDP 来源地址写入 actor routing table：新节点仅记录曾查询本机，因此为 questionable；maintenance ping 收到匹配响应后变为 good，重复 query 更新地址且保留已有响应历史。
+- [x] 从 `send_query` 拆出可复用的 `send_registered_query`：只登记 transaction、写入二进制 ID、编码并发送，立即返回 transaction ID；原同步查询复用该函数，测试用独立收包/分类阶段完成 ping transaction 并唤醒 oneshot 等待者。
+- [x] 在共享 actor 中增加 pending response waiter 表和最小 `ping(remote)` 请求：发送后不阻塞事件循环，唯一 `recv_from` 按 `(source, transaction ID)` 完成 transaction 并唤醒 oneshot；等待期间仍可响应入站 ping。
+- [x] 为 actor pending response waiter 增加 timeout event：UDP 响应分支优先于同轮 ready 的超时；到期时取消 transaction、移除 waiter并返回 timeout error，迟到响应因无法匹配而忽略；transaction 秒级截止边界仍由既有测试保证。
+- [x] 将 maintenance ping 迁移到 actor waiter：tick 只调度尚未 pending 的 questionable node，不等待网络；匹配 ping response 后标记 good，异常响应或 timeout 记录失败，并防止短维护周期对同一节点重复并发 ping。
+- [x] 覆盖非阻塞 maintenance 的两次 timeout：第一次失败后节点仍为 questionable，下一次 tick 可重新调度，第二次失败后变为 bad；两个 timeout 之间 actor 仍响应同节点的入站 ping，且不会重置失败计数。
+- [x] 将单 seed outbound `get_peers` 迁移到 actor waiter：`get_peers_from(remote, info_hash)` 只发送并登记 Caller waiter，唯一收包分支返回匹配 KRPC response；等待 seed 时 actor 仍响应入站 query。
+- [x] 为单 seed `get_peers_from` 增加专用 waiter 语义：仅 nodes/values response 成功并将响应 node ID/seed 地址标记 good；KRPC error 原样返回，ping/find_node 等意外响应转为明确错误且不写路由表。
+- [x] 新增单响应到 `GetPeersResult` 的转换并接入 `get_peers_result_from`：values 排序去重，token 绑定响应 node ID/seed 地址，nodes 与响应者按 info hash 距离保留为候选，queried_nodes=1。
+- [x] 用 actor waiter 实现固定两跳 `get_peers_two_hop`：seed 的 nodes response 中选择最近非响应者候选，再查询其 values；合并时 peers/token/node 去重，候选按 XOR 距离截断 K=8，queried_nodes 累加。
+- [x] 把固定两跳扩展为 actor 外部 `get_peers_iterative` 串行收敛循环：共享 shortlist helper，维护 candidate/queried，持续查询最近 K=8 中未访问节点；timeout/KRPC error 跳过单节点，最终汇总成功结果并保留失败候选。
+- [x] 用 waiter 版 `get_peers_iterative` 替换 `discover(info_hash)` 的旧 actor 内阻塞 lookup：handle 共享只读 seeds 并在 actor 外驱动循环，公开签名保持不变；等待 seed 时 actor 仍响应入站 ping。
+- [x] 迁移 `discover_and_announce` 的 discovery 阶段：handle 先执行 waiter 版 discovery，再把 tokens 作为 `AnnounceToNodes` 请求提交 actor；token 仅发回签发节点，使用任务 peer port 和 `implied_port=false`，announce 仍串行汇总。
+- [x] 将单节点 outbound `announce_peer` 迁移到专用 actor waiter：`announce_to_node` 只接受 node ID 匹配的 ID-only success；KRPC error、意外响应、timeout 和发送错误映射到现有 `AnnounceFailureKind`。
+- [x] 用 `announce_to_node` 替换批量 `AnnounceToNodes` 的旧阻塞循环：handle 侧按 discovery tokens 串行 await，并汇总 successful_nodes/failures；测试确认等待单节点响应时 actor 仍可服务入站 query。
+- [x] 补齐手动维护批次的完成回执：maintenance ping 原本已经使用非阻塞 waiter；现在 `maintain()` 会等该批次全部 waiter 完成，并返回真实 responded/failed 统计，等待期间 actor 仍可服务入站 query；定时维护继续使用无调用方回执的同类 waiter。
+- [x] 为手动维护批次补多节点混合结果测试：一个节点成功、一个节点超时；批次在两者都完成后返回 `pinged=2/responded=1/failed=1`，成功节点标记 good，单次超时节点仍为 questionable。
+- [x] 补 maintenance ping 的错误响应边界：transaction 匹配但响应 node ID 不匹配时计为 failed，目标节点保持 questionable，冒充 ID 不写入路由表；批次正常完成并清理 waiter/transaction。
+- [x] 补空 maintenance 批次边界：路由表没有 questionable 节点时 `maintain()` 在 100ms 上限内返回全零统计，不创建 waiter，也不遗留 transaction。
+- [x] 覆盖重叠手动维护请求：第一批已有节点 ping 在等待响应时，第二次 `maintain()` 跳过 pending 节点、立即返回全零且不重复发包；第一批未被提前完成或覆盖，仍由原响应返回 responded=1。
+- [x] 补 maintenance 收到 KRPC error 的边界：匹配 transaction 的 error response 在 100ms 上限内立即把 ping 计为 failed 并完成批次，不等待 1s query timeout，节点保持 questionable，waiter/transaction 均清理。
+- [x] 移除 runtime 模块中仅供旧测试使用的阻塞式 `maintenance_tick` helper：节点健康语义由 actor waiter 测试覆盖；peer TTL 测试迁移到真实 `get_peers → announce_peer → maintain()` actor 链路，验证 expired_peers 与 PeerStore 清理。
+- [x] 删除 lookup 模块中已不再被 runtime 使用的阻塞式 `announce_to_nodes` helper：BEP 5 端到端测试改走两个真实 runtime，第一端 `discover_and_announce`、第二端 `discover`，继续验证公布 peer 可被后续客户端发现；错误/超时汇总由 actor waiter 测试覆盖。
+- [x] 迁移 magnet bootstrap 的阻塞式 `iterative_get_peers` 调用：`discover_magnet_peers_from_dht` 只依赖 `DhtRuntimeHandle::discover`；Direct 配置按值启动临时 actor，Shared 配置复用共享 actor，compact peer 转换、token 保留及后续 tracker/显式 peer 合并语义不变。
+- [x] 删除仅被 lookup 单元测试调用的阻塞式 `iterative_get_peers` helper、响应者记录函数和重复 mock；runtime waiter 测试继续覆盖两跳收敛、peer/token 去重、XOR 排序、timeout 后继续及 transaction 清理。
+- [x] 删除仅被自身单元测试调用的阻塞式 `iterative_find_node`、专用结果类型和重复 UDP mock；保留 runtime 使用的纯 `next_get_peers_candidate` shortlist/XOR helper，收敛与 timeout 后继续由 actor 测试覆盖。
+- [x] 在 `tools/bep05-lab` 增加本地实战探针：启动本地 DHT server 与两个 runtime，执行 `discover_and_announce → discover`，打印原始阶段结果并断言第二个节点发现公布 peer；不依赖公网 bootstrap。
+- [x] 给 `tools/bep05-lab` 增加负向实战：使用错误 token 发送 `announce_peer`，确认 server 返回 KRPC protocol error，且 peer store 不记录该地址；合法 peer 仍保留。
+- [x] 对照 BEP 5 原文和当前路线完成审查：发现 KRPC `v`、BT `PORT` 扩展、torrent `nodes`、bucket refresh、启动 self lookup 与路由持久化尚未覆盖；BEP 32 和公网 bootstrap 边界已明确，BEP 5 暂不提交。
+
+测试速度优化（不缩短生产 timeout）：
+
+- [x] `ReqwestTrackerHttpClient` 改为第一次真实 HTTP announce 时才构造 `reqwest::Client`；`start_prepared` 测试通过可控 runner 聚焦共享状态与停止状态机，耗时由约 11.26s 降为 0.00s。
+- [x] 拆分 `manager_starts_torrent_from_source_and_does_not_register_invalid_source`：missing source 与“不注册任务”保留为模块单元测试；有效 source 迁到 `tests/task_manager_tools_test.rs`，测试内启动 `tools/bep03-lab/tracker.mjs`，使用工具已有的 BEP 15 UDP fixture 等待真实 `peer started` announce 后验证注册/共享状态。原 HTTP fixture 的约 13.5s 耗时来自 `reqwest::Client::new()` 读取系统代理而非测试行为；改用同一真实工具的 UDP 路径后约 0.39s，且不改变生产代理配置或 timeout。
+- [x] 优化 lifecycle 的 PEX 集成式单元测试：初始 peer 不再固定保活 1s，而是通过共享 `Notify` 等待 introduced peer 完成握手；保持“初始连接在线直到 PEX peer 连通”的因果关系，不缩短生产 timeout。
+- [x] 重新测量全部单元测试：550 个测试由约 10.8s 降至约 0.59s（约 94.5%）；剩余波动主要来自真实 DHT TTL 跨秒验证。为避免仅追求计时而引入测试时钟架构，速度专项到此结束，恢复 `tools/bep05-lab`。
+
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
 ## 暂缓的优化清单
@@ -408,6 +537,7 @@
 - 更大的读缓冲、并行哈希和内存预分配策略。
 - 多 peer 并行调度、稀有优先、endgame 优化。
 - 错误类型统一、模块重构和公共 API 美化。
+- magnet CLI 的二次启动测试在完整并行运行中偶发看到第二项选择尚未落盘（已出现于 selection 与 cached-peer resume 两条案例），单独复跑通过；后续单独诊断共享的状态持久化等待条件。
 - 清理严格 `cargo clippy --all-targets -- -D warnings` 报告的历史 lint；当前包含旧模块的类型复杂度、参数数量、可简化控制流和 API 风格提示，不在 BEP 9 收尾中穿插重构。
 - 数据库/更复杂的任务持久化。
 

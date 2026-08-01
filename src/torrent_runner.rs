@@ -6,15 +6,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::OnceCell;
 use sha1::{Digest, Sha1};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
+use crate::dht::compact::CompactNode;
+use crate::dht::runtime::{DhtRuntimeHandle, RoutingNodeSnapshot, spawn_dht_runtime};
 use crate::file_manager::{FileDownloadStatus, FileItem, FileManager, RuntimeDataManager};
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::magnet::MagnetLink;
-use crate::magnet_bootstrap::bootstrap_magnet;
-use crate::metainfo::{Metainfo, MetainfoFile};
+use crate::magnet_bootstrap::{
+    MagnetDhtDiscovery, bootstrap_magnet_with_dht, discover_magnet_peers_from_dht,
+};
+use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
 use crate::peer::session::PeerServiceResult;
 use crate::peer::session::{SharedDownloadState, bind_peer_listener};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
@@ -31,6 +35,11 @@ pub struct TorrentTaskInput {
     pub listener: TcpListener,
     pub info_hash: [u8; 20],
     pub local_peer_id: [u8; 20],
+    pub local_dht_port: Option<u16>,
+    pub dht_runtime: Option<DhtRuntimeHandle>,
+    pub initial_dht_candidates: Vec<std::net::SocketAddr>,
+    pub initial_verified_dht_nodes: Vec<CompactNode>,
+    pub initial_dht_candidate_failures: Vec<DhtCandidateFailure>,
     pub verified_metadata: Option<Vec<u8>>,
     pub shared_state: Arc<tokio::sync::Mutex<SharedDownloadState>>,
 }
@@ -40,11 +49,74 @@ pub struct TorrentTaskResult {
     pub listener_address: std::net::SocketAddr,
     pub peer_service: PeerServiceResult,
     pub outbound_failures: Vec<OutboundPeerFailure>,
+    pub dht_candidates: Vec<std::net::SocketAddr>,
+    pub verified_dht_nodes: Vec<CompactNode>,
+    pub dht_candidate_failures: Vec<DhtCandidateFailure>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct DhtCandidateFailure {
+    pub address: std::net::SocketAddr,
+    pub error: String,
+}
+
+#[derive(Default)]
+struct DhtCandidateCollection {
+    candidates: Vec<std::net::SocketAddr>,
+    verified_nodes: Vec<CompactNode>,
+    failures: Vec<DhtCandidateFailure>,
 }
 
 pub struct PreparedTorrent {
     pub input: TorrentTaskInput,
     pub listener_address: std::net::SocketAddr,
+}
+
+pub struct DhtRuntimeConfig {
+    pub socket: UdpSocket,
+    pub seeds: Vec<CompactNode>,
+    pub query_timeout: Duration,
+}
+
+fn merge_dht_seeds(
+    explicit: impl IntoIterator<Item = CompactNode>,
+    persisted: impl IntoIterator<Item = RoutingNodeSnapshot>,
+) -> Vec<CompactNode> {
+    let mut node_ids = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut merged = Vec::new();
+    for node in explicit
+        .into_iter()
+        .chain(persisted.into_iter().map(|node| CompactNode {
+            id: node.id,
+            address: node.address,
+        }))
+    {
+        if node_ids.contains(&node.id) || addresses.contains(&node.address) {
+            continue;
+        }
+        node_ids.insert(node.id);
+        addresses.insert(node.address);
+        merged.push(node);
+    }
+    merged
+}
+
+async fn persist_dht_routing_snapshot(
+    runtime: &DhtRuntimeHandle,
+    runtime_data_manager: &RuntimeDataManager,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let snapshot = runtime
+        .routing_snapshot_at(now_seconds)
+        .await
+        .map_err(std::io::Error::other)?;
+    runtime_data_manager
+        .save_dht_routing_snapshot(&snapshot)
+        .await
 }
 
 pub async fn run_torrent(
@@ -59,6 +131,45 @@ pub async fn run_torrent(
 pub async fn prepare_torrent(
     source: String,
     download_directory: PathBuf,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_dht(source, download_directory, None).await
+}
+
+pub async fn prepare_torrent_with_dht(
+    source: String,
+    download_directory: PathBuf,
+    dht_runtime: Option<DhtRuntimeConfig>,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_discovery(
+        source,
+        download_directory,
+        dht_runtime.map(DhtDiscoverySource::Direct),
+    )
+    .await
+}
+
+pub async fn prepare_torrent_with_dht_handle(
+    source: String,
+    download_directory: PathBuf,
+    dht_runtime: Option<DhtRuntimeHandle>,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_discovery(
+        source,
+        download_directory,
+        dht_runtime.map(DhtDiscoverySource::Shared),
+    )
+    .await
+}
+
+enum DhtDiscoverySource {
+    Direct(DhtRuntimeConfig),
+    Shared(DhtRuntimeHandle),
+}
+
+async fn prepare_torrent_with_discovery(
+    source: String,
+    download_directory: PathBuf,
+    mut dht_runtime: Option<DhtDiscoverySource>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     tracing::info!(
         source = %source,
@@ -77,6 +188,13 @@ pub async fn prepare_torrent(
             .into_owned(),
     );
     runtime_data_manager.load_data().await?;
+    let shared_dht_runtime = match &dht_runtime {
+        Some(DhtDiscoverySource::Shared(handle)) => Some(handle.clone()),
+        Some(DhtDiscoverySource::Direct(_)) | None => None,
+    };
+    let local_dht_port = shared_dht_runtime
+        .as_ref()
+        .map(|handle| handle.local_address().port());
 
     let (
         metainfo,
@@ -86,14 +204,46 @@ pub async fn prepare_torrent(
         tracker_tiers,
         started_trackers,
         bootstrap_response,
-        static_peers,
+        mut static_peers,
         selected_pieces,
     ) = if source.starts_with("magnet:") {
         let magnet = MagnetLink::parse(&source)?;
-        let bootstrap = bootstrap_magnet(
+        let dht_discovery = match dht_runtime.take() {
+            Some(DhtDiscoverySource::Direct(runtime)) => {
+                let persisted_seeds = runtime_data_manager.load_dht_routing_snapshot().await?;
+                let seeds = merge_dht_seeds(runtime.seeds, persisted_seeds);
+                let (handle, task) =
+                    spawn_dht_runtime(runtime.socket, local_peer_id, seeds, runtime.query_timeout);
+                let discovery = discover_magnet_peers_from_dht(&magnet, &handle)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                let persistence =
+                    persist_dht_routing_snapshot(&handle, &runtime_data_manager).await;
+                drop(handle);
+                task.await?;
+                persistence?;
+                Some(discovery)
+            }
+            Some(DhtDiscoverySource::Shared(runtime)) => {
+                let result = runtime
+                    .discover_and_announce(magnet.info_hash, listener_address.port())
+                    .await
+                    .map_err(std::io::Error::other)?;
+                if !result.announce.failures.is_empty() {
+                    tracing::warn!(
+                        failures = result.announce.failures.len(),
+                        "some DHT announce_peer requests failed"
+                    );
+                }
+                Some(MagnetDhtDiscovery::from_lookup(result.discovery))
+            }
+            None => None,
+        };
+        let bootstrap = bootstrap_magnet_with_dht(
             &magnet,
             &tracker,
             &runtime_data_manager,
+            dht_discovery.as_ref(),
             local_peer_id,
             listener_address.port(),
             1024 * 1024,
@@ -147,6 +297,33 @@ pub async fn prepare_torrent(
         )
     };
 
+    let initial_dht_collection = match &shared_dht_runtime {
+        Some(runtime) => {
+            bootstrap_metainfo_nodes(&metainfo, runtime, &TokioMetainfoNodeResolver).await
+        }
+        None => DhtCandidateCollection::default(),
+    };
+    if let Some(runtime) = &shared_dht_runtime
+        && !initial_dht_collection.verified_nodes.is_empty()
+    {
+        let discovered = discover_and_announce_peers_from_verified_nodes(
+            runtime,
+            info_hash,
+            listener_address.port(),
+            &initial_dht_collection.verified_nodes,
+        )
+        .await;
+        let mut known: HashSet<_> = static_peers
+            .iter()
+            .map(|peer| (peer.ip.clone(), peer.port))
+            .collect();
+        static_peers.extend(
+            discovered
+                .into_iter()
+                .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
+        );
+    }
+
     let file = create_file_item(
         torrent_path.as_deref(),
         &download_directory,
@@ -181,6 +358,11 @@ pub async fn prepare_torrent(
             listener,
             info_hash,
             local_peer_id,
+            local_dht_port,
+            dht_runtime: shared_dht_runtime,
+            initial_dht_candidates: initial_dht_collection.candidates,
+            initial_verified_dht_nodes: initial_dht_collection.verified_nodes,
+            initial_dht_candidate_failures: initial_dht_collection.failures,
             verified_metadata,
             shared_state,
         },
@@ -202,7 +384,14 @@ pub async fn run_torrent_task(
     mut input: TorrentTaskInput,
     shutdown: tokio::sync::watch::Sender<bool>,
 ) -> Result<TorrentTaskResult, Box<dyn Error>> {
+    let mut initial_dht_candidates = std::mem::take(&mut input.initial_dht_candidates);
+    let mut initial_verified_dht_nodes = std::mem::take(&mut input.initial_verified_dht_nodes);
+    let mut initial_dht_candidate_failures =
+        std::mem::take(&mut input.initial_dht_candidate_failures);
+    let (dht_candidates, dht_candidate_collector) =
+        start_dht_candidate_collector(input.dht_runtime.clone());
     let file = input.shared_state.lock().await.file_manager.file().clone();
+
     let mut tracker_request = TrackerRequestParam {
         info_hash: input.info_hash,
         peer_id: input.local_peer_id,
@@ -253,6 +442,8 @@ pub async fn run_torrent_task(
                 &input.listener,
                 input.info_hash,
                 input.local_peer_id,
+                input.local_dht_port,
+                dht_candidates,
                 input.verified_metadata,
                 file,
                 Some(Arc::clone(&input.shared_state)),
@@ -274,6 +465,8 @@ pub async fn run_torrent_task(
                 &input.listener,
                 input.info_hash,
                 input.local_peer_id,
+                input.local_dht_port,
+                dht_candidates,
                 input.verified_metadata,
                 file,
                 Some(Arc::clone(&input.shared_state)),
@@ -289,13 +482,138 @@ pub async fn run_torrent_task(
             (result.peer_service, result.outbound_failures)
         }
     };
+    let mut dht_collection = match dht_candidate_collector {
+        Some(collector) => collector.await?,
+        None => DhtCandidateCollection {
+            candidates: Vec::new(),
+            verified_nodes: Vec::new(),
+            failures: Vec::new(),
+        },
+    };
+    initial_dht_candidates.append(&mut dht_collection.candidates);
+    initial_verified_dht_nodes.append(&mut dht_collection.verified_nodes);
+    initial_dht_candidate_failures.append(&mut dht_collection.failures);
 
     Ok(TorrentTaskResult {
         info_hash: input.info_hash,
         listener_address: input.listener.local_addr()?,
         peer_service,
         outbound_failures,
+        dht_candidates: initial_dht_candidates,
+        verified_dht_nodes: initial_verified_dht_nodes,
+        dht_candidate_failures: initial_dht_candidate_failures,
     })
+}
+
+fn start_dht_candidate_collector(
+    runtime: Option<DhtRuntimeHandle>,
+) -> (
+    Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
+    Option<tokio::task::JoinHandle<DhtCandidateCollection>>,
+) {
+    if let Some(runtime) = runtime {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let collector = tokio::spawn(async move {
+            let mut candidates = Vec::new();
+            let mut verified_nodes = Vec::new();
+            let mut failures = Vec::new();
+            let mut seen = HashSet::new();
+            while let Some(candidate) = receiver.recv().await {
+                if !seen.insert(candidate) {
+                    continue;
+                }
+                candidates.push(candidate);
+                let std::net::SocketAddr::V4(address) = candidate else {
+                    failures.push(DhtCandidateFailure {
+                        address: candidate,
+                        error: "IPv6 DHT candidates require BEP 32".to_string(),
+                    });
+                    continue;
+                };
+                match verify_dht_candidate(&runtime, address).await {
+                    Ok(node) => verified_nodes.push(node),
+                    Err(error) => failures.push(DhtCandidateFailure {
+                        address: candidate,
+                        error,
+                    }),
+                }
+            }
+            DhtCandidateCollection {
+                candidates,
+                verified_nodes,
+                failures,
+            }
+        });
+        (Some(sender), Some(collector))
+    } else {
+        (None, None)
+    }
+}
+
+async fn verify_dht_candidate(
+    runtime: &DhtRuntimeHandle,
+    address: std::net::SocketAddrV4,
+) -> Result<CompactNode, String> {
+    let crate::dht::krpc::KrpcMessage::PingResponse { node_id, .. } = runtime.ping(address).await?
+    else {
+        return Err("DHT ping returned an unexpected message".to_string());
+    };
+    let node = CompactNode {
+        id: node_id,
+        address,
+    };
+    runtime.record_verified_node(node).await?;
+    Ok(node)
+}
+
+async fn bootstrap_metainfo_nodes<R: MetainfoNodeResolver>(
+    metainfo: &Metainfo,
+    runtime: &DhtRuntimeHandle,
+    resolver: &R,
+) -> DhtCandidateCollection {
+    let resolution = metainfo.resolve_ipv4_node_addresses(resolver).await;
+    for failure in resolution.failures {
+        tracing::warn!(
+            host = %failure.node.host,
+            port = failure.node.port,
+            error = %failure.error,
+            "torrent DHT node resolution failed"
+        );
+    }
+    let mut collection = DhtCandidateCollection::default();
+    for address in resolution.addresses {
+        collection.candidates.push(address.into());
+        match verify_dht_candidate(runtime, address).await {
+            Ok(node) => collection.verified_nodes.push(node),
+            Err(error) => collection.failures.push(DhtCandidateFailure {
+                address: address.into(),
+                error,
+            }),
+        }
+    }
+    collection
+}
+
+async fn discover_and_announce_peers_from_verified_nodes(
+    runtime: &DhtRuntimeHandle,
+    info_hash: [u8; 20],
+    peer_port: u16,
+    nodes: &[CompactNode],
+) -> Vec<PeerInfo> {
+    let result = runtime
+        .discover_and_announce_from(info_hash, peer_port, nodes.iter().copied())
+        .await;
+    let Ok(result) = result else {
+        tracing::warn!(error = %result.unwrap_err(), "torrent nodes DHT discovery failed");
+        return Vec::new();
+    };
+    if !result.announce.failures.is_empty() {
+        tracing::warn!(
+            failures = result.announce.failures.len(),
+            "some torrent nodes announce_peer requests failed"
+        );
+    }
+    MagnetDhtDiscovery::from_lookup(result.discovery).peer_candidates
 }
 
 fn total_size(metainfo: &Metainfo) -> u64 {
@@ -355,13 +673,359 @@ fn create_peer_id() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metainfo::{MetainfoContent, MetainfoFileInfo};
+    use crate::dht::krpc::KrpcMessage;
+    use crate::metainfo::{MetainfoContent, MetainfoFileInfo, MetainfoNode};
+
+    #[test]
+    fn explicit_dht_seeds_win_over_persisted_id_and_endpoint_conflicts() {
+        let explicit = CompactNode {
+            id: [1; 20],
+            address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7001),
+        };
+        let unique = RoutingNodeSnapshot {
+            id: [4; 20],
+            address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7004),
+        };
+        let merged = merge_dht_seeds(
+            [explicit],
+            [
+                RoutingNodeSnapshot {
+                    id: explicit.id,
+                    address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7002),
+                },
+                RoutingNodeSnapshot {
+                    id: [3; 20],
+                    address: explicit.address,
+                },
+                unique,
+            ],
+        );
+
+        assert_eq!(
+            merged,
+            vec![
+                explicit,
+                CompactNode {
+                    id: unique.id,
+                    address: unique.address,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_runtime_persists_current_good_routing_nodes_before_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (handle, runtime) =
+            spawn_dht_runtime(socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let node = CompactNode {
+            id: [2; 20],
+            address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 7002),
+        };
+        handle.record_verified_node(node).await.unwrap();
+
+        let path = persist_dht_routing_snapshot(&handle, &manager)
+            .await
+            .unwrap();
+
+        assert_eq!(path, manager.dht_routing_path());
+        assert_eq!(
+            manager.load_dht_routing_snapshot().await.unwrap(),
+            vec![RoutingNodeSnapshot {
+                id: node.id,
+                address: node.address,
+            }]
+        );
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_torrent_carries_only_shared_runtime_dht_port() {
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let source = project
+            .join("tools/bep03-lab/bep03-fixture.torrent")
+            .to_string_lossy()
+            .into_owned();
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let expected_port = socket.local_addr().unwrap().port();
+        let (handle, runtime) =
+            spawn_dht_runtime(socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let with_shared = tempfile::tempdir().unwrap();
+        let without_dht = tempfile::tempdir().unwrap();
+
+        let shared = prepare_torrent_with_dht_handle(
+            source.clone(),
+            with_shared.path().to_path_buf(),
+            Some(handle.clone()),
+        )
+        .await
+        .unwrap();
+        let plain = prepare_torrent(source, without_dht.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert_eq!(shared.input.local_dht_port, Some(expected_port));
+        assert!(shared.input.dht_runtime.is_some());
+        assert_eq!(plain.input.local_dht_port, None);
+        assert!(plain.input.dht_runtime.is_none());
+
+        drop(shared);
+        drop(plain);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_task_pings_unique_ipv4_dht_candidates() {
+        let actor_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mock_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mock_address = match mock_socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        };
+        let remote_node_id = [9; 20];
+        let mock = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (length, source) = mock_socket.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::PingQuery { transaction_id, .. } =
+                KrpcMessage::decode(&buffer[..length]).unwrap()
+            else {
+                panic!("candidate verification must send ping")
+            };
+            let response = KrpcMessage::PingResponse {
+                transaction_id,
+                node_id: remote_node_id,
+            }
+            .encode()
+            .unwrap();
+            mock_socket.send_to(&response, source).await.unwrap();
+        });
+        let (handle, runtime) =
+            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let (sender, collector) = start_dht_candidate_collector(Some(handle.clone()));
+        let sender = sender.unwrap();
+        sender.send(mock_address.into()).unwrap();
+        sender.send(mock_address.into()).unwrap();
+        sender.send("[::1]:49002".parse().unwrap()).unwrap();
+        drop(sender);
+
+        let collected = collector.unwrap().await.unwrap();
+        assert_eq!(
+            collected.candidates,
+            vec![mock_address.into(), "[::1]:49002".parse().unwrap()]
+        );
+        assert_eq!(
+            collected.verified_nodes,
+            vec![CompactNode {
+                id: remote_node_id,
+                address: mock_address,
+            }]
+        );
+        assert_eq!(collected.failures.len(), 1);
+        assert_eq!(
+            collected.failures[0].address,
+            "[::1]:49002".parse().unwrap()
+        );
+        assert_eq!(
+            collected.failures[0].error,
+            "IPv6 DHT candidates require BEP 32"
+        );
+        assert_eq!(
+            handle.node_health(remote_node_id).await.unwrap(),
+            Some(crate::dht::routing::NodeHealth::Good)
+        );
+        mock.await.unwrap();
+
+        let (sender, collector) = start_dht_candidate_collector(None);
+        assert!(sender.is_none());
+        assert!(collector.is_none());
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn torrent_nodes_bootstrap_pings_and_records_explicit_ipv4_seed() {
+        let actor_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let seed_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let seed_address = match seed_socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        };
+        let seed_node_id = [8; 20];
+        let seed = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (length, source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::PingQuery { transaction_id, .. } =
+                KrpcMessage::decode(&buffer[..length]).unwrap()
+            else {
+                panic!("torrent node bootstrap must send ping")
+            };
+            seed_socket
+                .send_to(
+                    &KrpcMessage::PingResponse {
+                        transaction_id,
+                        node_id: seed_node_id,
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+        let (handle, runtime) =
+            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: Some(vec![MetainfoNode {
+                host: seed_address.ip().to_string(),
+                port: seed_address.port(),
+            }]),
+            info: MetainfoContent {
+                name: "test.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+
+        let result = bootstrap_metainfo_nodes(&metainfo, &handle, &TokioMetainfoNodeResolver).await;
+
+        assert_eq!(result.candidates, vec![seed_address.into()]);
+        assert_eq!(
+            result.verified_nodes,
+            vec![CompactNode {
+                id: seed_node_id,
+                address: seed_address,
+            }]
+        );
+        assert!(result.failures.is_empty());
+        assert_eq!(
+            handle.node_health(seed_node_id).await.unwrap(),
+            Some(crate::dht::routing::NodeHealth::Good)
+        );
+        seed.await.unwrap();
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn torrent_nodes_discovery_announces_with_returned_token() {
+        let actor_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let seed_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let seed_address = match seed_socket.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        };
+        let seed_node_id = [8; 20];
+        let info_hash = [7; 20];
+        let expected_peer: std::net::SocketAddrV4 = "192.0.2.50:6881".parse().unwrap();
+        let seed = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (length, source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::GetPeersQuery {
+                transaction_id,
+                info_hash: received_info_hash,
+                ..
+            } = KrpcMessage::decode(&buffer[..length]).unwrap()
+            else {
+                panic!("torrent node discovery must send get_peers")
+            };
+            assert_eq!(received_info_hash, info_hash);
+            seed_socket
+                .send_to(
+                    &KrpcMessage::GetPeersResponseValues {
+                        transaction_id,
+                        node_id: seed_node_id,
+                        token: b"token".to_vec(),
+                        values: vec![expected_peer],
+                    }
+                    .encode()
+                    .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+            let (length, source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::AnnouncePeerQuery {
+                transaction_id,
+                info_hash: announced_info_hash,
+                port,
+                implied_port,
+                token,
+                ..
+            } = KrpcMessage::decode(&buffer[..length]).unwrap()
+            else {
+                panic!("torrent node discovery must announce after get_peers")
+            };
+            assert_eq!(announced_info_hash, info_hash);
+            assert_eq!(port, 51_413);
+            assert!(!implied_port);
+            assert_eq!(token, b"token");
+            seed_socket
+                .send_to(
+                    &KrpcMessage::announce_peer_response(transaction_id, seed_node_id)
+                        .encode()
+                        .unwrap(),
+                    source,
+                )
+                .await
+                .unwrap();
+        });
+        let (handle, runtime) =
+            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+
+        let peers = discover_and_announce_peers_from_verified_nodes(
+            &handle,
+            info_hash,
+            51_413,
+            &[CompactNode {
+                id: seed_node_id,
+                address: seed_address,
+            }],
+        )
+        .await;
+
+        assert_eq!(
+            peers,
+            vec![PeerInfo {
+                peer_id: None,
+                ip: expected_peer.ip().to_string(),
+                port: expected_peer.port(),
+            }]
+        );
+        seed.await.unwrap();
+        drop(handle);
+        runtime.await.unwrap();
+    }
 
     #[test]
     fn file_item_starts_with_all_pieces_unfinished() {
         let metainfo = Metainfo {
             announce: "http://tracker.example/announce".to_string(),
             announce_list: None,
+            nodes: None,
             info: MetainfoContent {
                 name: "file.bin".to_string(),
                 piece_length: 4,

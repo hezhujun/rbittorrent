@@ -1,5 +1,7 @@
 pub mod bencode;
 pub mod bittorrent_value;
+pub mod compact;
+pub mod dht;
 pub mod file_manager;
 pub mod lifecycle;
 pub mod logging;

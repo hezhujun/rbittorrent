@@ -6,7 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, SharedDownloadState, connect_peer_session_with_listen_port,
+    PeerServiceResult, PeerSession, SharedDownloadState, connect_peer_session_with_ports,
     run_peer_service_with_shared_state,
 };
 use crate::tracker::request_param::TrackerRequestParam;
@@ -137,6 +137,7 @@ async fn connect_tracker_peers(
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
+    local_dht_port: Option<u16>,
     local_verified_pieces: Vec<bool>,
     max_message_length: usize,
     connection_timeout: Duration,
@@ -177,6 +178,7 @@ async fn connect_tracker_peers(
             local_peer_id,
             local_metadata_size,
             local_listen_port,
+            local_dht_port,
             std::sync::Arc::clone(&verified),
             max_message_length,
             connection_timeout,
@@ -225,6 +227,7 @@ async fn connect_tracker_peers(
                 local_peer_id,
                 local_metadata_size,
                 local_listen_port,
+                local_dht_port,
                 std::sync::Arc::clone(&verified),
                 max_message_length,
                 connection_timeout,
@@ -247,6 +250,7 @@ async fn connect_peer_batches(
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
+    local_dht_port: Option<u16>,
     local_verified_pieces: Vec<bool>,
     max_message_length: usize,
     connection_timeout: Duration,
@@ -285,6 +289,7 @@ async fn connect_peer_batches(
             local_peer_id,
             local_metadata_size,
             local_listener.port(),
+            local_dht_port,
             local_verified_pieces.clone(),
             max_message_length,
             connection_timeout,
@@ -328,6 +333,7 @@ fn spawn_outbound_connect(
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
+    local_dht_port: Option<u16>,
     verified: std::sync::Arc<Vec<bool>>,
     max_message_length: usize,
     connection_timeout: Duration,
@@ -358,12 +364,13 @@ fn spawn_outbound_connect(
             biased;
             _ = shutdown.changed() => return (peer, Ok(None)),
             result = async {
-                connect_peer_session_with_listen_port(
+                connect_peer_session_with_ports(
                     &peer,
                     info_hash,
                     local_peer_id,
                     local_metadata_size,
                     Some(local_listen_port),
+                    local_dht_port,
                     &verified,
                     max_message_length,
                     connection_timeout,
@@ -403,6 +410,8 @@ pub async fn run_bep03_lifecycle<C, S>(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_dht_port: Option<u16>,
+    dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -461,6 +470,7 @@ where
         info_hash,
         local_peer_id,
         local_metadata_size,
+        local_dht_port,
         file.verified_pieces.clone(),
         max_message_length,
         connection_timeout,
@@ -509,6 +519,7 @@ where
         listener,
         info_hash,
         local_peer_id,
+        local_dht_port,
         shared_state,
         max_message_length,
         handshake_timeout,
@@ -519,6 +530,7 @@ where
         inbound_session_slots,
         active_sessions_sender,
         Some(pex_peer_batches),
+        dht_candidates,
         shutdown.subscribe(),
     );
     let peers = async { peer_lifecycle.await.map_err(|error| error.to_string()) };
@@ -556,6 +568,8 @@ pub async fn run_static_peer_lifecycle(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
+    local_dht_port: Option<u16>,
+    dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -606,6 +620,7 @@ pub async fn run_static_peer_lifecycle(
         info_hash,
         local_peer_id,
         local_metadata_size,
+        local_dht_port,
         file.verified_pieces.clone(),
         max_message_length,
         connection_timeout,
@@ -620,6 +635,7 @@ pub async fn run_static_peer_lifecycle(
         listener,
         info_hash,
         local_peer_id,
+        local_dht_port,
         shared_state,
         max_message_length,
         handshake_timeout,
@@ -630,6 +646,7 @@ pub async fn run_static_peer_lifecycle(
         inbound_session_slots,
         active_sessions_sender,
         Some(pex_peer_batches),
+        dht_candidates,
         shutdown.subscribe(),
     )
     .await;
@@ -719,6 +736,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 1,
@@ -784,6 +802,8 @@ mod tests {
             [1; 20],
             [2; 20],
             None,
+            None,
+            None,
             file,
             None,
             64,
@@ -838,6 +858,7 @@ mod tests {
             [2; 20],
             None,
             6881,
+            None,
             Vec::new(),
             64,
             Duration::from_secs(1),
@@ -858,6 +879,73 @@ mod tests {
             error.to_string(),
             "outbound connection concurrency limit must be positive"
         );
+    }
+
+    #[tokio::test]
+    async fn outbound_connector_forwards_configured_dht_port() {
+        let info_hash = [1; 20];
+        let local_peer_id = [2; 20];
+        let remote_peer_id = [3; 20];
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let mock_peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(local_handshake.info_hash, info_hash);
+            assert!(local_handshake.supports_dht());
+
+            let mut remote_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: remote_peer_id,
+            };
+            remote_handshake.enable_dht();
+            remote_handshake.write_to(&mut stream).await.unwrap();
+
+            let message = PeerMessage::read_from(&mut stream, 64).await.unwrap();
+            assert_eq!(message, PeerMessage::Port { port: 49_001 });
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_manager = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let (connected, mut receiver) = tokio::sync::mpsc::channel(1);
+        let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let failures = connect_tracker_peers(
+            file_manager,
+            vec![PeerInfo {
+                peer_id: Some(remote_peer_id),
+                ip: peer_address.ip().to_string(),
+                port: peer_address.port(),
+            }],
+            info_hash,
+            local_peer_id,
+            None,
+            6881,
+            Some(49_001),
+            Vec::new(),
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1,
+            connected,
+            session_slots,
+            shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert!(failures.is_empty());
+        let (_, remote_handshake, _session) = receiver.recv().await.unwrap();
+        assert!(remote_handshake.supports_dht());
+        mock_peer.await.unwrap();
     }
 
     #[tokio::test]
@@ -889,6 +977,7 @@ mod tests {
             "0.0.0.0:0".parse().unwrap(),
             [1; 20],
             [2; 20],
+            None,
             None,
             Vec::new(),
             64,
@@ -1065,6 +1154,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: String::new(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 1,
@@ -1112,6 +1202,8 @@ mod tests {
             [1; 20],
             [2; 20],
             None,
+            None,
+            None,
             file,
             None,
             64,
@@ -1142,6 +1234,7 @@ mod tests {
             metainfo: Metainfo {
                 announce: String::new(),
                 announce_list: None,
+                nodes: None,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 1,
@@ -1172,6 +1265,8 @@ mod tests {
         let local_peer_id = [2; 20];
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let stop = shutdown.clone();
+        let introduced_connected = Arc::new(tokio::sync::Notify::new());
+        let keep_initial_peer_open = Arc::clone(&introduced_connected);
 
         let initial_peer = tokio::spawn(async move {
             let (mut stream, _) = initial_listener.accept().await.unwrap();
@@ -1207,7 +1302,7 @@ mod tests {
             .write_to(&mut stream)
             .await
             .unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            keep_initial_peer_open.notified().await;
         });
         let introduced_peer = tokio::spawn(async move {
             let (mut stream, _) = introduced_listener.accept().await.unwrap();
@@ -1220,6 +1315,7 @@ mod tests {
             .write_to(&mut stream)
             .await
             .unwrap();
+            introduced_connected.notify_one();
             tokio::time::sleep(Duration::from_millis(50)).await;
             stop.send(true).unwrap();
         });
@@ -1243,6 +1339,8 @@ mod tests {
                 &service_listener,
                 info_hash,
                 local_peer_id,
+                None,
+                None,
                 None,
                 file,
                 None,
