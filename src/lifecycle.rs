@@ -28,6 +28,22 @@ pub struct StaticPeerLifecycleResult {
     pub outbound_failures: Vec<OutboundPeerFailure>,
 }
 
+enum VerifiedPiecesSource {
+    #[cfg(test)]
+    Snapshot(Vec<bool>),
+    Shared(std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>),
+}
+
+impl VerifiedPiecesSource {
+    async fn snapshot(&self) -> Vec<bool> {
+        match self {
+            #[cfg(test)]
+            Self::Snapshot(pieces) => pieces.clone(),
+            Self::Shared(shared) => shared.lock().await.file_manager.verified_pieces.clone(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OutboundPeerFailure {
     pub peer: PeerInfo,
@@ -160,7 +176,6 @@ async fn connect_tracker_peers(
             Ok(ip) => pending.push_back((peer, std::net::SocketAddr::new(ip, port))),
             Err(error) => {
                 let error = format!("invalid peer IP address: {error}");
-                tracing::error!(peer_ip = %peer.ip, peer_port = peer.port, %error, "outbound peer failed");
                 failures.push(OutboundPeerFailure { peer, error });
             }
         }
@@ -215,7 +230,6 @@ async fn connect_tracker_peers(
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::error!(peer_ip = %peer.ip, peer_port = peer.port, %error, "outbound peer failed");
                 failures.push(OutboundPeerFailure { peer, error });
             }
         }
@@ -252,7 +266,7 @@ async fn connect_peer_batches(
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_dht_port: Option<u16>,
-    local_verified_pieces: Vec<bool>,
+    verified_pieces: VerifiedPiecesSource,
     max_message_length: usize,
     connection_timeout: Duration,
     handshake_timeout: Duration,
@@ -260,11 +274,13 @@ async fn connect_peer_batches(
     max_outbound_sessions: usize,
     connected: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    deduplicate_for_lifecycle: bool,
+    retryable_endpoints: std::collections::HashSet<(String, u16)>,
+    connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<OutboundPeerFailure>, String> {
     let mut attempted = std::collections::HashSet::new();
     let mut failures = Vec::new();
+    let mut failure_indices = std::collections::HashMap::new();
     loop {
         let batch = tokio::select! {
             biased;
@@ -282,11 +298,11 @@ async fn connect_peer_batches(
         let peers = batch
             .into_iter()
             .filter(|peer| !is_local_listener_peer(peer, local_listener))
-            .filter(|peer| {
-                !deduplicate_for_lifecycle || attempted.insert((peer.ip.clone(), peer.port))
-            })
+            .filter(|peer| should_attempt_peer(peer, &retryable_endpoints, &mut attempted))
             .collect();
-        let mut batch_failures = connect_tracker_peers(
+        let local_verified_pieces = verified_pieces.snapshot().await;
+        connecting.store(true, std::sync::atomic::Ordering::Release);
+        let batch_result = connect_tracker_peers(
             std::sync::Arc::clone(&file_manager),
             peers,
             info_hash,
@@ -304,9 +320,40 @@ async fn connect_peer_batches(
             std::sync::Arc::clone(&session_slots),
             shutdown.clone(),
         )
-        .await?;
-        failures.append(&mut batch_failures);
+        .await;
+        connecting.store(false, std::sync::atomic::Ordering::Release);
+        let batch_failures = batch_result?;
+        for failure in batch_failures {
+            let endpoint = (failure.peer.ip.clone(), failure.peer.port);
+            if let Some(index) = failure_indices.get(&endpoint).copied() {
+                tracing::debug!(
+                    peer_ip = %failure.peer.ip,
+                    peer_port = failure.peer.port,
+                    error = %failure.error,
+                    "repeated outbound peer failure"
+                );
+                failures[index] = failure;
+            } else {
+                tracing::error!(
+                    peer_ip = %failure.peer.ip,
+                    peer_port = failure.peer.port,
+                    error = %failure.error,
+                    "outbound peer failed"
+                );
+                failure_indices.insert(endpoint, failures.len());
+                failures.push(failure);
+            }
+        }
     }
+}
+
+fn should_attempt_peer(
+    peer: &PeerInfo,
+    retryable_endpoints: &std::collections::HashSet<(String, u16)>,
+    attempted: &mut std::collections::HashSet<(String, u16)>,
+) -> bool {
+    let endpoint = (peer.ip.clone(), peer.port);
+    retryable_endpoints.contains(&endpoint) || attempted.insert(endpoint)
 }
 
 async fn watch_static_peer_reconnect(
@@ -314,6 +361,7 @@ async fn watch_static_peer_reconnect(
     active_sessions: tokio::sync::watch::Receiver<usize>,
     retry_interval: Duration,
     peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     if retry_interval.is_zero() {
@@ -331,7 +379,8 @@ async fn watch_static_peer_reconnect(
                 }
             }
             _ = interval.tick() => {
-                if *active_sessions.borrow() == 0 {
+                let connecting = connecting.load(std::sync::atomic::Ordering::Acquire);
+                if static_peer_reconnect_is_ready(*active_sessions.borrow(), connecting) {
                     peer_batches
                         .send(peers.clone())
                         .await
@@ -340,6 +389,10 @@ async fn watch_static_peer_reconnect(
             }
         }
     }
+}
+
+fn static_peer_reconnect_is_ready(active_sessions: usize, connecting: bool) -> bool {
+    active_sessions == 0 && !connecting
 }
 
 fn is_local_listener_peer(peer: &PeerInfo, listener: std::net::SocketAddr) -> bool {
@@ -508,7 +561,7 @@ where
         local_peer_id,
         local_metadata_size,
         local_dht_port,
-        file.verified_pieces.clone(),
+        VerifiedPiecesSource::Shared(std::sync::Arc::clone(&shared_state)),
         max_message_length,
         connection_timeout,
         handshake_timeout,
@@ -516,7 +569,8 @@ where
         max_outbound_sessions,
         accepted_sender.clone(),
         outbound_session_slots,
-        true,
+        std::collections::HashSet::new(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         shutdown.subscribe(),
     ));
     let replenishment_lifecycle = watch_tracker_peer_replenishment(
@@ -650,6 +704,11 @@ pub async fn run_static_peer_lifecycle(
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(peers.clone()).await?;
+    let retryable_endpoints = peers
+        .iter()
+        .map(|peer| (peer.ip.clone(), peer.port))
+        .collect();
+    let connecting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pex_peer_batches = peer_batch_sender.clone();
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -659,7 +718,7 @@ pub async fn run_static_peer_lifecycle(
         local_peer_id,
         local_metadata_size,
         local_dht_port,
-        file.verified_pieces.clone(),
+        VerifiedPiecesSource::Shared(std::sync::Arc::clone(&shared_state)),
         max_message_length,
         connection_timeout,
         handshake_timeout,
@@ -667,7 +726,8 @@ pub async fn run_static_peer_lifecycle(
         max_outbound_sessions,
         accepted_sender.clone(),
         outbound_session_slots,
-        false,
+        retryable_endpoints,
+        std::sync::Arc::clone(&connecting),
         shutdown.subscribe(),
     ));
     let reconnect = tokio::spawn(watch_static_peer_reconnect(
@@ -675,6 +735,7 @@ pub async fn run_static_peer_lifecycle(
         active_sessions_receiver,
         STATIC_PEER_RECONNECT_INTERVAL,
         peer_batch_sender,
+        connecting,
         shutdown.subscribe(),
     ));
     let peer_service = run_peer_service_with_shared_state(
@@ -773,6 +834,119 @@ mod tests {
             },
             listener,
         ));
+    }
+
+    #[test]
+    fn connector_retries_only_configured_static_peer_endpoints() {
+        let static_peer = PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.10".to_string(),
+            port: 6881,
+        };
+        let pex_peer = PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.20".to_string(),
+            port: 6882,
+        };
+        let retryable =
+            std::collections::HashSet::from([(static_peer.ip.clone(), static_peer.port)]);
+        let mut attempted = std::collections::HashSet::new();
+
+        assert!(should_attempt_peer(
+            &static_peer,
+            &retryable,
+            &mut attempted
+        ));
+        assert!(should_attempt_peer(
+            &static_peer,
+            &retryable,
+            &mut attempted
+        ));
+        assert!(should_attempt_peer(&pex_peer, &retryable, &mut attempted));
+        assert!(!should_attempt_peer(&pex_peer, &retryable, &mut attempted));
+    }
+
+    #[test]
+    fn static_reconnect_requires_no_active_or_connecting_session() {
+        assert!(static_peer_reconnect_is_ready(0, false));
+        assert!(!static_peer_reconnect_is_ready(1, false));
+        assert!(!static_peer_reconnect_is_ready(0, true));
+        assert!(!static_peer_reconnect_is_ready(1, true));
+    }
+
+    #[tokio::test]
+    async fn static_reconnect_watcher_waits_for_in_flight_connection() {
+        let peer = PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.10".to_string(),
+            port: 6881,
+        };
+        let (_active_sender, active_sessions) = tokio::sync::watch::channel(0_usize);
+        let (batch_sender, mut batch_receiver) = tokio::sync::mpsc::channel(1);
+        let connecting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let watcher = tokio::spawn(watch_static_peer_reconnect(
+            vec![peer.clone()],
+            active_sessions,
+            Duration::from_millis(10),
+            batch_sender,
+            Arc::clone(&connecting),
+            shutdown.subscribe(),
+        ));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(35), batch_receiver.recv())
+                .await
+                .is_err()
+        );
+        connecting.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(35), batch_receiver.recv())
+                .await
+                .unwrap(),
+            Some(vec![peer])
+        );
+
+        shutdown.send(true).unwrap();
+        watcher.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_piece_source_reads_latest_shared_bitmap() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileItem {
+            id: "bitmap".to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Downloading,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let shared = Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let source = VerifiedPiecesSource::Shared(Arc::clone(&shared));
+
+        assert_eq!(source.snapshot().await, vec![false]);
+        shared.lock().await.file_manager.verified_pieces[0] = true;
+        assert_eq!(source.snapshot().await, vec![true]);
     }
 
     #[tokio::test]
@@ -1026,7 +1200,7 @@ mod tests {
             [2; 20],
             None,
             None,
-            Vec::new(),
+            VerifiedPiecesSource::Snapshot(Vec::new()),
             64,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -1034,7 +1208,8 @@ mod tests {
             1,
             connected,
             session_slots,
-            true,
+            std::collections::HashSet::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown,
         )
         .await
@@ -1042,6 +1217,76 @@ mod tests {
 
         assert_eq!(failures.len(), 1);
         assert!(failures[0].error.starts_with("invalid peer IP address:"));
+    }
+
+    #[tokio::test]
+    async fn outbound_batch_connector_bounds_repeated_static_peer_failures() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_manager = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let static_peer = PeerInfo {
+            peer_id: None,
+            ip: "static-invalid".to_string(),
+            port: 6881,
+        };
+        let pex_peer = PeerInfo {
+            peer_id: None,
+            ip: "pex-invalid".to_string(),
+            port: 6882,
+        };
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(4);
+        batch_sender.send(vec![static_peer.clone()]).await.unwrap();
+        batch_sender.send(vec![pex_peer.clone()]).await.unwrap();
+        batch_sender.send(vec![static_peer.clone()]).await.unwrap();
+        batch_sender.send(vec![pex_peer]).await.unwrap();
+        drop(batch_sender);
+        let (connected, _receiver) = tokio::sync::mpsc::channel(1);
+        let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let failures = connect_peer_batches(
+            file_manager,
+            batch_receiver,
+            "0.0.0.0:0".parse().unwrap(),
+            [1; 20],
+            [2; 20],
+            None,
+            None,
+            VerifiedPiecesSource::Snapshot(Vec::new()),
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1,
+            connected,
+            session_slots,
+            std::collections::HashSet::from([(static_peer.ip.clone(), static_peer.port)]),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            failures
+                .iter()
+                .filter(|failure| failure.peer.ip == static_peer.ip)
+                .count(),
+            1
+        );
+        assert_eq!(
+            failures
+                .iter()
+                .filter(|failure| failure.peer.ip == "pex-invalid")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

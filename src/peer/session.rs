@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
@@ -113,6 +113,8 @@ pub struct PeerSession<S> {
     last_pex_sent_at: Option<tokio::time::Instant>,
     received_peer_message: bool,
     sent_peer_message: bool,
+    receive_buffer: Vec<u8>,
+    receive_deadline: Option<tokio::time::Instant>,
     max_message_length: usize,
     message_timeout: Duration,
 }
@@ -335,6 +337,8 @@ where
             last_pex_sent_at: None,
             received_peer_message: false,
             sent_peer_message: false,
+            receive_buffer: Vec::new(),
+            receive_deadline: None,
             max_message_length,
             message_timeout,
         }
@@ -541,12 +545,31 @@ where
     }
 
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
-        let message = read_non_keepalive(
-            &mut self.stream,
-            self.max_message_length,
-            self.message_timeout,
-        )
-        .await?;
+        let message = loop {
+            if self.receive_deadline.is_none() {
+                self.receive_deadline = Some(tokio::time::Instant::now() + self.message_timeout);
+            }
+            let frame_length = loop {
+                if self.receive_buffer.len() >= 4 {
+                    let message_length =
+                        usize::try_from(u32::from_be_bytes(self.receive_buffer[..4].try_into()?))?;
+                    if message_length > self.max_message_length {
+                        return Err("peer message exceeds configured maximum length".into());
+                    }
+                    break 4 + message_length;
+                }
+                self.read_more_of_current_frame().await?;
+            };
+            while self.receive_buffer.len() < frame_length {
+                self.read_more_of_current_frame().await?;
+            }
+            let message = PeerMessage::decode(&self.receive_buffer[..frame_length])?;
+            self.receive_buffer.drain(..frame_length);
+            self.receive_deadline = None;
+            if message != PeerMessage::KeepAlive {
+                break message;
+            }
+        };
         if matches!(&message, PeerMessage::Bitfield { .. }) && self.received_peer_message {
             return Err("bitfield must be the first peer message".into());
         }
@@ -667,6 +690,29 @@ where
             self.received_peer_message = true;
         }
         Ok(message)
+    }
+
+    async fn read_more_of_current_frame(&mut self) -> Result<(), Box<dyn Error>> {
+        let deadline = self
+            .receive_deadline
+            .ok_or("peer message read deadline is not initialized")?;
+        let read =
+            tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.receive_buffer))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "peer message timed out")
+                })??;
+        if read == 0 {
+            if !self.receive_buffer.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer message frame ended before its declared length",
+                )
+                .into());
+            }
+            return Err(PeerMessageReadError::ConnectionClosed.into());
+        }
+        Ok(())
     }
 
     pub async fn send(&mut self, message: &PeerMessage) -> Result<(), Box<dyn Error>> {
@@ -1033,34 +1079,28 @@ where
                 self.release_current_claim(&mut shared.claims)?;
                 return Ok(stats);
             }
-            let mut send_pending_pex = false;
-            let received = {
-                let receive = self.receive_next();
-                tokio::pin!(receive);
-                loop {
-                    let outcome = tokio::select! {
-                        biased;
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break None;
-                            }
-                            continue;
-                        }
-                        received = &mut receive => {
-                            break Some(received.map_err(classify_peer_session_error));
-                        }
-                        _ = pex_interval.tick(), if pex_events.is_some() => {
-                            send_pending_pex = true;
-                            continue;
-                        }
-                        event = async {
-                            match &mut pex_events {
-                                Some(receiver) => receiver.recv().await,
-                                None => std::future::pending().await,
-                            }
-                        } => event,
-                    };
-                    match outcome {
+            let received = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        let mut shared = shared.lock().await;
+                        self.release_current_claim(&mut shared.claims)?;
+                        return Ok(stats);
+                    }
+                    continue;
+                }
+                _ = pex_interval.tick(), if pex_events.is_some() => {
+                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                        .await?;
+                    continue;
+                }
+                event = async {
+                    match &mut pex_events {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
                         Ok(PexPeerEvent::Connected(address, flags)) => {
                             if registered_pex_address != Some(address) {
                                 pex_queue.connected(address, flags);
@@ -1076,18 +1116,16 @@ where
                             pex_events = None;
                         }
                     }
-                    send_pending_pex = true;
+                    self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
+                        .await?;
+                    continue;
                 }
+                received = async {
+                    self.receive_next()
+                        .await
+                        .map_err(classify_peer_session_error)
+                } => received,
             };
-            let Some(received) = received else {
-                let mut shared = shared.lock().await;
-                self.release_current_claim(&mut shared.claims)?;
-                return Ok(stats);
-            };
-            if send_pending_pex {
-                self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
-                    .await?;
-            }
             let message = match received {
                 Ok(message) => message,
                 Err((connection_closed, error_message)) => {
@@ -6106,7 +6144,7 @@ mod tests {
                     first_stream,
                     PeerState::default(),
                     4096,
-                    Duration::from_secs(1),
+                    Duration::from_secs(120),
                 ),
             ))
             .await
@@ -6126,7 +6164,7 @@ mod tests {
                     second_stream,
                     PeerState::default(),
                     4096,
-                    Duration::from_secs(1),
+                    Duration::from_secs(120),
                 ),
             ))
             .await
@@ -6176,18 +6214,16 @@ mod tests {
                 .await
                 .unwrap();
 
-            tokio::time::advance(Duration::from_secs(59)).await;
+            tokio::time::advance(Duration::from_secs(58)).await;
             tokio::task::yield_now().await;
-            assert!(
-                tokio::time::timeout(
-                    Duration::ZERO,
-                    PeerMessage::read_from(&mut first_peer, 4096),
-                )
-                .await
-                .is_err()
-            );
+            let early = tokio::time::timeout(
+                Duration::ZERO,
+                PeerMessage::read_from(&mut first_peer, 4096),
+            )
+            .await;
+            assert!(early.is_err(), "unexpected early PEX frame: {early:?}");
 
-            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
             tokio::task::yield_now().await;
             let message = PeerMessage::read_from(&mut first_peer, 4096).await.unwrap();
             let pex = PexMessage::decode(&message, 9, false).unwrap();
