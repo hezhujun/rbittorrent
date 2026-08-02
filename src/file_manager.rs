@@ -800,6 +800,7 @@ impl FileManager {
                     let mut file = tokio::fs::File::options()
                         .write(true)
                         .create(true)
+                        .truncate(false)
                         .open(file_path)
                         .await?;
                     file.seek(SeekFrom::Start(file_offset)).await?;
@@ -830,6 +831,7 @@ impl FileManager {
                         let mut file = tokio::fs::File::options()
                             .write(true)
                             .create(true)
+                            .truncate(false)
                             .open(file_path)
                             .await?;
                         file.seek(SeekFrom::Start(*file_offset)).await?;

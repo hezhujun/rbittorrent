@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。计划内 16 个 BEP 均已完成；BEP 32 已在 `de9c8dd` 提交，BEP 7 已在 `b84a42a` 提交。`peers6` 解析、HTTP/UDP IPv6 tracker、显式多来源 bind、稳定 announce key、全部 announce lifecycle 及单 `TcpListener` 多 torrent info-hash 路由均已闭环；HTTP 显式来源使用禁用代理的直连 client。BEP 7 收尾验证中 674 个 lib 测试、5 个 CLI 测试及 `tests/` 下 10 个集成 target 全部通过。当前转入小步重构与性能/测试稳定性优化；首项已修正 magnet CLI 二次启动测试在状态持久化完成前杀死子进程的竞态。BEP 15 UDP response 继续按规范解析 6 字节 IPv4 peers，不套用 HTTP `peers6`。公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。计划内 16 个 BEP 均已完成；BEP 32 已在 `de9c8dd` 提交，BEP 7 已在 `b84a42a` 提交。`peers6` 解析、HTTP/UDP IPv6 tracker、显式多来源 bind、稳定 announce key、全部 announce lifecycle 及单 `TcpListener` 多 torrent info-hash 路由均已闭环；HTTP 显式来源使用禁用代理的直连 client。BEP 7 收尾验证中 674 个 lib 测试、5 个 CLI 测试及 `tests/` 下 10 个集成 target 全部通过。当前转入小步重构与性能/测试稳定性优化；已修正 magnet CLI 状态持久化测试竞态，并开始逐项清理严格 clippy，首项明确 piece 随机写入不得截断已有文件。BEP 15 UDP response 继续按规范解析 6 字节 IPv4 peers，不套用 HTTP `peers6`。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
