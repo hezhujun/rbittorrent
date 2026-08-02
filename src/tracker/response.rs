@@ -20,7 +20,7 @@ pub struct CompactPeerInfo6 {
 pub fn parse_compact_ipv4_peers(
     encoded: &[u8],
 ) -> Result<Vec<CompactPeerInfo>, Box<dyn std::error::Error>> {
-    if encoded.len() % 6 != 0 {
+    if !encoded.len().is_multiple_of(6) {
         return Err("compact peer list length must be divisible by 6".into());
     }
 
@@ -38,7 +38,7 @@ pub fn parse_compact_ipv4_peers(
 pub fn parse_compact_ipv6_peers(
     encoded: &[u8],
 ) -> Result<Vec<CompactPeerInfo6>, Box<dyn std::error::Error>> {
-    if encoded.len() % COMPACT_IPV6_LEN != 0 {
+    if !encoded.len().is_multiple_of(COMPACT_IPV6_LEN) {
         return Err("compact IPv6 peer list length must be divisible by 18".into());
     }
 

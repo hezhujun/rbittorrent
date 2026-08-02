@@ -63,7 +63,7 @@ pub fn encode_ipv4_list(contacts: &[SocketAddrV4]) -> Result<Vec<u8>, Box<dyn Er
 }
 
 pub fn decode_ipv4_list(encoded: &[u8]) -> Result<Vec<SocketAddrV4>, Box<dyn Error>> {
-    if encoded.len() % COMPACT_IPV4_LEN != 0 {
+    if !encoded.len().is_multiple_of(COMPACT_IPV4_LEN) {
         return Err(
             invalid_data("compact IPv4 contact list length must be a multiple of 6").into(),
         );
