@@ -6,7 +6,8 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, SharedDownloadState, connect_peer_session_with_ports,
+    PeerServiceResult, PeerSession, RoutedInboundPeer, SharedDownloadState,
+    connect_peer_session_with_ports, run_peer_service_with_routed_inbound,
     run_peer_service_with_shared_state,
 };
 use crate::tracker::request_param::TrackerRequestParam;
@@ -55,6 +56,7 @@ async fn request_tracker_peers_if_below_target<C: TrackerHttpClient>(
     tracker_tiers: &mut [Vec<String>],
     started_trackers: &mut std::collections::HashSet<String>,
     tracker_request: &TrackerRequestParam,
+    tracker_source_ips: &[std::net::IpAddr],
     active_sessions: usize,
     target_sessions: usize,
 ) -> Result<Option<Vec<PeerInfo>>, Box<dyn Error>> {
@@ -63,9 +65,20 @@ async fn request_tracker_peers_if_below_target<C: TrackerHttpClient>(
     }
     let mut request = tracker_request.clone();
     request.event = None;
-    let (_tracker, response) = tracker_manager
-        .request_tiers(tracker_tiers, &request, started_trackers)
-        .await?;
+    let (_tracker, response) = if tracker_source_ips.is_empty() {
+        tracker_manager
+            .request_tiers(tracker_tiers, &request, started_trackers)
+            .await?
+    } else {
+        tracker_manager
+            .request_tiers_from_sources(
+                tracker_tiers,
+                tracker_source_ips,
+                &request,
+                started_trackers,
+            )
+            .await?
+    };
     let peers = match response {
         TrackerResponse::Success(success) => success.peers,
         TrackerResponse::Failed(failure) => {
@@ -85,6 +98,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
     mut tracker_tiers: Vec<Vec<String>>,
     mut started_trackers: std::collections::HashSet<String>,
     tracker_request: TrackerRequestParam,
+    tracker_source_ips: Vec<std::net::IpAddr>,
     mut active_sessions: tokio::sync::watch::Receiver<usize>,
     target_sessions: usize,
     minimum_interval: Duration,
@@ -128,6 +142,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
                 &mut tracker_tiers,
                 &mut started_trackers,
                 &tracker_request,
+                &tracker_source_ips,
                 current_active_sessions,
                 target_sessions,
             )
@@ -495,9 +510,11 @@ pub async fn run_bep03_lifecycle<C, S>(
     sleeper: &S,
     tracker_tiers: Vec<Vec<String>>,
     started_trackers: std::collections::HashSet<String>,
+    tracker_source_ips: Vec<std::net::IpAddr>,
     tracker_request: &TrackerRequestParam,
     initial_tracker_response: TrackerResponse,
     listener: &TcpListener,
+    routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_dht_port: Option<u16>,
@@ -578,6 +595,7 @@ where
         tracker_tiers.clone(),
         started_trackers.clone(),
         tracker_request.clone(),
+        tracker_source_ips.clone(),
         active_sessions_receiver,
         max_outbound_sessions,
         PEER_REPLENISHMENT_INTERVAL,
@@ -587,6 +605,7 @@ where
     let periodic_tracker_lifecycle = tracker_manager.run_periodic_announces(
         tracker_tiers,
         started_trackers,
+        tracker_source_ips,
         tracker_request,
         initial_tracker_response,
         sleeper,
@@ -607,24 +626,52 @@ where
         let (latest, ()) = tokio::try_join!(periodic_tracker, replenishment)?;
         Ok::<TrackerResponse, String>(latest)
     };
-    let peer_lifecycle = run_peer_service_with_shared_state(
-        listener,
-        info_hash,
-        local_peer_id,
-        local_dht_port,
-        shared_state,
-        max_message_length,
-        handshake_timeout,
-        message_timeout,
-        max_scheduled_sessions,
-        accepted_sender,
-        accepted_receiver,
-        inbound_session_slots,
-        active_sessions_sender,
-        Some(pex_peer_batches),
-        dht_candidates,
-        shutdown.subscribe(),
-    );
+    let peer_lifecycle = async {
+        match routed_inbound {
+            Some(routed_inbound) => {
+                run_peer_service_with_routed_inbound(
+                    routed_inbound,
+                    listener.local_addr()?.port(),
+                    info_hash,
+                    local_peer_id,
+                    local_dht_port,
+                    shared_state,
+                    max_message_length,
+                    message_timeout,
+                    max_scheduled_sessions,
+                    accepted_sender,
+                    accepted_receiver,
+                    inbound_session_slots,
+                    active_sessions_sender,
+                    Some(pex_peer_batches),
+                    dht_candidates,
+                    shutdown.subscribe(),
+                )
+                .await
+            }
+            None => {
+                run_peer_service_with_shared_state(
+                    listener,
+                    info_hash,
+                    local_peer_id,
+                    local_dht_port,
+                    shared_state,
+                    max_message_length,
+                    handshake_timeout,
+                    message_timeout,
+                    max_scheduled_sessions,
+                    accepted_sender,
+                    accepted_receiver,
+                    inbound_session_slots,
+                    active_sessions_sender,
+                    Some(pex_peer_batches),
+                    dht_candidates,
+                    shutdown.subscribe(),
+                )
+                .await
+            }
+        }
+    };
     let peers = async { peer_lifecycle.await.map_err(|error| error.to_string()) };
     tokio::pin!(tracker);
     tokio::pin!(peers);
@@ -658,6 +705,7 @@ pub async fn run_static_peer_lifecycle(
     file_manager: std::sync::Arc<RuntimeDataManager>,
     peers: Vec<PeerInfo>,
     listener: &TcpListener,
+    routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     local_dht_port: Option<u16>,
@@ -738,25 +786,50 @@ pub async fn run_static_peer_lifecycle(
         connecting,
         shutdown.subscribe(),
     ));
-    let peer_service = run_peer_service_with_shared_state(
-        listener,
-        info_hash,
-        local_peer_id,
-        local_dht_port,
-        shared_state,
-        max_message_length,
-        handshake_timeout,
-        message_timeout,
-        max_scheduled_sessions,
-        accepted_sender,
-        accepted_receiver,
-        inbound_session_slots,
-        active_sessions_sender,
-        Some(pex_peer_batches),
-        dht_candidates,
-        shutdown.subscribe(),
-    )
-    .await;
+    let peer_service = match routed_inbound {
+        Some(routed_inbound) => {
+            run_peer_service_with_routed_inbound(
+                routed_inbound,
+                listener.local_addr()?.port(),
+                info_hash,
+                local_peer_id,
+                local_dht_port,
+                shared_state,
+                max_message_length,
+                message_timeout,
+                max_scheduled_sessions,
+                accepted_sender,
+                accepted_receiver,
+                inbound_session_slots,
+                active_sessions_sender,
+                Some(pex_peer_batches),
+                dht_candidates,
+                shutdown.subscribe(),
+            )
+            .await
+        }
+        None => {
+            run_peer_service_with_shared_state(
+                listener,
+                info_hash,
+                local_peer_id,
+                local_dht_port,
+                shared_state,
+                max_message_length,
+                handshake_timeout,
+                message_timeout,
+                max_scheduled_sessions,
+                accepted_sender,
+                accepted_receiver,
+                inbound_session_slots,
+                active_sessions_sender,
+                Some(pex_peer_batches),
+                dht_candidates,
+                shutdown.subscribe(),
+            )
+            .await
+        }
+    };
     let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
     reconnect.await??;
@@ -1017,9 +1090,11 @@ mod tests {
             &PendingSleeper,
             vec![vec!["http://tracker.example/announce".to_string()]],
             std::collections::HashSet::from(["http://tracker.example/announce".to_string()]),
+            Vec::new(),
             &request,
             initial,
             &listener,
+            None,
             [1; 20],
             [2; 20],
             None,
@@ -1315,6 +1390,7 @@ mod tests {
                 &mut tiers,
                 &mut started,
                 &request,
+                &[],
                 2,
                 2,
             )
@@ -1330,6 +1406,7 @@ mod tests {
                 &mut tiers,
                 &mut started,
                 &request,
+                &[],
                 1,
                 2,
             )
@@ -1344,6 +1421,42 @@ mod tests {
                 .query_pairs()
                 .any(|(key, value)| key == "event" && value == "started")
         );
+    }
+
+    #[tokio::test]
+    async fn tracker_replenishment_uses_source_aware_tiers_when_sources_are_configured() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingStoppedClient {
+            urls: Arc::clone(&urls),
+        });
+        let tracker_url = "http://tracker.example/announce".to_string();
+        let mut tiers = vec![vec![tracker_url.clone()]];
+        let mut started = std::collections::HashSet::from([tracker_url]);
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+
+        assert!(
+            request_tracker_peers_if_below_target(
+                &manager,
+                &mut tiers,
+                &mut started,
+                &request,
+                &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                0,
+                1,
+            )
+            .await
+            .is_err()
+        );
+        assert!(urls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1372,6 +1485,7 @@ mod tests {
             vec![vec![tracker_url.clone()]],
             std::collections::HashSet::from([tracker_url]),
             request,
+            Vec::new(),
             active_receiver,
             2,
             Duration::from_secs(60),
@@ -1417,6 +1531,7 @@ mod tests {
             vec![vec![tracker_url.clone()]],
             std::collections::HashSet::from([tracker_url]),
             request,
+            Vec::new(),
             active_receiver,
             2,
             Duration::from_millis(10),
@@ -1492,6 +1607,7 @@ mod tests {
                 port: 6881,
             }],
             &listener,
+            None,
             [1; 20],
             [2; 20],
             None,
@@ -1630,6 +1746,7 @@ mod tests {
                     port: initial_address.port(),
                 }],
                 &service_listener,
+                None,
                 info_hash,
                 local_peer_id,
                 None,
@@ -1731,6 +1848,7 @@ mod tests {
                     port: peer_address.port(),
                 }],
                 &service_listener,
+                None,
                 info_hash,
                 local_peer_id,
                 None,

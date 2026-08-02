@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::OnceCell;
 use sha1::{Digest, Sha1};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
@@ -21,7 +21,7 @@ use crate::magnet::MagnetLink;
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
 use crate::peer::session::PeerServiceResult;
-use crate::peer::session::{SharedDownloadState, bind_peer_listener};
+use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TokioTrackerSleeper, TrackerManager};
@@ -31,9 +31,11 @@ pub struct TorrentTaskInput {
     pub tracker: TrackerManager,
     pub tracker_tiers: Vec<Vec<String>>,
     pub started_trackers: HashSet<String>,
+    pub tracker_source_ips: Vec<std::net::IpAddr>,
     pub bootstrap_response: Option<TrackerResponse>,
     pub static_peers: Vec<PeerInfo>,
-    pub listener: TcpListener,
+    pub listener: SharedPeerListener,
+    pub routed_inbound: tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
     pub info_hash: [u8; 20],
     pub local_peer_id: [u8; 20],
     pub local_dht_port: Option<u16>,
@@ -81,6 +83,45 @@ pub struct DhtRuntimeConfig {
     pub seeds: Vec<CompactNode>,
     pub seeds6: Vec<CompactNode6>,
     pub query_timeout: Duration,
+}
+
+pub fn validate_tracker_source_ips(
+    listener_address: std::net::SocketAddr,
+    configured_sources: &[std::net::IpAddr],
+) -> Result<Vec<std::net::IpAddr>, Box<dyn Error>> {
+    let listener_ip = listener_address.ip();
+    let mut seen = HashSet::new();
+    let mut validated = Vec::new();
+    for &source_ip in configured_sources {
+        let is_broadcast = matches!(source_ip, std::net::IpAddr::V4(ip) if ip.is_broadcast());
+        if source_ip.is_unspecified() || source_ip.is_multicast() || is_broadcast {
+            return Err("tracker source IP must be a specified unicast address".into());
+        }
+        if source_ip.is_ipv4() != listener_ip.is_ipv4() {
+            return Err("tracker source IP and peer listener address families must match".into());
+        }
+        if !listener_ip.is_unspecified() && source_ip != listener_ip {
+            return Err("tracker source IP must be covered by the peer listener binding".into());
+        }
+        if seen.insert(source_ip) {
+            validated.push(source_ip);
+        }
+    }
+    Ok(validated)
+}
+
+fn peer_listener_ip_for_tracker_sources(
+    configured_sources: &[std::net::IpAddr],
+) -> Result<std::net::IpAddr, Box<dyn Error>> {
+    let has_ipv4 = configured_sources.iter().any(std::net::IpAddr::is_ipv4);
+    let has_ipv6 = configured_sources.iter().any(std::net::IpAddr::is_ipv6);
+    match (has_ipv4, has_ipv6) {
+        (true, true) => Err(
+            "IPv4 and IPv6 tracker sources cannot share the current single peer listener".into(),
+        ),
+        (false, true) => Ok(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
+        _ => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+    }
 }
 
 fn merge_dht_seeds(
@@ -201,6 +242,18 @@ pub async fn run_torrent(
     run_prepared_torrent(prepared, shutdown).await
 }
 
+pub async fn run_torrent_with_tracker_sources(
+    source: String,
+    download_directory: PathBuf,
+    tracker_source_ips: Vec<std::net::IpAddr>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+) -> Result<TorrentTaskResult, Box<dyn Error>> {
+    let prepared =
+        prepare_torrent_with_tracker_sources(source, download_directory, tracker_source_ips)
+            .await?;
+    run_prepared_torrent(prepared, shutdown).await
+}
+
 pub async fn prepare_torrent(
     source: String,
     download_directory: PathBuf,
@@ -208,15 +261,46 @@ pub async fn prepare_torrent(
     prepare_torrent_with_dht(source, download_directory, None).await
 }
 
+pub async fn prepare_torrent_with_tracker_sources(
+    source: String,
+    download_directory: PathBuf,
+    tracker_source_ips: Vec<std::net::IpAddr>,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_dht_and_tracker_sources(
+        source,
+        download_directory,
+        None,
+        tracker_source_ips,
+    )
+    .await
+}
+
 pub async fn prepare_torrent_with_dht(
     source: String,
     download_directory: PathBuf,
     dht_runtime: Option<DhtRuntimeConfig>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_dht_and_tracker_sources(
+        source,
+        download_directory,
+        dht_runtime,
+        Vec::new(),
+    )
+    .await
+}
+
+pub async fn prepare_torrent_with_dht_and_tracker_sources(
+    source: String,
+    download_directory: PathBuf,
+    dht_runtime: Option<DhtRuntimeConfig>,
+    tracker_source_ips: Vec<std::net::IpAddr>,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
     prepare_torrent_with_discovery(
         source,
         download_directory,
         dht_runtime.map(DhtDiscoverySource::Direct),
+        tracker_source_ips,
+        None,
     )
     .await
 }
@@ -230,6 +314,24 @@ pub async fn prepare_torrent_with_dht_handle(
         source,
         download_directory,
         dht_runtime.map(DhtDiscoverySource::Shared),
+        Vec::new(),
+        None,
+    )
+    .await
+}
+
+pub async fn prepare_torrent_with_dht_handle_and_peer_listener(
+    source: String,
+    download_directory: PathBuf,
+    dht_runtime: Option<DhtRuntimeHandle>,
+    peer_listener: SharedPeerListener,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_discovery(
+        source,
+        download_directory,
+        dht_runtime.map(DhtDiscoverySource::Shared),
+        Vec::new(),
+        Some(peer_listener),
     )
     .await
 }
@@ -243,6 +345,8 @@ async fn prepare_torrent_with_discovery(
     source: String,
     download_directory: PathBuf,
     mut dht_runtime: Option<DhtDiscoverySource>,
+    configured_tracker_source_ips: Vec<std::net::IpAddr>,
+    shared_peer_listener: Option<SharedPeerListener>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     tracing::info!(
         source = %source,
@@ -250,8 +354,17 @@ async fn prepare_torrent_with_discovery(
         "download starting"
     );
     tokio::fs::create_dir_all(&download_directory).await?;
-    let listener = bind_peer_listener("0.0.0.0".parse()?, &[6881, 6882, 6883, 0]).await?;
+    let listener_ip = peer_listener_ip_for_tracker_sources(&configured_tracker_source_ips)?;
+    let listener = match shared_peer_listener {
+        Some(listener) => listener,
+        None => {
+            SharedPeerListener::bind(listener_ip, &[6881, 6882, 6883, 0], Duration::from_secs(15))
+                .await?
+        }
+    };
     let listener_address = listener.local_addr()?;
+    let tracker_source_ips =
+        validate_tracker_source_ips(listener_address, &configured_tracker_source_ips)?;
     let local_peer_id = create_peer_id();
     let tracker = TrackerManager::new();
     let mut runtime_data_manager = RuntimeDataManager::new(
@@ -442,6 +555,7 @@ async fn prepare_torrent_with_discovery(
         SharedDownloadState::from_file_manager(FileManager::new(file)),
     ));
     let runtime_data_manager = Arc::new(runtime_data_manager);
+    let routed_inbound = listener.register(info_hash, 20).await?;
 
     tracing::info!(
         info_hash = %hex::encode(info_hash),
@@ -454,9 +568,11 @@ async fn prepare_torrent_with_discovery(
             tracker,
             tracker_tiers,
             started_trackers,
+            tracker_source_ips,
             bootstrap_response,
             static_peers,
             listener,
+            routed_inbound,
             info_hash,
             local_peer_id,
             local_dht_port,
@@ -477,7 +593,13 @@ pub async fn run_prepared_torrent(
     shutdown: tokio::sync::watch::Sender<bool>,
 ) -> Result<TorrentTaskResult, Box<dyn Error>> {
     let listener_address = prepared.listener_address;
-    let mut result = run_torrent_task(prepared.input, shutdown).await?;
+    let info_hash = prepared.input.info_hash;
+    let listener = prepared.input.listener.clone();
+    let result = run_torrent_task(prepared.input, shutdown)
+        .await
+        .map_err(|error| error.to_string());
+    listener.unregister(&info_hash).await;
+    let mut result = result.map_err(std::io::Error::other)?;
     result.listener_address = listener_address;
     Ok(result)
 }
@@ -505,19 +627,31 @@ pub async fn run_torrent_task(
         left: file.left,
         event: Some(TrackerAnnouncementEvent::Started),
     };
-    tracker_request.set_port_from_listener(&input.listener)?;
+    tracker_request.set_port_from_listener(input.listener.listener())?;
 
     let initial_response = match (input.bootstrap_response, input.static_peers.is_empty()) {
         (Some(response), _) => Some(response),
         (None, true) => {
-            let (tracker_url, response) = input
-                .tracker
-                .request_tiers(
-                    &mut input.tracker_tiers,
-                    &tracker_request,
-                    &mut input.started_trackers,
-                )
-                .await?;
+            let (tracker_url, response) = if input.tracker_source_ips.is_empty() {
+                input
+                    .tracker
+                    .request_tiers(
+                        &mut input.tracker_tiers,
+                        &tracker_request,
+                        &mut input.started_trackers,
+                    )
+                    .await?
+            } else {
+                input
+                    .tracker
+                    .request_tiers_from_sources(
+                        &mut input.tracker_tiers,
+                        &input.tracker_source_ips,
+                        &tracker_request,
+                        &mut input.started_trackers,
+                    )
+                    .await?
+            };
             tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
             Some(response)
         }
@@ -540,9 +674,11 @@ pub async fn run_torrent_task(
                 &TokioTrackerSleeper,
                 input.tracker_tiers,
                 input.started_trackers,
+                input.tracker_source_ips,
                 &tracker_request,
                 initial_response,
-                &input.listener,
+                input.listener.listener(),
+                Some(&mut input.routed_inbound),
                 input.info_hash,
                 input.local_peer_id,
                 input.local_dht_port,
@@ -565,7 +701,8 @@ pub async fn run_torrent_task(
             let result = run_static_peer_lifecycle(
                 input.runtime_data_manager,
                 input.static_peers,
-                &input.listener,
+                input.listener.listener(),
+                Some(&mut input.routed_inbound),
                 input.info_hash,
                 input.local_peer_id,
                 input.local_dht_port,
@@ -1387,5 +1524,85 @@ mod tests {
         assert_eq!(&peer_id[..8], b"-RB0001-");
         assert!(peer_id.iter().all(u8::is_ascii_graphic));
         assert!(peer_id[8..].iter().all(u8::is_ascii_hexdigit));
+    }
+    #[test]
+    fn tracker_source_ips_follow_listener_scope_and_preserve_first_seen_order() {
+        let listener = "0.0.0.0:6881".parse().unwrap();
+        let first = "192.0.2.10".parse().unwrap();
+        let second = "198.51.100.20".parse().unwrap();
+
+        assert_eq!(
+            validate_tracker_source_ips(listener, &[first, second, first]).unwrap(),
+            vec![first, second]
+        );
+        assert!(validate_tracker_source_ips(listener, &["::1".parse().unwrap()]).is_err());
+
+        let specific_listener = "192.0.2.10:6881".parse().unwrap();
+        assert_eq!(
+            validate_tracker_source_ips(specific_listener, &[first]).unwrap(),
+            vec![first]
+        );
+        assert!(validate_tracker_source_ips(specific_listener, &[second]).is_err());
+    }
+
+    #[test]
+    fn peer_listener_family_follows_configured_tracker_sources() {
+        assert_eq!(
+            peer_listener_ip_for_tracker_sources(&[]).unwrap(),
+            "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            peer_listener_ip_for_tracker_sources(&[
+                "192.0.2.10".parse().unwrap(),
+                "198.51.100.20".parse().unwrap(),
+            ])
+            .unwrap(),
+            "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            peer_listener_ip_for_tracker_sources(&[
+                "2001:db8::10".parse().unwrap(),
+                "2001:db8::20".parse().unwrap(),
+            ])
+            .unwrap(),
+            "::".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert!(
+            peer_listener_ip_for_tracker_sources(&[
+                "192.0.2.10".parse().unwrap(),
+                "2001:db8::10".parse().unwrap(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_tracker_source_is_covered_by_selected_peer_listener() {
+        let source = "::1".parse().unwrap();
+        let listener_ip = peer_listener_ip_for_tracker_sources(&[source]).unwrap();
+        let listener = crate::peer::session::bind_peer_listener(listener_ip, &[0])
+            .await
+            .unwrap();
+        let listener_address = listener.local_addr().unwrap();
+
+        assert!(listener_address.is_ipv6());
+        assert!(listener_address.ip().is_unspecified());
+        assert_eq!(
+            validate_tracker_source_ips(listener_address, &[source]).unwrap(),
+            vec![source]
+        );
+    }
+
+    #[test]
+    fn tracker_source_ips_reject_unspecified_and_multicast_addresses() {
+        let listener = "[::]:6881".parse().unwrap();
+
+        assert!(validate_tracker_source_ips(listener, &["::".parse().unwrap()]).is_err());
+        assert!(validate_tracker_source_ips(listener, &["ff02::1".parse().unwrap()]).is_err());
+        assert!(
+            validate_tracker_source_ips(listener, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 }

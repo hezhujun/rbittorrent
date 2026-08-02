@@ -4,7 +4,8 @@ use std::time::Duration;
 use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
 use rbittorrent::torrent_runner::{
-    DhtRuntimeConfig, prepare_torrent_with_dht, run_prepared_torrent, run_torrent,
+    DhtRuntimeConfig, prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
+    run_torrent_with_tracker_sources,
 };
 use tokio::net::UdpSocket;
 
@@ -13,26 +14,41 @@ struct CliArguments {
     source: String,
     download_directory: PathBuf,
     dht_seeds6: Vec<CompactNode6>,
+    tracker_source_ips: Vec<std::net::IpAddr>,
 }
 
-const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-seed6 <40-hex-node-id>@[IPv6]:port]...";
+const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]...";
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<CliArguments, String> {
     let source = arguments.next().ok_or(USAGE)?;
     let download_directory = arguments.next().ok_or(USAGE)?;
     let mut dht_seeds6 = Vec::new();
+    let mut tracker_source_ips = Vec::new();
     while let Some(flag) = arguments.next() {
-        if flag != "--dht-seed6" {
-            return Err(USAGE.to_owned());
-        }
         let encoded = arguments.next().ok_or(USAGE)?;
-        dht_seeds6.push(parse_dht_seed6(&encoded)?);
+        match flag.as_str() {
+            "--dht-seed6" => dht_seeds6.push(parse_dht_seed6(&encoded)?),
+            "--tracker-source" => tracker_source_ips.push(parse_tracker_source(&encoded)?),
+            _ => return Err(USAGE.to_owned()),
+        }
     }
     Ok(CliArguments {
         source,
         download_directory: download_directory.into(),
         dht_seeds6,
+        tracker_source_ips,
     })
+}
+
+fn parse_tracker_source(encoded: &str) -> Result<std::net::IpAddr, String> {
+    let ip = encoded
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "tracker source must be an IPv4 or IPv6 address without a port".to_owned())?;
+    let is_broadcast = matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast());
+    if ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+        return Err("tracker source must be a specified unicast IP address".to_owned());
+    }
+    Ok(ip)
 }
 
 fn parse_dht_seed6(encoded: &str) -> Result<CompactNode6, String> {
@@ -58,9 +74,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = parse_arguments(std::env::args().skip(1))?;
     let source = arguments.source;
     let download_directory = arguments.download_directory;
+    let tracker_source_ips = arguments.tracker_source_ips;
     tokio::fs::create_dir_all(&download_directory).await?;
     let _log_guard = logging::init(&download_directory)?;
-    if let Err(error) = run(source, download_directory, arguments.dht_seeds6).await {
+    if let Err(error) = run(
+        source,
+        download_directory,
+        arguments.dht_seeds6,
+        tracker_source_ips,
+    )
+    .await
+    {
         tracing::error!(%error, "download stopped with fatal error");
         return Err(error);
     }
@@ -71,6 +95,7 @@ async fn run(
     source: String,
     download_directory: PathBuf,
     dht_seeds6: Vec<CompactNode6>,
+    tracker_source_ips: Vec<std::net::IpAddr>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("source: {source}");
     println!("download directory: {}", download_directory.display());
@@ -85,10 +110,11 @@ async fn run(
 
     println!("download started; press Ctrl-C to stop");
     let result = if dht_seeds6.is_empty() {
-        run_torrent(source, download_directory, shutdown).await?
+        run_torrent_with_tracker_sources(source, download_directory, tracker_source_ips, shutdown)
+            .await?
     } else {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        let prepared = prepare_torrent_with_dht(
+        let prepared = prepare_torrent_with_dht_and_tracker_sources(
             source,
             download_directory,
             Some(DhtRuntimeConfig {
@@ -97,6 +123,7 @@ async fn run(
                 seeds6: dht_seeds6,
                 query_timeout: Duration::from_secs(5),
             }),
+            tracker_source_ips,
         )
         .await?;
         run_prepared_torrent(prepared, shutdown).await?
@@ -163,6 +190,7 @@ mod tests {
                 source: "test.torrent".to_string(),
                 download_directory: PathBuf::from("downloads"),
                 dht_seeds6: Vec::new(),
+                tracker_source_ips: Vec::new(),
             }
         );
         assert_eq!(
@@ -176,6 +204,7 @@ mod tests {
                 source: "magnet:?xt=urn:btih:hash".to_string(),
                 download_directory: PathBuf::from("downloads"),
                 dht_seeds6: Vec::new(),
+                tracker_source_ips: Vec::new(),
             }
         );
     }
@@ -215,6 +244,49 @@ mod tests {
             "0101010101010101010101010101010101010101@[::1]:0",
         ] {
             assert!(parse_dht_seed6(seed).is_err(), "accepted {seed}");
+        }
+    }
+
+    #[test]
+    fn command_parses_repeated_tracker_sources_alongside_dht_seed() {
+        let seed = format!("{}@[::1]:6881", "01".repeat(20));
+        let parsed = parse_arguments(
+            [
+                "magnet:?xt=urn:btih:hash".to_owned(),
+                "downloads".to_owned(),
+                "--tracker-source".to_owned(),
+                "192.0.2.10".to_owned(),
+                "--dht-seed6".to_owned(),
+                seed,
+                "--tracker-source".to_owned(),
+                "2001:db8::10".to_owned(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+
+        assert_eq!(parsed.dht_seeds6.len(), 1);
+        assert_eq!(
+            parsed.tracker_source_ips,
+            vec![
+                "192.0.2.10".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::10".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn command_rejects_invalid_tracker_sources() {
+        for source in [
+            "tracker.example",
+            "127.0.0.1:6881",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            assert!(parse_tracker_source(source).is_err(), "accepted {source}");
         }
     }
 }

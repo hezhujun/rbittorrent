@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
@@ -9,7 +10,7 @@ use crate::tracker::response::{
     parse_compact_ipv4_peers,
 };
 use tokio::net::{UdpSocket, lookup_host};
-use url::Url;
+use url::{Host, Url};
 
 pub const UDP_TRACKER_PROTOCOL_ID: u64 = 0x4172_7101_980;
 const CONNECT_ACTION: u32 = 0;
@@ -134,6 +135,26 @@ pub struct DefaultUdpTrackerClient {
     id_generator: RandomUdpTrackerIdGenerator,
 }
 
+pub struct SourceBoundUdpTrackerClient {
+    client: UdpTrackerClient,
+    transport: SourceBoundTokioUdpTrackerTransport,
+    timeout: TokioUdpTrackerTimeout,
+    clock: SystemUdpTrackerClock,
+    resolver: TokioUdpTrackerResolver,
+    id_generator: RandomUdpTrackerIdGenerator,
+}
+
+pub struct SourceBoundUdpTrackerClients {
+    key: u32,
+    clients: HashMap<(String, IpAddr), SourceBoundUdpTrackerClient>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SourceBoundUdpTrackerResult {
+    pub source_ip: IpAddr,
+    pub response: Result<TrackerResponse, String>,
+}
+
 impl Default for DefaultUdpTrackerClient {
     fn default() -> Self {
         Self {
@@ -142,7 +163,7 @@ impl Default for DefaultUdpTrackerClient {
             timeout: TokioUdpTrackerTimeout,
             clock: SystemUdpTrackerClock,
             resolver: TokioUdpTrackerResolver,
-            id_generator: RandomUdpTrackerIdGenerator,
+            id_generator: RandomUdpTrackerIdGenerator::new(),
         }
     }
 }
@@ -168,6 +189,97 @@ impl DefaultUdpTrackerClient {
             request,
         )
         .await
+    }
+}
+
+impl SourceBoundUdpTrackerClient {
+    pub fn new(source_ip: IpAddr) -> Self {
+        Self::with_key(source_ip, rand::random())
+    }
+
+    pub fn with_key(source_ip: IpAddr, key: u32) -> Self {
+        Self {
+            client: UdpTrackerClient::new(),
+            transport: SourceBoundTokioUdpTrackerTransport { source_ip },
+            timeout: TokioUdpTrackerTimeout,
+            clock: SystemUdpTrackerClock,
+            resolver: TokioUdpTrackerResolver,
+            id_generator: RandomUdpTrackerIdGenerator::with_key(key),
+        }
+    }
+
+    pub async fn request(
+        &mut self,
+        tracker: &str,
+        request: &TrackerRequestParam,
+    ) -> Result<TrackerResponse, Box<dyn Error>> {
+        let tracker_address =
+            resolve_udp_tracker_url_for_source(tracker, &self.resolver, self.transport.source_ip)
+                .await?;
+        request_udp_at_address(
+            &mut self.client,
+            &self.transport,
+            &self.timeout,
+            &self.clock,
+            &self.id_generator,
+            tracker_address,
+            request,
+        )
+        .await
+    }
+}
+
+impl SourceBoundUdpTrackerClients {
+    pub fn new() -> Self {
+        Self::with_key(rand::random())
+    }
+
+    pub fn with_key(key: u32) -> Self {
+        Self {
+            key,
+            clients: HashMap::new(),
+        }
+    }
+
+    pub fn client_for(
+        &mut self,
+        tracker: &str,
+        source_ip: IpAddr,
+    ) -> &mut SourceBoundUdpTrackerClient {
+        self.clients
+            .entry((tracker.to_string(), source_ip))
+            .or_insert_with(|| SourceBoundUdpTrackerClient::with_key(source_ip, self.key))
+    }
+
+    pub async fn request_all(
+        &mut self,
+        tracker: &str,
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+    ) -> Vec<SourceBoundUdpTrackerResult> {
+        let mut seen = HashSet::new();
+        let mut results = Vec::new();
+        for &source_ip in source_ips {
+            if !seen.insert(source_ip) {
+                continue;
+            }
+            let response = self
+                .client_for(tracker, source_ip)
+                .request(tracker, request)
+                .await
+                .map_err(|error| error.to_string());
+            results.push(SourceBoundUdpTrackerResult {
+                source_ip,
+                response,
+            });
+        }
+        results
+    }
+}
+
+impl Default for SourceBoundUdpTrackerClients {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -283,10 +395,16 @@ pub trait UdpTrackerIdGenerator {
 }
 
 pub struct TokioUdpTrackerTransport;
+pub struct SourceBoundTokioUdpTrackerTransport {
+    source_ip: IpAddr,
+}
 pub struct TokioUdpTrackerTimeout;
 pub struct SystemUdpTrackerClock;
 pub struct TokioUdpTrackerResolver;
-pub struct RandomUdpTrackerIdGenerator;
+#[derive(Debug, Clone, Copy)]
+pub struct RandomUdpTrackerIdGenerator {
+    key: u32,
+}
 
 pub fn retry_delay(exponent: u32) -> Result<Duration, Box<dyn Error>> {
     if exponent > MAX_RETRY_EXPONENT {
@@ -298,7 +416,7 @@ pub fn retry_delay(exponent: u32) -> Result<Duration, Box<dyn Error>> {
 pub fn parse_udp_tracker_url(tracker: &str) -> Result<SocketAddr, Box<dyn Error>> {
     let (host, port) = parse_udp_tracker_host_and_port(tracker)?;
     let ip = host
-        .parse::<Ipv4Addr>()
+        .parse::<IpAddr>()
         .map_err(|_| "UDP tracker domain names require DNS resolution")?;
     Ok(SocketAddr::from((ip, port)))
 }
@@ -308,19 +426,38 @@ pub async fn resolve_udp_tracker_url<R: UdpTrackerResolver>(
     resolver: &R,
 ) -> Result<SocketAddr, Box<dyn Error>> {
     let (host, port) = parse_udp_tracker_host_and_port(tracker)?;
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+    if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::from((ip, port)));
     }
-    if host.contains(':') {
-        return Err("UDP tracker URL must use an IPv4 address".into());
+
+    let addresses = resolver.resolve(&host, port).await?;
+    addresses
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addresses.into_iter().next())
+        .ok_or_else(|| "UDP tracker domain did not resolve to an IP address".into())
+}
+
+pub async fn resolve_udp_tracker_url_for_source<R: UdpTrackerResolver>(
+    tracker: &str,
+    resolver: &R,
+    source_ip: IpAddr,
+) -> Result<SocketAddr, Box<dyn Error>> {
+    let (host, port) = parse_udp_tracker_host_and_port(tracker)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_ipv4() != source_ip.is_ipv4() {
+            return Err("UDP tracker source and destination address families must match".into());
+        }
+        return Ok(SocketAddr::from((ip, port)));
     }
 
     resolver
         .resolve(&host, port)
         .await?
         .into_iter()
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| "UDP tracker domain did not resolve to an IPv4 address".into())
+        .find(|address| address.is_ipv4() == source_ip.is_ipv4())
+        .ok_or_else(|| "UDP tracker domain did not resolve to the source address family".into())
 }
 
 pub async fn request_udp<T, W, C, R, G>(
@@ -341,6 +478,33 @@ where
     G: UdpTrackerIdGenerator,
 {
     let tracker_address = resolve_udp_tracker_url(tracker, resolver).await?;
+    request_udp_at_address(
+        client,
+        transport,
+        timeout,
+        clock,
+        id_generator,
+        tracker_address,
+        request,
+    )
+    .await
+}
+
+async fn request_udp_at_address<T, W, C, G>(
+    client: &mut UdpTrackerClient,
+    transport: &T,
+    timeout: &W,
+    clock: &C,
+    id_generator: &G,
+    tracker_address: SocketAddr,
+    request: &TrackerRequestParam,
+) -> Result<TrackerResponse, Box<dyn Error>>
+where
+    T: UdpTrackerTransport,
+    W: UdpTrackerTimeout,
+    C: UdpTrackerClock,
+    G: UdpTrackerIdGenerator,
+{
     let connect_transaction_id = id_generator.transaction_id();
     let announce_transaction_id = id_generator.transaction_id();
     let key = id_generator.key();
@@ -368,14 +532,16 @@ fn parse_udp_tracker_host_and_port(tracker: &str) -> Result<(String, u16), Box<d
     if !url.username().is_empty() || url.password().is_some() {
         return Err("UDP tracker URL must not contain user information".into());
     }
-    let host = url
-        .host_str()
-        .ok_or("UDP tracker URL must contain a host")?;
+    let host = match url.host().ok_or("UDP tracker URL must contain a host")? {
+        Host::Domain(domain) => domain.to_string(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    };
     let port = url.port().ok_or("UDP tracker URL must contain a port")?;
     if port == 0 {
         return Err("UDP tracker port must be positive".into());
     }
-    Ok((host.to_string(), port))
+    Ok((host, port))
 }
 
 impl UdpTrackerTimeout for TokioUdpTrackerTimeout {
@@ -413,8 +579,56 @@ impl UdpTrackerIdGenerator for RandomUdpTrackerIdGenerator {
     }
 
     fn key(&self) -> u32 {
-        rand::random()
+        self.key
     }
+}
+
+impl RandomUdpTrackerIdGenerator {
+    pub fn new() -> Self {
+        Self::with_key(rand::random())
+    }
+
+    pub fn with_key(key: u32) -> Self {
+        Self { key }
+    }
+}
+
+impl Default for RandomUdpTrackerIdGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokioUdpTrackerTransport {
+    pub async fn exchange_from(
+        &self,
+        tracker: SocketAddr,
+        source_ip: IpAddr,
+        request: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        exchange_udp_tracker_datagram(tracker, source_ip, request).await
+    }
+}
+
+async fn exchange_udp_tracker_datagram(
+    tracker: SocketAddr,
+    source_ip: IpAddr,
+    request: &[u8],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if source_ip.is_ipv4() != tracker.is_ipv4() {
+        return Err("UDP tracker source and destination address families must match".into());
+    }
+
+    let socket = UdpSocket::bind(SocketAddr::new(source_ip, 0)).await?;
+    socket.send_to(request, tracker).await?;
+
+    let mut response = vec![0; u16::MAX as usize];
+    let (length, source) = socket.recv_from(&mut response).await?;
+    if source != tracker {
+        return Err("UDP tracker response came from an unexpected address".into());
+    }
+    response.truncate(length);
+    Ok(response)
 }
 
 impl UdpTrackerTransport for TokioUdpTrackerTransport {
@@ -424,21 +638,22 @@ impl UdpTrackerTransport for TokioUdpTrackerTransport {
         request: &[u8],
     ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
         async move {
-            if !tracker.is_ipv4() {
-                return Err("BEP 15 transport currently supports only IPv4 trackers".into());
-            }
-
-            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-            socket.send_to(request, tracker).await?;
-
-            let mut response = vec![0; u16::MAX as usize];
-            let (length, source) = socket.recv_from(&mut response).await?;
-            if source != tracker {
-                return Err("UDP tracker response came from an unexpected address".into());
-            }
-            response.truncate(length);
-            Ok(response)
+            let source_ip = match tracker {
+                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            };
+            exchange_udp_tracker_datagram(tracker, source_ip, request).await
         }
+    }
+}
+
+impl UdpTrackerTransport for SourceBoundTokioUdpTrackerTransport {
+    fn exchange(
+        &self,
+        tracker: SocketAddr,
+        request: &[u8],
+    ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+        TokioUdpTrackerTransport.exchange_from(tracker, self.source_ip, request)
     }
 }
 
@@ -1068,14 +1283,156 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tokio_transport_rejects_ipv6_tracker_for_ipv4_scope() {
-        let tracker = "[::1]:8080".parse().unwrap();
+    async fn tokio_transport_exchanges_one_datagram_with_local_ipv6_tracker() {
+        let tracker = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut request = [0; 16];
+            let (length, client) = tracker.recv_from(&mut request).await.unwrap();
+            assert!(client.is_ipv6());
+            assert_eq!(&request[..length], b"connect request");
+            tracker.send_to(b"connect response", client).await.unwrap();
+        });
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TokioUdpTrackerTransport.exchange(tracker_address, b"connect request"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(response, b"connect response");
+        mock_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tokio_transport_binds_explicit_ipv6_source_address() {
+        let tracker = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut request = [0; 32];
+            let (length, client) = tracker.recv_from(&mut request).await.unwrap();
+            assert_eq!(client.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+            assert_eq!(&request[..length], b"source-bound request");
+            tracker
+                .send_to(b"source-bound response", client)
+                .await
+                .unwrap();
+        });
+
+        let response = TokioUdpTrackerTransport
+            .exchange_from(
+                tracker_address,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                b"source-bound request",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response, b"source-bound response");
+        mock_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tokio_transport_rejects_source_address_from_other_family() {
         assert!(
             TokioUdpTrackerTransport
-                .exchange(tracker, b"request")
+                .exchange_from(
+                    "[::1]:6969".parse().unwrap(),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    b"request",
+                )
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn source_bound_pool_deduplicates_sources_and_preserves_partial_results() {
+        const CONNECTION_ID: u64 = 0x0102_0304_0506_0708;
+
+        let tracker = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut packet = [0; ANNOUNCE_REQUEST_LENGTH];
+            let (length, connect_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(connect_client.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+            let connect = UdpConnectRequest::decode(&packet[..length]).unwrap();
+            let connect_response = [
+                CONNECT_ACTION.to_be_bytes().as_slice(),
+                connect.transaction_id.to_be_bytes().as_slice(),
+                CONNECTION_ID.to_be_bytes().as_slice(),
+            ]
+            .concat();
+            tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let (length, announce_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(announce_client.ip(), connect_client.ip());
+            assert_eq!(length, ANNOUNCE_REQUEST_LENGTH);
+            assert_eq!(&packet[0..8], &CONNECTION_ID.to_be_bytes());
+            assert_eq!(&packet[8..12], &ANNOUNCE_ACTION.to_be_bytes());
+            assert_eq!(&packet[16..36], &[1; 20]);
+            assert_eq!(&packet[36..56], &[2; 20]);
+            assert_eq!(&packet[64..72], &5_u64.to_be_bytes());
+            assert_eq!(&packet[80..84], &2_u32.to_be_bytes());
+            assert_eq!(&packet[96..98], &6881_u16.to_be_bytes());
+            let transaction_id = &packet[12..16];
+            let announce_response = [
+                ANNOUNCE_ACTION.to_be_bytes().as_slice(),
+                transaction_id,
+                1800_u32.to_be_bytes().as_slice(),
+                2_u32.to_be_bytes().as_slice(),
+                3_u32.to_be_bytes().as_slice(),
+                &[192, 0, 2, 10, 0x1a, 0xe1],
+            ]
+            .concat();
+            tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 3,
+            downloaded: 4,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let tracker_url = format!("udp://[::1]:{}/announce", tracker_address.port());
+
+        let source6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let source4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut clients = SourceBoundUdpTrackerClients::with_key(0x1234_5678);
+        let results = clients
+            .request_all(&tracker_url, &[source6, source6, source4], &request)
+            .await;
+        mock_tracker.await.unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].source_ip, source6);
+        assert_eq!(
+            results[0].response,
+            Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 1800,
+                peers: vec![PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.10".to_string(),
+                    port: 6881,
+                }],
+            }))
+        );
+        assert_eq!(results[1].source_ip, source4);
+        assert!(results[1].response.is_err());
+        assert_eq!(clients.clients.len(), 2);
     }
 
     #[tokio::test]
@@ -1218,10 +1575,14 @@ mod tests {
     }
 
     #[test]
-    fn udp_tracker_url_parses_ipv4_address_and_ignores_path() {
+    fn udp_tracker_url_parses_ip_literals_and_ignores_path() {
         assert_eq!(
             parse_udp_tracker_url("udp://127.0.0.1:6969/announce").unwrap(),
             "127.0.0.1:6969".parse().unwrap()
+        );
+        assert_eq!(
+            parse_udp_tracker_url("udp://[2001:db8::1]:6969/announce").unwrap(),
+            "[2001:db8::1]:6969".parse().unwrap()
         );
     }
 
@@ -1231,7 +1592,6 @@ mod tests {
         assert!(parse_udp_tracker_url("udp://127.0.0.1/announce").is_err());
         assert!(parse_udp_tracker_url("udp://127.0.0.1:0/announce").is_err());
         assert!(parse_udp_tracker_url("udp://tracker.example:6969/announce").is_err());
-        assert!(parse_udp_tracker_url("udp://[::1]:6969/announce").is_err());
         assert!(parse_udp_tracker_url("udp://user@127.0.0.1:6969/announce").is_err());
     }
 
@@ -1258,7 +1618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_tracker_url_bypasses_dns_for_literal_and_rejects_ipv6_only_result() {
+    async fn udp_tracker_url_bypasses_dns_for_literals_and_accepts_ipv6_only_result() {
         let resolver = MockUdpTrackerResolver {
             addresses: vec!["[::1]:6969".parse().unwrap()],
             queries: Mutex::new(Vec::new()),
@@ -1271,10 +1631,78 @@ mod tests {
             "127.0.0.1:6969".parse().unwrap()
         );
         assert!(resolver.queries.lock().unwrap().is_empty());
-        assert!(
+        assert_eq!(
+            resolve_udp_tracker_url("udp://[::1]:6969/announce", &resolver)
+                .await
+                .unwrap(),
+            "[::1]:6969".parse().unwrap()
+        );
+        assert!(resolver.queries.lock().unwrap().is_empty());
+        assert_eq!(
             resolve_udp_tracker_url("udp://tracker.example:6969/announce", &resolver)
                 .await
+                .unwrap(),
+            "[::1]:6969".parse().unwrap()
+        );
+
+        let empty_resolver = MockUdpTrackerResolver {
+            addresses: Vec::new(),
+            queries: Mutex::new(Vec::new()),
+        };
+        assert!(
+            resolve_udp_tracker_url("udp://empty-tracker.example:6969/announce", &empty_resolver,)
+                .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn source_bound_udp_tracker_resolution_selects_matching_address_family() {
+        let resolver = MockUdpTrackerResolver {
+            addresses: vec![
+                "[2001:db8::1]:6969".parse().unwrap(),
+                "192.0.2.10:6969".parse().unwrap(),
+            ],
+            queries: Mutex::new(Vec::new()),
+        };
+
+        assert_eq!(
+            resolve_udp_tracker_url_for_source(
+                "udp://tracker.example:6969/announce",
+                &resolver,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+            .await
+            .unwrap(),
+            "192.0.2.10:6969".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_udp_tracker_url_for_source(
+                "udp://tracker.example:6969/announce",
+                &resolver,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            )
+            .await
+            .unwrap(),
+            "[2001:db8::1]:6969".parse().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn source_bound_udp_tracker_resolution_rejects_missing_family() {
+        let resolver = MockUdpTrackerResolver {
+            addresses: vec!["192.0.2.10:6969".parse().unwrap()],
+            queries: Mutex::new(Vec::new()),
+        };
+
+        assert!(
+            resolve_udp_tracker_url_for_source(
+                "udp://tracker.example:6969/announce",
+                &resolver,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -1314,6 +1742,41 @@ mod tests {
         assert_eq!(generator.transaction_id(), 0x2122_2324);
         assert_eq!(generator.key(), 0x3132_3334);
         assert!(generator.transaction_ids.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn random_id_generator_keeps_one_key_for_its_lifetime() {
+        let generator = RandomUdpTrackerIdGenerator::new();
+
+        let first = generator.key();
+        assert_eq!(generator.key(), first);
+        assert_eq!(generator.key(), first);
+    }
+
+    #[test]
+    fn source_bound_client_pool_shares_key_but_isolates_clients() {
+        let mut clients = SourceBoundUdpTrackerClients::with_key(0x1234_5678);
+        let source4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let source6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let tracker_a = "udp://tracker-a.example:6969/announce";
+        let tracker_b = "udp://tracker-b.example:6969/announce";
+
+        let first4 = clients.client_for(tracker_a, source4) as *const SourceBoundUdpTrackerClient;
+        let second4 = clients.client_for(tracker_a, source4) as *const SourceBoundUdpTrackerClient;
+        let first6 = clients.client_for(tracker_a, source6) as *const SourceBoundUdpTrackerClient;
+        let other_tracker =
+            clients.client_for(tracker_b, source4) as *const SourceBoundUdpTrackerClient;
+
+        assert_eq!(first4, second4);
+        assert_ne!(first4, first6);
+        assert_ne!(first4, other_tracker);
+        assert_eq!(clients.clients.len(), 3);
+        assert!(
+            clients
+                .clients
+                .values()
+                .all(|client| client.id_generator.key() == 0x1234_5678)
+        );
     }
 
     #[tokio::test]

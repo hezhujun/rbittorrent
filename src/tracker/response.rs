@@ -1,13 +1,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::bittorrent_value::BittorrentValue;
-use crate::compact::decode_ipv4_list;
+use crate::compact::{COMPACT_IPV6_LEN, decode_ipv4_list, decode_ipv6};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CompactPeerInfo {
     pub ip: Ipv4Addr,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct CompactPeerInfo6 {
+    pub ip: Ipv6Addr,
     pub port: u16,
 }
 
@@ -22,6 +28,25 @@ pub fn parse_compact_ipv4_peers(
         .into_iter()
         .map(|peer| {
             Ok(CompactPeerInfo {
+                ip: *peer.ip(),
+                port: peer.port(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_compact_ipv6_peers(
+    encoded: &[u8],
+) -> Result<Vec<CompactPeerInfo6>, Box<dyn std::error::Error>> {
+    if encoded.len() % COMPACT_IPV6_LEN != 0 {
+        return Err("compact IPv6 peer list length must be divisible by 18".into());
+    }
+
+    encoded
+        .chunks_exact(COMPACT_IPV6_LEN)
+        .map(|contact| {
+            let peer = decode_ipv6(contact)?;
+            Ok(CompactPeerInfo6 {
                 ip: *peer.ip(),
                 port: peer.port(),
             })
@@ -143,7 +168,7 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
                     if interval <= 0 {
                         return Err("interval must be positive".into());
                     }
-                    let peers: Vec<PeerInfo> =
+                    let mut peers: Vec<PeerInfo> =
                         match dict.remove("peers").ok_or("peers is missing")? {
                             BittorrentValue::List(peers) => peers
                                 .into_iter()
@@ -166,6 +191,21 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
                             }
                             _ => return Err("peers must be a list or compact byte string".into()),
                         };
+                    if let Some(peers6) = dict.remove("peers6") {
+                        let BittorrentValue::Bytes(peers6) = peers6 else {
+                            return Err("peers6 must be a compact byte string".into());
+                        };
+                        let peers6 = parse_compact_ipv6_peers(&peers6)?;
+                        tracing::info!(
+                            peers = peers6.len(),
+                            "tracker returned compact IPv6 peer list"
+                        );
+                        peers.extend(peers6.into_iter().map(|peer| PeerInfo {
+                            peer_id: None,
+                            ip: peer.ip.to_string(),
+                            port: peer.port,
+                        }));
+                    }
                     Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                         interval,
                         peers,
@@ -200,6 +240,8 @@ impl From<TrackerResponse> for BittorrentValue {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     fn create_test_peer_info() -> PeerInfo {
@@ -243,6 +285,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_compact_ipv6_peers_in_network_byte_order() {
+        let first = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let second = Ipv6Addr::LOCALHOST;
+        let encoded = [
+            first.octets().as_slice(),
+            6881_u16.to_be_bytes().as_slice(),
+            second.octets().as_slice(),
+            443_u16.to_be_bytes().as_slice(),
+        ]
+        .concat();
+
+        assert_eq!(
+            parse_compact_ipv6_peers(&encoded).unwrap(),
+            vec![
+                CompactPeerInfo6 {
+                    ip: first,
+                    port: 6881,
+                },
+                CompactPeerInfo6 {
+                    ip: second,
+                    port: 443,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_compact_ipv6_peer_or_zero_port() {
+        assert!(parse_compact_ipv6_peers(&[0; 17]).is_err());
+        assert!(parse_compact_ipv6_peers(&[0; 18]).is_err());
+    }
+
+    #[test]
     fn tracker_response_accepts_compact_peer_byte_string_without_peer_id() {
         let value = BittorrentValue::Dict(BTreeMap::from([
             ("interval".to_string(), BittorrentValue::Integer(1800)),
@@ -265,6 +340,56 @@ mod tests {
                 port: 6881,
             }]
         );
+    }
+
+    #[test]
+    fn tracker_response_appends_compact_ipv6_peers_after_ipv4_peers() {
+        let peer6 = "2001:db8::7".parse::<Ipv6Addr>().unwrap();
+        let peers6 = [peer6.octets().as_slice(), 6882_u16.to_be_bytes().as_slice()].concat();
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("interval".to_string(), BittorrentValue::Integer(1800)),
+            (
+                "peers".to_string(),
+                BittorrentValue::Bytes(vec![127, 0, 0, 1, 0x1a, 0xe1]),
+            ),
+            ("peers6".to_string(), BittorrentValue::Bytes(peers6)),
+        ]));
+
+        let TrackerResponse::Success(success) = TrackerResponse::try_from(value).unwrap() else {
+            panic!("expected successful tracker response");
+        };
+
+        assert_eq!(
+            success.peers,
+            vec![
+                PeerInfo {
+                    peer_id: None,
+                    ip: "127.0.0.1".to_owned(),
+                    port: 6881,
+                },
+                PeerInfo {
+                    peer_id: None,
+                    ip: peer6.to_string(),
+                    port: 6882,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tracker_response_rejects_non_bytes_or_truncated_peers6() {
+        for peers6 in [
+            BittorrentValue::List(Vec::new()),
+            BittorrentValue::Bytes(vec![0; 17]),
+        ] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                ("interval".to_string(), BittorrentValue::Integer(1800)),
+                ("peers".to_string(), BittorrentValue::Bytes(Vec::new())),
+                ("peers6".to_string(), peers6),
+            ]));
+
+            assert!(TrackerResponse::try_from(value).is_err());
+        }
     }
 
     #[test]

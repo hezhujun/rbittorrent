@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
 
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
 use crate::peer::block::BLOCK_LENGTH;
@@ -24,6 +25,175 @@ use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode
 use crate::peer::state::PeerState;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
+
+pub struct RoutedInboundPeer {
+    pub stream: TcpStream,
+    pub remote_address: SocketAddr,
+    pub handshake: Handshake,
+}
+
+#[derive(Clone, Default)]
+pub struct InboundPeerRouter {
+    routes: std::sync::Arc<RwLock<HashMap<[u8; 20], tokio::sync::mpsc::Sender<RoutedInboundPeer>>>>,
+}
+
+impl InboundPeerRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn register(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<tokio::sync::mpsc::Receiver<RoutedInboundPeer>, String> {
+        if capacity == 0 {
+            return Err("inbound peer route capacity must be positive".to_string());
+        }
+        let mut routes = self.routes.write().await;
+        if routes.contains_key(&info_hash) {
+            return Err("inbound peer route is already registered".to_string());
+        }
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        routes.insert(info_hash, sender);
+        Ok(receiver)
+    }
+
+    pub async fn unregister(&self, info_hash: &[u8; 20]) -> bool {
+        self.routes.write().await.remove(info_hash).is_some()
+    }
+
+    pub async fn route(&self, peer: RoutedInboundPeer) -> Result<(), String> {
+        let sender = self
+            .routes
+            .read()
+            .await
+            .get(&peer.handshake.info_hash)
+            .cloned();
+        let Some(sender) = sender else {
+            return Err("peer handshake info hash has no active torrent route".to_string());
+        };
+        sender
+            .send(peer)
+            .await
+            .map_err(|_| "inbound peer route receiver is closed".to_string())
+    }
+}
+
+pub async fn route_inbound_peer_by_handshake(
+    mut stream: TcpStream,
+    remote_address: SocketAddr,
+    router: &InboundPeerRouter,
+    handshake_timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let handshake = read_handshake_with_timeout(&mut stream, handshake_timeout).await?;
+    router
+        .route(RoutedInboundPeer {
+            stream,
+            remote_address,
+            handshake,
+        })
+        .await
+        .map_err(Into::into)
+}
+
+struct SharedPeerListenerInner {
+    listener: std::sync::Arc<TcpListener>,
+    router: InboundPeerRouter,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for SharedPeerListenerInner {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedPeerListener {
+    inner: std::sync::Arc<SharedPeerListenerInner>,
+}
+
+impl SharedPeerListener {
+    pub async fn bind(
+        ip: IpAddr,
+        candidate_ports: &[u16],
+        handshake_timeout: Duration,
+    ) -> std::io::Result<Self> {
+        let listener = std::sync::Arc::new(bind_peer_listener(ip, candidate_ports).await?);
+        let router = InboundPeerRouter::new();
+        let (shutdown, shutdown_receiver) = tokio::sync::watch::channel(false);
+        tokio::spawn(run_shared_peer_listener(
+            std::sync::Arc::clone(&listener),
+            router.clone(),
+            handshake_timeout,
+            shutdown_receiver,
+        ));
+        Ok(Self {
+            inner: std::sync::Arc::new(SharedPeerListenerInner {
+                listener,
+                router,
+                shutdown,
+            }),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.listener.local_addr()
+    }
+
+    pub fn listener(&self) -> &TcpListener {
+        &self.inner.listener
+    }
+
+    pub async fn register(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<tokio::sync::mpsc::Receiver<RoutedInboundPeer>, String> {
+        self.inner.router.register(info_hash, capacity).await
+    }
+
+    pub async fn unregister(&self, info_hash: &[u8; 20]) -> bool {
+        self.inner.router.unregister(info_hash).await
+    }
+}
+
+async fn run_shared_peer_listener(
+    listener: std::sync::Arc<TcpListener>,
+    router: InboundPeerRouter,
+    handshake_timeout: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, remote_address) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "shared peer listener accept failed");
+                continue;
+            }
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                route_inbound_peer_by_handshake(stream, remote_address, &router, handshake_timeout)
+                    .await
+            {
+                tracing::warn!(peer = %remote_address, %error, "shared inbound peer routing failed");
+            }
+        });
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct PendingUploadRequests {
@@ -1547,6 +1717,120 @@ async fn accept_peer_session_with_listen_port(
     Ok((remote_handshake, session))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn accept_routed_peer_session(
+    mut routed: RoutedInboundPeer,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: u16,
+    local_dht_port: Option<u16>,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    message_timeout: Duration,
+) -> Result<(SocketAddr, Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    let (remote_handshake, state) = complete_inbound_handshake_and_initial_messages(
+        &mut routed.stream,
+        routed.handshake,
+        info_hash,
+        local_peer_id,
+        local_metadata_size,
+        Some(local_listen_port),
+        local_dht_port,
+        local_verified_pieces,
+    )
+    .await?;
+    let mut session = PeerSession::new(routed.stream, state, max_message_length, message_timeout);
+    session.configure_piece_availability(local_verified_pieces.len())?;
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
+        || remote_handshake.supports_extension_protocol();
+    Ok((routed.remote_address, remote_handshake, session))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_routed_peer_sessions_until_shutdown(
+    routed_peers: &mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: u16,
+    local_dht_port: Option<u16>,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    message_timeout: Duration,
+    accepted_peers: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<u64, Box<dyn Error>> {
+    let mut accepted_count = 0_u64;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(accepted_count);
+        }
+        let session_permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+                continue;
+            }
+            permit = std::sync::Arc::clone(&session_slots).acquire_owned() => {
+                permit.map_err(|_| "peer session semaphore is closed")?
+            }
+        };
+        let channel_permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+                continue;
+            }
+            permit = accepted_peers.reserve() => {
+                permit.map_err(|_| "inbound peer session receiver is closed")?
+            }
+        };
+        let Some(routed) = (tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(accepted_count);
+                }
+                continue;
+            }
+            routed = routed_peers.recv() => routed,
+        }) else {
+            return Ok(accepted_count);
+        };
+        let remote_address = routed.remote_address;
+        match accept_routed_peer_session(
+            routed,
+            info_hash,
+            local_peer_id,
+            local_metadata_size,
+            local_listen_port,
+            local_dht_port,
+            local_verified_pieces,
+            max_message_length,
+            message_timeout,
+        )
+        .await
+        {
+            Ok((address, handshake, mut session)) => {
+                session.set_admission_permit(session_permit);
+                channel_permit.send((address, handshake, session));
+                accepted_count = accepted_count
+                    .checked_add(1)
+                    .ok_or("accepted peer count overflow")?;
+            }
+            Err(error) => {
+                tracing::warn!(peer = %remote_address, %error, "routed inbound peer handshake failed");
+            }
+        }
+    }
+}
+
 pub async fn accept_next_peer_session(
     listener: &TcpListener,
     info_hash: [u8; 20],
@@ -2002,6 +2286,73 @@ pub async fn run_peer_service_with_shared_state(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_peer_service_with_routed_inbound(
+    routed_peers: &mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
+    local_listen_port: u16,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_dht_port: Option<u16>,
+    shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+    max_message_length: usize,
+    message_timeout: Duration,
+    max_scheduled_sessions: usize,
+    accepted_sender: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    accepted_receiver: tokio::sync::mpsc::Receiver<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    active_sessions: tokio::sync::watch::Sender<usize>,
+    peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+    dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<PeerServiceResult, Box<dyn Error>> {
+    let (local_metadata_size, local_verified_pieces) = {
+        let state = shared.lock().await;
+        (
+            state
+                .verified_metadata
+                .as_ref()
+                .map(|metadata| u64::try_from(metadata.len()))
+                .transpose()?,
+            state.file_manager.verified_pieces.clone(),
+        )
+    };
+    let accept = async {
+        accept_routed_peer_sessions_until_shutdown(
+            routed_peers,
+            info_hash,
+            local_peer_id,
+            local_metadata_size,
+            local_listen_port,
+            local_dht_port,
+            &local_verified_pieces,
+            max_message_length,
+            message_timeout,
+            accepted_sender,
+            session_slots,
+            shutdown.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    };
+    let schedule = run_peer_sessions(
+        accepted_receiver,
+        std::sync::Arc::clone(&shared),
+        max_scheduled_sessions,
+        active_sessions,
+        peer_batches,
+        dht_candidates,
+        shutdown.clone(),
+    );
+    let progress = report_download_progress(std::sync::Arc::clone(&shared), shutdown.clone());
+    let (accepted_count, sessions, ()) = tokio::join!(accept, schedule, progress);
+
+    Ok(PeerServiceResult {
+        accepted_count: accepted_count.map_err(std::io::Error::other)?,
+        sessions: sessions.map_err(|error| -> Box<dyn Error> { error.into() })?,
+        shared,
+    })
+}
+
 async fn read_non_keepalive<R>(
     reader: &mut R,
     max_message_length: usize,
@@ -2175,6 +2526,33 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let remote_handshake = read_handshake_with_timeout(stream, handshake_timeout).await?;
+    complete_inbound_handshake_and_initial_messages(
+        stream,
+        remote_handshake,
+        info_hash,
+        peer_id,
+        local_metadata_size,
+        local_listen_port,
+        local_dht_port,
+        local_verified_pieces,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_inbound_handshake_and_initial_messages<S>(
+    stream: &mut S,
+    remote_handshake: Handshake,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
+    local_dht_port: Option<u16>,
+    local_verified_pieces: &[bool],
+) -> Result<(Handshake, PeerState), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if remote_handshake.info_hash != info_hash {
         return Err("peer handshake info hash does not match torrent".into());
     }
@@ -2410,6 +2788,114 @@ mod tests {
     const INFO_HASH: [u8; 20] = [0x11; 20];
     const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
     const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+    #[tokio::test]
+    async fn inbound_peer_router_dispatches_by_raw_info_hash() {
+        let router = InboundPeerRouter::new();
+        let mut first = router.register([1; 20], 1).await.unwrap();
+        let mut second = router.register([2; 20], 1).await.unwrap();
+        assert!(router.register([1; 20], 1).await.is_err());
+        assert!(router.register([3; 20], 0).await.is_err());
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let mut client = client.unwrap();
+        let (stream, remote_address) = accepted.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: [2; 20],
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        route_inbound_peer_by_handshake(stream, remote_address, &router, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert!(first.try_recv().is_err());
+        let routed = second.recv().await.unwrap();
+        assert_eq!(routed.handshake.info_hash, [2; 20]);
+        assert_eq!(routed.remote_address, remote_address);
+        assert!(router.unregister(&[2; 20]).await);
+        assert!(!router.unregister(&[2; 20]).await);
+    }
+
+    #[tokio::test]
+    async fn routed_inbound_session_continues_after_pre_read_handshake() {
+        let router = InboundPeerRouter::new();
+        let mut routed = router.register(INFO_HASH, 1).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let mut client = client.unwrap();
+        let (stream, remote_address) = accepted.unwrap();
+        let remote_handshake = Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        };
+        remote_handshake.write_to(&mut client).await.unwrap();
+        route_inbound_peer_by_handshake(stream, remote_address, &router, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let (address, handshake, _session) = accept_routed_peer_session(
+            routed.recv().await.unwrap(),
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            None,
+            listener.local_addr().unwrap().port(),
+            None,
+            &[],
+            1024,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(address, remote_address);
+        assert_eq!(handshake, remote_handshake);
+        let local_handshake = Handshake::read_from(&mut client).await.unwrap();
+        assert_eq!(local_handshake.info_hash, INFO_HASH);
+        assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
+    }
+
+    #[tokio::test]
+    async fn shared_peer_listener_routes_two_torrents_on_one_address() {
+        let listener = SharedPeerListener::bind(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[0],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let listener_clone = listener.clone();
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            listener_clone.local_addr().unwrap()
+        );
+        let mut first = listener.register([1; 20], 1).await.unwrap();
+        let mut second = listener.register([2; 20], 1).await.unwrap();
+
+        for (info_hash, peer_id) in [([1; 20], [3; 20]), ([2; 20], [4; 20])] {
+            let mut stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(first.recv().await.unwrap().handshake.info_hash, [1; 20]);
+        assert_eq!(second.recv().await.unwrap().handshake.info_hash, [2; 20]);
+    }
 
     #[test]
     fn download_progress_calculates_percent_speed_and_eta_from_two_snapshots() {

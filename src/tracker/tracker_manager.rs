@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +15,10 @@ use crate::bittorrent_value::BittorrentValue;
 use crate::tracker::request_param::{
     TrackerAnnouncementEvent, TrackerRequestParam, TrackerTransferStats,
 };
-use crate::tracker::response::TrackerResponse;
-use crate::tracker::udp::DefaultUdpTrackerClient;
+use crate::tracker::response::{TrackerResponse, TrackerResponseSuccessInfo};
+use crate::tracker::udp::{
+    DefaultUdpTrackerClient, SourceBoundUdpTrackerClients, SourceBoundUdpTrackerResult,
+};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum TrackerProtocol {
@@ -45,8 +48,68 @@ pub fn next_announce_delay(
     Ok(Duration::from_secs(seconds))
 }
 
+fn merge_source_bound_udp_results(
+    results: Vec<SourceBoundUdpTrackerResult>,
+) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+    merge_source_bound_results(
+        results
+            .into_iter()
+            .map(|result| (result.source_ip, result.response)),
+        "source-bound UDP announce requires at least one source IP",
+    )
+}
+
+fn merge_source_bound_results(
+    results: impl IntoIterator<Item = (IpAddr, Result<TrackerResponse, String>)>,
+    empty_error: &'static str,
+) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+    let mut interval = None;
+    let mut peers = Vec::new();
+    let mut known_peers = HashSet::new();
+    let mut errors = Vec::new();
+    for (source_ip, response) in results {
+        match response {
+            Ok(TrackerResponse::Success(success)) => {
+                interval = Some(interval.map_or(success.interval, |current: i64| {
+                    current.min(success.interval)
+                }));
+                peers.extend(
+                    success
+                        .peers
+                        .into_iter()
+                        .filter(|peer| known_peers.insert((peer.ip.clone(), peer.port))),
+                );
+            }
+            Ok(TrackerResponse::Failed(failure)) => errors.push(format!(
+                "source {} rejected announce: {}",
+                source_ip, failure.fail_reason
+            )),
+            Err(error) => errors.push(format!("source {source_ip} failed: {error}")),
+        }
+    }
+    match interval {
+        Some(interval) => Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+            interval,
+            peers,
+        })),
+        None => Err(if errors.is_empty() {
+            empty_error.into()
+        } else {
+            errors.join("; ").into()
+        }),
+    }
+}
+
 pub trait TrackerHttpClient {
     fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send;
+
+    fn get_from(
+        &self,
+        _url: Url,
+        _source_ip: IpAddr,
+    ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+        async move { Err("HTTP tracker source bind is not implemented by this client".into()) }
+    }
 }
 
 pub trait TrackerSleeper {
@@ -73,29 +136,56 @@ impl TrackerHttpClient for ReqwestTrackerHttpClient {
             Ok(response.bytes().await?.to_vec())
         }
     }
+
+    fn get_from(
+        &self,
+        url: Url,
+        source_ip: IpAddr,
+    ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+        async move {
+            let client = Client::builder()
+                .no_proxy()
+                .local_address(source_ip)
+                .build()?;
+            let response = client.get(url).send().await?;
+            Ok(response.bytes().await?.to_vec())
+        }
+    }
 }
 
 pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
     http_client: C,
+    announce_key: u32,
     udp_clients: AsyncMutex<HashMap<String, Arc<AsyncMutex<DefaultUdpTrackerClient>>>>,
+    source_bound_udp_clients: AsyncMutex<SourceBoundUdpTrackerClients>,
 }
 
 impl TrackerManager<ReqwestTrackerHttpClient> {
     pub fn new() -> Self {
+        let announce_key = rand::random();
         Self {
             http_client: ReqwestTrackerHttpClient {
                 client: std::sync::OnceLock::new(),
             },
+            announce_key,
             udp_clients: AsyncMutex::new(HashMap::new()),
+            source_bound_udp_clients: AsyncMutex::new(SourceBoundUdpTrackerClients::with_key(
+                announce_key,
+            )),
         }
     }
 }
 
 impl<C: TrackerHttpClient> TrackerManager<C> {
     pub fn with_client(http_client: C) -> Self {
+        let announce_key = rand::random();
         Self {
             http_client,
+            announce_key,
             udp_clients: AsyncMutex::new(HashMap::new()),
+            source_bound_udp_clients: AsyncMutex::new(SourceBoundUdpTrackerClients::with_key(
+                announce_key,
+            )),
         }
     }
 
@@ -127,6 +217,23 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         }
     }
 
+    pub async fn request_udp_from_sources(
+        &self,
+        tracker: &str,
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+    ) -> Result<Vec<SourceBoundUdpTrackerResult>, Box<dyn std::error::Error>> {
+        if tracker_protocol(tracker)? != TrackerProtocol::Udp {
+            return Err("source-bound tracker requests require a UDP tracker URL".into());
+        }
+        Ok(self
+            .source_bound_udp_clients
+            .lock()
+            .await
+            .request_all(tracker, source_ips, request)
+            .await)
+    }
+
     pub async fn request_http(
         &self,
         tracker: &str,
@@ -142,11 +249,90 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         Ok(resp)
     }
 
+    pub async fn request_http_from_source(
+        &self,
+        tracker: &str,
+        source_ip: IpAddr,
+        request: &TrackerRequestParam,
+    ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+        let mut url = Url::parse(tracker)?;
+        request.append_to_url(&mut url)?;
+        url.query_pairs_mut()
+            .append_pair("key", &self.announce_key.to_string());
+
+        let raw_data = self.http_client.get_from(url, source_ip).await?;
+        let data_bc = BencodeValue::decode(&raw_data)?;
+        let data_value = BittorrentValue::try_from(data_bc)?;
+        Ok(TrackerResponse::try_from(data_value)?)
+    }
+
+    pub async fn request_http_from_sources(
+        &self,
+        tracker: &str,
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+    ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+        let mut known_sources = HashSet::new();
+        let mut results = Vec::new();
+        for source_ip in source_ips
+            .iter()
+            .copied()
+            .filter(|source_ip| known_sources.insert(*source_ip))
+        {
+            let response = self
+                .request_http_from_source(tracker, source_ip, request)
+                .await
+                .map_err(|error| error.to_string());
+            results.push((source_ip, response));
+        }
+        merge_source_bound_results(
+            results,
+            "source-bound HTTP announce requires at least one source IP",
+        )
+    }
+
     pub async fn request_tiers(
         &self,
         tiers: &mut [Vec<String>],
         request: &TrackerRequestParam,
         started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        self.request_tiers_inner(tiers, request, started_trackers, None)
+            .await
+    }
+
+    pub async fn request_tiers_from_sources(
+        &self,
+        tiers: &mut [Vec<String>],
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        self.request_tiers_inner(tiers, request, started_trackers, Some(source_ips))
+            .await
+    }
+
+    async fn request_periodic_tiers(
+        &self,
+        tiers: &mut [Vec<String>],
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        if source_ips.is_empty() {
+            self.request_tiers(tiers, request, started_trackers).await
+        } else {
+            self.request_tiers_from_sources(tiers, source_ips, request, started_trackers)
+                .await
+        }
+    }
+
+    async fn request_tiers_inner(
+        &self,
+        tiers: &mut [Vec<String>],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+        source_ips: Option<&[IpAddr]>,
     ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
         let mut last_error = None;
         for tier_index in 0..tiers.len() {
@@ -163,7 +349,26 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         Some(TrackerAnnouncementEvent::Started)
                     };
                 }
-                match self.request(&tracker, &candidate_request).await {
+                let response = match source_ips {
+                    Some(source_ips) => match tracker_protocol(&tracker)
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                    {
+                        Ok(TrackerProtocol::Udp) => match self
+                            .request_udp_from_sources(&tracker, source_ips, &candidate_request)
+                            .await
+                        {
+                            Ok(results) => merge_source_bound_udp_results(results),
+                            Err(error) => Err(error),
+                        },
+                        Ok(TrackerProtocol::Http) => {
+                            self.request_http_from_sources(&tracker, source_ips, &candidate_request)
+                                .await
+                        }
+                        Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
+                    },
+                    None => self.request(&tracker, &candidate_request).await,
+                };
+                match response {
                     Ok(response @ TrackerResponse::Success(_)) => {
                         if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
                             started_trackers.insert(tracker.clone());
@@ -217,6 +422,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         &self,
         tiers: &mut [Vec<String>],
         started_trackers: &mut HashSet<String>,
+        source_ips: Option<&[IpAddr]>,
         request: &TrackerRequestParam,
         event: TrackerAnnouncementEvent,
     ) -> Result<Option<(String, TrackerResponse)>, Box<dyn std::error::Error>> {
@@ -236,7 +442,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let mut event_request = request.clone();
         event_request.event = Some(event);
         let (tracker, response) = self
-            .request_tiers(&mut eligible_tiers, &event_request, started_trackers)
+            .request_tiers_inner(
+                &mut eligible_tiers,
+                &event_request,
+                started_trackers,
+                source_ips,
+            )
             .await?;
         for tier in tiers {
             if let Some(index) = tier.iter().position(|candidate| candidate == &tracker) {
@@ -260,6 +471,27 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         self.request_event_to_started_trackers(
             tiers,
             started_trackers,
+            None,
+            &completed_request,
+            TrackerAnnouncementEvent::Completed,
+        )
+        .await
+    }
+
+    pub async fn request_completed_from_sources(
+        &self,
+        tiers: &mut [Vec<String>],
+        started_trackers: &mut HashSet<String>,
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+        stats: TrackerTransferStats,
+    ) -> Result<Option<(String, TrackerResponse)>, Box<dyn std::error::Error>> {
+        let mut completed_request = request.clone();
+        completed_request.update_transfer_stats(stats);
+        self.request_event_to_started_trackers(
+            tiers,
+            started_trackers,
+            Some(source_ips),
             &completed_request,
             TrackerAnnouncementEvent::Completed,
         )
@@ -281,6 +513,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         &self,
         mut tracker_tiers: Vec<Vec<String>>,
         mut started_trackers: HashSet<String>,
+        source_ips: Vec<IpAddr>,
         request: &TrackerRequestParam,
         mut latest_response: TrackerResponse,
         sleeper: &S,
@@ -298,6 +531,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     .request_event_to_started_trackers(
                         &mut tracker_tiers,
                         &mut started_trackers,
+                        (!source_ips.is_empty()).then_some(source_ips.as_slice()),
                         &periodic_request,
                         TrackerAnnouncementEvent::Stopped,
                     )
@@ -320,6 +554,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                                 .request_event_to_started_trackers(
                                     &mut tracker_tiers,
                                     &mut started_trackers,
+                                    (!source_ips.is_empty()).then_some(source_ips.as_slice()),
                                     &periodic_request,
                                     TrackerAnnouncementEvent::Stopped,
                                 )
@@ -339,15 +574,25 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         periodic_request.update_transfer_stats(stats);
                         if stats.left == 0 && !completed_announced {
                             completed_announced = true;
-                            match self
-                                .request_completed(
+                            let completed_result = if source_ips.is_empty() {
+                                self.request_completed(
                                     &mut tracker_tiers,
                                     &mut started_trackers,
                                     &periodic_request,
                                     stats,
                                 )
                                 .await
-                            {
+                            } else {
+                                self.request_completed_from_sources(
+                                    &mut tracker_tiers,
+                                    &mut started_trackers,
+                                    &source_ips,
+                                    &periodic_request,
+                                    stats,
+                                )
+                                .await
+                            };
+                            match completed_result {
                                 Ok(Some((_tracker, response))) => latest_response = response,
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(%error, "completed tracker announce failed"),
@@ -356,8 +601,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     }
                     _ = &mut wait => {
                         (_, latest_response) = self
-                            .request_tiers(
+                            .request_periodic_tiers(
                                 &mut tracker_tiers,
+                                &source_ips,
                                 &periodic_request,
                                 &mut started_trackers,
                             )
@@ -411,7 +657,9 @@ impl TrackerRequestParam {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::net::Ipv6Addr;
     use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn tracker_protocol_recognizes_http_https_and_udp() {
@@ -448,6 +696,38 @@ mod tests {
     struct RecordingTrackerHttpClient {
         response: Vec<u8>,
         urls: Arc<Mutex<Vec<Url>>>,
+    }
+
+    struct SourceAwareTrackerHttpClient {
+        requests: Arc<Mutex<Vec<(IpAddr, Url)>>>,
+    }
+
+    impl TrackerHttpClient for SourceAwareTrackerHttpClient {
+        fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            async move { Err("default HTTP path is not expected".into()) }
+        }
+
+        fn get_from(
+            &self,
+            url: Url,
+            source_ip: IpAddr,
+        ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            self.requests.lock().unwrap().push((source_ip, url));
+            async move {
+                let IpAddr::V4(source_ip) = source_ip else {
+                    return Err("IPv6 source is offline".into());
+                };
+                let interval = match source_ip.octets()[3] {
+                    1 => 1800,
+                    2 => 900,
+                    _ => return Err("source is offline".into()),
+                };
+                let mut response = format!("d8:intervali{interval}e5:peers6:").into_bytes();
+                response.extend_from_slice(&[192, 0, 2, 10, 0x1a, 0xe1]);
+                response.push(b'e');
+                Ok(response)
+            }
+        }
     }
 
     impl TrackerHttpClient for RecordingTrackerHttpClient {
@@ -596,6 +876,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reqwest_client_announces_to_ipv6_http_tracker() {
+        let listener = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tracker_address = listener.local_addr().unwrap();
+        let tracker_task = tokio::spawn(async move {
+            let (mut stream, remote_address) = listener.accept().await.unwrap();
+            assert!(remote_address.is_ipv6());
+
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let length = stream.read(&mut buffer).await.unwrap();
+                if length == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..length]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /announce?"));
+            assert!(request.contains("event=started"));
+            assert!(request.contains("port=6881"));
+
+            let body = b"d8:intervali1800e5:peers6:\x7f\x00\x00\x01\x1a\xe1e";
+            BencodeValue::decode(body).unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let tracker_url = format!(
+            "http://[{0}]:{1}/announce",
+            Ipv6Addr::LOCALHOST,
+            tracker_address.port()
+        );
+
+        let client = ReqwestTrackerHttpClient {
+            client: std::sync::OnceLock::from(Client::builder().no_proxy().build().unwrap()),
+        };
+        let response = TrackerManager::with_client(client)
+            .request(&tracker_url, &request)
+            .await
+            .unwrap();
+        tracker_task.await.unwrap();
+
+        let TrackerResponse::Success(success) = response else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(success.interval, 1800);
+        assert_eq!(
+            success.peers,
+            vec![crate::tracker::response::PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_string(),
+                port: 6881,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_binds_ipv6_source_for_http_tracker() {
+        let listener = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tracker_address = listener.local_addr().unwrap();
+        let tracker_task = tokio::spawn(async move {
+            let (mut stream, remote_address) = listener.accept().await.unwrap();
+            assert_eq!(remote_address.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let length = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..length]);
+                if length == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&request).starts_with("GET /announce?"));
+
+            let body = b"d8:intervali30e5:peers0:6:peers60:e";
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let tracker_url = format!(
+            "http://[{}]:{}/announce",
+            Ipv6Addr::LOCALHOST,
+            tracker_address.port()
+        );
+
+        let response = TrackerManager::new()
+            .request_http_from_source(&tracker_url, IpAddr::V6(Ipv6Addr::LOCALHOST), &request)
+            .await
+            .unwrap();
+
+        tracker_task.await.unwrap();
+        assert_eq!(
+            response,
+            TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 30,
+                peers: Vec::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn tracker_manager_reuses_udp_client_per_url_and_isolates_trackers() {
         let manager = TrackerManager::with_client(MockTrackerHttpClient {
             response: Vec::new(),
@@ -614,6 +1029,383 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &first_again));
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(manager.udp_clients.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tracker_manager_exposes_source_bound_udp_batch_only_for_udp_urls() {
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+
+        assert!(
+            manager
+                .request_udp_from_sources("udp://127.0.0.1:6969/announce", &[], &request)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            manager
+                .request_udp_from_sources("http://tracker.example/announce", &[], &request)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn source_bound_udp_results_merge_successes_and_preserve_partial_failure() {
+        let peer = crate::tracker::response::PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.10".to_string(),
+            port: 6881,
+        };
+        let results = vec![
+            SourceBoundUdpTrackerResult {
+                source_ip: "192.0.2.1".parse().unwrap(),
+                response: Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+                    interval: 1800,
+                    peers: vec![peer.clone()],
+                })),
+            },
+            SourceBoundUdpTrackerResult {
+                source_ip: "192.0.2.2".parse().unwrap(),
+                response: Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+                    interval: 900,
+                    peers: vec![peer],
+                })),
+            },
+            SourceBoundUdpTrackerResult {
+                source_ip: "192.0.2.3".parse().unwrap(),
+                response: Err("unreachable".to_string()),
+            },
+        ];
+
+        assert_eq!(
+            merge_source_bound_udp_results(results).unwrap(),
+            TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 900,
+                peers: vec![crate::tracker::response::PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.10".to_string(),
+                    port: 6881,
+                }],
+            })
+        );
+        assert!(merge_source_bound_udp_results(Vec::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_tiers_merge_sources_deduplicate_and_preserve_partial_success() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(SourceAwareTrackerHttpClient {
+            requests: Arc::clone(&requests),
+        });
+        let tracker_url = "http://tracker.example/announce".to_string();
+        let mut tiers = vec![vec![tracker_url.clone()]];
+        let mut started_trackers = HashSet::new();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+
+        let (tracker, response) = manager
+            .request_tiers_from_sources(
+                &mut tiers,
+                &[
+                    "192.0.2.1".parse().unwrap(),
+                    "192.0.2.2".parse().unwrap(),
+                    "192.0.2.1".parse().unwrap(),
+                    "192.0.2.3".parse().unwrap(),
+                ],
+                &request,
+                &mut started_trackers,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(tracker, tracker_url);
+        assert!(started_trackers.contains(&tracker));
+        assert_eq!(
+            response,
+            TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 900,
+                peers: vec![crate::tracker::response::PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.10".to_string(),
+                    port: 6881,
+                }],
+            })
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(source_ip, _)| *source_ip)
+                .collect::<Vec<_>>(),
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "192.0.2.2".parse::<IpAddr>().unwrap(),
+                "192.0.2.3".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(requests.iter().all(|(_, url)| {
+            url.query_pairs()
+                .any(|(key, value)| key == "event" && value == "started")
+        }));
+        let keys = requests
+            .iter()
+            .map(|(_, url)| {
+                url.query_pairs()
+                    .find(|(name, _)| name == "key")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(keys.iter().all(|key| key == &keys[0]));
+        keys[0].parse::<u32>().unwrap();
+    }
+
+    #[tokio::test]
+    async fn periodic_tiers_use_configured_udp_source_ip() {
+        let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut packet = [0_u8; 98];
+            let (connect_length, connect_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(connect_length, 16);
+            assert_eq!(connect_client.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+            let mut connect_response = [0_u8; 16];
+            connect_response[4..8].copy_from_slice(&packet[12..16]);
+            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+            tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let (announce_length, announce_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(announce_length, 98);
+            assert_eq!(announce_client.ip(), connect_client.ip());
+            assert_eq!(&packet[80..84], &0_u32.to_be_bytes());
+
+            let mut announce_response = [0_u8; 20];
+            announce_response[3] = 1;
+            announce_response[4..8].copy_from_slice(&packet[12..16]);
+            announce_response[8..12].copy_from_slice(&30_u32.to_be_bytes());
+            tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let tracker_url = format!("udp://{tracker_address}/announce");
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 3,
+            downloaded: 4,
+            left: 5,
+            event: None,
+        };
+        let mut tiers = vec![vec![tracker_url.clone()]];
+        let mut started_trackers = HashSet::from([tracker_url]);
+
+        let (_, response) = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.request_periodic_tiers(
+                &mut tiers,
+                &["127.0.0.1".parse().unwrap()],
+                &request,
+                &mut started_trackers,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            response,
+            TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 30,
+                peers: Vec::new(),
+            })
+        );
+        mock_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_announce_uses_configured_udp_source_and_latest_stats() {
+        let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut packet = [0_u8; 98];
+            let (connect_length, connect_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(connect_length, 16);
+            assert_eq!(connect_client.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+            let mut connect_response = [0_u8; 16];
+            connect_response[4..8].copy_from_slice(&packet[12..16]);
+            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+            tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let (announce_length, announce_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(announce_length, 98);
+            assert_eq!(announce_client.ip(), connect_client.ip());
+            assert_eq!(&packet[56..64], &5_u64.to_be_bytes());
+            assert_eq!(&packet[64..72], &0_u64.to_be_bytes());
+            assert_eq!(&packet[72..80], &2_u64.to_be_bytes());
+            assert_eq!(&packet[80..84], &1_u32.to_be_bytes());
+
+            let mut announce_response = [0_u8; 20];
+            announce_response[3] = 1;
+            announce_response[4..8].copy_from_slice(&packet[12..16]);
+            announce_response[8..12].copy_from_slice(&30_u32.to_be_bytes());
+            tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let tracker_url = format!("udp://{tracker_address}/announce");
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 5,
+            event: None,
+        };
+        let mut tiers = vec![vec![tracker_url.clone()]];
+        let mut started_trackers = HashSet::from([tracker_url]);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.request_completed_from_sources(
+                &mut tiers,
+                &mut started_trackers,
+                &["127.0.0.1".parse().unwrap()],
+                &request,
+                TrackerTransferStats {
+                    downloaded: 5,
+                    uploaded: 2,
+                    left: 0,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(result, Some((_, TrackerResponse::Success(_)))));
+        mock_tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_announce_uses_configured_udp_source_and_latest_stats() {
+        let tracker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker_address = tracker.local_addr().unwrap();
+        let mock_tracker = tokio::spawn(async move {
+            let mut packet = [0_u8; 98];
+            let (connect_length, connect_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(connect_length, 16);
+            assert_eq!(connect_client.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+            let mut connect_response = [0_u8; 16];
+            connect_response[4..8].copy_from_slice(&packet[12..16]);
+            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+            tracker
+                .send_to(&connect_response, connect_client)
+                .await
+                .unwrap();
+
+            let (announce_length, announce_client) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(announce_length, 98);
+            assert_eq!(announce_client.ip(), connect_client.ip());
+            assert_eq!(&packet[56..64], &5_u64.to_be_bytes());
+            assert_eq!(&packet[64..72], &3_u64.to_be_bytes());
+            assert_eq!(&packet[72..80], &2_u64.to_be_bytes());
+            assert_eq!(&packet[80..84], &3_u32.to_be_bytes());
+
+            let mut announce_response = [0_u8; 20];
+            announce_response[3] = 1;
+            announce_response[4..8].copy_from_slice(&packet[12..16]);
+            announce_response[8..12].copy_from_slice(&30_u32.to_be_bytes());
+            tracker
+                .send_to(&announce_response, announce_client)
+                .await
+                .unwrap();
+        });
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        let tracker_url = format!("udp://{tracker_address}/announce");
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let (_shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(true);
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.run_periodic_announces(
+                vec![vec![tracker_url.clone()]],
+                HashSet::from([tracker_url]),
+                vec!["127.0.0.1".parse().unwrap()],
+                &request,
+                TrackerResponse::Success(TrackerResponseSuccessInfo {
+                    interval: 30,
+                    peers: Vec::new(),
+                }),
+                &TokioTrackerSleeper,
+                tokio::sync::watch::channel(TrackerTransferStats {
+                    downloaded: 5,
+                    uploaded: 2,
+                    left: 3,
+                })
+                .1,
+                shutdown_receiver,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(response, TrackerResponse::Success(_)));
+        mock_tracker.await.unwrap();
     }
 
     #[tokio::test]
@@ -818,6 +1610,7 @@ mod tests {
             manager.run_periodic_announces(
                 tiers,
                 started_trackers,
+                Vec::new(),
                 &request,
                 initial_response,
                 &sleeper,
@@ -1149,6 +1942,7 @@ mod tests {
             .run_periodic_announces(
                 vec![vec!["http://tracker.example/announce".to_string()]],
                 HashSet::from(["http://tracker.example/announce".to_string()]),
+                Vec::new(),
                 &request,
                 initial_response,
                 &sleeper,
@@ -1224,6 +2018,7 @@ mod tests {
                     "http://winner/announce".to_string(),
                 ]],
                 HashSet::from(["http://first/announce".to_string()]),
+                Vec::new(),
                 &request,
                 initial_response,
                 &sleeper,
@@ -1312,6 +2107,7 @@ mod tests {
             .run_periodic_announces(
                 vec![vec!["http://active/announce".to_string()]],
                 HashSet::from(["http://active/announce".to_string()]),
+                Vec::new(),
                 &request,
                 initial_response,
                 &sleeper,
@@ -1368,6 +2164,7 @@ mod tests {
             .request_event_to_started_trackers(
                 &mut tiers,
                 &mut started,
+                None,
                 &request,
                 TrackerAnnouncementEvent::Stopped,
             )

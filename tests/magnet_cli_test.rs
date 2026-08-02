@@ -386,7 +386,9 @@ async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
 }
 
 #[tokio::test]
-async fn cli_downloads_magnet_file_from_http_tracker_peer() {
+async fn cli_downloads_magnet_file_from_http_tracker_ipv6_peer() {
+    use std::net::{Ipv6Addr, SocketAddr};
+
     let piece = b"world";
     let raw_info = BencodeValue::Dict(BTreeMap::from([
         (
@@ -408,8 +410,10 @@ async fn cli_downloads_magnet_file_from_http_tracker_peer() {
     ]))
     .encode();
     let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
-    let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let peer_address = peer_listener.local_addr().unwrap();
+    let peer_listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V6(peer_address) = peer_listener.local_addr().unwrap() else {
+        unreachable!();
+    };
     let tracker_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let tracker_address = tracker_listener.local_addr().unwrap();
 
@@ -431,8 +435,8 @@ async fn cli_downloads_magnet_file_from_http_tracker_peer() {
         assert!(request.contains("event=started"));
         assert!(request.contains("left=1"));
         let body = [
-            b"d8:intervali1800e5:peers6:".as_slice(),
-            &[127, 0, 0, 1],
+            b"d8:intervali1800e5:peers0:6:peers618:".as_slice(),
+            &peer_address.ip().octets(),
             &peer_address.port().to_be_bytes(),
             b"e",
         ]

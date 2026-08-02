@@ -10,7 +10,7 @@ use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::FileManager;
 use crate::peer::session::SharedDownloadState;
 use crate::torrent_runner::{
-    PreparedTorrent, prepare_torrent_with_dht_handle, run_prepared_torrent,
+    PreparedTorrent, prepare_torrent_with_dht_handle_and_peer_listener, run_prepared_torrent,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -40,6 +40,7 @@ struct TorrentTaskEntry {
 pub struct TorrentTaskManager {
     tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
     dht_runtime: Option<DhtRuntimeHandle>,
+    peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
 }
 
 impl TorrentTaskManager {
@@ -51,6 +52,7 @@ impl TorrentTaskManager {
         Self {
             tasks: Arc::default(),
             dht_runtime: Some(dht_runtime),
+            peer_listener: Arc::default(),
         }
     }
 
@@ -92,11 +94,24 @@ impl TorrentTaskManager {
     {
         let shared_state = Arc::clone(&prepared.input.shared_state);
         let id = shared_state.lock().await.file_manager.file().id.clone();
+        let info_hash = prepared.input.info_hash;
+        let peer_listener = prepared.input.listener.clone();
+        let failed_start_listener = peer_listener.clone();
         let (shutdown, _) = watch::channel(false);
-        self.start_shared(id.clone(), shared_state, shutdown, move |_, shutdown| {
-            runner(prepared, shutdown)
-        })
-        .await?;
+        let start = self
+            .start_shared(id.clone(), shared_state, shutdown, move |_, shutdown| {
+                let peer_listener = peer_listener.clone();
+                async move {
+                    let result = runner(prepared, shutdown).await;
+                    peer_listener.unregister(&info_hash).await;
+                    result
+                }
+            })
+            .await;
+        if let Err(error) = start {
+            failed_start_listener.unregister(&info_hash).await;
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -105,11 +120,34 @@ impl TorrentTaskManager {
         source: String,
         download_directory: PathBuf,
     ) -> Result<String, String> {
-        let prepared =
-            prepare_torrent_with_dht_handle(source, download_directory, self.dht_runtime.clone())
-                .await
-                .map_err(|error| error.to_string())?;
+        let peer_listener = self.peer_listener().await?;
+        let prepared = prepare_torrent_with_dht_handle_and_peer_listener(
+            source,
+            download_directory,
+            self.dht_runtime.clone(),
+            peer_listener,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         self.start_prepared(prepared).await
+    }
+
+    async fn peer_listener(&self) -> Result<crate::peer::session::SharedPeerListener, String> {
+        let mut peer_listener = self.peer_listener.lock().await;
+        if let Some(listener) = peer_listener.as_ref() {
+            return Ok(listener.clone());
+        }
+        let listener = crate::peer::session::SharedPeerListener::bind(
+            "0.0.0.0"
+                .parse()
+                .map_err(|error| format!("invalid peer listener IP: {error}"))?,
+            &[6881, 6882, 6883, 0],
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        .map_err(|error| format!("failed to bind shared peer listener: {error}"))?;
+        *peer_listener = Some(listener.clone());
+        Ok(listener)
     }
 
     async fn start_shared<F, Fut>(
@@ -243,6 +281,27 @@ mod tests {
             upload_speed: 0,
             piece_to_files_map: OnceCell::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn manager_reuses_one_peer_listener_for_all_torrents() {
+        let manager = TorrentTaskManager::new();
+
+        let first = manager.peer_listener().await.unwrap();
+        let second = manager.peer_listener().await.unwrap();
+
+        assert_eq!(first.local_addr().unwrap(), second.local_addr().unwrap());
+        assert_eq!(
+            manager
+                .peer_listener
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            first.local_addr().unwrap()
+        );
     }
 
     async fn wait_for_status(manager: &TorrentTaskManager, id: &str, expected: TorrentTaskStatus) {
@@ -383,9 +442,14 @@ mod tests {
     async fn manager_starts_prepared_torrent_with_the_same_shared_state() {
         let manager = TorrentTaskManager::new();
         let temp_dir = tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+        let listener = crate::peer::session::SharedPeerListener::bind(
+            "127.0.0.1".parse().unwrap(),
+            &[0],
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let routed_inbound = listener.register([0; 20], 20).await.unwrap();
         let shared_state = Arc::new(Mutex::new(SharedDownloadState::from_file_manager(
             file_manager("prepared"),
         )));
@@ -401,6 +465,7 @@ mod tests {
                 tracker: crate::tracker::tracker_manager::TrackerManager::new(),
                 tracker_tiers: Vec::new(),
                 started_trackers: std::collections::HashSet::new(),
+                tracker_source_ips: Vec::new(),
                 bootstrap_response: None,
                 static_peers: vec![crate::tracker::response::PeerInfo {
                     peer_id: None,
@@ -408,6 +473,7 @@ mod tests {
                     port: 6881,
                 }],
                 listener,
+                routed_inbound,
                 info_hash: [0; 20],
                 local_peer_id: [1; 20],
                 local_dht_port: None,

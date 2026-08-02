@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5 和 BEP 32 已完成；多 torrent 并发下载也已完成。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32 和 BEP 7 已完成；多 torrent 并发下载也已完成。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。BEP 53、多 torrent 并发下载和计划内 IPv4 BEP 5 均已完成并提交；独立 `bep32` 分支的计划内 DHT IPv6 已完成，当前待提交。compact IPv6 peer/node、KRPC 双地址族字段、双族 iterative lookup/announce、actor 双 socket、IPv6 routing/refresh/snapshot、peer store/TTL、`PORT` 候选验证及 CLI `--dht-seed6` 均已闭环；`values6` 到 IPv6 TCP peer 的 metadata/piece 下载、announce 与缓存实战已通过。收尾审计中 646 个 lib 测试及 `tests/` 下 10 个集成 target 全部通过；公网 bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。计划内 BEP 32 已在 `de9c8dd` 提交；独立 `bep07` 分支的计划内 BEP 7 已完成，当前待提交。`peers6` 解析、HTTP/UDP IPv6 tracker、显式多来源 bind、稳定 announce key、全部 announce lifecycle 及单 `TcpListener` 多 torrent info-hash 路由均已闭环；HTTP 显式来源使用禁用代理的直连 client。收尾验证中 674 个 lib 测试、5 个 CLI 测试及 `tests/` 下 10 个集成 target 全部通过。BEP 15 UDP response 继续按规范解析 6 字节 IPv4 peers，不套用 HTTP `peers6`。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
