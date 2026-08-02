@@ -783,7 +783,18 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
     let output_path = download_directory.path().join("resume-magnet.bin");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(b"helloworld") {
+            let output_completed =
+                tokio::fs::read(&output_path).await.ok().as_deref() == Some(b"helloworld");
+            let state_completed = tokio::fs::read(&task_state_path)
+                .await
+                .ok()
+                .and_then(|encoded| serde_json::from_slice::<FileItem>(&encoded).ok())
+                .is_some_and(|file| {
+                    file.verified_pieces == vec![true, true]
+                        && file.downloaded == 10
+                        && file.left == 0
+                });
+            if output_completed && state_completed {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1031,7 +1042,18 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if tokio::fs::read(&second_path).await.ok().as_deref() == Some(pieces[1]) {
+            let output_completed =
+                tokio::fs::read(&second_path).await.ok().as_deref() == Some(pieces[1]);
+            let state_completed = tokio::fs::read(&task_state_path)
+                .await
+                .ok()
+                .and_then(|encoded| serde_json::from_slice::<FileItem>(&encoded).ok())
+                .is_some_and(|file| {
+                    file.selected_pieces == vec![true, true]
+                        && file.verified_pieces == vec![true, true]
+                        && file.left == 0
+                });
+            if output_completed && state_completed {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

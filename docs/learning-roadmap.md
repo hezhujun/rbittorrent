@@ -604,7 +604,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 补齐 BEP 7 多地址 announce key：`TrackerManager` 为每个 torrent session 生成一次随机 `u32`，同时注入 source-bound UDP client pool，并在每个 source-aware HTTP URL 上追加同一个十进制 `key`；普通未配置来源的 HTTP 路径保持不变。HTTP 多来源测试确认 3 个去重来源的 key 存在、相等且可解析为 32-bit 整数，满足多接口统计身份稳定性。
 - [x] 修复 IPv6 `--tracker-source` 被默认 IPv4 peer listener 拒绝的问题：preparation 根据来源地址族选择 wildcard listener，空列表/纯 IPv4 保持 `0.0.0.0`，纯 IPv6 改为 `[::]`；共享 listener 当前仍只绑定一个地址族，因此混合 IPv4/IPv6 来源在绑定前明确拒绝，不依赖平台相关的 IPv4-mapped IPv6 行为。纯函数测试覆盖三种选择及混合错误，真实 `[::]:0` 测试确认 `::1` 来源通过 listener scope 校验。
 - [x] 将进程内多 torrent 改为共用一个 `TcpListener`：`SharedPeerListener` 以 `Arc` 持有唯一 socket 和 info-hash 路由表，后台统一 accept 并预读 68 字节 handshake，再把 stream、远端地址和原始 handshake 投递给对应 torrent；torrent continuation 不重复读取 handshake，继续复用 bitfield、DHT `PORT`、扩展握手及 session 状态机。`TorrentTaskManager` 首次启动时在异步锁内 bind，后续任务 clone 同一句柄并注册独立有界 receiver，任务结束注销路由。真实 TCP 测试覆盖单端口双 info hash 路由、continuation 回写和 manager listener 复用。
-- [x] 完成 BEP 7 分支收尾审计：674 个 lib 测试、5 个 CLI 测试及 `tests/` 下 10 个集成 target 全部通过。完整回归覆盖 IPv4/IPv6 tracker、source-aware started/periodic/completed/stopped、magnet CLI、双 torrent 并发下载与共享 listener 路由；计划内 BEP 7 到此完成，当前待提交。
+- [x] 完成 BEP 7 分支收尾审计并提交 `b84a42a`：674 个 lib 测试、5 个 CLI 测试及 `tests/` 下 10 个集成 target 全部通过。完整回归覆盖 IPv4/IPv6 tracker、source-aware started/periodic/completed/stopped、magnet CLI、双 torrent 并发下载与共享 listener 路由；计划内 BEP 7 到此完成。
 
 测试速度优化（不缩短生产 timeout）：
 
@@ -612,6 +612,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 拆分 `manager_starts_torrent_from_source_and_does_not_register_invalid_source`：missing source 与“不注册任务”保留为模块单元测试；有效 source 迁到 `tests/task_manager_tools_test.rs`，测试内启动 `tools/bep03-lab/tracker.mjs`，使用工具已有的 BEP 15 UDP fixture 等待真实 `peer started` announce 后验证注册/共享状态。原 HTTP fixture 的约 13.5s 耗时来自 `reqwest::Client::new()` 读取系统代理而非测试行为；改用同一真实工具的 UDP 路径后约 0.39s，且不改变生产代理配置或 timeout。
 - [x] 优化 lifecycle 的 PEX 集成式单元测试：初始 peer 不再固定保活 1s，而是通过共享 `Notify` 等待 introduced peer 完成握手；保持“初始连接在线直到 PEX peer 连通”的因果关系，不缩短生产 timeout。
 - [x] 重新测量全部单元测试：550 个测试由约 10.8s 降至约 0.59s（约 94.5%）；剩余波动主要来自真实 DHT TTL 跨秒验证。为避免仅追求计时而引入测试时钟架构，速度专项到此结束，恢复 `tools/bep05-lab`。
+- [x] 修复 magnet CLI 二次启动测试的持久化竞态：piece 文件写入先于 `.rbittorrent` 状态保存，原测试只等待输出文件后立即杀进程，可能打断状态原子保存；cached-peer resume 与 BEP 53 selection 两条测试现在同时等待输出内容和最终持久化字段，再终止子进程。
 
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 
@@ -620,7 +621,6 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - 更大的读缓冲、并行哈希和内存预分配策略。
 - 多 peer 并行调度、稀有优先、endgame 优化。
 - 错误类型统一、模块重构和公共 API 美化。
-- magnet CLI 的二次启动测试在完整并行运行中偶发看到第二项选择尚未落盘（已出现于 selection 与 cached-peer resume 两条案例），单独复跑通过；后续单独诊断共享的状态持久化等待条件。
 - 清理严格 `cargo clippy --all-targets -- -D warnings` 报告的历史 lint；当前包含旧模块的类型复杂度、参数数量、可简化控制流和 API 风格提示，不在 BEP 9 收尾中穿插重构。
 - 数据库/更复杂的任务持久化。
 
