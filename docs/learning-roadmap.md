@@ -615,6 +615,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 修复 magnet CLI 二次启动测试的持久化竞态：piece 文件写入先于 `.rbittorrent` 状态保存，原测试只等待输出文件后立即杀进程，可能打断状态原子保存；cached-peer resume 与 BEP 53 selection 两条测试现在同时等待输出内容和最终持久化字段，再终止子进程。
 - [x] 开始逐项清理严格 clippy：piece 随机写入的两个 `OpenOptions` 明确使用 `truncate(false)`，记录必须保留同一文件内其他 piece 的语义；单文件乱序 piece 与多文件跨边界回归测试覆盖两条路径。
 - [x] 统一 compact peer/contact 记录长度校验：IPv4 6 字节与 IPv6 18 字节列表改用 `usize::is_multiple_of` 表达整记录边界，保留截断记录与零端口拒绝语义，并消除 3 个 `manual_is_multiple_of` lint。
+- [x] 将 BEP 15 UDP tracker protocol ID 的 `u64` 十六进制字面量按等宽组改写为 `0x0417_2710_1980`；数值与 connect request 的 8 字节大端 wire 格式不变，消除 `unusual_byte_groupings` lint。
 
 本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
 

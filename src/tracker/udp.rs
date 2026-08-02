@@ -12,7 +12,7 @@ use crate::tracker::response::{
 use tokio::net::{UdpSocket, lookup_host};
 use url::{Host, Url};
 
-pub const UDP_TRACKER_PROTOCOL_ID: u64 = 0x4172_7101_980;
+pub const UDP_TRACKER_PROTOCOL_ID: u64 = 0x0417_2710_1980;
 const CONNECT_ACTION: u32 = 0;
 const CONNECT_PACKET_LENGTH: usize = 16;
 const ANNOUNCE_ACTION: u32 = 1;
