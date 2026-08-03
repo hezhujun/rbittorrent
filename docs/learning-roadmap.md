@@ -617,7 +617,11 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 统一 compact peer/contact 记录长度校验：IPv4 6 字节与 IPv6 18 字节列表改用 `usize::is_multiple_of` 表达整记录边界，保留截断记录与零端口拒绝语义，并消除 3 个 `manual_is_multiple_of` lint。
 - [x] 将 BEP 15 UDP tracker protocol ID 的 `u64` 十六进制字面量按等宽组改写为 `0x0417_2710_1980`；数值与 connect request 的 8 字节大端 wire 格式不变，消除 `unusual_byte_groupings` lint。
 
-本地资料目前收录上述 16 个 BEP。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP；不会在基础下载链路尚未工作时扩大范围。
+## BEP 14：Local Service Discovery
+
+- [x] 实现 LSD announce 纯 codec：编码和解析 `BT-SEARCH * HTTP/1.1`、固定 IPv4/IPv6 multicast `Host`、非零十进制 `Port`、一个或多个 40 字符十六进制 `Infohash` 及可选原始字节 `cookie`；未知 header 忽略、header 名大小写不敏感，并拒绝 CR/LF 注入和超过 1400 字节的数据包。4 个纯测试覆盖双地址族、多 info hash、正常往返与错误边界；尚未接 UDP multicast socket。
+
+本地资料目前收录 16 个 BEP；其中 12 个已完成，BEP 14 正在实现，后续还有 BEP 27、BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
 
 ## 暂缓的优化清单
 

@@ -5,6 +5,7 @@ pub mod dht;
 pub mod file_manager;
 pub mod lifecycle;
 pub mod logging;
+pub mod lsd;
 pub mod magnet;
 pub mod magnet_bootstrap;
 pub mod metainfo;
