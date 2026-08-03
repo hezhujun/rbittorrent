@@ -620,8 +620,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 ## BEP 14：Local Service Discovery
 
 - [x] 实现 LSD announce 纯 codec：编码和解析 `BT-SEARCH * HTTP/1.1`、固定 IPv4/IPv6 multicast `Host`、非零十进制 `Port`、一个或多个 40 字符十六进制 `Infohash` 及可选原始字节 `cookie`；未知 header 忽略、header 名大小写不敏感，并拒绝 CR/LF 注入和超过 1400 字节的数据包。4 个纯测试覆盖双地址族、多 info hash、正常往返与错误边界；尚未接 UDP multicast socket。
+- [x] 增加进程共享的 IPv4/IPv6 LSD socket 原语：生产构造器分别绑定 UDP 6771 并加入 `239.192.152.143` 或指定 interface index 的 `ff15::efc0:988f`，发送目标固定为对应 multicast group；接收候选使用 UDP source IP 与 announce `Port`，不传播临时 UDP 源端口，并按原始 cookie 过滤自身回环。双 loopback UDP 测试覆盖两族真实 send/recv 和统一候选转换。
+- [x] 实现纯 `LsdAnnounceScheduler`：活跃 info hash 按首次出现去重，尽量合并进不超过 1400 字节的单包；装不下时按游标分批且至少间隔 1 分钟，完整覆盖一轮后等待 5 分钟，空集合不发送。显式时钟测试覆盖两项完整周期、30 项分包、59/60 秒边界和轮询推进；尚未接任务注册与后台循环。
+- [x] 实现共享 LSD runtime 与 info-hash router：torrent 注册取得独立有界 peer receiver，未知/重复 info hash 不串线，注销后停止投递；后台在首个注册或周期 tick 上用共享 scheduler 发包，接收端过滤自身 cookie、非法来源及错误地址族，再按 UDP source IP + announce Port 转为统一 `PeerInfo`。真实 loopback UDP 测试覆盖首包发送、入站路由、注销、双 torrent 隔离与 runtime shutdown。
+- [x] 将 LSD receiver 接入 tracker/static 两类下载 lifecycle 的统一 peer batch sender，继续复用 endpoint 去重、连接上限、握手校验和失败记录；转发任务随 torrent shutdown 同步退出。`TorrentTaskManager` 与共享 `TcpListener` 同样只持有一个 `SharedLsdService`，prepared task 成功、失败或停止时注销 info-hash route。
+- [x] 为 multicast listener 使用 `SO_REUSEADDR`，Unix 同时使用 `SO_REUSEPORT`，IPv6 socket 设为 v6-only；发送前明确选择加入 group 的同一 interface。两个真实 IPv4 socket 同时复用 UDP 6771，并在 loopback `239.192.152.143` group 成功交换 announce。
+- [x] 完成 BEP 14 IPv4 本地端到端实战：本地 UDP tracker 明确返回 error，唯一 peer 通过真实 LSD multicast announce 被发现；manager 使用共享 TCP/LSD services 完成 handshake、piece 请求、SHA-1 校验、21 字节文件与任务状态持久化，约 0.13 秒完成，证明 LSD 可作为 primary peer source。IPv6 wire、socket 和 runtime 路径由 `[::1]` 双 socket 测试覆盖；实际 site-local multicast 仍依赖部署环境提供有效 interface index。
+- [x] 完成 BEP 14 分支收尾审计：693 个 lib 测试、5 个 CLI 测试及 `tests/` 下 11 个集成 target 全部通过；`cargo check --all-targets`、`cargo fmt --check` 与 `git diff --check` 通过，当前待提交。
 
-本地资料目前收录 16 个 BEP；其中 12 个已完成，BEP 14 正在实现，后续还有 BEP 27、BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
+本地资料目前收录 16 个 BEP；其中 13 个已完成，后续还有 BEP 27、BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
 
 ## 暂缓的优化清单
 

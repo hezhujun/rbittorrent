@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32 和 BEP 7 已完成；多 torrent 并发下载也已完成，当前学习 BEP 14。
+- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32、BEP 7 和 BEP 14 已完成；多 torrent 并发下载也已完成。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 12 个完成；BEP 32 已在 `de9c8dd` 提交，BEP 7 已在 `b84a42a` 提交，当前独立 `bep14` 分支开始实现 Local Service Discovery。首个纯 codec 步骤已覆盖 `BT-SEARCH` 请求行、IPv4/IPv6 multicast Host、十进制 Port、重复 40 位十六进制 Infohash、原始 cookie、未知 header 和 1400 字节上限；尚未接 multicast socket 与 torrent 生命周期。BEP 27、BEP 47 和 BEP 29 后续实现。公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 13 个完成；BEP 32 已在 `de9c8dd` 提交，BEP 7 已在 `b84a42a` 提交，当前独立 `bep14` 分支的 Local Service Discovery 已完成并通过收尾验证，待提交。codec、IPv4/IPv6 socket、1400 字节分包、1/5 分钟调度、共享 runtime、info-hash 路由、cookie/来源过滤及下载 lifecycle 均已闭环；真实 IPv4 multicast primary-source 下载实战通过，IPv6 site-local multicast 运行时需要部署环境提供有效 interface index。收尾验证为 693 个 lib 测试、5 个 CLI 测试及 `tests/` 下 11 个集成 target 全部通过。BEP 27、BEP 47 和 BEP 29 后续实现。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 

@@ -17,6 +17,7 @@ use crate::dht::runtime::{
 };
 use crate::file_manager::{FileDownloadStatus, FileItem, FileManager, RuntimeDataManager};
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
+use crate::lsd::SharedLsdService;
 use crate::magnet::MagnetLink;
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
@@ -39,6 +40,8 @@ pub struct TorrentTaskInput {
     pub info_hash: [u8; 20],
     pub local_peer_id: [u8; 20],
     pub local_dht_port: Option<u16>,
+    pub lsd_service: SharedLsdService,
+    pub lsd_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
     pub dht_runtime: Option<DhtRuntimeHandle>,
     pub initial_dht_candidates: Vec<std::net::SocketAddr>,
     pub initial_verified_dht_nodes: Vec<CompactNode>,
@@ -301,6 +304,7 @@ pub async fn prepare_torrent_with_dht_and_tracker_sources(
         dht_runtime.map(DhtDiscoverySource::Direct),
         tracker_source_ips,
         None,
+        None,
     )
     .await
 }
@@ -316,6 +320,7 @@ pub async fn prepare_torrent_with_dht_handle(
         dht_runtime.map(DhtDiscoverySource::Shared),
         Vec::new(),
         None,
+        None,
     )
     .await
 }
@@ -326,12 +331,30 @@ pub async fn prepare_torrent_with_dht_handle_and_peer_listener(
     dht_runtime: Option<DhtRuntimeHandle>,
     peer_listener: SharedPeerListener,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
+    prepare_torrent_with_dht_handle_and_services(
+        source,
+        download_directory,
+        dht_runtime,
+        peer_listener,
+        None,
+    )
+    .await
+}
+
+pub async fn prepare_torrent_with_dht_handle_and_services(
+    source: String,
+    download_directory: PathBuf,
+    dht_runtime: Option<DhtRuntimeHandle>,
+    peer_listener: SharedPeerListener,
+    lsd_service: Option<SharedLsdService>,
+) -> Result<PreparedTorrent, Box<dyn Error>> {
     prepare_torrent_with_discovery(
         source,
         download_directory,
         dht_runtime.map(DhtDiscoverySource::Shared),
         Vec::new(),
         Some(peer_listener),
+        lsd_service,
     )
     .await
 }
@@ -347,6 +370,7 @@ async fn prepare_torrent_with_discovery(
     mut dht_runtime: Option<DhtDiscoverySource>,
     configured_tracker_source_ips: Vec<std::net::IpAddr>,
     shared_peer_listener: Option<SharedPeerListener>,
+    shared_lsd_service: Option<SharedLsdService>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     tracing::info!(
         source = %source,
@@ -363,6 +387,15 @@ async fn prepare_torrent_with_discovery(
         }
     };
     let listener_address = listener.local_addr()?;
+    let lsd_service = match shared_lsd_service {
+        Some(service) => {
+            if service.listener_port() != listener_address.port() {
+                return Err("shared LSD service port does not match peer listener".into());
+            }
+            service
+        }
+        None => SharedLsdService::bind(listener_address).await?,
+    };
     let tracker_source_ips =
         validate_tracker_source_ips(listener_address, &configured_tracker_source_ips)?;
     let local_peer_id = create_peer_id();
@@ -556,6 +589,13 @@ async fn prepare_torrent_with_discovery(
     ));
     let runtime_data_manager = Arc::new(runtime_data_manager);
     let routed_inbound = listener.register(info_hash, 20).await?;
+    let lsd_peers = match lsd_service.register(info_hash, 20).await {
+        Ok(peers) => peers,
+        Err(error) => {
+            listener.unregister(&info_hash).await;
+            return Err(std::io::Error::other(error).into());
+        }
+    };
 
     tracing::info!(
         info_hash = %hex::encode(info_hash),
@@ -576,6 +616,8 @@ async fn prepare_torrent_with_discovery(
             info_hash,
             local_peer_id,
             local_dht_port,
+            lsd_service,
+            lsd_peers: Some(lsd_peers),
             dht_runtime: shared_dht_runtime,
             initial_dht_candidates: initial_dht_collection.candidates,
             initial_verified_dht_nodes: initial_dht_collection.verified_nodes,
@@ -595,10 +637,12 @@ pub async fn run_prepared_torrent(
     let listener_address = prepared.listener_address;
     let info_hash = prepared.input.info_hash;
     let listener = prepared.input.listener.clone();
+    let lsd_service = prepared.input.lsd_service.clone();
     let result = run_torrent_task(prepared.input, shutdown)
         .await
         .map_err(|error| error.to_string());
     listener.unregister(&info_hash).await;
+    lsd_service.unregister(&info_hash).await;
     let mut result = result.map_err(std::io::Error::other)?;
     result.listener_address = listener_address;
     Ok(result)
@@ -615,6 +659,8 @@ pub async fn run_torrent_task(
         std::mem::take(&mut input.initial_dht_candidate_failures);
     let (dht_candidates, dht_candidate_collector) =
         start_dht_candidate_collector(input.dht_runtime.clone());
+    let lsd_peers = input.lsd_peers.take();
+    let has_lsd_peer_source = lsd_peers.is_some();
     let file = input.shared_state.lock().await.file_manager.file().clone();
 
     let mut tracker_request = TrackerRequestParam {
@@ -632,7 +678,7 @@ pub async fn run_torrent_task(
     let initial_response = match (input.bootstrap_response, input.static_peers.is_empty()) {
         (Some(response), _) => Some(response),
         (None, true) => {
-            let (tracker_url, response) = if input.tracker_source_ips.is_empty() {
+            let announce = if input.tracker_source_ips.is_empty() {
                 input
                     .tracker
                     .request_tiers(
@@ -640,7 +686,7 @@ pub async fn run_torrent_task(
                         &tracker_request,
                         &mut input.started_trackers,
                     )
-                    .await?
+                    .await
             } else {
                 input
                     .tracker
@@ -650,10 +696,19 @@ pub async fn run_torrent_task(
                         &tracker_request,
                         &mut input.started_trackers,
                     )
-                    .await?
+                    .await
             };
-            tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
-            Some(response)
+            match announce {
+                Ok((tracker_url, response)) => {
+                    tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
+                    Some(response)
+                }
+                Err(error) if has_lsd_peer_source => {
+                    tracing::warn!(%error, "initial tracker announce failed; continuing with LSD");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         }
         (None, false) => None,
     };
@@ -683,6 +738,7 @@ pub async fn run_torrent_task(
                 input.local_peer_id,
                 input.local_dht_port,
                 dht_candidates,
+                lsd_peers,
                 input.verified_metadata,
                 file,
                 Some(Arc::clone(&input.shared_state)),
@@ -707,6 +763,7 @@ pub async fn run_torrent_task(
                 input.local_peer_id,
                 input.local_dht_port,
                 dht_candidates,
+                lsd_peers,
                 input.verified_metadata,
                 file,
                 Some(Arc::clone(&input.shared_state)),

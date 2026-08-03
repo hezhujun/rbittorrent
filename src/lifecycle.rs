@@ -18,6 +18,39 @@ use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, Tracker
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
 const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
+async fn forward_discovered_peers(
+    mut discovered: tokio::sync::mpsc::Receiver<PeerInfo>,
+    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            peer = discovered.recv() => match peer {
+                Some(peer) => {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return Ok(());
+                            }
+                        }
+                        sent = peer_batches.send(vec![peer]) => {
+                            sent.map_err(|_| "peer batch receiver was dropped".to_string())?;
+                        }
+                    }
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
 pub struct Bep03LifecycleResult {
     pub latest_tracker_response: TrackerResponse,
     pub peer_service: PeerServiceResult,
@@ -519,6 +552,7 @@ pub async fn run_bep03_lifecycle<C, S>(
     local_peer_id: [u8; 20],
     local_dht_port: Option<u16>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
+    discovered_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -569,6 +603,13 @@ where
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(tracker_peers).await?;
+    let discovered_peer_forwarder = discovered_peers.map(|discovered| {
+        tokio::spawn(forward_discovered_peers(
+            discovered,
+            peer_batch_sender.clone(),
+            shutdown.subscribe(),
+        ))
+    });
     let pex_peer_batches = peer_batch_sender.clone();
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -690,6 +731,9 @@ where
             (tracker.await, peer_result)
         }
     };
+    if let Some(forwarder) = discovered_peer_forwarder {
+        forwarder.await??;
+    }
     let outbound_failures = connector.await??;
 
     Ok(Bep03LifecycleResult {
@@ -710,6 +754,7 @@ pub async fn run_static_peer_lifecycle(
     local_peer_id: [u8; 20],
     local_dht_port: Option<u16>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
+    discovered_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -752,6 +797,13 @@ pub async fn run_static_peer_lifecycle(
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(peers.clone()).await?;
+    let discovered_peer_forwarder = discovered_peers.map(|discovered| {
+        tokio::spawn(forward_discovered_peers(
+            discovered,
+            peer_batch_sender.clone(),
+            shutdown.subscribe(),
+        ))
+    });
     let retryable_endpoints = peers
         .iter()
         .map(|peer| (peer.ip.clone(), peer.port))
@@ -833,6 +885,9 @@ pub async fn run_static_peer_lifecycle(
     let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
     reconnect.await??;
+    if let Some(forwarder) = discovered_peer_forwarder {
+        forwarder.await??;
+    }
     let outbound_failures = connector.await??;
 
     Ok(StaticPeerLifecycleResult {
@@ -853,6 +908,58 @@ mod tests {
     use once_cell::sync::OnceCell;
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn discovered_peer_forwarder_emits_batches_and_stops_on_shutdown() {
+        let (discovered_sender, discovered_receiver) = tokio::sync::mpsc::channel(1);
+        let (batch_sender, mut batch_receiver) = tokio::sync::mpsc::channel(1);
+        let (shutdown, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let peer = PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.1".to_string(),
+            port: 6881,
+        };
+        let forwarder = tokio::spawn(forward_discovered_peers(
+            discovered_receiver,
+            batch_sender,
+            shutdown_receiver,
+        ));
+
+        discovered_sender.send(peer.clone()).await.unwrap();
+        assert_eq!(batch_receiver.recv().await, Some(vec![peer]));
+        shutdown.send(true).unwrap();
+        forwarder.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovered_peer_forwarder_stops_while_batch_channel_is_full() {
+        let (discovered_sender, discovered_receiver) = tokio::sync::mpsc::channel(1);
+        let (batch_sender, _batch_receiver) = tokio::sync::mpsc::channel(1);
+        batch_sender.send(Vec::new()).await.unwrap();
+        let (shutdown, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let forwarder = tokio::spawn(forward_discovered_peers(
+            discovered_receiver,
+            batch_sender,
+            shutdown_receiver,
+        ));
+        discovered_sender
+            .send(PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.1".to_string(),
+                port: 6881,
+            })
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+
+        shutdown.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
     use url::Url;
@@ -1097,6 +1204,7 @@ mod tests {
             None,
             [1; 20],
             [2; 20],
+            None,
             None,
             None,
             None,
@@ -1613,6 +1721,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             file,
             None,
             64,
@@ -1752,6 +1861,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 file,
                 None,
                 1024,
@@ -1851,6 +1961,7 @@ mod tests {
                 None,
                 info_hash,
                 local_peer_id,
+                None,
                 None,
                 None,
                 None,
