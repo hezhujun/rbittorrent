@@ -1660,6 +1660,7 @@ mod tests {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: name.to_string(),
                     piece_length,
@@ -1698,6 +1699,7 @@ mod tests {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: "piece.bin".to_string(),
                     piece_length: 5,
@@ -1816,6 +1818,7 @@ mod tests {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: "bundle".to_string(),
                     piece_length: 5,

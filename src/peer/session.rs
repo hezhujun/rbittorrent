@@ -265,6 +265,7 @@ impl PendingUploadRequests {
 pub struct PeerSession<S> {
     stream: S,
     admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    tracker_generation: Option<u64>,
     pub state: PeerState,
     pending_uploads: PendingUploadRequests,
     active_download: Option<PieceDownloadPlan>,
@@ -489,6 +490,7 @@ where
         Self {
             stream,
             admission_permit: None,
+            tracker_generation: None,
             state,
             pending_uploads: PendingUploadRequests::default(),
             active_download: None,
@@ -516,6 +518,10 @@ where
 
     pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
         self.admission_permit = Some(permit);
+    }
+
+    pub fn set_tracker_generation(&mut self, generation: u64) {
+        self.tracker_generation = Some(generation);
     }
 
     pub fn remote_extension_id(&self, name: &[u8]) -> Option<u8> {
@@ -1563,6 +1569,38 @@ pub async fn connect_peer_session_with_ports(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
+    connect_peer_session_with_policy(
+        peer,
+        info_hash,
+        local_peer_id,
+        local_metadata_size,
+        local_listen_port,
+        local_dht_port,
+        true,
+        local_verified_pieces,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_peer_session_with_policy(
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
+    local_dht_port: Option<u16>,
+    allow_pex: bool,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
     if peer.peer_id == Some(local_peer_id) {
         return Err("peer id matches local peer id".into());
     }
@@ -1575,6 +1613,7 @@ pub async fn connect_peer_session_with_ports(
         local_metadata_size,
         local_listen_port,
         local_dht_port,
+        allow_pex,
         Some(local_verified_pieces),
         false,
         handshake_timeout,
@@ -1608,6 +1647,7 @@ pub async fn download_metadata_from_peer(
         None,
         None,
         None,
+        true,
         None,
         false,
         handshake_timeout,
@@ -1677,6 +1717,7 @@ pub async fn accept_peer_session(
         local_metadata_size,
         None,
         None,
+        true,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -1693,6 +1734,7 @@ async fn accept_peer_session_with_listen_port(
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -1705,6 +1747,7 @@ async fn accept_peer_session_with_listen_port(
         local_metadata_size,
         local_listen_port,
         local_dht_port,
+        allow_pex,
         local_verified_pieces,
         handshake_timeout,
     )
@@ -1725,6 +1768,7 @@ async fn accept_routed_peer_session(
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     message_timeout: Duration,
@@ -1737,6 +1781,7 @@ async fn accept_routed_peer_session(
         local_metadata_size,
         Some(local_listen_port),
         local_dht_port,
+        allow_pex,
         local_verified_pieces,
     )
     .await?;
@@ -1755,11 +1800,13 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     message_timeout: Duration,
     accepted_peers: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64, Box<dyn Error>> {
     let mut accepted_count = 0_u64;
@@ -1811,6 +1858,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
             local_metadata_size,
             local_listen_port,
             local_dht_port,
+            allow_pex,
             local_verified_pieces,
             max_message_length,
             message_timeout,
@@ -1819,6 +1867,9 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
         {
             Ok((address, handshake, mut session)) => {
                 session.set_admission_permit(session_permit);
+                if let Some(generation) = &tracker_generation {
+                    session.set_tracker_generation(*generation.borrow());
+                }
                 channel_permit.send((address, handshake, session));
                 accepted_count = accepted_count
                     .checked_add(1)
@@ -1849,6 +1900,7 @@ pub async fn accept_next_peer_session(
         local_metadata_size,
         Some(listener.local_addr()?.port()),
         None,
+        true,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -1864,12 +1916,14 @@ pub async fn accept_peer_sessions_until_shutdown(
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
     message_timeout: Duration,
     accepted_peers: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<TcpStream>)>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64, Box<dyn Error>> {
     let mut accepted_count = 0_u64;
@@ -1919,6 +1973,7 @@ pub async fn accept_peer_sessions_until_shutdown(
                     local_metadata_size,
                     Some(local_listen_port),
                     local_dht_port,
+                    allow_pex,
                     local_verified_pieces,
                     max_message_length,
                     handshake_timeout,
@@ -1933,6 +1988,9 @@ pub async fn accept_peer_sessions_until_shutdown(
                 match session {
                     Ok((handshake, mut session)) => {
                         session.set_admission_permit(session_permit);
+                        if let Some(generation) = &tracker_generation {
+                            session.set_tracker_generation(*generation.borrow());
+                        }
                         channel_permit.send((address, handshake, session));
                         accepted_count = accepted_count
                             .checked_add(1)
@@ -1995,6 +2053,7 @@ pub async fn run_peer_sessions<S>(
     active_sessions: tokio::sync::watch::Sender<usize>,
     peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
+    tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<PeerSessionTaskResult>, String>
 where
@@ -2035,19 +2094,44 @@ where
                 let session_shutdown = shutdown.clone();
                 let peer_batches = peer_batches.clone();
                 let dht_candidates = dht_candidates.clone();
+                let mut tracker_generation = tracker_generation.clone();
+                let session_generation = session.tracker_generation.or_else(|| {
+                    tracker_generation
+                        .as_ref()
+                        .map(|generation| *generation.borrow())
+                });
                 let pex_registry = pex_registry.clone();
                 tasks.spawn(async move {
                     let pex_address = session.pex_address(remote_address);
-                    let result = session
-                        .run_with_shared_state_and_pex(
+                    let pex_context = tracker_generation
+                        .is_none()
+                        .then(|| (remote_address, pex_registry.clone()));
+                    let result = {
+                        let run = session.run_with_shared_state_and_pex(
                             &shared,
                             peer_batches.as_ref(),
                             dht_candidates.as_ref(),
                             session_shutdown,
-                            Some((remote_address, pex_registry.clone())),
-                        )
-                        .await
-                        .map_err(|error| error.to_string());
+                            pex_context,
+                        );
+                        tokio::pin!(run);
+                        loop {
+                            tokio::select! {
+                                result = &mut run => break result.map_err(|error| error.to_string()),
+                                changed = async {
+                                    tracker_generation.as_mut().unwrap().changed().await
+                                }, if tracker_generation.is_some() => {
+                                    if changed.is_err()
+                                        || tracker_generation.as_ref().is_some_and(|generation| {
+                                            Some(*generation.borrow()) != session_generation
+                                        })
+                                    {
+                                        break Err("private tracker switched; closing peer session".to_string());
+                                    }
+                                }
+                            }
+                        }
+                    };
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
                     } else if let Some(address) = session.pex_address(remote_address) {
@@ -2213,6 +2297,7 @@ pub async fn run_peer_service(
         active_sessions,
         peer_batches,
         None,
+        None,
         shutdown,
     )
     .await
@@ -2235,9 +2320,10 @@ pub async fn run_peer_service_with_shared_state(
     active_sessions: tokio::sync::watch::Sender<usize>,
     peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
+    tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces) = {
+    let (local_metadata_size, local_verified_pieces, allow_pex) = {
         let state = shared.lock().await;
         (
             state
@@ -2246,8 +2332,10 @@ pub async fn run_peer_service_with_shared_state(
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
             state.file_manager.verified_pieces.clone(),
+            !state.file_manager.file().metainfo.private,
         )
     };
+    let accept_tracker_generation = tracker_generation.clone();
     let accept = async {
         accept_peer_sessions_until_shutdown(
             listener,
@@ -2255,12 +2343,14 @@ pub async fn run_peer_service_with_shared_state(
             local_peer_id,
             local_metadata_size,
             local_dht_port,
+            allow_pex,
             &local_verified_pieces,
             max_message_length,
             handshake_timeout,
             message_timeout,
             accepted_sender,
             session_slots,
+            accept_tracker_generation,
             shutdown.clone(),
         )
         .await
@@ -2273,6 +2363,7 @@ pub async fn run_peer_service_with_shared_state(
         active_sessions,
         peer_batches,
         dht_candidates,
+        tracker_generation,
         shutdown.clone(),
     );
 
@@ -2303,9 +2394,10 @@ pub async fn run_peer_service_with_routed_inbound(
     active_sessions: tokio::sync::watch::Sender<usize>,
     peer_batches: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
+    tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces) = {
+    let (local_metadata_size, local_verified_pieces, allow_pex) = {
         let state = shared.lock().await;
         (
             state
@@ -2314,8 +2406,10 @@ pub async fn run_peer_service_with_routed_inbound(
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
             state.file_manager.verified_pieces.clone(),
+            !state.file_manager.file().metainfo.private,
         )
     };
+    let accept_tracker_generation = tracker_generation.clone();
     let accept = async {
         accept_routed_peer_sessions_until_shutdown(
             routed_peers,
@@ -2324,11 +2418,13 @@ pub async fn run_peer_service_with_routed_inbound(
             local_metadata_size,
             local_listen_port,
             local_dht_port,
+            allow_pex,
             &local_verified_pieces,
             max_message_length,
             message_timeout,
             accepted_sender,
             session_slots,
+            accept_tracker_generation,
             shutdown.clone(),
         )
         .await
@@ -2341,6 +2437,7 @@ pub async fn run_peer_service_with_routed_inbound(
         active_sessions,
         peer_batches,
         dht_candidates,
+        tracker_generation,
         shutdown.clone(),
     );
     let progress = report_download_progress(std::sync::Arc::clone(&shared), shutdown.clone());
@@ -2419,6 +2516,7 @@ where
         None,
         None,
         None,
+        true,
         None,
         true,
         handshake_timeout,
@@ -2441,6 +2539,14 @@ where
     Ok((remote_handshake, state, initial_bitfield))
 }
 
+fn local_extension_ids(allow_pex: bool) -> BTreeMap<Vec<u8>, u8> {
+    let mut extensions = BTreeMap::from([(b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID)]);
+    if allow_pex {
+        extensions.insert(b"ut_pex".to_vec(), UT_PEX_EXTENSION_ID);
+    }
+    extensions
+}
+
 async fn exchange_handshake_and_initial_messages<S>(
     stream: &mut S,
     info_hash: [u8; 20],
@@ -2449,6 +2555,7 @@ async fn exchange_handshake_and_initial_messages<S>(
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: Option<&[bool]>,
     send_interested: bool,
     handshake_timeout: Duration,
@@ -2495,10 +2602,7 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: BTreeMap::from([
-                (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
-                (b"ut_pex".to_vec(), UT_PEX_EXTENSION_ID),
-            ]),
+            extensions: local_extension_ids(allow_pex),
             metadata_size: local_metadata_size,
         }
         .encode_message_with_listen_port(local_listen_port)?;
@@ -2519,6 +2623,7 @@ async fn exchange_inbound_handshake_and_initial_messages<S>(
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
     handshake_timeout: Duration,
 ) -> Result<(Handshake, PeerState), Box<dyn Error>>
@@ -2534,6 +2639,7 @@ where
         local_metadata_size,
         local_listen_port,
         local_dht_port,
+        allow_pex,
         local_verified_pieces,
     )
     .await
@@ -2548,6 +2654,7 @@ async fn complete_inbound_handshake_and_initial_messages<S>(
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
+    allow_pex: bool,
     local_verified_pieces: &[bool],
 ) -> Result<(Handshake, PeerState), Box<dyn Error>>
 where
@@ -2587,10 +2694,7 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: BTreeMap::from([
-                (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
-                (b"ut_pex".to_vec(), UT_PEX_EXTENSION_ID),
-            ]),
+            extensions: local_extension_ids(allow_pex),
             metadata_size: local_metadata_size,
         }
         .encode_message_with_listen_port(local_listen_port)?;
@@ -2848,6 +2952,7 @@ mod tests {
             None,
             listener.local_addr().unwrap().port(),
             None,
+            true,
             &[],
             1024,
             Duration::from_secs(1),
@@ -2897,6 +3002,60 @@ mod tests {
         assert_eq!(second.recv().await.unwrap().handshake.info_hash, [2; 20]);
     }
 
+    #[tokio::test]
+    async fn routed_inbound_records_tracker_generation_after_completed_handshake() {
+        let listener = SharedPeerListener::bind(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[0],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut routed = listener.register(INFO_HASH, 1).await.unwrap();
+        let (accepted_sender, mut accepted_receiver) = tokio::sync::mpsc::channel(1);
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (_generation, generation_updates) = tokio::sync::watch::channel(9_u64);
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            accept_routed_peer_sessions_until_shutdown(
+                &mut routed,
+                INFO_HASH,
+                LOCAL_PEER_ID,
+                None,
+                address.port(),
+                None,
+                false,
+                &[],
+                1024,
+                Duration::from_secs(1),
+                accepted_sender,
+                slots,
+                Some(generation_updates),
+                shutdown_receiver,
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
+        assert_eq!(local_handshake.info_hash, INFO_HASH);
+        let (_, _, session) = accepted_receiver.recv().await.unwrap();
+        assert_eq!(session.tracker_generation, Some(9));
+
+        shutdown_sender.send(true).unwrap();
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
     #[test]
     fn download_progress_calculates_percent_speed_and_eta_from_two_snapshots() {
         let file = FileItem {
@@ -2905,6 +3064,7 @@ mod tests {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: "file.bin".to_string(),
                     piece_length: 500,
@@ -3096,6 +3256,7 @@ mod tests {
                 Some(12_345),
                 Some(address.port()),
                 None,
+                true,
                 &[],
                 128,
                 Duration::from_secs(1),
@@ -3137,6 +3298,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_inbound_extended_handshake_omits_pex() {
+        let (mut local, mut peer) = tokio::io::duplex(512);
+        let mut remote_handshake = Handshake {
+            reserved: [0; 8],
+            info_hash: INFO_HASH,
+            peer_id: REMOTE_PEER_ID,
+        };
+        remote_handshake.enable_extension_protocol();
+
+        let local = complete_inbound_handshake_and_initial_messages(
+            &mut local,
+            remote_handshake,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            Some(123),
+            Some(6881),
+            None,
+            false,
+            &[],
+        );
+        let peer = async {
+            let handshake = Handshake::read_from(&mut peer).await.unwrap();
+            assert!(handshake.supports_extension_protocol());
+            let message = PeerMessage::read_from(&mut peer, 512).await.unwrap();
+            ExtendedHandshake::decode_message(&message).unwrap()
+        };
+
+        let (local, extended) = tokio::join!(local, peer);
+        local.unwrap();
+        assert_eq!(extended.extensions, local_extension_ids(false));
+        assert_eq!(extended.metadata_size, Some(123));
+    }
+
+    #[tokio::test]
     async fn inbound_listener_sends_configured_dht_port_to_capable_peer() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3149,12 +3344,14 @@ mod tests {
                 LOCAL_PEER_ID,
                 None,
                 Some(49_001),
+                true,
                 &[],
                 64,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
                 accepted_sender,
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                None,
                 shutdown_receiver,
             )
             .await
@@ -3184,10 +3381,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_listener_accepts_until_shutdown_without_losing_completed_session() {
+    async fn peer_listener_records_tracker_generation_after_completed_handshake() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let (_generation, generation_updates) = tokio::sync::watch::channel(7_u64);
         let (accepted_sender, mut accepted_receiver) = tokio::sync::mpsc::channel(1);
         let server = tokio::spawn(async move {
             accept_peer_sessions_until_shutdown(
@@ -3196,12 +3394,14 @@ mod tests {
                 LOCAL_PEER_ID,
                 None,
                 None,
+                true,
                 &[],
                 64,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
                 accepted_sender,
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                Some(generation_updates),
                 shutdown_receiver,
             )
             .await
@@ -3220,9 +3420,10 @@ mod tests {
         let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
         assert_eq!(local_handshake.peer_id, LOCAL_PEER_ID);
 
-        let (remote_address, remote_handshake, _session) = accepted_receiver.recv().await.unwrap();
+        let (remote_address, remote_handshake, session) = accepted_receiver.recv().await.unwrap();
         assert!(remote_address.ip().is_loopback());
         assert_eq!(remote_handshake.peer_id, REMOTE_PEER_ID);
+        assert_eq!(session.tracker_generation, Some(7));
         shutdown_sender.send(true).unwrap();
         let accepted_count = server.await.unwrap();
 
@@ -3244,12 +3445,14 @@ mod tests {
                 LOCAL_PEER_ID,
                 None,
                 None,
+                true,
                 &[],
                 64,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
                 server_sender,
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                None,
                 shutdown,
             )
             .await
@@ -3367,12 +3570,14 @@ mod tests {
                 LOCAL_PEER_ID,
                 None,
                 None,
+                true,
                 &[],
                 64,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
                 sender,
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                None,
                 shutdown,
             )
             .await
@@ -3929,6 +4134,23 @@ mod tests {
             session.receive_next().await.unwrap_err().to_string(),
             "non-initial PEX message must not add more than 50 contacts"
         );
+    }
+
+    #[test]
+    fn private_wire_extensions_omit_pex_but_keep_metadata() {
+        let public = local_extension_ids(true);
+        assert_eq!(
+            public.get(b"ut_metadata".as_slice()),
+            Some(&UT_METADATA_EXTENSION_ID)
+        );
+        assert_eq!(public.get(b"ut_pex".as_slice()), Some(&UT_PEX_EXTENSION_ID));
+
+        let private = local_extension_ids(false);
+        assert_eq!(
+            private.get(b"ut_metadata".as_slice()),
+            Some(&UT_METADATA_EXTENSION_ID)
+        );
+        assert!(!private.contains_key(b"ut_pex".as_slice()));
     }
 
     #[tokio::test]
@@ -6579,6 +6801,7 @@ mod tests {
             active_sessions,
             None,
             None,
+            None,
             shutdown,
         );
         let peers = async {
@@ -6664,6 +6887,7 @@ mod tests {
             shared,
             2,
             active_sessions,
+            None,
             None,
             None,
             shutdown,
@@ -6781,6 +7005,7 @@ mod tests {
             active_sessions,
             None,
             None,
+            None,
             shutdown,
         );
         let peers = async {
@@ -6828,11 +7053,71 @@ mod tests {
 
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let (active_sessions, _) = tokio::sync::watch::channel(0);
-        let error = run_peer_sessions(receiver, shared, 0, active_sessions, None, None, shutdown)
-            .await
-            .unwrap_err();
+        let error = run_peer_sessions(
+            receiver,
+            shared,
+            0,
+            active_sessions,
+            None,
+            None,
+            None,
+            shutdown,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error, "peer session concurrency limit must be positive");
+    }
+
+    #[tokio::test]
+    async fn private_tracker_generation_change_closes_existing_session() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(
+            upload_file_item(temp_dir.path(), true),
+        )));
+        let (client, _peer) = tokio::io::duplex(128);
+        let session = PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(10));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(1);
+        accepted_sender
+            .send((
+                "192.0.2.1:6881".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                session,
+            ))
+            .await
+            .unwrap();
+        drop(accepted_sender);
+        let (generation, generation_updates) = tokio::sync::watch::channel(0_u64);
+        let (active_sessions, mut active_count) = tokio::sync::watch::channel(0);
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            shared,
+            1,
+            active_sessions,
+            None,
+            None,
+            Some(generation_updates),
+            shutdown,
+        );
+        let switch = async {
+            active_count.changed().await.unwrap();
+            assert_eq!(*active_count.borrow(), 1);
+            generation.send_replace(1);
+        };
+        let (result, ()) = tokio::join!(scheduler, switch);
+        let sessions = result.unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].result.as_ref().unwrap_err(),
+            "private tracker switched; closing peer session"
+        );
     }
 
     #[tokio::test]
@@ -6857,8 +7142,16 @@ mod tests {
         let (stop, shutdown) = tokio::sync::watch::channel(false);
 
         let (active_sessions, _) = tokio::sync::watch::channel(0);
-        let scheduler =
-            run_peer_sessions(receiver, shared, 1, active_sessions, None, None, shutdown);
+        let scheduler = run_peer_sessions(
+            receiver,
+            shared,
+            1,
+            active_sessions,
+            None,
+            None,
+            None,
+            shutdown,
+        );
         let stopper = async {
             tokio::task::yield_now().await;
             stop.send(true).unwrap();
@@ -7279,6 +7572,7 @@ mod tests {
                 announce: "http://tracker.example/announce".to_string(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: "upload.bin".to_string(),
                     piece_length: 5,

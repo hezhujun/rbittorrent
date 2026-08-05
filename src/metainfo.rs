@@ -380,7 +380,24 @@ pub struct Metainfo {
     pub announce_list: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub nodes: Option<Vec<MetainfoNode>>,
+    #[serde(default)]
+    pub private: bool,
     pub info: MetainfoContent,
+}
+
+pub(crate) fn take_private_flag(
+    info: BittorrentValue,
+) -> Result<(bool, BittorrentValue), Box<dyn std::error::Error>> {
+    let BittorrentValue::Dict(mut info) = info else {
+        return Ok((false, info));
+    };
+    let private = match info.remove("private") {
+        None | Some(BittorrentValue::Integer(0)) => false,
+        Some(BittorrentValue::Integer(1)) => true,
+        Some(BittorrentValue::Integer(_)) => return Err("private must be 0 or 1".into()),
+        Some(_) => return Err("private must be an integer".into()),
+    };
+    Ok((private, BittorrentValue::Dict(info)))
 }
 
 impl TryFrom<BittorrentValue> for Metainfo {
@@ -408,12 +425,15 @@ impl TryFrom<BittorrentValue> for Metainfo {
                     .map(parse_announce_list)
                     .transpose()?;
 
-                let info = value.remove("info").ok_or("info not found")?.try_into()?;
+                let (private, info) =
+                    take_private_flag(value.remove("info").ok_or("info not found")?)?;
+                let info = info.try_into()?;
 
                 Ok(Self {
                     announce,
                     announce_list,
                     nodes,
+                    private,
                     info,
                 })
             }
@@ -424,7 +444,14 @@ impl TryFrom<BittorrentValue> for Metainfo {
 
 impl From<Metainfo> for BittorrentValue {
     fn from(value: Metainfo) -> Self {
-        let mut dict = BTreeMap::from([("info".to_string(), value.info.into())]);
+        let mut info: BittorrentValue = value.info.into();
+        if value.private {
+            let BittorrentValue::Dict(info) = &mut info else {
+                unreachable!("MetainfoContent always encodes as a dictionary");
+            };
+            info.insert("private".to_string(), Self::Integer(1));
+        }
+        let mut dict = BTreeMap::from([("info".to_string(), info)]);
         if !value.announce.is_empty() {
             dict.insert("announce".to_string(), Self::String(value.announce));
         }
@@ -573,6 +600,7 @@ impl Metainfo {
             announce,
             announce_list: None,
             nodes: None,
+            private: false,
             info,
         })
     }
@@ -640,6 +668,7 @@ impl Metainfo {
             announce,
             announce_list: None,
             nodes: None,
+            private: false,
             info,
         })
     }
@@ -1430,6 +1459,7 @@ mod tests {
                     port: 6882,
                 },
             ]),
+            private: false,
             info: MetainfoContent {
                 name: "test.bin".to_string(),
                 piece_length: 1,
@@ -1490,6 +1520,7 @@ mod tests {
                     port: 6882,
                 },
             ]),
+            private: false,
             info: MetainfoContent {
                 name: "test.bin".to_string(),
                 piece_length: 1,
@@ -1583,12 +1614,14 @@ mod tests {
                 vec!["http://backup/announce".to_string()],
             ]),
             nodes: None,
+            private: false,
             info: info.clone(),
         };
         let bep03 = Metainfo {
             announce: "http://only/announce".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info,
         };
 
@@ -1616,6 +1649,7 @@ mod tests {
                 vec!["d".to_string(), "e".to_string()],
             ]),
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "test.bin".to_string(),
                 piece_length: 1,
@@ -1790,6 +1824,7 @@ mod tests {
             announce: "http://tracker.test.com/announce".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "myfile.bin".to_string(),
                 piece_length: 8192,
@@ -1819,6 +1854,7 @@ mod tests {
             announce: "udp://tracker.opentrackr.org:1337".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "ubuntu.iso".to_string(),
                 piece_length: 524288,
@@ -1838,6 +1874,7 @@ mod tests {
             announce: "http://tracker.example.com/announce".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "my_folder".to_string(),
                 piece_length: 262144,
@@ -2404,6 +2441,7 @@ mod tests {
             announce: "http://tracker.example.com/announce".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "ubuntu 22.04 LTS".to_string(),
                 piece_length: 524288,
@@ -2436,6 +2474,73 @@ mod tests {
                 assert_eq!(info.files[1].path, vec!["docs", "README & INSTALL.txt"]);
             }
             _ => panic!("Expected Directory"),
+        }
+    }
+
+    #[test]
+    fn private_flag_parses_from_info_and_encodes_back_inside_info() {
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(1)),
+            (
+                "name".to_string(),
+                BittorrentValue::String("private.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(1)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("private".to_string(), BittorrentValue::Integer(1)),
+        ]));
+        let metainfo = Metainfo::try_from(BittorrentValue::Dict(BTreeMap::from([
+            (
+                "announce".to_string(),
+                BittorrentValue::String("http://tracker/announce".to_string()),
+            ),
+            ("info".to_string(), info),
+        ])))
+        .unwrap();
+
+        assert!(metainfo.private);
+        let BittorrentValue::Dict(mut encoded) = BittorrentValue::from(metainfo) else {
+            panic!("metainfo must encode as a dictionary")
+        };
+        let BittorrentValue::Dict(info) = encoded.remove("info").unwrap() else {
+            panic!("info must encode as a dictionary")
+        };
+        assert_eq!(info.get("private"), Some(&BittorrentValue::Integer(1)));
+        assert!(!encoded.contains_key("private"));
+    }
+
+    #[test]
+    fn private_flag_defaults_to_public_and_rejects_ambiguous_values() {
+        let info = || {
+            BTreeMap::from([
+                ("length".to_string(), BittorrentValue::Integer(1)),
+                (
+                    "name".to_string(),
+                    BittorrentValue::String("public.bin".to_string()),
+                ),
+                ("piece length".to_string(), BittorrentValue::Integer(1)),
+                ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ])
+        };
+        let top = |info| {
+            BittorrentValue::Dict(BTreeMap::from([
+                (
+                    "announce".to_string(),
+                    BittorrentValue::String("http://tracker/announce".to_string()),
+                ),
+                ("info".to_string(), BittorrentValue::Dict(info)),
+            ]))
+        };
+
+        assert!(!Metainfo::try_from(top(info())).unwrap().private);
+        for invalid in [
+            BittorrentValue::Integer(-1),
+            BittorrentValue::Integer(2),
+            BittorrentValue::String("1".to_string()),
+        ] {
+            let mut invalid_info = info();
+            invalid_info.insert("private".to_string(), invalid);
+            assert!(Metainfo::try_from(top(invalid_info)).is_err());
         }
     }
 }

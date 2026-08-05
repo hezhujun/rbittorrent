@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 13 个完成；BEP 32 已在 `de9c8dd` 提交，BEP 7 已在 `b84a42a` 提交，当前独立 `bep14` 分支的 Local Service Discovery 已完成并通过收尾验证，待提交。codec、IPv4/IPv6 socket、1400 字节分包、1/5 分钟调度、共享 runtime、info-hash 路由、cookie/来源过滤及下载 lifecycle 均已闭环；真实 IPv4 multicast primary-source 下载实战通过，IPv6 site-local multicast 运行时需要部署环境提供有效 interface index。收尾验证为 693 个 lib 测试、5 个 CLI 测试及 `tests/` 下 11 个集成 target 全部通过。BEP 27、BEP 47 和 BEP 29 后续实现。公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 14 个完成；当前独立 `bep27` 分支的私有 torrent 已完成。严格解析 `info.private`，私有任务只使用单一 tracker 返回的 peer，并禁用 DHT、PEX 和 LSD；tracker 失败切换时使用 generation 关闭旧 tracker 的 outbound、普通 inbound 与共享 listener routed inbound 会话，同时过滤排队和握手中的旧 peer。公开与私有 torrent 可继续共享进程级 TCP listener、DHT runtime 和 LSD service，不会串用发现来源。真实本地 UDP tracker/TCP peer 下载及双 tracker 切换测试通过；收尾验证为 707 个 lib 测试、5 个 CLI 测试及 `tests/` 下 12 个集成 target 全部通过。BEP 47 和 BEP 29 后续实现。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 

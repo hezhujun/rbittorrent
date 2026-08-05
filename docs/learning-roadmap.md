@@ -628,7 +628,19 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 完成 BEP 14 IPv4 本地端到端实战：本地 UDP tracker 明确返回 error，唯一 peer 通过真实 LSD multicast announce 被发现；manager 使用共享 TCP/LSD services 完成 handshake、piece 请求、SHA-1 校验、21 字节文件与任务状态持久化，约 0.13 秒完成，证明 LSD 可作为 primary peer source。IPv6 wire、socket 和 runtime 路径由 `[::1]` 双 socket 测试覆盖；实际 site-local multicast 仍依赖部署环境提供有效 interface index。
 - [x] 完成 BEP 14 分支收尾审计：693 个 lib 测试、5 个 CLI 测试及 `tests/` 下 11 个集成 target 全部通过；`cargo check --all-targets`、`cargo fmt --check` 与 `git diff --check` 通过，当前待提交。
 
-本地资料目前收录 16 个 BEP；其中 13 个已完成，后续还有 BEP 27、BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
+## BEP 27：Private Torrents
+
+- [x] 在原始 `info` 字典内严格解析和编码 `private`：缺失或 `0` 视为公开，`1` 视为私有，拒绝其他整数与非整数字段；info hash 继续基于原始 bencode 字节计算。
+- [x] 私有 torrent 禁用 DHT、PEX 与 LSD：不注册共享发现服务、不发送 DHT `PORT`、扩展握手不广告 `ut_pex`，但保留 BEP 9 `ut_metadata` 上传能力；公开 torrent 行为保持不变。
+- [x] 私有任务只连接当前 tracker 返回的 peer：tracker observation 由单一 reducer 串行归并，同 tracker 响应累积 peer，切换 tracker 时替换允许集合；连接前和握手后都检查当前 scope，过滤排队或连接中的旧来源。
+- [x] 多 tracker 私有 torrent 同一时刻只运行一个周期 announce 调度链；当前 tracker 失败后才按 BEP 12 tier 顺序切换，不再并行运行独立 peer replenishment tracker loop。
+- [x] tracker 切换使用递增 generation 关闭所有旧会话；outbound、普通 inbound 与共享 `TcpListener` routed inbound 均在握手完成时记录来源 generation，修复“握手完成但 scheduler 尚未接收”窗口把旧连接误认作新 generation 的竞态。
+- [x] 私有 magnet 在 metadata 确认 `private=1` 后必须已有成功 tracker announce，否则立即拒绝，不会继续使用 `x.pe`、peer cache 或 DHT 候选。
+- [x] 验证公开与私有 torrent 可同时共享进程级 TCP listener、DHT runtime 和 LSD service：公开任务正常注册 DHT/LSD，私有任务不注册且不接收其候选。
+- [x] 完成本地实战：真实私有 `.torrent` 通过 UDP tracker 取得唯一 TCP peer，完成 started/completed/stopped、握手、piece SHA-1 校验和文件落盘；双 tracker/双 TCP peer 测试验证旧 tracker 失败后旧连接关闭并只连接新 tracker peer。
+- [x] 完成 BEP 27 分支收尾审计：707 个 lib 测试、5 个 CLI 测试及 `tests/` 下 12 个集成 target 全部通过；`cargo check --offline --tests`、`cargo fmt --check` 与 `git diff --check` 通过。计划内 BEP 27 到此完成。
+
+本地资料目前收录 16 个 BEP；其中 14 个已完成，后续还有 BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
 
 ## 暂缓的优化清单
 

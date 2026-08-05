@@ -518,6 +518,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         mut latest_response: TrackerResponse,
         sleeper: &S,
         mut transfer_stats: tokio::sync::watch::Receiver<TrackerTransferStats>,
+        peer_observations: Option<
+            tokio::sync::mpsc::UnboundedSender<(String, Vec<crate::tracker::response::PeerInfo>)>,
+        >,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
         let mut periodic_request = request.clone();
@@ -593,14 +596,21 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                                 .await
                             };
                             match completed_result {
-                                Ok(Some((_tracker, response))) => latest_response = response,
+                                Ok(Some((tracker, response))) => {
+                                    if let (Some(observations), TrackerResponse::Success(success)) =
+                                        (&peer_observations, &response)
+                                    {
+                                        let _ = observations.send((tracker, success.peers.clone()));
+                                    }
+                                    latest_response = response;
+                                }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(%error, "completed tracker announce failed"),
                             }
                         }
                     }
                     _ = &mut wait => {
-                        (_, latest_response) = self
+                        let (tracker, response) = self
                             .request_periodic_tiers(
                                 &mut tracker_tiers,
                                 &source_ips,
@@ -608,6 +618,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                                 &mut started_trackers,
                             )
                             .await?;
+                        if let (Some(observations), TrackerResponse::Success(success)) =
+                            (&peer_observations, &response)
+                        {
+                            let _ = observations.send((tracker, success.peers.clone()));
+                        }
+                        latest_response = response;
                         break;
                     }
                 }
@@ -1397,6 +1413,7 @@ mod tests {
                     left: 3,
                 })
                 .1,
+                None,
                 shutdown_receiver,
             ),
         )
@@ -1615,6 +1632,7 @@ mod tests {
                 initial_response,
                 &sleeper,
                 stats_receiver,
+                None,
                 shutdown_receiver,
             ),
         )
@@ -1937,6 +1955,7 @@ mod tests {
             stop_after: 2,
             shutdown: shutdown_sender,
         };
+        let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
 
         let latest = manager
             .run_periodic_announces(
@@ -1952,6 +1971,7 @@ mod tests {
                     left: 1,
                 })
                 .1,
+                Some(observations),
                 shutdown_receiver,
             )
             .await
@@ -1963,6 +1983,10 @@ mod tests {
         );
         let urls = urls.lock().unwrap();
         assert_eq!(urls.len(), 2);
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            ("http://tracker.example/announce".to_string(), Vec::new())
+        );
         assert!(
             urls[1]
                 .query_pairs()
@@ -2028,6 +2052,7 @@ mod tests {
                     left: 1,
                 })
                 .1,
+                None,
                 shutdown_receiver,
             )
             .await
@@ -2066,6 +2091,92 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn periodic_tracker_switch_observes_only_new_tracker_peers() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let mut new_tracker_response = b"d8:intervali30e5:peers6:".to_vec();
+        new_tracker_response.extend_from_slice(&[192, 0, 2, 20, 0x1a, 0xe1]);
+        new_tracker_response.push(b'e');
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Err("old tracker offline"),
+                Ok(new_tracker_response),
+                Ok(b"d8:intervali30e5:peerslee".to_vec()),
+            ])),
+            urls: Arc::clone(&urls),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let initial_response =
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 10,
+                peers: vec![crate::tracker::response::PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.10".to_string(),
+                    port: 6881,
+                }],
+            });
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let sleeper = StoppingTrackerSleeper {
+            durations: Arc::new(Mutex::new(Vec::new())),
+            stop_after: 2,
+            shutdown: shutdown_sender,
+        };
+        let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+
+        manager
+            .run_periodic_announces(
+                vec![vec![
+                    "http://old/announce".to_string(),
+                    "http://new/announce".to_string(),
+                ]],
+                HashSet::from(["http://old/announce".to_string()]),
+                Vec::new(),
+                &request,
+                initial_response,
+                &sleeper,
+                tokio::sync::watch::channel(TrackerTransferStats {
+                    downloaded: 0,
+                    uploaded: 0,
+                    left: 1,
+                })
+                .1,
+                Some(observations),
+                shutdown_receiver,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            (
+                "http://new/announce".to_string(),
+                vec![crate::tracker::response::PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.20".to_string(),
+                    port: 6881,
+                }]
+            )
+        );
+        assert!(observed.try_recv().is_err());
+        assert_eq!(
+            urls.lock()
+                .unwrap()
+                .iter()
+                .map(|url| url.host_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            vec!["old", "new", "new"]
+        );
     }
 
     #[tokio::test]
@@ -2112,6 +2223,7 @@ mod tests {
                 initial_response,
                 &sleeper,
                 transfer_stats_receiver,
+                None,
                 shutdown_receiver,
             )
             .await

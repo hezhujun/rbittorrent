@@ -25,6 +25,7 @@ async fn torrent_udp_tracker_tcp_peer_and_file_form_one_download_flow() {
         announce: String::new(),
         announce_list: None,
         nodes: None,
+        private: false,
         info: MetainfoContent {
             name: "complete.bin".to_string(),
             piece_length: piece.len() as i64,

@@ -298,6 +298,7 @@ mod tests {
                 announce: String::new(),
                 announce_list: None,
                 nodes: None,
+                private: false,
                 info: MetainfoContent {
                     name: format!("{id}.bin"),
                     piece_length: 1,
@@ -525,6 +526,7 @@ mod tests {
                 tracker: crate::tracker::tracker_manager::TrackerManager::new(),
                 tracker_tiers: Vec::new(),
                 started_trackers: std::collections::HashSet::new(),
+                selected_tracker: None,
                 tracker_source_ips: Vec::new(),
                 bootstrap_response: None,
                 static_peers: vec![crate::tracker::response::PeerInfo {

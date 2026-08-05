@@ -32,6 +32,7 @@ pub struct TorrentTaskInput {
     pub tracker: TrackerManager,
     pub tracker_tiers: Vec<Vec<String>>,
     pub started_trackers: HashSet<String>,
+    pub selected_tracker: Option<String>,
     pub tracker_source_ips: Vec<std::net::IpAddr>,
     pub bootstrap_response: Option<TrackerResponse>,
     pub static_peers: Vec<PeerInfo>,
@@ -173,6 +174,16 @@ fn merge_dht_seeds6(
         merged.push(node);
     }
     merged
+}
+
+fn validate_private_magnet_tracker(
+    private: bool,
+    has_successful_tracker_announce: bool,
+) -> Result<(), &'static str> {
+    if private && !has_successful_tracker_announce {
+        return Err("private magnet requires a successful tracker announce");
+    }
+    Ok(())
 }
 
 async fn spawn_configured_dht_runtime(
@@ -407,13 +418,10 @@ async fn prepare_torrent_with_discovery(
             .into_owned(),
     );
     runtime_data_manager.load_data().await?;
-    let shared_dht_runtime = match &dht_runtime {
+    let mut shared_dht_runtime = match &dht_runtime {
         Some(DhtDiscoverySource::Shared(handle)) => Some(handle.clone()),
         Some(DhtDiscoverySource::Direct(_)) | None => None,
     };
-    let local_dht_port = shared_dht_runtime
-        .as_ref()
-        .map(|handle| handle.local_address().port());
 
     let (
         metainfo,
@@ -422,6 +430,7 @@ async fn prepare_torrent_with_discovery(
         torrent_path,
         tracker_tiers,
         started_trackers,
+        selected_tracker,
         bootstrap_response,
         mut static_peers,
         selected_pieces,
@@ -499,16 +508,27 @@ async fn prepare_torrent_with_discovery(
             Duration::from_secs(60),
         )
         .await?;
+        validate_private_magnet_tracker(
+            bootstrap.metainfo.private,
+            bootstrap.tracker_announce.is_some(),
+        )?;
         let selected_pieces = magnet.selected_piece_mask(&bootstrap.metainfo.info)?;
-        let (tracker_tiers, started_trackers, response, static_peers) =
+        let (tracker_tiers, started_trackers, selected_tracker, response, static_peers) =
             match bootstrap.tracker_announce {
                 Some(announce) => (
                     announce.tracker_tiers,
                     announce.started_trackers,
+                    Some(announce.selected_tracker),
                     Some(announce.response),
                     Vec::new(),
                 ),
-                None => (Vec::new(), HashSet::new(), None, bootstrap.peer_candidates),
+                None => (
+                    Vec::new(),
+                    HashSet::new(),
+                    None,
+                    None,
+                    bootstrap.peer_candidates,
+                ),
             };
         (
             bootstrap.metainfo,
@@ -517,6 +537,7 @@ async fn prepare_torrent_with_discovery(
             None,
             tracker_tiers,
             started_trackers,
+            selected_tracker,
             response,
             static_peers,
             selected_pieces,
@@ -539,16 +560,25 @@ async fn prepare_torrent_with_discovery(
             tracker_tiers,
             HashSet::new(),
             None,
+            None,
             Vec::new(),
             selected_pieces,
         )
     };
 
-    let initial_dht_collection = match &shared_dht_runtime {
-        Some(runtime) => {
+    let decentralized_discovery = !metainfo.private;
+    if !decentralized_discovery {
+        shared_dht_runtime = None;
+        static_peers.clear();
+    }
+    let local_dht_port = shared_dht_runtime
+        .as_ref()
+        .map(|handle| handle.local_address().port());
+    let initial_dht_collection = match (&shared_dht_runtime, decentralized_discovery) {
+        (Some(runtime), true) => {
             bootstrap_metainfo_nodes(&metainfo, runtime, &TokioMetainfoNodeResolver).await
         }
-        None => DhtCandidateCollection::default(),
+        (Some(_), false) | (None, _) => DhtCandidateCollection::default(),
     };
     if let Some(runtime) = &shared_dht_runtime
         && !initial_dht_collection.verified_nodes.is_empty()
@@ -589,12 +619,15 @@ async fn prepare_torrent_with_discovery(
     ));
     let runtime_data_manager = Arc::new(runtime_data_manager);
     let routed_inbound = listener.register(info_hash, 20).await?;
-    let lsd_peers = match lsd_service.register(info_hash, 20).await {
-        Ok(peers) => peers,
-        Err(error) => {
-            listener.unregister(&info_hash).await;
-            return Err(std::io::Error::other(error).into());
-        }
+    let lsd_peers = match decentralized_discovery {
+        true => match lsd_service.register(info_hash, 20).await {
+            Ok(peers) => Some(peers),
+            Err(error) => {
+                listener.unregister(&info_hash).await;
+                return Err(std::io::Error::other(error).into());
+            }
+        },
+        false => None,
     };
 
     tracing::info!(
@@ -608,6 +641,7 @@ async fn prepare_torrent_with_discovery(
             tracker,
             tracker_tiers,
             started_trackers,
+            selected_tracker,
             tracker_source_ips,
             bootstrap_response,
             static_peers,
@@ -617,7 +651,7 @@ async fn prepare_torrent_with_discovery(
             local_peer_id,
             local_dht_port,
             lsd_service,
-            lsd_peers: Some(lsd_peers),
+            lsd_peers,
             dht_runtime: shared_dht_runtime,
             initial_dht_candidates: initial_dht_collection.candidates,
             initial_verified_dht_nodes: initial_dht_collection.verified_nodes,
@@ -675,8 +709,11 @@ pub async fn run_torrent_task(
     };
     tracker_request.set_port_from_listener(input.listener.listener())?;
 
-    let initial_response = match (input.bootstrap_response, input.static_peers.is_empty()) {
-        (Some(response), _) => Some(response),
+    let (selected_tracker, initial_response) = match (
+        input.bootstrap_response,
+        input.static_peers.is_empty(),
+    ) {
+        (Some(response), _) => (input.selected_tracker.take(), Some(response)),
         (None, true) => {
             let announce = if input.tracker_source_ips.is_empty() {
                 input
@@ -701,16 +738,16 @@ pub async fn run_torrent_task(
             match announce {
                 Ok((tracker_url, response)) => {
                     tracing::info!(tracker = %tracker_url, "selected tracker for initial announce");
-                    Some(response)
+                    (Some(tracker_url), Some(response))
                 }
                 Err(error) if has_lsd_peer_source => {
                     tracing::warn!(%error, "initial tracker announce failed; continuing with LSD");
-                    None
+                    (None, None)
                 }
                 Err(error) => return Err(error),
             }
         }
-        (None, false) => None,
+        (None, false) => (None, None),
     };
 
     if let Some(TrackerResponse::Success(success)) = &initial_response {
@@ -731,6 +768,7 @@ pub async fn run_torrent_task(
                 input.started_trackers,
                 input.tracker_source_ips,
                 &tracker_request,
+                selected_tracker,
                 initial_response,
                 input.listener.listener(),
                 Some(&mut input.routed_inbound),
@@ -996,6 +1034,16 @@ fn create_peer_id() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_magnet_requires_successful_tracker_announce() {
+        assert_eq!(
+            validate_private_magnet_tracker(true, false),
+            Err("private magnet requires a successful tracker announce")
+        );
+        assert!(validate_private_magnet_tracker(true, true).is_ok());
+        assert!(validate_private_magnet_tracker(false, false).is_ok());
+    }
     use crate::dht::krpc::KrpcMessage;
     use crate::metainfo::{MetainfoContent, MetainfoFileInfo, MetainfoNode};
 
@@ -1238,11 +1286,27 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_torrent_carries_only_shared_runtime_dht_port() {
-        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let source = project
-            .join("tools/bep03-lab/bep03-fixture.torrent")
-            .to_string_lossy()
-            .into_owned();
+        let fixture = tempfile::tempdir().unwrap();
+        let torrent_path = fixture.path().join("public.torrent");
+        let metainfo = Metainfo {
+            announce: "http://tracker.example/announce".to_string(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoContent {
+                name: "public.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+        tokio::fs::write(
+            &torrent_path,
+            BencodeValue::from(BittorrentValue::from(metainfo)).encode(),
+        )
+        .await
+        .unwrap();
+        let source = torrent_path.to_string_lossy().into_owned();
         let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1270,6 +1334,132 @@ mod tests {
 
         drop(shared);
         drop(plain);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_torrent_does_not_register_dht_or_lsd_discovery() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let torrent_path = temp_dir.path().join("private.torrent");
+        let metainfo = Metainfo {
+            announce: "http://tracker.example/announce".to_string(),
+            announce_list: None,
+            nodes: Some(vec![MetainfoNode {
+                host: "192.0.2.1".to_string(),
+                port: 6881,
+            }]),
+            private: true,
+            info: MetainfoContent {
+                name: "private.bin".to_string(),
+                piece_length: 1,
+                pieces: vec![[0; 20]],
+                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            },
+        };
+        let encoded = BencodeValue::from(BittorrentValue::from(metainfo)).encode();
+        tokio::fs::write(&torrent_path, encoded).await.unwrap();
+
+        let listener =
+            SharedPeerListener::bind("127.0.0.1".parse().unwrap(), &[0], Duration::from_secs(1))
+                .await
+                .unwrap();
+        let lsd_service = SharedLsdService::without_socket(listener.local_addr().unwrap().port());
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (handle, runtime) =
+            spawn_dht_runtime(socket, [1; 20], Vec::new(), Duration::from_secs(1));
+
+        let prepared = prepare_torrent_with_dht_handle_and_services(
+            torrent_path.to_string_lossy().into_owned(),
+            temp_dir.path().join("download"),
+            Some(handle.clone()),
+            listener,
+            Some(lsd_service.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(prepared.input.local_dht_port, None);
+        assert!(prepared.input.dht_runtime.is_none());
+        assert!(prepared.input.initial_dht_candidates.is_empty());
+        assert!(prepared.input.lsd_peers.is_none());
+        assert!(lsd_service.active_info_hashes().await.is_empty());
+
+        drop(prepared);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_and_private_torrents_share_services_without_leaking_discovery() {
+        fn encoded_torrent(name: &str, private: bool) -> Vec<u8> {
+            BencodeValue::from(BittorrentValue::from(Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
+                nodes: None,
+                private,
+                info: MetainfoContent {
+                    name: name.to_string(),
+                    piece_length: 1,
+                    pieces: vec![[private as u8; 20]],
+                    file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                },
+            }))
+            .encode()
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let public_path = temp_dir.path().join("public.torrent");
+        let private_path = temp_dir.path().join("private.torrent");
+        tokio::fs::write(&public_path, encoded_torrent("public.bin", false))
+            .await
+            .unwrap();
+        tokio::fs::write(&private_path, encoded_torrent("private.bin", true))
+            .await
+            .unwrap();
+        let listener =
+            SharedPeerListener::bind("127.0.0.1".parse().unwrap(), &[0], Duration::from_secs(1))
+                .await
+                .unwrap();
+        let lsd_service = SharedLsdService::without_socket(listener.local_addr().unwrap().port());
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (handle, runtime) =
+            spawn_dht_runtime(socket, [1; 20], Vec::new(), Duration::from_secs(1));
+
+        let public = prepare_torrent_with_dht_handle_and_services(
+            public_path.to_string_lossy().into_owned(),
+            temp_dir.path().join("public-download"),
+            Some(handle.clone()),
+            listener.clone(),
+            Some(lsd_service.clone()),
+        )
+        .await
+        .unwrap();
+        let private = prepare_torrent_with_dht_handle_and_services(
+            private_path.to_string_lossy().into_owned(),
+            temp_dir.path().join("private-download"),
+            Some(handle.clone()),
+            listener,
+            Some(lsd_service.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert!(public.input.dht_runtime.is_some());
+        assert!(public.input.lsd_peers.is_some());
+        assert!(private.input.dht_runtime.is_none());
+        assert!(private.input.lsd_peers.is_none());
+        assert_eq!(
+            lsd_service.active_info_hashes().await,
+            vec![public.input.info_hash]
+        );
+
+        drop(public);
+        drop(private);
         drop(handle);
         runtime.await.unwrap();
     }
@@ -1422,6 +1612,7 @@ mod tests {
                 host: seed_address.ip().to_string(),
                 port: seed_address.port(),
             }]),
+            private: false,
             info: MetainfoContent {
                 name: "test.bin".to_string(),
                 piece_length: 1,
@@ -1551,6 +1742,7 @@ mod tests {
             announce: "http://tracker.example/announce".to_string(),
             announce_list: None,
             nodes: None,
+            private: false,
             info: MetainfoContent {
                 name: "file.bin".to_string(),
                 piece_length: 4,

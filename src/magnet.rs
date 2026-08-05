@@ -112,8 +112,10 @@ impl MagnetLink {
         if actual_info_hash != self.info_hash {
             return Err("metadata does not match the magnet info hash".into());
         }
-        let info =
-            MetainfoContent::try_from(BittorrentValue::from(BencodeValue::decode(raw_info)?))?;
+        let (private, info) = crate::metainfo::take_private_flag(BittorrentValue::from(
+            BencodeValue::decode(raw_info)?,
+        ))?;
+        let info = MetainfoContent::try_from(info)?;
         let announce = self.trackers.first().cloned().unwrap_or_default();
         let announce_list = (self.trackers.len() > 1).then(|| {
             self.trackers
@@ -126,6 +128,7 @@ impl MagnetLink {
             announce,
             announce_list,
             nodes: None,
+            private,
             info,
         })
     }
