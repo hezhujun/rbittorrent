@@ -1297,7 +1297,7 @@ mod tests {
                 name: "public.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
         tokio::fs::write(
@@ -1354,7 +1354,7 @@ mod tests {
                 name: "private.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
         let encoded = BencodeValue::from(BittorrentValue::from(metainfo)).encode();
@@ -1404,7 +1404,7 @@ mod tests {
                     name: name.to_string(),
                     piece_length: 1,
                     pieces: vec![[private as u8; 20]],
-                    file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                    file_info: crate::metainfo::MetainfoFile::File(MetainfoFileInfo::new(1)),
                 },
             }))
             .encode()
@@ -1617,7 +1617,7 @@ mod tests {
                 name: "test.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
 
@@ -1747,7 +1747,7 @@ mod tests {
                 name: "file.bin".to_string(),
                 piece_length: 4,
                 pieces: vec![[1; 20], [2; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 7 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(7)),
             },
         };
 

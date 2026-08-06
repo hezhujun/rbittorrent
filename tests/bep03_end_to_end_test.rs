@@ -30,9 +30,7 @@ async fn torrent_udp_tracker_tcp_peer_and_file_form_one_download_flow() {
             name: "complete.bin".to_string(),
             piece_length: piece.len() as i64,
             pieces: vec![Sha1::digest(piece).into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo {
-                length: piece.len() as u64,
-            }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
         },
     };
     let mut file = FileItem {

@@ -119,15 +119,102 @@ pub fn parse_nodes(
         .collect()
 }
 
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetainfoFileAttributes {
+    pub symlink: bool,
+    pub executable: bool,
+    pub hidden: bool,
+    pub padding: bool,
+}
+
+impl TryFrom<BittorrentValue> for MetainfoFileAttributes {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
+        let bytes = match value {
+            BittorrentValue::String(value) => value.into_bytes(),
+            BittorrentValue::Bytes(value) => value,
+            _ => return Err("attr must be a string".into()),
+        };
+        let mut attributes = Self::default();
+        for attribute in bytes {
+            match attribute {
+                b'l' => attributes.symlink = true,
+                b'x' => attributes.executable = true,
+                b'h' => attributes.hidden = true,
+                b'p' => attributes.padding = true,
+                _ => {}
+            }
+        }
+        Ok(attributes)
+    }
+}
+
+impl From<MetainfoFileAttributes> for BittorrentValue {
+    fn from(value: MetainfoFileAttributes) -> Self {
+        let mut attributes = Vec::with_capacity(4);
+        if value.symlink {
+            attributes.push(b'l');
+        }
+        if value.executable {
+            attributes.push(b'x');
+        }
+        if value.hidden {
+            attributes.push(b'h');
+        }
+        if value.padding {
+            attributes.push(b'p');
+        }
+        Self::Bytes(attributes)
+    }
+}
+
+impl MetainfoFileAttributes {
+    pub fn is_empty(&self) -> bool {
+        !self.symlink && !self.executable && !self.hidden && !self.padding
+    }
+}
+
+fn parse_file_sha1(value: BittorrentValue) -> Result<[u8; 20], Box<dyn std::error::Error>> {
+    let bytes = match value {
+        BittorrentValue::String(value) => value.into_bytes(),
+        BittorrentValue::Bytes(value) => value,
+        _ => return Err("sha1 must be a 20-byte string".into()),
+    };
+    bytes
+        .try_into()
+        .map_err(|_| "sha1 must be a 20-byte string".into())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MetainfoFileInfo {
     pub length: u64,
+    #[serde(default)]
+    pub attributes: MetainfoFileAttributes,
+    #[serde(default)]
+    pub sha1: Option<[u8; 20]>,
+}
+
+impl MetainfoFileInfo {
+    pub fn new(length: u64) -> Self {
+        Self {
+            length,
+            attributes: MetainfoFileAttributes::default(),
+            sha1: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MetainfoDirectoryFileInfo {
     pub length: u64,
     pub path: Vec<String>,
+    #[serde(default)]
+    pub attributes: MetainfoFileAttributes,
+    #[serde(default)]
+    pub sha1: Option<[u8; 20]>,
+    #[serde(default)]
+    pub symlink_path: Option<Vec<String>>,
 }
 
 impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
@@ -136,14 +223,26 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
     fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
         match value {
             BittorrentValue::Dict(mut value) => {
-                let length = match value.remove("length").ok_or("length not found")? {
-                    BittorrentValue::Integer(value) if value >= 0 => value as u64,
-                    BittorrentValue::Integer(_) => return Err("length must be non-negative".into()),
-                    _ => return Err("length must be an integer".into()),
+                let attributes = value
+                    .remove("attr")
+                    .map(MetainfoFileAttributes::try_from)
+                    .transpose()?
+                    .unwrap_or_default();
+                let length = match value.remove("length") {
+                    Some(BittorrentValue::Integer(value)) if value >= 0 => value as u64,
+                    Some(BittorrentValue::Integer(_)) => {
+                        return Err("length must be non-negative".into());
+                    }
+                    Some(_) => return Err("length must be an integer".into()),
+                    None if attributes.symlink => 0,
+                    None => return Err("length not found".into()),
                 };
+                if attributes.symlink && length != 0 {
+                    return Err("symlink length must be zero".into());
+                }
 
-                let path = match value.remove("path").ok_or("path not found")? {
-                    BittorrentValue::List(value) => {
+                let path = match value.remove("path") {
+                    Some(BittorrentValue::List(value)) => {
                         let mut path = Vec::new();
                         for item in value {
                             match item {
@@ -156,10 +255,12 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
                         }
                         path
                     }
-                    _ => return Err("path must be a list".into()),
+                    Some(_) => return Err("path must be a list".into()),
+                    None if attributes.padding => Vec::new(),
+                    None => return Err("path not found".into()),
                 };
 
-                if path.is_empty() {
+                if path.is_empty() && !attributes.padding {
                     return Err("path must be a non-empty list".into());
                 }
                 if path
@@ -169,7 +270,46 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
                     return Err("path contains an unsafe component".into());
                 }
 
-                Ok(MetainfoDirectoryFileInfo { length, path })
+                let sha1 = value.remove("sha1").map(parse_file_sha1).transpose()?;
+                let symlink_path = match value.remove("symlink path") {
+                    Some(BittorrentValue::List(value)) => {
+                        let mut path = Vec::new();
+                        for item in value {
+                            match item {
+                                BittorrentValue::String(value) => path.push(value),
+                                BittorrentValue::Bytes(value) => {
+                                    path.push(String::from_utf8(value)?)
+                                }
+                                _ => {
+                                    return Err("symlink path must be a list of strings".into());
+                                }
+                            }
+                        }
+                        if path.is_empty() {
+                            return Err("symlink path must be a non-empty list".into());
+                        }
+                        if path
+                            .iter()
+                            .any(|component| !is_safe_path_component(component))
+                        {
+                            return Err("symlink path contains an unsafe component".into());
+                        }
+                        Some(path)
+                    }
+                    Some(_) => return Err("symlink path must be a list".into()),
+                    None => None,
+                };
+                if attributes.symlink && symlink_path.is_none() {
+                    return Err("symlink path not found".into());
+                }
+
+                Ok(MetainfoDirectoryFileInfo {
+                    length,
+                    path,
+                    attributes,
+                    sha1,
+                    symlink_path,
+                })
             }
             _ => return Err("not a dict".into()),
         }
@@ -178,19 +318,74 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
 
 impl From<MetainfoDirectoryFileInfo> for BittorrentValue {
     fn from(value: MetainfoDirectoryFileInfo) -> Self {
-        Self::Dict(BTreeMap::from([
-            ("length".to_string(), Self::Integer(value.length as i64)),
-            (
+        let mut fields =
+            BTreeMap::from([("length".to_string(), Self::Integer(value.length as i64))]);
+        if !value.path.is_empty() || !value.attributes.padding {
+            fields.insert(
                 "path".to_string(),
                 Self::List(value.path.into_iter().map(Self::String).collect()),
-            ),
-        ]))
+            );
+        }
+        if !value.attributes.is_empty() {
+            fields.insert("attr".to_string(), value.attributes.into());
+        }
+        if let Some(sha1) = value.sha1 {
+            fields.insert("sha1".to_string(), Self::Bytes(sha1.to_vec()));
+        }
+        if let Some(path) = value.symlink_path {
+            fields.insert(
+                "symlink path".to_string(),
+                Self::List(path.into_iter().map(Self::String).collect()),
+            );
+        }
+        Self::Dict(fields)
     }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MetainfoDirectoryInfo {
     pub files: Vec<MetainfoDirectoryFileInfo>,
+}
+
+fn validate_symlink_targets(
+    files: &[MetainfoDirectoryFileInfo],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let regular_file_paths: HashSet<&[String]> = files
+        .iter()
+        .filter(|file| !file.attributes.symlink && !file.attributes.padding)
+        .map(|file| file.path.as_slice())
+        .collect();
+
+    for file in files.iter().filter(|file| file.attributes.symlink) {
+        let target = file
+            .symlink_path
+            .as_deref()
+            .expect("symlink entries are required to have a target during parsing");
+        if !regular_file_paths.contains(target) {
+            return Err("symlink target must reference a regular file in the torrent".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_padding_files(
+    files: &[MetainfoDirectoryFileInfo],
+    piece_length: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut file_start = 0_u64;
+    for file in files {
+        if file.attributes.padding {
+            let offset_in_piece = file_start % piece_length;
+            let expected_length = piece_length - offset_in_piece;
+            if offset_in_piece == 0 || file.length != expected_length {
+                return Err("padding file must fill the remainder of a piece".into());
+            }
+        }
+        file_start = file_start
+            .checked_add(file.length)
+            .ok_or("torrent total length overflow")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -268,6 +463,8 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
                                 .collect::<Result<Vec<_>, _>>()?,
                             _ => return Err("files must be a list".into()),
                         };
+                    validate_symlink_targets(&files)?;
+                    validate_padding_files(&files, piece_length as u64)?;
                     MetainfoFile::Directory(MetainfoDirectoryInfo { files })
                 } else {
                     let length = match value.remove("length").ok_or("length not found")? {
@@ -277,8 +474,16 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
                         }
                         _ => return Err("length must be an integer".into()),
                     };
+                    let attributes = value
+                        .remove("attr")
+                        .map(MetainfoFileAttributes::try_from)
+                        .transpose()?
+                        .unwrap_or_default();
+                    let sha1 = value.remove("sha1").map(parse_file_sha1).transpose()?;
                     MetainfoFile::File(MetainfoFileInfo {
                         length: length as u64,
+                        attributes,
+                        sha1,
                     })
                 };
 
@@ -312,15 +517,24 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
 impl From<MetainfoContent> for BittorrentValue {
     fn from(value: MetainfoContent) -> Self {
         match value.file_info {
-            MetainfoFile::File(info) => Self::Dict(BTreeMap::from([
-                ("name".to_string(), Self::String(value.name)),
-                (
-                    "piece length".to_string(),
-                    Self::Integer(value.piece_length),
-                ),
-                ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
-                ("length".to_string(), Self::Integer(info.length as i64)),
-            ])),
+            MetainfoFile::File(info) => {
+                let mut fields = BTreeMap::from([
+                    ("name".to_string(), Self::String(value.name)),
+                    (
+                        "piece length".to_string(),
+                        Self::Integer(value.piece_length),
+                    ),
+                    ("pieces".to_string(), Self::Bytes(value.pieces.concat())),
+                    ("length".to_string(), Self::Integer(info.length as i64)),
+                ]);
+                if !info.attributes.is_empty() {
+                    fields.insert("attr".to_string(), info.attributes.into());
+                }
+                if let Some(sha1) = info.sha1 {
+                    fields.insert("sha1".to_string(), Self::Bytes(sha1.to_vec()));
+                }
+                Self::Dict(fields)
+            }
             MetainfoFile::Directory(info) => Self::Dict(BTreeMap::from([
                 ("name".to_string(), Self::String(value.name)),
                 (
@@ -594,7 +808,7 @@ impl Metainfo {
             name: filename,
             piece_length: piece_size as i64,
             pieces: pieces,
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: size }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(size)),
         };
         Ok(Self {
             announce,
@@ -655,6 +869,9 @@ impl Metainfo {
                 MetainfoDirectoryFileInfo {
                     length: file_sizes[idx],
                     path,
+                    attributes: MetainfoFileAttributes::default(),
+                    sha1: None,
+                    symlink_path: None,
                 }
             })
             .collect();
@@ -917,12 +1134,17 @@ mod tests {
         let info = MetainfoDirectoryFileInfo {
             length: 4096,
             path: vec!["dir".to_string(), "file.bin".to_string()],
+            attributes: Default::default(),
+            sha1: None,
+            symlink_path: None,
         };
         let value: BittorrentValue = info.into();
 
         match value {
             BittorrentValue::Dict(dict) => {
                 assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(4096)));
+                assert!(!dict.contains_key("attr"));
+                assert!(!dict.contains_key("sha1"));
                 assert_eq!(
                     dict.get("path"),
                     Some(&BittorrentValue::List(vec![
@@ -945,10 +1167,275 @@ mod tests {
                 "to".to_string(),
                 "file.ext".to_string(),
             ],
+            attributes: Default::default(),
+            sha1: None,
+            symlink_path: None,
         };
         let value: BittorrentValue = original.clone().into();
         let back: MetainfoDirectoryFileInfo = value.try_into().unwrap();
         assert_eq!(original, back);
+    }
+
+    #[test]
+    fn bep47_multifile_entry_parses_and_encodes_attributes() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(4)),
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("file.bin".to_string())]),
+            ),
+            ("attr".to_string(), BittorrentValue::Bytes(b"p?x".to_vec())),
+            ("sha1".to_string(), BittorrentValue::Bytes(vec![7; 20])),
+        ]));
+
+        let info = MetainfoDirectoryFileInfo::try_from(value).unwrap();
+        assert!(info.attributes.padding);
+        assert!(info.attributes.executable);
+        assert!(!info.attributes.symlink);
+        assert!(!info.attributes.hidden);
+        assert_eq!(info.sha1, Some([7; 20]));
+
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(info) else {
+            panic!("multi-file entry must encode as a dictionary")
+        };
+        assert_eq!(
+            encoded.get("attr"),
+            Some(&BittorrentValue::Bytes(b"xp".to_vec()))
+        );
+        assert_eq!(
+            encoded.get("sha1"),
+            Some(&BittorrentValue::Bytes(vec![7; 20]))
+        );
+    }
+
+    #[test]
+    fn bep47_symlink_accepts_omitted_zero_length_and_safe_target() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("link".to_string())]),
+            ),
+            ("attr".to_string(), BittorrentValue::Bytes(b"l".to_vec())),
+            (
+                "symlink path".to_string(),
+                BittorrentValue::List(vec![
+                    BittorrentValue::String("dir".to_string()),
+                    BittorrentValue::String("target.bin".to_string()),
+                ]),
+            ),
+        ]));
+
+        let info = MetainfoDirectoryFileInfo::try_from(value).unwrap();
+        assert_eq!(info.length, 0);
+        assert_eq!(
+            info.symlink_path,
+            Some(vec!["dir".to_string(), "target.bin".to_string()])
+        );
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(info) else {
+            panic!("symlink entry must encode as a dictionary")
+        };
+        assert_eq!(encoded.get("length"), Some(&BittorrentValue::Integer(0)));
+        assert!(encoded.contains_key("symlink path"));
+    }
+
+    #[test]
+    fn bep47_symlink_rejects_nonzero_length_missing_or_unsafe_target() {
+        let entry = |length: Option<i64>, target: Option<Vec<&str>>| {
+            let mut fields = BTreeMap::from([
+                (
+                    "path".to_string(),
+                    BittorrentValue::List(vec![BittorrentValue::String("link".to_string())]),
+                ),
+                ("attr".to_string(), BittorrentValue::Bytes(b"l".to_vec())),
+            ]);
+            if let Some(length) = length {
+                fields.insert("length".to_string(), BittorrentValue::Integer(length));
+            }
+            if let Some(target) = target {
+                fields.insert(
+                    "symlink path".to_string(),
+                    BittorrentValue::List(
+                        target
+                            .into_iter()
+                            .map(|component| BittorrentValue::String(component.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            BittorrentValue::Dict(fields)
+        };
+
+        assert_eq!(
+            MetainfoDirectoryFileInfo::try_from(entry(Some(1), Some(vec!["target"])))
+                .unwrap_err()
+                .to_string(),
+            "symlink length must be zero"
+        );
+        assert_eq!(
+            MetainfoDirectoryFileInfo::try_from(entry(None, None))
+                .unwrap_err()
+                .to_string(),
+            "symlink path not found"
+        );
+        assert_eq!(
+            MetainfoDirectoryFileInfo::try_from(entry(None, Some(vec!["..", "target"])))
+                .unwrap_err()
+                .to_string(),
+            "symlink path contains an unsafe component"
+        );
+    }
+
+    #[test]
+    fn bep47_symlink_target_must_reference_a_regular_file_in_the_torrent() {
+        let regular = MetainfoDirectoryFileInfo {
+            length: 1,
+            path: vec!["dir".to_string(), "target.bin".to_string()],
+            attributes: MetainfoFileAttributes::default(),
+            sha1: None,
+            symlink_path: None,
+        };
+        let symlink = |target: Vec<&str>| MetainfoDirectoryFileInfo {
+            length: 0,
+            path: vec!["link".to_string()],
+            attributes: MetainfoFileAttributes {
+                symlink: true,
+                ..MetainfoFileAttributes::default()
+            },
+            sha1: None,
+            symlink_path: Some(target.into_iter().map(str::to_string).collect()),
+        };
+
+        validate_symlink_targets(&[regular.clone(), symlink(vec!["dir", "target.bin"])]).unwrap();
+
+        for invalid_target in [vec!["missing.bin"], vec!["link"]] {
+            assert_eq!(
+                validate_symlink_targets(&[regular.clone(), symlink(invalid_target)])
+                    .unwrap_err()
+                    .to_string(),
+                "symlink target must reference a regular file in the torrent"
+            );
+        }
+    }
+
+    #[test]
+    fn bep47_symlink_target_cannot_reference_padding_or_another_symlink() {
+        let file = |path: &str, attributes: MetainfoFileAttributes| MetainfoDirectoryFileInfo {
+            length: 0,
+            path: vec![path.to_string()],
+            symlink_path: attributes.symlink.then(|| vec!["other-target".to_string()]),
+            attributes,
+            sha1: None,
+        };
+        let link = MetainfoDirectoryFileInfo {
+            length: 0,
+            path: vec!["link".to_string()],
+            attributes: MetainfoFileAttributes {
+                symlink: true,
+                ..MetainfoFileAttributes::default()
+            },
+            sha1: None,
+            symlink_path: Some(vec!["target".to_string()]),
+        };
+
+        for target_attributes in [
+            MetainfoFileAttributes {
+                padding: true,
+                ..MetainfoFileAttributes::default()
+            },
+            MetainfoFileAttributes {
+                symlink: true,
+                ..MetainfoFileAttributes::default()
+            },
+        ] {
+            assert_eq!(
+                validate_symlink_targets(&[file("target", target_attributes), link.clone()])
+                    .unwrap_err()
+                    .to_string(),
+                "symlink target must reference a regular file in the torrent"
+            );
+        }
+    }
+
+    #[test]
+    fn bep47_metainfo_content_runs_cross_entry_symlink_validation() {
+        let symlink = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("link".to_string())]),
+            ),
+            ("attr".to_string(), BittorrentValue::Bytes(b"l".to_vec())),
+            (
+                "symlink path".to_string(),
+                BittorrentValue::List(vec![BittorrentValue::String("missing".to_string())]),
+            ),
+        ]));
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("root".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(16)),
+            ("pieces".to_string(), BittorrentValue::Bytes(Vec::new())),
+            ("files".to_string(), BittorrentValue::List(vec![symlink])),
+        ]));
+
+        assert_eq!(
+            MetainfoContent::try_from(info).unwrap_err().to_string(),
+            "symlink target must reference a regular file in the torrent"
+        );
+    }
+
+    #[test]
+    fn bep47_padding_entry_accepts_and_preserves_an_omitted_path() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_string(), BittorrentValue::Integer(2)),
+            ("attr".to_string(), BittorrentValue::Bytes(b"p".to_vec())),
+        ]));
+
+        let info = MetainfoDirectoryFileInfo::try_from(value).unwrap();
+        assert!(info.path.is_empty());
+        assert!(info.attributes.padding);
+
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(info) else {
+            panic!("padding entry must encode as a dictionary")
+        };
+        assert!(!encoded.contains_key("path"));
+        assert_eq!(encoded.get("length"), Some(&BittorrentValue::Integer(2)));
+    }
+
+    #[test]
+    fn bep47_padding_file_must_fill_exactly_to_the_next_piece_boundary() {
+        let regular = |length| MetainfoDirectoryFileInfo {
+            length,
+            path: vec!["data.bin".to_string()],
+            attributes: MetainfoFileAttributes::default(),
+            sha1: None,
+            symlink_path: None,
+        };
+        let padding = |length| MetainfoDirectoryFileInfo {
+            length,
+            path: Vec::new(),
+            attributes: MetainfoFileAttributes {
+                padding: true,
+                ..MetainfoFileAttributes::default()
+            },
+            sha1: None,
+            symlink_path: None,
+        };
+
+        validate_padding_files(&[regular(3), padding(2), regular(1)], 5).unwrap();
+
+        for files in [
+            vec![padding(5), regular(1)],
+            vec![regular(3), padding(0), regular(1)],
+            vec![regular(3), padding(1), regular(1)],
+            vec![regular(3), padding(3), regular(1)],
+        ] {
+            assert_eq!(
+                validate_padding_files(&files, 5).unwrap_err().to_string(),
+                "padding file must fill the remainder of a piece"
+            );
+        }
     }
 
     // ============= MetainfoContent Tests =============
@@ -973,6 +1460,61 @@ mod tests {
         match content.file_info {
             MetainfoFile::File(info) => assert_eq!(info.length, 20000),
             _ => panic!("Expected File"),
+        }
+    }
+
+    #[test]
+    fn bep47_single_file_info_parses_and_encodes_attributes() {
+        let value = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "name".to_string(),
+                BittorrentValue::String("script.bin".to_string()),
+            ),
+            ("piece length".to_string(), BittorrentValue::Integer(1)),
+            ("pieces".to_string(), BittorrentValue::Bytes(vec![0; 20])),
+            ("length".to_string(), BittorrentValue::Integer(1)),
+            ("attr".to_string(), BittorrentValue::Bytes(b"h?x".to_vec())),
+            ("sha1".to_string(), BittorrentValue::Bytes(vec![8; 20])),
+        ]));
+
+        let content = MetainfoContent::try_from(value).unwrap();
+        let MetainfoFile::File(info) = &content.file_info else {
+            panic!("expected single-file metainfo")
+        };
+        assert!(info.attributes.hidden);
+        assert!(info.attributes.executable);
+        assert!(!info.attributes.padding);
+        assert!(!info.attributes.symlink);
+        assert_eq!(info.sha1, Some([8; 20]));
+
+        let BittorrentValue::Dict(encoded) = BittorrentValue::from(content) else {
+            panic!("single-file info must encode as a dictionary")
+        };
+        assert_eq!(
+            encoded.get("attr"),
+            Some(&BittorrentValue::Bytes(b"xh".to_vec()))
+        );
+        assert_eq!(
+            encoded.get("sha1"),
+            Some(&BittorrentValue::Bytes(vec![8; 20]))
+        );
+    }
+
+    #[test]
+    fn bep47_sha1_hint_requires_exactly_twenty_bytes() {
+        assert_eq!(
+            parse_file_sha1(BittorrentValue::String("12345678901234567890".to_string())).unwrap(),
+            *b"12345678901234567890"
+        );
+        for invalid in [
+            BittorrentValue::Bytes(vec![0; 19]),
+            BittorrentValue::Bytes(vec![0; 21]),
+            BittorrentValue::Integer(20),
+        ] {
+            assert_eq!(
+                parse_file_sha1(invalid).unwrap_err().to_string(),
+                "sha1 must be a 20-byte string"
+            );
         }
     }
 
@@ -1223,7 +1765,7 @@ mod tests {
             name: "file.dat".to_string(),
             piece_length: 32768,
             pieces: vec![[1u8; 20], [2u8; 20]],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5000 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5000)),
         };
         let value: BittorrentValue = content.into();
 
@@ -1238,6 +1780,8 @@ mod tests {
                     Some(&BittorrentValue::Integer(32768))
                 );
                 assert_eq!(dict.get("length"), Some(&BittorrentValue::Integer(5000)));
+                assert!(!dict.contains_key("attr"));
+                assert!(!dict.contains_key("sha1"));
                 assert!(!dict.contains_key("files"));
 
                 match dict.get("pieces") {
@@ -1262,10 +1806,16 @@ mod tests {
                     MetainfoDirectoryFileInfo {
                         length: 100,
                         path: vec!["a.txt".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
                     },
                     MetainfoDirectoryFileInfo {
                         length: 200,
                         path: vec!["b.txt".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
                     },
                 ],
             }),
@@ -1464,7 +2014,7 @@ mod tests {
                 name: "test.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
 
@@ -1525,7 +2075,7 @@ mod tests {
                 name: "test.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
         let resolver = RecordingNodeResolver {
@@ -1605,7 +2155,7 @@ mod tests {
             name: "test.bin".to_string(),
             piece_length: 1,
             pieces: vec![[0; 20]],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
         };
         let bep12 = Metainfo {
             announce: "http://ignored/announce".to_string(),
@@ -1654,7 +2204,7 @@ mod tests {
                 name: "test.bin".to_string(),
                 piece_length: 1,
                 pieces: vec![[0; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
             },
         };
         let mut first_rng = StdRng::seed_from_u64(12);
@@ -1829,7 +2379,7 @@ mod tests {
                 name: "myfile.bin".to_string(),
                 piece_length: 8192,
                 pieces: vec![[1u8; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 12345 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(12345)),
             },
         };
         let value: BittorrentValue = metainfo.into();
@@ -1859,7 +2409,7 @@ mod tests {
                 name: "ubuntu.iso".to_string(),
                 piece_length: 524288,
                 pieces: vec![[0xAA; 20], [0xBB; 20], [0xCC; 20]],
-                file_info: MetainfoFile::File(MetainfoFileInfo { length: 1500000 }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(1500000)),
             },
         };
 
@@ -1884,10 +2434,16 @@ mod tests {
                         MetainfoDirectoryFileInfo {
                             length: 1024,
                             path: vec!["file1.txt".to_string()],
+                            attributes: Default::default(),
+                            sha1: None,
+                            symlink_path: None,
                         },
                         MetainfoDirectoryFileInfo {
                             length: 2048,
                             path: vec!["subdir".to_string(), "file2.txt".to_string()],
+                            attributes: Default::default(),
+                            sha1: None,
+                            symlink_path: None,
                         },
                     ],
                 }),
@@ -2224,7 +2780,7 @@ mod tests {
             name: original_name.to_string(),
             piece_length: 16384,
             pieces: vec![[0u8; 20]],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 1000 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(1000)),
         };
 
         let value: BittorrentValue = content.clone().into();
@@ -2254,10 +2810,16 @@ mod tests {
                     MetainfoDirectoryFileInfo {
                         length: 1024,
                         path: vec!["file with spaces.txt".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
                     },
                     MetainfoDirectoryFileInfo {
                         length: 2048,
                         path: vec!["sub#dir".to_string(), "file?query=value.dat".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
                     },
                 ],
             }),
@@ -2409,6 +2971,9 @@ mod tests {
         let info = MetainfoDirectoryFileInfo {
             length: 4096,
             path: vec!["dir with spaces".to_string(), "file&name.bin".to_string()],
+            attributes: Default::default(),
+            sha1: None,
+            symlink_path: None,
         };
         let value: BittorrentValue = info.into();
 
@@ -2451,10 +3016,16 @@ mod tests {
                         MetainfoDirectoryFileInfo {
                             length: 1024,
                             path: vec!["ubuntu-22.04-desktop.iso".to_string()],
+                            attributes: Default::default(),
+                            sha1: None,
+                            symlink_path: None,
                         },
                         MetainfoDirectoryFileInfo {
                             length: 2048,
                             path: vec!["docs".to_string(), "README & INSTALL.txt".to_string()],
+                            attributes: Default::default(),
+                            sha1: None,
+                            symlink_path: None,
                         },
                     ],
                 }),
@@ -2542,5 +3113,39 @@ mod tests {
             invalid_info.insert("private".to_string(), invalid);
             assert!(Metainfo::try_from(top(invalid_info)).is_err());
         }
+    }
+
+    #[test]
+    fn bep47_file_attributes_parse_known_flags_and_ignore_unknown_flags() {
+        let attributes =
+            MetainfoFileAttributes::try_from(BittorrentValue::Bytes(b"p?lhxlp".to_vec())).unwrap();
+
+        assert_eq!(
+            attributes,
+            MetainfoFileAttributes {
+                symlink: true,
+                executable: true,
+                hidden: true,
+                padding: true,
+            }
+        );
+        assert_eq!(
+            BittorrentValue::from(attributes),
+            BittorrentValue::Bytes(b"lxhp".to_vec())
+        );
+    }
+
+    #[test]
+    fn bep47_file_attributes_accept_empty_string_and_reject_non_string() {
+        assert_eq!(
+            MetainfoFileAttributes::try_from(BittorrentValue::String(String::new())).unwrap(),
+            MetainfoFileAttributes::default()
+        );
+        assert!(
+            MetainfoFileAttributes::try_from(BittorrentValue::Integer(1))
+                .unwrap_err()
+                .to_string()
+                .contains("attr must be a string")
+        );
     }
 }

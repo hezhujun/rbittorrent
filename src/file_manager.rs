@@ -748,7 +748,10 @@ impl FileManager {
                     if *file_idx >= inner.files.len() {
                         return Err("file index out of range".into());
                     }
-                    if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
+                    let file_info = &inner.files[*file_idx];
+                    if file_info.attributes.padding {
+                        piece_offset += *chunk_length;
+                    } else if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
                         let mut file = tokio::fs::File::options()
                             .read(true)
                             .open(file_path)
@@ -824,7 +827,10 @@ impl FileManager {
                     if *file_idx >= inner.files.len() {
                         return Err("file index out of range".into());
                     }
-                    if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
+                    let file_info = &inner.files[*file_idx];
+                    if file_info.attributes.padding {
+                        piece_offset += *chunk_length;
+                    } else if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
                         if let Some(parent) = file_path.parent() {
                             tokio::fs::create_dir_all(parent).await?;
                         }
@@ -849,11 +855,129 @@ impl FileManager {
         Ok(())
     }
 
+    #[cfg(unix)]
+    async fn materialize_symlinks(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        let MetainfoFile::Directory(directory) = &file.metainfo.info.file_info else {
+            return Ok(());
+        };
+        let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
+        let torrent_root = Path::new(download_directory).join(&file.metainfo.info.name);
+
+        for entry in directory
+            .files
+            .iter()
+            .filter(|entry| entry.attributes.symlink)
+        {
+            let link_path = torrent_root.join(entry.path.iter().collect::<PathBuf>());
+            let target_path = entry
+                .symlink_path
+                .as_ref()
+                .ok_or("symlink path not found")?;
+            let mut relative_target = PathBuf::new();
+            for _ in 0..entry.path.len().saturating_sub(1) {
+                relative_target.push("..");
+            }
+            relative_target.extend(target_path);
+
+            match tokio::fs::symlink_metadata(&link_path).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    if tokio::fs::read_link(&link_path).await? != relative_target {
+                        return Err("existing symlink has a different target".into());
+                    }
+                }
+                Ok(_) => return Err("refusing to replace an existing symlink path".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = link_path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    tokio::fs::symlink(&relative_target, &link_path).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    async fn materialize_symlinks(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        let has_symlink = match &file.metainfo.info.file_info {
+            MetainfoFile::File(_) => false,
+            MetainfoFile::Directory(directory) => {
+                directory.files.iter().any(|entry| entry.attributes.symlink)
+            }
+        };
+        if has_symlink {
+            return Err("symlink materialization is unsupported on this platform".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn apply_executable_permissions(
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let executable_file_indexes: Vec<usize> = match &file.metainfo.info.file_info {
+            MetainfoFile::File(info) if info.attributes.executable => vec![0],
+            MetainfoFile::File(_) => Vec::new(),
+            MetainfoFile::Directory(directory) => directory
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.attributes.executable
+                        && !entry.attributes.symlink
+                        && !entry.attributes.padding
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        };
+
+        for file_index in executable_file_indexes {
+            let path = file
+                .get_file_absolute_path(file_index)
+                .ok_or("file path is none")?;
+            let metadata = tokio::fs::metadata(&path).await?;
+            let mode = metadata.permissions().mode();
+            if mode & 0o111 != 0o111 {
+                let permissions = std::fs::Permissions::from_mode(mode | 0o111);
+                tokio::fs::set_permissions(path, permissions).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    async fn apply_executable_permissions(
+        _file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+
     pub async fn verify_and_write_piece(
         file: &mut FileItem,
         piece_idx: u64,
         piece: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        Self::verify_and_write_piece_with_downloaded_bytes(
+            file,
+            piece_idx,
+            piece,
+            u64::try_from(piece.len())?,
+        )
+        .await
+    }
+
+    pub async fn verify_and_write_piece_with_downloaded_bytes(
+        file: &mut FileItem,
+        piece_idx: u64,
+        piece: &[u8],
+        downloaded_bytes: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if downloaded_bytes > u64::try_from(piece.len())? {
+            return Err("downloaded byte count exceeds piece length".into());
+        }
         let piece_index = usize::try_from(piece_idx)?;
         let expected_hash = *file
             .metainfo
@@ -881,7 +1005,7 @@ impl FileManager {
         }
         let downloaded = file
             .downloaded
-            .checked_add(u64::try_from(piece.len())?)
+            .checked_add(downloaded_bytes)
             .ok_or("downloaded byte count overflow")?;
         let left = file
             .left
@@ -893,6 +1017,16 @@ impl FileManager {
         }
 
         Self::write_piece_to_file(file, piece_idx, piece).await?;
+
+        let completes_torrent = file
+            .verified_pieces
+            .iter()
+            .enumerate()
+            .all(|(index, verified)| index == piece_index || *verified);
+        if completes_torrent {
+            Self::materialize_symlinks(file).await?;
+            Self::apply_executable_permissions(file).await?;
+        }
 
         file.finished_pieces[piece_index] = true;
         file.verified_pieces[piece_index] = true;
@@ -931,6 +1065,57 @@ mod tests {
 
     fn sha1(bytes: &[u8]) -> [u8; 20] {
         Sha1::digest(bytes).into()
+    }
+
+    #[cfg(unix)]
+    fn bep47_symlink_file_item(root: &Path) -> FileItem {
+        let mut symlink_attributes = crate::metainfo::MetainfoFileAttributes::default();
+        symlink_attributes.symlink = true;
+        FileItem {
+            id: "symlink-file".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "bundle".to_string(),
+                    piece_length: 1,
+                    pieces: vec![sha1(b"x")],
+                    file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                        files: vec![
+                            MetainfoDirectoryFileInfo {
+                                length: 1,
+                                path: vec!["target.bin".to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
+                            },
+                            MetainfoDirectoryFileInfo {
+                                length: 0,
+                                path: vec!["nested".to_string(), "link".to_string()],
+                                attributes: symlink_attributes,
+                                sha1: None,
+                                symlink_path: Some(vec!["target.bin".to_string()]),
+                            },
+                        ],
+                    }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(root.to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        }
     }
 
     #[test]
@@ -1665,9 +1850,7 @@ mod tests {
                     name: name.to_string(),
                     piece_length,
                     pieces,
-                    file_info: MetainfoFile::File(MetainfoFileInfo {
-                        length: total_length,
-                    }),
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(total_length)),
                 },
             },
             metainfo_file_path: None,
@@ -1704,7 +1887,7 @@ mod tests {
                     name: "piece.bin".to_string(),
                     piece_length: 5,
                     pieces: vec![expected_hash],
-                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
                 },
             },
             metainfo_file_path: None,
@@ -1828,10 +2011,16 @@ mod tests {
                             MetainfoDirectoryFileInfo {
                                 length: 3,
                                 path: vec!["a.bin".to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
                             },
                             MetainfoDirectoryFileInfo {
                                 length: 5,
                                 path: vec!["b.bin".to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
                             },
                         ],
                     }),
@@ -1879,6 +2068,160 @@ mod tests {
             FileManager::read_piece_from_file(&file, 1).await.unwrap(),
             b"fgh"
         );
+    }
+
+    #[tokio::test]
+    async fn bep47_padding_bytes_remain_in_piece_space_without_creating_a_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut padding_attributes = crate::metainfo::MetainfoFileAttributes::default();
+        padding_attributes.padding = true;
+        let mut file = FileItem {
+            id: "padding-file".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "bundle".to_string(),
+                    piece_length: 5,
+                    pieces: vec![sha1(b"abc\0\0"), sha1(b"def")],
+                    file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                        files: vec![
+                            MetainfoDirectoryFileInfo {
+                                length: 3,
+                                path: vec!["a.bin".to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
+                            },
+                            MetainfoDirectoryFileInfo {
+                                length: 2,
+                                path: vec![".pad".to_string(), "2".to_string()],
+                                attributes: padding_attributes,
+                                sha1: None,
+                                symlink_path: None,
+                            },
+                            MetainfoDirectoryFileInfo {
+                                length: 3,
+                                path: vec!["b.bin".to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
+                            },
+                        ],
+                    }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 8,
+            downloaded: 0,
+            uploaded: 0,
+            left: 8,
+            selected_pieces: vec![true; 2],
+            finished_pieces: vec![false; 2],
+            verified_pieces: vec![false; 2],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+
+        FileManager::verify_and_write_piece(&mut file, 0, b"abc\0\0")
+            .await
+            .unwrap();
+        FileManager::verify_and_write_piece(&mut file, 1, b"def")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("bundle/a.bin"))
+                .await
+                .unwrap(),
+            b"abc"
+        );
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("bundle/b.bin"))
+                .await
+                .unwrap(),
+            b"def"
+        );
+        assert!(!temp_dir.path().join("bundle/.pad/2").exists());
+        assert_eq!(
+            FileManager::read_piece_from_file(&file, 0).await.unwrap(),
+            b"abc\0\0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bep47_completed_torrent_materializes_root_relative_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = bep47_symlink_file_item(temp_dir.path());
+
+        FileManager::verify_and_write_piece(&mut file, 0, b"x")
+            .await
+            .unwrap();
+
+        let link = temp_dir.path().join("bundle/nested/link");
+        assert_eq!(
+            tokio::fs::read_link(&link).await.unwrap(),
+            Path::new("../target.bin")
+        );
+        assert_eq!(tokio::fs::read(&link).await.unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bep47_symlink_materialization_never_replaces_an_existing_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = bep47_symlink_file_item(temp_dir.path());
+        let link = temp_dir.path().join("bundle/nested/link");
+        tokio::fs::create_dir_all(link.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&link, b"keep").await.unwrap();
+
+        let error = FileManager::verify_and_write_piece(&mut file, 0, b"x")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "refusing to replace an existing symlink path"
+        );
+        assert_eq!(tokio::fs::read(&link).await.unwrap(), b"keep");
+        assert_eq!(file.verified_pieces, vec![false]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bep47_completed_torrent_adds_execute_bits_without_replacing_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("script.sh");
+        tokio::fs::write(&path, b"?").await.unwrap();
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .await
+            .unwrap();
+        let mut file = single_file_item(temp_dir.path(), "script.sh", 1, vec![sha1(b"x")], 1);
+        let MetainfoFile::File(info) = &mut file.metainfo.info.file_info else {
+            panic!("expected single-file metainfo")
+        };
+        info.attributes.executable = true;
+
+        FileManager::verify_and_write_piece(&mut file, 0, b"x")
+            .await
+            .unwrap();
+
+        let mode = tokio::fs::metadata(path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o751);
     }
 
     #[tokio::test]

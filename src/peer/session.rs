@@ -269,7 +269,7 @@ pub struct PeerSession<S> {
     pub state: PeerState,
     pending_uploads: PendingUploadRequests,
     active_download: Option<PieceDownloadPlan>,
-    completed_piece: Option<(u32, Vec<u8>)>,
+    completed_piece: Option<(u32, Vec<u8>, u64)>,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
     defer_piece_availability: bool,
@@ -851,7 +851,7 @@ where
                 .filter(|plan| plan.piece_index == *piece_index)
             {
                 if let Some(piece) = plan.apply_piece_message(&message)? {
-                    self.completed_piece = Some((plan.piece_index, piece));
+                    self.completed_piece = Some((plan.piece_index, piece, plan.received_bytes()));
                     self.active_download = None;
                 }
             }
@@ -945,7 +945,7 @@ where
             request_count = plan.requests.len(),
             "starting piece download"
         );
-        for request in &plan.requests {
+        for request in plan.pending_requests() {
             request.write_to(&mut self.stream).await?;
         }
         self.active_download = Some(plan);
@@ -1063,20 +1063,25 @@ where
     pub fn take_completed_piece(&mut self) -> Option<Vec<u8>> {
         self.completed_piece
             .take()
-            .map(|(_piece_index, piece)| piece)
+            .map(|(_piece_index, piece, _received_bytes)| piece)
     }
 
     async fn persist_completed_piece(
         &mut self,
         file: &mut FileItem,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        let Some((piece_index, piece)) = self.completed_piece.take() else {
+        let Some((piece_index, piece, received_bytes)) = self.completed_piece.take() else {
             return Ok(None);
         };
-        if let Err(error) =
-            FileManager::verify_and_write_piece(file, u64::from(piece_index), &piece).await
+        if let Err(error) = FileManager::verify_and_write_piece_with_downloaded_bytes(
+            file,
+            u64::from(piece_index),
+            &piece,
+            received_bytes,
+        )
+        .await
         {
-            self.completed_piece = Some((piece_index, piece));
+            self.completed_piece = Some((piece_index, piece, received_bytes));
             return Err(error);
         }
         tracing::debug!(
@@ -1167,7 +1172,7 @@ where
             .or_else(|| {
                 self.completed_piece
                     .as_ref()
-                    .map(|(piece_index, _piece)| *piece_index)
+                    .map(|(piece_index, _piece, _received_bytes)| *piece_index)
             });
         if let Some(piece_index) = piece_index {
             claims.release(usize::try_from(piece_index)?)?;
@@ -2712,11 +2717,12 @@ pub async fn download_piece<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    for request in &plan.requests {
+    let pending_requests = plan.pending_requests();
+    for request in &pending_requests {
         request.write_to(stream).await?;
     }
 
-    for _ in 0..plan.requests.len() {
+    for _ in 0..pending_requests.len() {
         let message = read_non_keepalive(stream, max_message_length, message_timeout).await?;
         if let Some(piece) = plan.apply_piece_message(&message)? {
             return Ok(piece);
@@ -3069,7 +3075,7 @@ mod tests {
                     name: "file.bin".to_string(),
                     piece_length: 500,
                     pieces: vec![[1; 20], [2; 20]],
-                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1_000 }),
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1_000)),
                 },
             },
             metainfo_file_path: None,
@@ -3102,7 +3108,7 @@ mod tests {
         let mut file = upload_file_item(temp_dir.path(), true);
         file.metainfo.info.pieces = vec![[1; 20], [2; 20]];
         file.metainfo.info.piece_length = 5;
-        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 10 });
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(10));
         file.total_size = 10;
         file.selected_pieces = vec![false, true];
         file.finished_pieces = vec![true, false];
@@ -4985,9 +4991,7 @@ mod tests {
             name: "piece.bin".to_string(),
             piece_length: piece.len() as i64,
             pieces: vec![Sha1::digest(&piece).into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo {
-                length: piece.len() as u64,
-            }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
         };
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
         let (mut client, mut mock_peer) = tokio::io::duplex(32 * 1024);
@@ -5098,7 +5102,7 @@ mod tests {
             name: "piece.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
         let (mut client, mut mock_peer) = tokio::io::duplex(64);
@@ -5680,7 +5684,7 @@ mod tests {
             name: "piece.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
         let plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
         let (client, mut mock_peer) = tokio::io::duplex(128);
@@ -5723,7 +5727,7 @@ mod tests {
             name: "pieces.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into(), Sha1::digest(b"world").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 10 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(10)),
         };
         let plan = PieceDownloadPlan::from_metainfo(&info, 1).unwrap();
         let (client, mut mock_peer) = tokio::io::duplex(128);
@@ -5768,7 +5772,7 @@ mod tests {
         let mut file = upload_file_item(temp_dir.path(), true);
         file.metainfo.info.pieces =
             vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
-        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(8));
         file.total_size = 8;
         file.downloaded = 5;
         file.left = 3;
@@ -5831,7 +5835,7 @@ mod tests {
         let mut file = upload_file_item(temp_dir.path(), false);
         file.metainfo.info.pieces =
             vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
-        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(8));
         file.selected_pieces = vec![true, true];
         file.finished_pieces = vec![false, false];
         file.verified_pieces = vec![false, false];
@@ -6143,7 +6147,7 @@ mod tests {
             name: "piece.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
         let plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
         let (client, mut mock_peer) = tokio::io::duplex(128);
@@ -7223,7 +7227,7 @@ mod tests {
         let mut file = upload_file_item(temp_dir.path(), false);
         file.metainfo.info.pieces =
             vec![Sha1::digest(b"hello").into(), Sha1::digest(b"xyz").into()];
-        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo { length: 8 });
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(8));
         file.status = FileDownloadStatus::Downloading;
         file.total_size = 8;
         file.downloaded = 0;
@@ -7292,9 +7296,8 @@ mod tests {
         let mut file = upload_file_item(temp_dir.path(), false);
         file.metainfo.info.piece_length = i64::try_from(piece.len()).unwrap();
         file.metainfo.info.pieces = vec![Sha1::digest(&piece).into()];
-        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo {
-            length: piece.len() as u64,
-        });
+        file.metainfo.info.file_info =
+            MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64));
         file.total_size = piece.len() as u64;
         file.left = piece.len() as u64;
         let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
@@ -7577,7 +7580,7 @@ mod tests {
                     name: "upload.bin".to_string(),
                     piece_length: 5,
                     pieces: vec![Sha1::digest(b"hello").into()],
-                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
                 },
             },
             metainfo_file_path: None,

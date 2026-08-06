@@ -303,7 +303,7 @@ mod tests {
                     name: format!("{id}.bin"),
                     piece_length: 1,
                     pieces: vec![[0; 20]],
-                    file_info: MetainfoFile::File(MetainfoFileInfo { length: 1 }),
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
                 },
             },
             metainfo_file_path: None,

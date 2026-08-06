@@ -27,9 +27,7 @@ async fn mock_peer_downloads_verifies_and_writes_one_piece() {
                 name: "download.bin".to_string(),
                 piece_length: piece.len() as i64,
                 pieces: vec![Sha1::digest(piece).into()],
-                file_info: MetainfoFile::File(MetainfoFileInfo {
-                    length: piece.len() as u64,
-                }),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
             },
         },
         metainfo_file_path: None,

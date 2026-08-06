@@ -13,6 +13,7 @@ pub struct PieceDownloadPlan {
     pub expected_hash: [u8; 20],
     pub requests: Vec<PeerMessage>,
     pub assembler: PieceAssembler,
+    received_bytes: u64,
 }
 
 impl PieceDownloadPlan {
@@ -32,7 +33,33 @@ impl PieceDownloadPlan {
             .get(usize::try_from(piece_index)?)
             .ok_or("piece index out of range")?;
         let requests = create_piece_requests(piece_index, piece_length)?;
-        let assembler = PieceAssembler::new(piece_index, piece_length)?;
+        let mut assembler = PieceAssembler::new(piece_index, piece_length)?;
+        if let MetainfoFile::Directory(directory) = &info.file_info {
+            let piece_start = u64::from(piece_index) * u64::from(standard_piece_length);
+            let mut file_start = 0_u64;
+            for file in &directory.files {
+                let file_end = file_start
+                    .checked_add(file.length)
+                    .ok_or("torrent file offset overflow")?;
+                if file.attributes.padding {
+                    for request in &requests {
+                        let PeerMessage::Request { begin, length, .. } = request else {
+                            unreachable!("piece requests contain only request messages");
+                        };
+                        let block_start = piece_start + u64::from(*begin);
+                        let block_end = block_start + u64::from(*length);
+                        if block_start >= file_start && block_end <= file_end {
+                            assembler.apply_piece_message(&PeerMessage::Piece {
+                                piece_index,
+                                begin: *begin,
+                                block: vec![0; usize::try_from(*length)?],
+                            })?;
+                        }
+                    }
+                }
+                file_start = file_end;
+            }
+        }
 
         Ok(Self {
             piece_index,
@@ -40,6 +67,7 @@ impl PieceDownloadPlan {
             expected_hash,
             requests,
             assembler,
+            received_bytes: 0,
         })
     }
 
@@ -47,7 +75,17 @@ impl PieceDownloadPlan {
         &mut self,
         message: &PeerMessage,
     ) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        let PeerMessage::Piece { begin, block, .. } = message else {
+            return Err("piece download plan requires a piece message".into());
+        };
+        let was_missing = self.assembler.is_block_missing(*begin);
         self.assembler.apply_piece_message(message)?;
+        if was_missing {
+            self.received_bytes = self
+                .received_bytes
+                .checked_add(u64::try_from(block.len())?)
+                .ok_or("received byte count overflow")?;
+        }
         let Some(piece) = self.assembler.assembled_piece() else {
             return Ok(None);
         };
@@ -70,12 +108,18 @@ impl PieceDownloadPlan {
             .cloned()
             .collect()
     }
+
+    pub fn received_bytes(&self) -> u64 {
+        self.received_bytes
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metainfo::MetainfoFileInfo;
+    use crate::metainfo::{
+        MetainfoDirectoryFileInfo, MetainfoDirectoryInfo, MetainfoFileAttributes, MetainfoFileInfo,
+    };
     use sha1::{Digest, Sha1};
 
     #[test]
@@ -84,9 +128,7 @@ mod tests {
             name: "file.bin".to_string(),
             piece_length: 16 * 1024,
             pieces: vec![[1; 20], [2; 20]],
-            file_info: MetainfoFile::File(MetainfoFileInfo {
-                length: 16 * 1024 + 3,
-            }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(16 * 1024 + 3)),
         };
 
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 1).unwrap();
@@ -119,7 +161,7 @@ mod tests {
             name: "file.bin".to_string(),
             piece_length: 5,
             pieces: vec![[1; 20]],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
 
         let result = PieceDownloadPlan::from_metainfo(&info, 1);
@@ -133,7 +175,7 @@ mod tests {
             name: "file.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
 
@@ -154,7 +196,7 @@ mod tests {
             name: "file.bin".to_string(),
             piece_length: 5,
             pieces: vec![Sha1::digest(b"hello").into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo { length: 5 }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
         };
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
 
@@ -178,9 +220,7 @@ mod tests {
             name: "file.bin".to_string(),
             piece_length: piece.len() as i64,
             pieces: vec![Sha1::digest(&piece).into()],
-            file_info: MetainfoFile::File(MetainfoFileInfo {
-                length: piece.len() as u64,
-            }),
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
         };
         let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
 
@@ -201,5 +241,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(final_result, Some(piece));
+    }
+
+    #[test]
+    fn bep47_piece_plan_prefills_and_skips_blocks_fully_inside_padding() {
+        let piece_length = 32 * 1024;
+        let mut padding_attributes = MetainfoFileAttributes::default();
+        padding_attributes.padding = true;
+        let mut expected_piece = vec![b'x'];
+        expected_piece.resize(piece_length, 0);
+        let info = MetainfoContent {
+            name: "bundle".to_string(),
+            piece_length: piece_length as i64,
+            pieces: vec![
+                Sha1::digest(&expected_piece).into(),
+                Sha1::digest(b"y").into(),
+            ],
+            file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                files: vec![
+                    MetainfoDirectoryFileInfo {
+                        length: 1,
+                        path: vec!["x.bin".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
+                    },
+                    MetainfoDirectoryFileInfo {
+                        length: piece_length as u64 - 1,
+                        path: vec![".pad".to_string(), (piece_length - 1).to_string()],
+                        attributes: padding_attributes,
+                        sha1: None,
+                        symlink_path: None,
+                    },
+                    MetainfoDirectoryFileInfo {
+                        length: 1,
+                        path: vec!["y.bin".to_string()],
+                        attributes: Default::default(),
+                        sha1: None,
+                        symlink_path: None,
+                    },
+                ],
+            }),
+        };
+
+        let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+
+        assert_eq!(
+            plan.pending_requests(),
+            vec![PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 16 * 1024,
+            }]
+        );
+        assert_eq!(plan.received_bytes(), 0);
+        let mut first_block = vec![b'x'];
+        first_block.resize(16 * 1024, 0);
+        assert_eq!(
+            plan.apply_piece_message(&PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: first_block,
+            })
+            .unwrap(),
+            Some(expected_piece)
+        );
+        assert_eq!(plan.received_bytes(), 16 * 1024);
     }
 }

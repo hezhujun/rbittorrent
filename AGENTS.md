@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 14 个完成；当前独立 `bep27` 分支的私有 torrent 已完成。严格解析 `info.private`，私有任务只使用单一 tracker 返回的 peer，并禁用 DHT、PEX 和 LSD；tracker 失败切换时使用 generation 关闭旧 tracker 的 outbound、普通 inbound 与共享 listener routed inbound 会话，同时过滤排队和握手中的旧 peer。公开与私有 torrent 可继续共享进程级 TCP listener、DHT runtime 和 LSD service，不会串用发现来源。真实本地 UDP tracker/TCP peer 下载及双 tracker 切换测试通过；收尾验证为 707 个 lib 测试、5 个 CLI 测试及 `tests/` 下 12 个集成 target 全部通过。BEP 47 和 BEP 29 后续实现。公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 15 个完成；独立 `bep47` 分支的 padding files 与扩展文件属性已完成并提交：单/多文件 `attr`、可选 20 字节 `sha1` 提示、symlink 校验与安全落盘、Unix executable 权限，以及 padding 的省略路径、piece 边界、不落盘、上传补零、请求跳过和实际网络流量统计均已实现；本地 TCP/UDP 端到端与完整测试套件通过。`h` 保留为平台/UI 提示，`sha1` 仅保存为提示，下载完整性仍以 `pieces` 为准。下一步开始最后一个本地计划协议 BEP 29。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 

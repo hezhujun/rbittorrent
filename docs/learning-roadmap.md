@@ -640,6 +640,23 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 完成本地实战：真实私有 `.torrent` 通过 UDP tracker 取得唯一 TCP peer，完成 started/completed/stopped、握手、piece SHA-1 校验和文件落盘；双 tracker/双 TCP peer 测试验证旧 tracker 失败后旧连接关闭并只连接新 tracker peer。
 - [x] 完成 BEP 27 分支收尾审计：707 个 lib 测试、5 个 CLI 测试及 `tests/` 下 12 个集成 target 全部通过；`cargo check --offline --tests`、`cargo fmt --check` 与 `git diff --check` 通过。计划内 BEP 27 到此完成。
 
+## BEP 47：Padding Files and Extended File Attributes
+
+- [x] 实现独立 `MetainfoFileAttributes` codec：从原始字节串或文本解析 `l/x/h/p` 四个已知标志，允许任意顺序和重复字符，忽略未知字符，拒绝非字符串字段；编码使用稳定 `lxhp` 顺序。2 个纯测试覆盖全部标志、未知/重复字符、空属性与错误类型。当前尚未接入单文件和多文件 metainfo 字段。
+- [x] 将 `attr` 接入多文件 `files[]` 条目：字段缺失时使用空属性且重新编码不写出 `attr`，避免改变旧 torrent 表示；字段存在时复用 codec 并保留四个已知语义。新测试覆盖 `p/x` 与未知字符的解析、稳定编码，既有 11 个目录条目解析/往返测试继续通过。当前单文件顶层 `info.attr` 尚未接入。
+- [x] 将 `attr` 接入单文件顶层 `info`：`MetainfoFileInfo` 保存属性，缺失时默认空并保持旧编码不新增字段；新增 `MetainfoFileInfo::new(length)` 统一旧调用点的默认构造。有属性测试覆盖 `h/x`、未知字符与稳定编码，旧单文件编码回归确认无属性时省略字段。
+- [x] 将可选 `sha1` 提示接入单文件 `info` 与多文件 `files[]`：只接受恰好 20 个原始字节，拒绝错误长度和非字符串类型；存在时按原始 20 字节编码，缺失时不新增字段。测试覆盖两种文件模式、文本恰好 20 字节兼容输入及 19/21 字节边界；下载完整性仍只以 `pieces` 哈希为准。
+- [x] 增加多文件 symlink 条目解析与编码：`attr` 含 `l` 时允许省略 `length` 并归一化为 0，显式非零长度拒绝，且必须提供非空安全的 `symlink path`；目标组件复用普通路径规则，拒绝 `.`、`..`、空组件、路径分隔符和 NUL。2 个测试覆盖省略长度往返、非零长度、缺失目标和逃逸目标；目标是否存在于 torrent 内留待下一步跨条目校验。
+- [x] 增加 symlink 跨条目目标校验：完整多文件 `info` 解析后，`symlink path` 必须精确匹配同一 `files[]` 中的普通文件；拒绝缺失目标、自身、另一 symlink 与 padding 条目，避免悬空链接和链接环。3 个测试覆盖合法嵌套路径、各类非法目标，以及完整 `MetainfoContent` 确实执行该校验。普通零长度文件仍可作为目标；下一步实现 padding 文件行为。
+- [x] 将 padding 文件接入多文件磁盘映射：padding 长度继续占据连续 piece 空间并参与 canonical piece SHA-1，验证成功后不创建目录或文件、不写入磁盘；上传读取同一 piece 时直接合成对应零字节，从而继续服务旧客户端对 padding 区间的请求。真实临时目录测试覆盖普通文件 + padding + 普通文件的 piece 边界、落盘结果和零字节回读；下一步让下载请求调度跳过纯 padding block。
+- [x] 让 piece 下载计划跳过完全位于 padding 区间内的 16 KiB block：计划创建时将这些 block 作为零字节预填进既有 `PieceAssembler`，首次发送与断线重发都只使用 `pending_requests()`；跨普通数据/padding 边界的 block 仍完整请求，最终整 piece 继续按 canonical `pieces` SHA-1 校验。测试覆盖 32 KiB piece 的边界 block 请求与零块合并；下一步补 padding 元数据一致性和省略 path 的解析规则。
+- [x] 补齐 padding 元数据边界：`attr=p` 条目允许按 BEP 47 省略 `path`，内部以空路径表示且往返继续省略；完整 `files[]` 校验累计偏移，padding 必须从非边界偏移恰好填满当前 piece 的剩余空间，拒绝零长度、piece 起点 padding、未填满和越过边界。2 个测试覆盖省略路径往返及合法/非法长度组合；项目自身创建 metainfo 时仍保留 BEP 3 兼容路径。
+- [x] 实现 symlink 安全落盘：仅在全部 piece 均已验证后创建链接，不把“已完成所选 piece”误当成整个 torrent 完成；将 torrent-root-relative `symlink path` 转换为相对链接所在目录的目标，创建所需父目录，并拒绝覆盖已有普通文件或不同目标的链接。Unix 临时目录测试覆盖嵌套链接可读及已有文件保持不变；非 Unix 平台对含 symlink 的 torrent 明确返回不支持。
+- [x] 实现 executable 权限语义：Unix 上仅在全部 piece 验证完成后，对单文件 `info.attr=x` 或多文件普通条目增加 owner/group/other 执行位，保留既有读写和特殊权限，并跳过 symlink/padding；非 Unix 保留属性元数据但不修改权限。真实文件测试验证 `0640 -> 0751`。`h` 按协议保留为平台/UI 提示，不重命名 torrent 路径，也不调用未由 BEP 定义的平台隐藏 API。
+- [x] 完成 BEP 47 本地 TCP/UDP 端到端下载：32 KiB 首 piece 由 1 字节普通文件和 32767 字节 padding 构成，本地 peer 只收到跨边界的首个 16 KiB request，纯 padding block 由客户端补零；第二个真实 piece 完成后验证两个普通文件内容、padding 未落盘、嵌套 symlink 可读且 executable 文件具有全部执行位。当前发现 `downloaded` 仍按组装后 piece 长度计数，会包含本地补零，下一步修正为实际接收 block 流量。
+- [x] 修正 padding 流量统计：`PieceDownloadPlan` 单独累计首次实际收到的 peer block 字节，排除预填零块和重复 block；session 将该计数随完整逻辑 piece 传给 `FileManager`，而 `left` 仍按包含 padding 的 piece 空间推进。单元测试验证预填后为 0、收到跨边界 block 后为 16 KiB，端到端验证逻辑大小 32769 字节时 `downloaded=16385`。
+- [x] 完成 BEP 47 分支收尾审计：724 个 lib 测试、5 个 CLI 测试及 `tests/` 下 13 个集成 target 全部通过；`cargo check --offline --all-targets`、`cargo fmt --check` 与 `git diff --check` 通过。计划内 BEP 47 到此完成。
+
 本地资料目前收录 16 个 BEP；其中 14 个已完成，后续还有 BEP 47 和 BEP 29。完成这些协议后，再盘点是否扩展到本地目录之外的 BEP。
 
 ## 暂缓的优化清单
