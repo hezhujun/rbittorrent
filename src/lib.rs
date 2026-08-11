@@ -13,3 +13,4 @@ pub mod peer;
 pub mod task_manager;
 pub mod torrent_runner;
 pub mod tracker;
+pub mod utp;

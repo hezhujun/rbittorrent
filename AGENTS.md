@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32、BEP 7 和 BEP 14 已完成；多 torrent 并发下载也已完成。
+- 按 BEP 逐个学习和实现协议，本地计划内 BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32、BEP 7、BEP 14、BEP 47 和 BEP 29 已完成；多 torrent 并发下载也已完成。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 中已有 15 个完成；独立 `bep47` 分支的 padding files 与扩展文件属性已完成并提交：单/多文件 `attr`、可选 20 字节 `sha1` 提示、symlink 校验与安全落盘、Unix executable 权限，以及 padding 的省略路径、piece 边界、不落盘、上传补零、请求跳过和实际网络流量统计均已实现；本地 TCP/UDP 端到端与完整测试套件通过。`h` 保留为平台/UI 提示，`sha1` 仅保存为提示，下载完整性仍以 `pieces` 为准。下一步开始最后一个本地计划协议 BEP 29。公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 已全部完成；最后一个 BEP 29 uTorrent Transport Protocol 已在独立 `bep29` 分支实现并通过收尾审计。uTP 支持 version 1 codec、扩展链/SACK、握手、可靠 DATA/ACK、乱序重组、快速重传、RTO、延迟拥塞控制、收发窗口、FIN/RESET、共享 UDP listener demux，以及生产 connect/accept/send/receive/close/abort 生命周期；协议状态与 route identity 已封装，公共异步错误为 Send+Sync。69 个 uTP 定向测试、793 个 lib 测试、5 个 binary/CLI 测试和 `tests/` 下 13 个集成 target 全部通过；`cargo check --all-targets`、严格 rustdoc、格式与 diff 检查通过。BEP 29 未规定 idle timeout/keepalive 或固定 linger，当前不加入隐式断连；全库严格 Clippy 仍有既有模块 lint，留待计划后的集中重构。当前待提交。公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
