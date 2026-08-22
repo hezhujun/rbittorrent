@@ -822,6 +822,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 将 FIN 丢失恢复覆盖提升到完整 `UtpStream`：loopback UDP 中继丢弃客户端首个 `ST_FIN`，并按 sequence 记录后续 wire packet；256 KiB payload 仍完整、有序到达，对端最终读取一次 EOF，代理明确观察到相同 FIN sequence 重传。证明 `AsyncWrite::shutdown`、FIN RTO、累计确认和 `AsyncRead::read_to_end` 的关闭闭环已贯通；生产代码无需修改，默认 binary/集成测试增至 47 个。
 - [x] 将 FIN 确认丢失恢复覆盖提升到完整 `UtpStream`：中继在首个客户端 FIN 到达后，持续丢弃服务端所有以 `ack_nr` 累计确认该 FIN 的非 RESET packet，覆盖专用 STATE ACK 与对端 FIN 的捎带 ACK，直到观察到相同 FIN sequence 重传才放行。测试同时明确 `AsyncWrite::shutdown` 只关闭用户侧 duplex、并非等待远端确认的 barrier；调用方随后立即 drop `UtpStream`，独立后台 driver 仍持有注册 session 并完成 FIN RTO 重传，oneshot 在 wire 上观察到重传后才关闭共享 service；对端 payload/EOF 仍只交付一次。生产代码无需修改，默认 binary/集成测试增至 48 个。
 - [x] 完成 uTP stream 丢包与生命周期收尾复验：完整默认回归为 871 个 lib 与 48 个 binary/集成测试，共 919 个、0 失败（2 个外部实战 ignored）；严格 Clippy、格式与 diff 检查全部通过。另行运行本地 WebTorrent 2.8.5/`utp-native` ignored 实战，正式 lifecycle 经 uTP 在约 0.65 秒内完成 5 pieces、65,573 字节下载。real-peer 测试继续要求显式 torrent/output/peer 环境变量，不纳入自动套件。
+- [x] 验证 `UtpStream` 的 drop-only RAII 关闭路径：调用方写完 256 KiB 后不执行 `AsyncWrite::shutdown`、直接 drop stream，独立 driver 从 duplex EOF 发出 FIN；中继丢弃首个 FIN 后明确观察到相同 sequence 重传，对端完整读取 payload 后正常 EOF。自然作用域退出不会取消注册 session 或可靠关闭，生产代码无需修改；默认 binary/集成测试增至 49 个。
 
 本地资料目前收录的 16 个计划内 BEP 已全部完成。下一阶段先集中处理路线中暂缓的代码重构、性能与测试基础设施问题，再决定是否扩展到本地目录之外的 BEP。
 

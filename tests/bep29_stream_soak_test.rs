@@ -27,6 +27,13 @@ enum ProxyDirection {
     ServerToClient,
 }
 
+#[derive(Clone, Copy)]
+enum StreamCloseMode {
+    Shutdown,
+    ShutdownThenDrop,
+    Drop,
+}
+
 struct ProxyLossReport {
     dropped_packet: bool,
     saw_retransmitted_data: bool,
@@ -148,7 +155,7 @@ async fn upload_through_single_packet_loss(
     occurrence: usize,
     hold_first_data_ack_until_retransmit: bool,
     hold_first_fin_ack_until_retransmit: bool,
-    drop_stream_after_shutdown: bool,
+    close_mode: StreamCloseMode,
     seed: u8,
 ) {
     let expected = (0..LOSS_PAYLOAD_LENGTH)
@@ -203,9 +210,13 @@ async fn upload_through_single_packet_loss(
         .await
         .unwrap();
     stream.write_all(&expected).await.unwrap();
-    stream.shutdown().await.unwrap();
-    if drop_stream_after_shutdown {
-        drop(stream);
+    match close_mode {
+        StreamCloseMode::Shutdown => stream.shutdown().await.unwrap(),
+        StreamCloseMode::ShutdownThenDrop => {
+            stream.shutdown().await.unwrap();
+            drop(stream);
+        }
+        StreamCloseMode::Drop => drop(stream),
     }
 
     server_task.await.unwrap();
@@ -330,7 +341,7 @@ async fn shared_utp_stream_recovers_one_dropped_data_packet() {
             2,
             false,
             false,
-            false,
+            StreamCloseMode::Shutdown,
             0x5a,
         ),
     )
@@ -348,7 +359,7 @@ async fn shared_utp_stream_recovers_dropped_first_data_ack_via_timeout() {
             usize::MAX,
             true,
             false,
-            false,
+            StreamCloseMode::Shutdown,
             0xc3,
         ),
     )
@@ -366,7 +377,7 @@ async fn shared_utp_stream_recovers_one_dropped_fin_packet() {
             1,
             false,
             false,
-            false,
+            StreamCloseMode::Shutdown,
             0x7e,
         ),
     )
@@ -384,10 +395,28 @@ async fn shared_utp_stream_recovers_dropped_fin_ack_via_timeout() {
             usize::MAX,
             false,
             true,
-            true,
+            StreamCloseMode::ShutdownThenDrop,
             0x91,
         ),
     )
     .await
     .expect("uTP stream FIN-ACK loss recovery timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_utp_stream_reliably_closes_after_one_lost_fin() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        upload_through_single_packet_loss(
+            ProxyDirection::ClientToServer,
+            UtpPacketType::Fin,
+            1,
+            false,
+            false,
+            StreamCloseMode::Drop,
+            0xb4,
+        ),
+    )
+    .await
+    .expect("dropped uTP stream FIN recovery timed out");
 }
