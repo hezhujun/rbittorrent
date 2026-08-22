@@ -813,6 +813,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 穷举 uTP header 首字节的全部 256 种 type/version nibble 组合：仅 BEP 29 version 1 与 `ST_DATA/FIN/STATE/RESET/SYN` 对应的 `0x01/0x11/0x21/0x31/0x41` 被接受并保持首字节 round-trip；其余组合按实现的事务前置顺序精确返回 unknown type 或 unsupported version。生产实现无需修改，默认 binary/集成测试增至 42 个。
 - [x] 穷举 extension wire 的 type/length 一字节边界：unknown type `2..=255` 共 254 种及 payload length `0..=255` 全部 round-trip，256-byte payload 在编码前拒绝；SACK length `0..=255` 中只有 4–252 的正 4 倍数被接受，其余全部拒绝。生产实现无需修改，默认 binary/集成测试增至 43 个。
 - [x] 完成 uTP codec robustness 分支收尾：`cargo test --all-targets` 共 869 个 lib 测试和 43 个 binary/集成测试通过，总计 912 个、0 失败，两个外部实战保持 ignored；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check` 与 `git diff --check` 全部通过。五项新测试仅增加离线确定性输入覆盖，没有修改生产 codec 或引入新依赖。
+- [x] 增加完全离线的双向 uTP byte-stream soak：两个 loopback listener 同时交换并逐字节校验各 256 KiB，再由 barrier 对齐双方 shutdown，不依赖 `192.0.2.214` 或公网服务。测试暴露 acceptor 尚处于 `SynReceived` 时，stream driver 会抢先读取应用写入并以“byte stream requires a connected socket”退出；现在该阶段禁用应用 read 分支，先处理首个合法 `ST_DATA` 完成防伪握手。127 个 BEP 29 定向测试和新集成测试通过，默认 binary/集成测试增至 44 个；完整回归仅被既有 `multi_torrent_download_test` manifest 竞态阻挡（单独复跑通过、两次全量运行分别在 first/second torrent 断言失败），严格 Clippy、格式与 diff 检查通过。1 MiB/方向以上在当前拥塞控制下仍超过 60 秒，作为下一独立性能/活性步骤处理。
 
 本地资料目前收录的 16 个计划内 BEP 已全部完成。下一阶段先集中处理路线中暂缓的代码重构、性能与测试基础设施问题，再决定是否扩展到本地目录之外的 BEP。
 

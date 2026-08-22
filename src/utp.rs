@@ -3531,7 +3531,8 @@ async fn drive_registered_session_stream(
                 Some(receive)
             } else {
                 tokio::select! {
-                    read = stream.read(&mut outgoing) => {
+                    read = stream.read(&mut outgoing),
+                        if session.connection.phase != UtpConnectionPhase::SynReceived => {
                         let length = read?;
                         if length == 0 {
                             close_via_session(&socket, &listener, &mut session, wnd_size).await?;
