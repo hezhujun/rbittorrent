@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,50 +21,164 @@ fn deterministic_payload(seed: u8) -> Vec<u8> {
         .collect()
 }
 
-async fn spawn_single_data_loss_proxy(
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProxyDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+struct ProxyLossReport {
+    dropped_packet: bool,
+    saw_retransmitted_data: bool,
+}
+
+async fn spawn_single_packet_loss_proxy(
     client: SocketAddr,
     server: SocketAddr,
+    drop_direction: ProxyDirection,
+    drop_packet_type: UtpPacketType,
+    drop_occurrence: usize,
+    hold_first_data_ack_until_retransmit: bool,
 ) -> (
     SocketAddr,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<bool>,
+    tokio::task::JoinHandle<ProxyLossReport>,
 ) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = socket.local_addr().unwrap();
     let (shutdown, mut shutdown_receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; u16::MAX as usize];
-        let mut client_data_packets = 0;
-        let mut dropped_data = false;
+        let mut matching_packets = 0;
+        let mut dropped_packet = false;
+        let mut client_data_sequences = HashSet::new();
+        let mut first_client_data_sequence = None;
+        let mut saw_retransmitted_data = false;
         loop {
             let received = tokio::select! {
                 _ = &mut shutdown_receiver => break,
                 received = socket.recv_from(&mut buffer) => received.unwrap(),
             };
             let (length, source) = received;
-            let destination = if source == client {
-                if UtpPacket::decode(&buffer[..length])
-                    .is_ok_and(|packet| packet.header.packet_type == UtpPacketType::Data)
-                {
-                    client_data_packets += 1;
-                    if client_data_packets == 2 {
-                        dropped_data = true;
-                        continue;
-                    }
-                }
-                server
+            let (direction, destination) = if source == client {
+                (ProxyDirection::ClientToServer, server)
             } else {
                 assert_eq!(source, server);
-                client
+                (ProxyDirection::ServerToClient, client)
             };
+            let packet = UtpPacket::decode(&buffer[..length]).ok();
+            if direction == ProxyDirection::ClientToServer
+                && let Some(packet) = packet.as_ref()
+                && packet.header.packet_type == UtpPacketType::Data
+            {
+                first_client_data_sequence.get_or_insert(packet.header.seq_nr);
+                if !client_data_sequences.insert(packet.header.seq_nr) {
+                    saw_retransmitted_data = true;
+                }
+            }
+            if hold_first_data_ack_until_retransmit
+                && !saw_retransmitted_data
+                && direction == ProxyDirection::ServerToClient
+                && packet.as_ref().is_some_and(|packet| {
+                    packet.header.packet_type == UtpPacketType::State
+                        && first_client_data_sequence == Some(packet.header.ack_nr)
+                })
+            {
+                dropped_packet = true;
+                continue;
+            }
+            if direction == drop_direction
+                && packet.is_some_and(|packet| packet.header.packet_type == drop_packet_type)
+            {
+                matching_packets += 1;
+                if matching_packets == drop_occurrence {
+                    dropped_packet = true;
+                    continue;
+                }
+            }
             socket
                 .send_to(&buffer[..length], destination)
                 .await
                 .unwrap();
         }
-        dropped_data
+        ProxyLossReport {
+            dropped_packet,
+            saw_retransmitted_data,
+        }
     });
     (address, shutdown, task)
+}
+
+async fn upload_through_single_packet_loss(
+    direction: ProxyDirection,
+    packet_type: UtpPacketType,
+    occurrence: usize,
+    hold_first_data_ack_until_retransmit: bool,
+    seed: u8,
+) {
+    let expected = (0..LOSS_PAYLOAD_LENGTH)
+        .map(|index| seed.wrapping_add((index % 251) as u8))
+        .collect::<Vec<_>>();
+    let server = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let server_address = server.local_addr().unwrap();
+    let (server_listener, mut incoming, server_listener_task) =
+        spawn_utp_listener(Arc::clone(&server));
+    let client_service = SharedUtpService::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let client_address = client_service.local_addr().unwrap();
+    let (proxy_address, stop_proxy, proxy_task) = spawn_single_packet_loss_proxy(
+        client_address,
+        server_address,
+        direction,
+        packet_type,
+        occurrence,
+        hold_first_data_ack_until_retransmit,
+    )
+    .await;
+
+    let server_socket = Arc::clone(&server);
+    let server_session_listener = server_listener.clone();
+    let expected_payload = expected.clone();
+    let server_task = tokio::spawn(async move {
+        let registered = accept_via_listener(
+            &server_socket,
+            &server_session_listener,
+            &mut incoming,
+            RECEIVE_WINDOW,
+        )
+        .await
+        .unwrap();
+        let mut stream = registered_session_into_stream(
+            server_socket,
+            server_session_listener,
+            registered,
+            RECEIVE_WINDOW,
+        );
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected_payload);
+    });
+
+    let connector = OutboundPeerConnector::utp_only(client_service.clone(), RECEIVE_WINDOW);
+    let mut stream = connector
+        .connect(proxy_address, Duration::from_secs(2))
+        .await
+        .unwrap();
+    stream.write_all(&expected).await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    server_task.await.unwrap();
+    client_service.shutdown().await.unwrap();
+    server_listener.shutdown().await.unwrap();
+    server_listener_task.await.unwrap();
+    stop_proxy.send(()).unwrap();
+    let report = proxy_task.await.unwrap();
+    assert!(report.dropped_packet, "proxy did not drop target packet");
+    assert!(
+        report.saw_retransmitted_data,
+        "proxy did not observe a repeated DATA sequence"
+    );
 }
 
 async fn exchange_bidirectionally<S>(
@@ -150,62 +265,32 @@ async fn shared_utp_streams_exchange_large_payloads_in_both_directions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_utp_stream_recovers_one_dropped_data_packet() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let expected = (0..LOSS_PAYLOAD_LENGTH)
-            .map(|index| 0x5a_u8.wrapping_add((index % 251) as u8))
-            .collect::<Vec<_>>();
-        let server = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let server_address = server.local_addr().unwrap();
-        let (server_listener, mut incoming, server_listener_task) =
-            spawn_utp_listener(Arc::clone(&server));
-        let client_service = SharedUtpService::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let client_address = client_service.local_addr().unwrap();
-        let (proxy_address, stop_proxy, proxy_task) =
-            spawn_single_data_loss_proxy(client_address, server_address).await;
-
-        let server_socket = Arc::clone(&server);
-        let server_session_listener = server_listener.clone();
-        let expected_payload = expected.clone();
-        let server_task = tokio::spawn(async move {
-            let registered = accept_via_listener(
-                &server_socket,
-                &server_session_listener,
-                &mut incoming,
-                RECEIVE_WINDOW,
-            )
-            .await
-            .unwrap();
-            let mut stream = registered_session_into_stream(
-                server_socket,
-                server_session_listener,
-                registered,
-                RECEIVE_WINDOW,
-            );
-            let mut received = Vec::new();
-            stream.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, expected_payload);
-        });
-
-        let connector = OutboundPeerConnector::utp_only(client_service.clone(), RECEIVE_WINDOW);
-        let mut stream = connector
-            .connect(proxy_address, Duration::from_secs(2))
-            .await
-            .unwrap();
-        stream.write_all(&expected).await.unwrap();
-        stream.shutdown().await.unwrap();
-
-        server_task.await.unwrap();
-        client_service.shutdown().await.unwrap();
-        server_listener.shutdown().await.unwrap();
-        server_listener_task.await.unwrap();
-        stop_proxy.send(()).unwrap();
-        assert!(
-            proxy_task.await.unwrap(),
-            "proxy did not drop a DATA packet"
-        );
-    })
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        upload_through_single_packet_loss(
+            ProxyDirection::ClientToServer,
+            UtpPacketType::Data,
+            2,
+            false,
+            0x5a,
+        ),
+    )
     .await
     .expect("lossy uTP stream test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_utp_stream_recovers_dropped_first_data_ack_via_timeout() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        upload_through_single_packet_loss(
+            ProxyDirection::ServerToClient,
+            UtpPacketType::State,
+            usize::MAX,
+            true,
+            0xc3,
+        ),
+    )
+    .await
+    .expect("uTP stream ACK-loss recovery timed out");
 }
