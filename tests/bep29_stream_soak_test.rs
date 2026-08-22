@@ -148,6 +148,7 @@ async fn upload_through_single_packet_loss(
     occurrence: usize,
     hold_first_data_ack_until_retransmit: bool,
     hold_first_fin_ack_until_retransmit: bool,
+    drop_stream_after_shutdown: bool,
     seed: u8,
 ) {
     let expected = (0..LOSS_PAYLOAD_LENGTH)
@@ -203,6 +204,9 @@ async fn upload_through_single_packet_loss(
         .unwrap();
     stream.write_all(&expected).await.unwrap();
     stream.shutdown().await.unwrap();
+    if drop_stream_after_shutdown {
+        drop(stream);
+    }
 
     server_task.await.unwrap();
     if hold_first_fin_ack_until_retransmit {
@@ -326,6 +330,7 @@ async fn shared_utp_stream_recovers_one_dropped_data_packet() {
             2,
             false,
             false,
+            false,
             0x5a,
         ),
     )
@@ -342,6 +347,7 @@ async fn shared_utp_stream_recovers_dropped_first_data_ack_via_timeout() {
             UtpPacketType::State,
             usize::MAX,
             true,
+            false,
             false,
             0xc3,
         ),
@@ -360,6 +366,7 @@ async fn shared_utp_stream_recovers_one_dropped_fin_packet() {
             1,
             false,
             false,
+            false,
             0x7e,
         ),
     )
@@ -376,6 +383,7 @@ async fn shared_utp_stream_recovers_dropped_fin_ack_via_timeout() {
             UtpPacketType::State,
             usize::MAX,
             false,
+            true,
             true,
             0x91,
         ),
