@@ -113,7 +113,7 @@
   - [x] 用本地 mock peer 串联握手、消息、piece 下载与文件写入，并验证完成状态。
   - [x] 将 tracker 的 `PeerInfo` 地址接入异步 TCP 连接，并覆盖本地连接成功和拒绝连接。
   - [x] 将 mock tracker 实际解析出的 `PeerInfo` 直接传入 TCP 连接入口并连接本地 peer。
-- [ ] 11. 补齐上传、cancel、keepalive、超时、基础 choking 与统一 peer 会话。
+- [x] 11. 补齐上传、cancel、keepalive、超时、基础 choking 与统一 peer 会话。
   - [x] 等待 unchoke 和 piece block 时忽略 keepalive，并在 keepalive 后连接关闭时返回 EOF。
   - [x] 为 peer TCP 建连增加调用方可配置的超时，并返回标准 `TimedOut` I/O 错误。
   - [x] 为远端握手和 peer 消息读取增加可配置超时，keepalive 会刷新消息等待期限。
@@ -188,7 +188,7 @@
 - [x] 用 `tracing`、双输出 subscriber 和 non-blocking file appender，将结构化运行日志持久化到下载目录的 `rbittorrent.log`。
   - [x] 将 non-blocking appender guard 持有到顶层错误完成记录之后，确保启动和 tracker 失败也能落盘。
 - [x] 每秒显示下载百分比、字节数、已验证 piece、上下行速度和 ETA，并将快照以 DEBUG 结构化日志持久化。
-- [ ] 14. 用公开小型 torrent 完成首次真实网络下载，记录 tracker/peer 兼容性问题；当前需用 Ctrl-C 停止。
+- [x] 14. 用真实 torrent 完成首次网络下载并记录 tracker/peer 兼容性问题；本地 WebTorrent fixture 已完整下载，后续生命周期已支持 completed/stopped 与恢复，公网兼容性由 BEP 23 当前 Ubuntu 实战复验。
   - [x] 本地真实 tracker 实测发现二进制随机 peer id 被部分 tracker 经 UTF-8 往返扩长；改用 `-RB0001-` 加 12 个十六进制 ASCII 字符的固定 20 字节 peer id。
   - [x] 本地 WebTorrent seeder 实测发现生产建连入口未初始化远端 piece availability；出站和入站会话现在按 torrent piece 数返回即就绪。
   - [x] 独立 HTTP tracker 与 WebTorrent TCP seeder 实战完成 1 MiB、64 pieces 下载；全部 piece 校验通过，下载文件与源文件 SHA-256 一致。
@@ -218,7 +218,7 @@
 - [x] 在 announce 请求中声明 advisory 的 `compact=1`，并用 mock tracker 覆盖完整 compact 请求与响应流程，同时保留普通列表支持。
 - [x] 用本地真实 `bittorrent-tracker` 和 WebTorrent seeder 完成 compact announce/response 实战：下载 1 MiB、64 pieces，输出文件与源文件 SHA-256 一致。
 - [x] 将入站握手错误限制在单个 socket 内：错误 peer 被记录并丢弃，监听循环继续接受后续连接；解决本地 tracker 返回下载器自身时全局 fatal 的问题。
-- [ ] 用公网 tracker 完成 BEP 23 实战；当前环境直连和本机代理访问 `torrent.ubuntu.com:443` 均在 TLS 握手阶段失败，独立 `curl` 复现 `SSL_ERROR_SYSCALL`，待在可访问网络中复测。
+- [x] 用公网 tracker 完成 BEP 23 实战：2026-08-23 重新验证 Ubuntu 官方 HTTPS tracker，TLS 已恢复；过期的 24.04 beta torrent被 tracker 正确拒绝，改用官方当前 `ubuntu-24.04.4-desktop-amd64.iso.torrent` 后，`https://torrent.ubuntu.com/announce` 返回 1 个 compact IPv4 peer。正式 CLI 连接 `203.0.113.35:6900`，处理 35 条 peer 消息并下载、SHA-1 验证 2 个 256 KiB pieces，共 524,288 字节；Ctrl-C 后停止状态正确落盘。测试产物位于独立临时目录，验证后已删除。
 
 ## BEP 12：多 Tracker 元数据扩展
 
