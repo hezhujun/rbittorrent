@@ -40,14 +40,17 @@ async fn spawn_single_packet_loss_proxy(
     drop_packet_type: UtpPacketType,
     drop_occurrence: usize,
     hold_first_data_ack_until_retransmit: bool,
+    hold_first_fin_ack_until_retransmit: bool,
 ) -> (
     SocketAddr,
     tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
     tokio::task::JoinHandle<ProxyLossReport>,
 ) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = socket.local_addr().unwrap();
     let (shutdown, mut shutdown_receiver) = tokio::sync::oneshot::channel();
+    let (fin_retransmitted, fin_retransmitted_receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; u16::MAX as usize];
         let mut matching_packets = 0;
@@ -55,8 +58,10 @@ async fn spawn_single_packet_loss_proxy(
         let mut client_data_sequences = HashSet::new();
         let mut client_fin_sequences = HashSet::new();
         let mut first_client_data_sequence = None;
+        let mut first_client_fin_sequence = None;
         let mut saw_retransmitted_data = false;
         let mut saw_retransmitted_fin = false;
+        let mut fin_retransmitted = Some(fin_retransmitted);
         loop {
             let received = tokio::select! {
                 _ = &mut shutdown_receiver => break,
@@ -80,8 +85,14 @@ async fn spawn_single_packet_loss_proxy(
                             saw_retransmitted_data = true;
                         }
                     }
-                    UtpPacketType::Fin if !client_fin_sequences.insert(packet.header.seq_nr) => {
-                        saw_retransmitted_fin = true;
+                    UtpPacketType::Fin => {
+                        first_client_fin_sequence.get_or_insert(packet.header.seq_nr);
+                        if !client_fin_sequences.insert(packet.header.seq_nr) {
+                            saw_retransmitted_fin = true;
+                            if let Some(fin_retransmitted) = fin_retransmitted.take() {
+                                let _ = fin_retransmitted.send(());
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -92,6 +103,17 @@ async fn spawn_single_packet_loss_proxy(
                 && packet.as_ref().is_some_and(|packet| {
                     packet.header.packet_type == UtpPacketType::State
                         && first_client_data_sequence == Some(packet.header.ack_nr)
+                })
+            {
+                dropped_packet = true;
+                continue;
+            }
+            if hold_first_fin_ack_until_retransmit
+                && !saw_retransmitted_fin
+                && direction == ProxyDirection::ServerToClient
+                && packet.as_ref().is_some_and(|packet| {
+                    packet.header.packet_type != UtpPacketType::Reset
+                        && first_client_fin_sequence == Some(packet.header.ack_nr)
                 })
             {
                 dropped_packet = true;
@@ -117,7 +139,7 @@ async fn spawn_single_packet_loss_proxy(
             saw_retransmitted_fin,
         }
     });
-    (address, shutdown, task)
+    (address, shutdown, fin_retransmitted_receiver, task)
 }
 
 async fn upload_through_single_packet_loss(
@@ -125,6 +147,7 @@ async fn upload_through_single_packet_loss(
     packet_type: UtpPacketType,
     occurrence: usize,
     hold_first_data_ack_until_retransmit: bool,
+    hold_first_fin_ack_until_retransmit: bool,
     seed: u8,
 ) {
     let expected = (0..LOSS_PAYLOAD_LENGTH)
@@ -138,15 +161,17 @@ async fn upload_through_single_packet_loss(
         .await
         .unwrap();
     let client_address = client_service.local_addr().unwrap();
-    let (proxy_address, stop_proxy, proxy_task) = spawn_single_packet_loss_proxy(
-        client_address,
-        server_address,
-        direction,
-        packet_type,
-        occurrence,
-        hold_first_data_ack_until_retransmit,
-    )
-    .await;
+    let (proxy_address, stop_proxy, fin_retransmitted, proxy_task) =
+        spawn_single_packet_loss_proxy(
+            client_address,
+            server_address,
+            direction,
+            packet_type,
+            occurrence,
+            hold_first_data_ack_until_retransmit,
+            hold_first_fin_ack_until_retransmit,
+        )
+        .await;
 
     let server_socket = Arc::clone(&server);
     let server_session_listener = server_listener.clone();
@@ -180,18 +205,28 @@ async fn upload_through_single_packet_loss(
     stream.shutdown().await.unwrap();
 
     server_task.await.unwrap();
+    if hold_first_fin_ack_until_retransmit {
+        tokio::time::timeout(Duration::from_secs(2), fin_retransmitted)
+            .await
+            .expect("FIN was not retransmitted after its acknowledgements were dropped")
+            .unwrap();
+    }
     client_service.shutdown().await.unwrap();
     server_listener.shutdown().await.unwrap();
     server_listener_task.await.unwrap();
     stop_proxy.send(()).unwrap();
     let report = proxy_task.await.unwrap();
     assert!(report.dropped_packet, "proxy did not drop target packet");
-    match packet_type {
-        UtpPacketType::Data | UtpPacketType::State => assert!(
+    match (packet_type, hold_first_fin_ack_until_retransmit) {
+        (_, true) => assert!(
+            report.saw_retransmitted_fin,
+            "proxy did not observe a repeated FIN sequence"
+        ),
+        (UtpPacketType::Data | UtpPacketType::State, false) => assert!(
             report.saw_retransmitted_data,
             "proxy did not observe a repeated DATA sequence"
         ),
-        UtpPacketType::Fin => assert!(
+        (UtpPacketType::Fin, false) => assert!(
             report.saw_retransmitted_fin,
             "proxy did not observe a repeated FIN sequence"
         ),
@@ -290,6 +325,7 @@ async fn shared_utp_stream_recovers_one_dropped_data_packet() {
             UtpPacketType::Data,
             2,
             false,
+            false,
             0x5a,
         ),
     )
@@ -306,6 +342,7 @@ async fn shared_utp_stream_recovers_dropped_first_data_ack_via_timeout() {
             UtpPacketType::State,
             usize::MAX,
             true,
+            false,
             0xc3,
         ),
     )
@@ -322,9 +359,27 @@ async fn shared_utp_stream_recovers_one_dropped_fin_packet() {
             UtpPacketType::Fin,
             1,
             false,
+            false,
             0x7e,
         ),
     )
     .await
     .expect("lossy uTP FIN recovery timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_utp_stream_recovers_dropped_fin_ack_via_timeout() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        upload_through_single_packet_loss(
+            ProxyDirection::ServerToClient,
+            UtpPacketType::State,
+            usize::MAX,
+            false,
+            true,
+            0x91,
+        ),
+    )
+    .await
+    .expect("uTP stream FIN-ACK loss recovery timed out");
 }
