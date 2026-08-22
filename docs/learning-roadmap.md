@@ -807,6 +807,12 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 补齐 IPv6 loopback uTP 字节流集成覆盖：客户端与服务端分别在 `::1` 绑定独立共享 UDP listener，经 `UtpOnly` connector 建连后完成 `ping/pong` 双向 `AsyncRead/AsyncWrite` 和双方 shutdown；测试证明 listener demux、connection ID 与 `PeerTransport` 没有 IPv4 专属假设，生产代码无需修改。默认 binary/集成测试增至 38 个。
 - [x] 补齐 manager 级 IPv6 入站 uTP 路由覆盖：向 manager 注入绑定 `::1` 的共享 TCP listener，确认其共享 UDP/uTP service 使用相同 IPv6 地址族和数字端口；IPv6 客户端完成 uTP 连接并发送 BitTorrent handshake 后，既有 router 按原始 20-byte info hash 投递 `PeerTransport::Utp`。生产代码无需修改，lib 测试增至 869 个。
 - [x] 完成生产 uTP 接入的最终默认回归：`cargo test --all-targets` 中 869 个 lib 测试、5 个 CLI 测试及 `tests/` 下 33 个默认集成测试全部通过，共 907 个测试、0 失败；在线 real-peer 与本地 Node WebTorrent 两个外部实战保持 ignored。`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check` 与 `git diff --check` 同时通过。
+- [x] 在独立 `codex/utp-test-hardening` 分支增加首个无依赖 codec robustness corpus：固定 xorshift64 种子生成长度 0–512、每种长度 16 个样本，并显式注入合法 version 1 header，共 8,208 个 datagrams；`UtpPacket::decode` 对任意样本均不 panic，所有被接受的 packet 经 canonical encode 后再次 decode 与原结构一致。默认 binary/集成测试增至 39 个。
+- [x] 增加 extension-chain 结构截断 corpus：构造 1–4 层合法 SACK/unknown extension 并验证完整 round-trip，再对每条 wire 从 header 起到扩展结构末端前逐字节截断，所有半条 extension header/payload 均返回错误且不 panic，完整结构后的任意 bytes 继续按协议作为 DATA payload。生产 codec 无需修改，默认 binary/集成测试增至 40 个。
+- [x] 增加 SACK bit mapping 确定性边界 corpus：对 `ack_nr=0/1/32767/65534/65535` 与 4/8/12-byte bitmask 的每一个单独 bit 组合验证最低位对应 `ack+2`、跨字节偏移及 `u16` wrapping，共 960 个合法映射；0、非 4 倍数等 7 个非法长度全部拒绝。生产实现无需修改，默认 binary/集成测试增至 41 个。
+- [x] 穷举 uTP header 首字节的全部 256 种 type/version nibble 组合：仅 BEP 29 version 1 与 `ST_DATA/FIN/STATE/RESET/SYN` 对应的 `0x01/0x11/0x21/0x31/0x41` 被接受并保持首字节 round-trip；其余组合按实现的事务前置顺序精确返回 unknown type 或 unsupported version。生产实现无需修改，默认 binary/集成测试增至 42 个。
+- [x] 穷举 extension wire 的 type/length 一字节边界：unknown type `2..=255` 共 254 种及 payload length `0..=255` 全部 round-trip，256-byte payload 在编码前拒绝；SACK length `0..=255` 中只有 4–252 的正 4 倍数被接受，其余全部拒绝。生产实现无需修改，默认 binary/集成测试增至 43 个。
+- [x] 完成 uTP codec robustness 分支收尾：`cargo test --all-targets` 共 869 个 lib 测试和 43 个 binary/集成测试通过，总计 912 个、0 失败，两个外部实战保持 ignored；`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check` 与 `git diff --check` 全部通过。五项新测试仅增加离线确定性输入覆盖，没有修改生产 codec 或引入新依赖。
 
 本地资料目前收录的 16 个计划内 BEP 已全部完成。下一阶段先集中处理路线中暂缓的代码重构、性能与测试基础设施问题，再决定是否扩展到本地目录之外的 BEP。
 
