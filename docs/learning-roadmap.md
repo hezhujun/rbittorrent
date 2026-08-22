@@ -818,6 +818,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 将确定性丢包恢复覆盖提升到完整 `UtpStream`：测试专用 loopback UDP 中继按 wire packet type 只丢客户端第二个 `ST_DATA`，其余 SYN/STATE/DATA/FIN 原样双向转发；256 KiB 应用 payload 最终逐字节、有序到达并正常 EOF，中继断言目标 DATA 确实被丢弃，证明 SACK/fast retransmit 已贯通共享 listener、session channel、拥塞控制与字节流适配层。生产代码无需修改，默认 binary/集成测试增至 45 个；本 target 与 128 个 BEP 29 测试通过。完整套件随后再次命中既有 `multi_torrent_download_test` manifest 持久化竞态，失败 target 单独复跑通过；严格 Clippy、格式和 diff 检查通过。
 - [x] 将 ACK 丢失后的 RTO 恢复覆盖提升到完整 `UtpStream`：中继记录首个客户端 DATA sequence，并持续丢弃服务端所有确认该 sequence 的 `ST_STATE`（包括专用 ACK 与 receive-window update），直到 wire 上观察到相同 DATA sequence 重传才放行确认。256 KiB payload 最终只交付一次且正常 EOF，证明 timeout 重传、重复 DATA 去重与重新 ACK 闭环正常；原单 DATA 丢失测试也同步要求观察到重复 sequence。生产代码无需修改，默认 binary/集成测试增至 46 个；本 target 通过，完整套件仍仅命中既有 `multi_torrent_download_test` manifest 竞态且单独复跑通过，严格 Clippy、格式和 diff 检查通过。
 - [x] 修复多 torrent 停止时恢复清单的持久化竞态：`TorrentTaskManager::stop` 现在在共享状态锁内取得不可变 `FileItem` 快照并发布最新 tracker 统计，释放锁后通过 `RuntimeDataManager::save_file_state` 原子更新 manifest/sidecar，最后才广播 shutdown；磁盘 I/O 不跨 `MutexGuard.await`。确定性回归先把磁盘保持在未完成状态、仅在内存标记 piece 已验证，再断言 `stop()` 返回时落盘已同步；原双 torrent 集成测试连续两次通过。完整默认回归为 871 个 lib 测试和 46 个 binary/集成测试，共 917 个、0 失败（2 个外部实战 ignored）；严格 Clippy、格式与 diff 检查通过。
+- [x] 修复 BEP 53 magnet CLI 两阶段选择测试的夹具竞态：第一次下载的 sidecar 会先于协议层 `Have(0)` 可见，旧测试据此立即杀进程，可能令模拟 peer 在读取 `Have` 时 EOF/panic，无法进入第二次 `accept`，最终表现为第二次下载 10 秒超时。现在用 oneshot 明确等待 peer 收到 `Have` 并关闭第一会话后才终止首次 CLI，不延长轮询超时；定向用例连续两次通过。
 
 本地资料目前收录的 16 个计划内 BEP 已全部完成。下一阶段先集中处理路线中暂缓的代码重构、性能与测试基础设施问题，再决定是否扩展到本地目录之外的 BEP。
 

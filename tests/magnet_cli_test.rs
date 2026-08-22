@@ -849,6 +849,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
     let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
     let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let peer_address = peer_listener.local_addr().unwrap();
+    let (first_session_finished, first_session_finished_receiver) = tokio::sync::oneshot::channel();
     let peer_task = tokio::spawn({
         let raw_info = raw_info.clone();
         async move {
@@ -938,6 +939,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
                 PeerMessage::Have { piece_index: 0 }
             );
             drop(first_stream);
+            first_session_finished.send(()).unwrap();
 
             let (mut second_stream, _) = peer_listener.accept().await.unwrap();
             Handshake::read_from(&mut second_stream).await.unwrap();
@@ -1029,6 +1031,10 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
     .expect("first BEP 53 CLI run did not finish selected file");
     assert_eq!(tokio::fs::read(&first_path).await.unwrap(), pieces[0]);
     assert!(!second_path.exists());
+    tokio::time::timeout(Duration::from_secs(2), first_session_finished_receiver)
+        .await
+        .expect("peer did not finish the first BEP 53 session")
+        .unwrap();
     first_child.kill().await.unwrap();
     first_child.wait().await.unwrap();
 
