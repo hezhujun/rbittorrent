@@ -30,12 +30,18 @@ async fn bep47_download_skips_padding_and_materializes_attributes() {
     let mut first_piece = vec![b'x'];
     first_piece.resize(piece_length as usize, 0);
     let second_piece = b"y";
-    let mut executable = MetainfoFileAttributes::default();
-    executable.executable = true;
-    let mut padding = MetainfoFileAttributes::default();
-    padding.padding = true;
-    let mut symlink = MetainfoFileAttributes::default();
-    symlink.symlink = true;
+    let executable = MetainfoFileAttributes {
+        executable: true,
+        ..MetainfoFileAttributes::default()
+    };
+    let padding = MetainfoFileAttributes {
+        padding: true,
+        ..MetainfoFileAttributes::default()
+    };
+    let symlink = MetainfoFileAttributes {
+        symlink: true,
+        ..MetainfoFileAttributes::default()
+    };
 
     let temp_dir = tempfile::tempdir().unwrap();
     let mut file = FileItem {

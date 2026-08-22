@@ -232,7 +232,6 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use sha1::{Digest, Sha1};
@@ -248,8 +247,8 @@ mod tests {
     struct UnusedTrackerClient;
 
     impl TrackerHttpClient for UnusedTrackerClient {
-        fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-            async { Err("tracker should not be called".into()) }
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            Err("tracker should not be called".into())
         }
     }
 

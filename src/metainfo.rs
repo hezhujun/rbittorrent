@@ -311,7 +311,7 @@ impl TryFrom<BittorrentValue> for MetainfoDirectoryFileInfo {
                     symlink_path,
                 })
             }
-            _ => return Err("not a dict".into()),
+            _ => Err("not a dict".into()),
         }
     }
 }
@@ -509,7 +509,7 @@ impl TryFrom<BittorrentValue> for MetainfoContent {
                     file_info,
                 })
             }
-            _ => return Err("not a dict".into()),
+            _ => Err("not a dict".into()),
         }
     }
 }
@@ -556,10 +556,7 @@ impl std::fmt::Debug for MetainfoContent {
         let pieces_str = if self.pieces.len() <= 2 {
             format!(
                 "{:?}",
-                self.pieces
-                    .iter()
-                    .map(|p| hex::encode(p))
-                    .collect::<Vec<_>>()
+                self.pieces.iter().map(hex::encode).collect::<Vec<_>>()
             )
         } else {
             format!(
@@ -651,7 +648,7 @@ impl TryFrom<BittorrentValue> for Metainfo {
                     info,
                 })
             }
-            _ => return Err("not a dict".into()),
+            _ => Err("not a dict".into()),
         }
     }
 }
@@ -801,13 +798,13 @@ impl Metainfo {
             .to_string_lossy()
             .to_string();
         let (pieces, file_sizes) =
-            Self::calc_pieces(&vec![path.as_ref().to_path_buf()], piece_size).await?;
+            Self::calc_pieces(&[path.as_ref().to_path_buf()], piece_size).await?;
         let size = file_sizes[0];
 
         let info = MetainfoContent {
             name: filename,
             piece_length: piece_size as i64,
-            pieces: pieces,
+            pieces,
             file_info: MetainfoFile::File(MetainfoFileInfo::new(size)),
         };
         Ok(Self {
@@ -837,8 +834,7 @@ impl Metainfo {
         let mut dirs: Vec<(Vec<String>, _)> = vec![(vec![], path.as_ref().to_path_buf())];
         let mut file_infos: Vec<(Vec<String>, PathBuf)> = Vec::new();
 
-        while !dirs.is_empty() {
-            let dir = dirs.pop().unwrap();
+        while let Some(dir) = dirs.pop() {
             let dir_name = dir.1.file_name().unwrap().to_string_lossy().to_string();
             let mut entries = read_dir(dir.1).await?;
             while let Some(entry) = entries.next_entry().await? {
@@ -878,7 +874,7 @@ impl Metainfo {
         let info = MetainfoContent {
             name: dirname,
             piece_length: piece_size as i64,
-            pieces: pieces,
+            pieces,
             file_info: MetainfoFile::Directory(MetainfoDirectoryInfo { files: file_values }),
         };
         Ok(Self {
@@ -891,7 +887,7 @@ impl Metainfo {
     }
 
     async fn calc_pieces(
-        files: &Vec<PathBuf>,
+        files: &[PathBuf],
         piece_size: u64,
     ) -> Result<(Vec<[u8; 20]>, Vec<u64>), Box<dyn std::error::Error>> {
         // 性能优化：先异步收集所有文件大小，用于预分配 Vec 容量
@@ -902,7 +898,7 @@ impl Metainfo {
         }
 
         let total_size: u64 = file_sizes.iter().sum();
-        let estimated_pieces = ((total_size + piece_size - 1) / piece_size) as usize;
+        let estimated_pieces = total_size.div_ceil(piece_size) as usize;
         let mut pieces: Vec<[u8; 20]> = Vec::with_capacity(estimated_pieces);
 
         if files.is_empty() {
@@ -2226,7 +2222,7 @@ mod tests {
 
     #[test]
     fn test_metainfo_from_bittorrent_value_success() {
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut info_dict = BTreeMap::new();
         info_dict.insert(
             "name".to_string(),
@@ -2256,7 +2252,7 @@ mod tests {
 
     #[test]
     fn test_metainfo_from_bittorrent_value_announce_as_bytes() {
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut info_dict = BTreeMap::new();
         info_dict.insert(
             "name".to_string(),
@@ -2303,7 +2299,7 @@ mod tests {
 
     #[test]
     fn test_metainfo_from_bittorrent_value_missing_announce() {
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut info_dict = BTreeMap::new();
         info_dict.insert(
             "name".to_string(),
@@ -2339,7 +2335,7 @@ mod tests {
 
     #[test]
     fn test_metainfo_from_bittorrent_value_announce_wrong_type() {
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut info_dict = BTreeMap::new();
         info_dict.insert(
             "name".to_string(),
@@ -2697,7 +2693,7 @@ mod tests {
 
     #[test]
     fn test_name_preserves_percent_sequences_in_file_mode() {
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut dict = BTreeMap::new();
         dict.insert(
             "name".to_string(),
@@ -2718,7 +2714,7 @@ mod tests {
     #[test]
     fn test_name_and_path_preserve_percent_sequences_in_directory_mode() {
         // 测试包含特殊字符的目录名（目录模式）
-        let pieces = vec![[0u8; 20]];
+        let pieces = [[0u8; 20]];
         let mut files_dict = BTreeMap::new();
         files_dict.insert("length".to_string(), BittorrentValue::Integer(1024));
         files_dict.insert(

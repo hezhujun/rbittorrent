@@ -60,7 +60,7 @@ async fn torrent_udp_tracker_tcp_peer_and_file_form_one_download_flow() {
 
         let (connect_length, client) = tracker_socket.recv_from(&mut buffer).await.unwrap();
         assert_eq!(connect_length, 16);
-        assert_eq!(&buffer[..8], &0x4172_7101_980_u64.to_be_bytes());
+        assert_eq!(&buffer[..8], &0x0417_2710_1980_u64.to_be_bytes());
         assert_eq!(&buffer[8..12], &0_u32.to_be_bytes());
         let connect_transaction_id = &buffer[12..16];
         let connection_id = 0x0102_0304_0506_0708_u64;

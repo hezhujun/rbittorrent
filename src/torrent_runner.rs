@@ -23,6 +23,7 @@ use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
 use crate::peer::session::PeerServiceResult;
 use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
+use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TokioTrackerSleeper, TrackerManager};
@@ -37,6 +38,7 @@ pub struct TorrentTaskInput {
     pub bootstrap_response: Option<TrackerResponse>,
     pub static_peers: Vec<PeerInfo>,
     pub listener: SharedPeerListener,
+    pub outbound_connector: OutboundPeerConnector,
     pub routed_inbound: tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
     pub info_hash: [u8; 20],
     pub local_peer_id: [u8; 20],
@@ -316,6 +318,7 @@ pub async fn prepare_torrent_with_dht_and_tracker_sources(
         tracker_source_ips,
         None,
         None,
+        None,
     )
     .await
 }
@@ -330,6 +333,7 @@ pub async fn prepare_torrent_with_dht_handle(
         download_directory,
         dht_runtime.map(DhtDiscoverySource::Shared),
         Vec::new(),
+        None,
         None,
         None,
     )
@@ -348,6 +352,7 @@ pub async fn prepare_torrent_with_dht_handle_and_peer_listener(
         dht_runtime,
         peer_listener,
         None,
+        None,
     )
     .await
 }
@@ -358,6 +363,7 @@ pub async fn prepare_torrent_with_dht_handle_and_services(
     dht_runtime: Option<DhtRuntimeHandle>,
     peer_listener: SharedPeerListener,
     lsd_service: Option<SharedLsdService>,
+    utp_service: Option<SharedUtpService>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     prepare_torrent_with_discovery(
         source,
@@ -366,6 +372,7 @@ pub async fn prepare_torrent_with_dht_handle_and_services(
         Vec::new(),
         Some(peer_listener),
         lsd_service,
+        utp_service,
     )
     .await
 }
@@ -382,6 +389,7 @@ async fn prepare_torrent_with_discovery(
     configured_tracker_source_ips: Vec<std::net::IpAddr>,
     shared_peer_listener: Option<SharedPeerListener>,
     shared_lsd_service: Option<SharedLsdService>,
+    shared_utp_service: Option<SharedUtpService>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     tracing::info!(
         source = %source,
@@ -398,6 +406,26 @@ async fn prepare_torrent_with_discovery(
         }
     };
     let listener_address = listener.local_addr()?;
+    let utp_service = match shared_utp_service {
+        Some(service) => {
+            if service.local_addr()?.is_ipv4() != listener_address.is_ipv4() {
+                return Err(
+                    "shared uTP service address family does not match peer listener".into(),
+                );
+            }
+            service
+        }
+        None => {
+            SharedUtpService::bind_with_inbound_router(
+                listener_address,
+                listener.router(),
+                listener.handshake_timeout(),
+                1024 * 1024,
+            )
+            .await?
+        }
+    };
+    let outbound_connector = OutboundPeerConnector::utp_then_tcp(utp_service, 1024 * 1024);
     let lsd_service = match shared_lsd_service {
         Some(service) => {
             if service.listener_port() != listener_address.port() {
@@ -548,8 +576,7 @@ async fn prepare_torrent_with_discovery(
         let info_hash = Metainfo::calculate_info_hash(&encoded)?;
         let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
         let verified_metadata = encoded[info_start..info_end].to_vec();
-        let metainfo =
-            Metainfo::try_from(BittorrentValue::try_from(BencodeValue::decode(&encoded)?)?)?;
+        let metainfo = Metainfo::try_from(BittorrentValue::from(BencodeValue::decode(&encoded)?))?;
         let tracker_tiers = metainfo.tracker_tiers();
         let selected_pieces = vec![true; metainfo.info.pieces.len()];
         (
@@ -646,6 +673,7 @@ async fn prepare_torrent_with_discovery(
             bootstrap_response,
             static_peers,
             listener,
+            outbound_connector,
             routed_inbound,
             info_hash,
             local_peer_id,
@@ -762,6 +790,7 @@ pub async fn run_torrent_task(
         Some(initial_response) => {
             let result = run_bep03_lifecycle(
                 input.runtime_data_manager,
+                input.outbound_connector,
                 &input.tracker,
                 &TokioTrackerSleeper,
                 input.tracker_tiers,
@@ -794,6 +823,7 @@ pub async fn run_torrent_task(
         None => {
             let result = run_static_peer_lifecycle(
                 input.runtime_data_manager,
+                input.outbound_connector,
                 input.static_peers,
                 input.listener.listener(),
                 Some(&mut input.routed_inbound),
@@ -1377,6 +1407,7 @@ mod tests {
             Some(handle.clone()),
             listener,
             Some(lsd_service.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -1424,6 +1455,9 @@ mod tests {
                 .await
                 .unwrap();
         let lsd_service = SharedLsdService::without_socket(listener.local_addr().unwrap().port());
+        let utp_service = SharedUtpService::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1436,6 +1470,7 @@ mod tests {
             Some(handle.clone()),
             listener.clone(),
             Some(lsd_service.clone()),
+            Some(utp_service.clone()),
         )
         .await
         .unwrap();
@@ -1445,6 +1480,7 @@ mod tests {
             Some(handle.clone()),
             listener,
             Some(lsd_service.clone()),
+            Some(utp_service.clone()),
         )
         .await
         .unwrap();
@@ -1453,6 +1489,14 @@ mod tests {
         assert!(public.input.lsd_peers.is_some());
         assert!(private.input.dht_runtime.is_none());
         assert!(private.input.lsd_peers.is_none());
+        assert_eq!(
+            public.input.outbound_connector.utp_local_addr().unwrap(),
+            utp_service.local_addr().unwrap()
+        );
+        assert_eq!(
+            private.input.outbound_connector.utp_local_addr().unwrap(),
+            utp_service.local_addr().unwrap()
+        );
         assert_eq!(
             lsd_service.active_info_hashes().await,
             vec![public.input.info_hash]

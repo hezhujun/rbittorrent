@@ -137,19 +137,13 @@ impl TrackerHttpClient for ReqwestTrackerHttpClient {
         }
     }
 
-    fn get_from(
-        &self,
-        url: Url,
-        source_ip: IpAddr,
-    ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-        async move {
-            let client = Client::builder()
-                .no_proxy()
-                .local_address(source_ip)
-                .build()?;
-            let response = client.get(url).send().await?;
-            Ok(response.bytes().await?.to_vec())
-        }
+    async fn get_from(&self, url: Url, source_ip: IpAddr) -> Result<Vec<u8>, Box<dyn Error>> {
+        let client = Client::builder()
+            .no_proxy()
+            .local_address(source_ip)
+            .build()?;
+        let response = client.get(url).send().await?;
+        Ok(response.bytes().await?.to_vec())
     }
 }
 
@@ -173,6 +167,12 @@ impl TrackerManager<ReqwestTrackerHttpClient> {
                 announce_key,
             )),
         }
+    }
+}
+
+impl Default for TrackerManager<ReqwestTrackerHttpClient> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -244,7 +244,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
 
         let raw_data = self.http_client.get(url).await?;
         let data_bc = BencodeValue::decode(&raw_data)?;
-        let data_value = BittorrentValue::try_from(data_bc)?;
+        let data_value = BittorrentValue::from(data_bc);
         let resp = TrackerResponse::try_from(data_value)?;
         Ok(resp)
     }
@@ -262,8 +262,8 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
 
         let raw_data = self.http_client.get_from(url, source_ip).await?;
         let data_bc = BencodeValue::decode(&raw_data)?;
-        let data_value = BittorrentValue::try_from(data_bc)?;
-        Ok(TrackerResponse::try_from(data_value)?)
+        let data_value = BittorrentValue::from(data_bc);
+        TrackerResponse::try_from(data_value)
     }
 
     pub async fn request_http_from_sources(
@@ -335,9 +335,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         source_ips: Option<&[IpAddr]>,
     ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
         let mut last_error = None;
-        for tier_index in 0..tiers.len() {
-            for tracker_index in 0..tiers[tier_index].len() {
-                let tracker = tiers[tier_index][tracker_index].clone();
+        for tier in tiers.iter_mut() {
+            for tracker_index in 0..tier.len() {
+                let tracker = tier[tracker_index].clone();
                 let mut candidate_request = request.clone();
                 if matches!(
                     request.event,
@@ -373,8 +373,8 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
                             started_trackers.insert(tracker.clone());
                         }
-                        tiers[tier_index].remove(tracker_index);
-                        tiers[tier_index].insert(0, tracker.clone());
+                        tier.remove(tracker_index);
+                        tier.insert(0, tracker.clone());
                         return Ok((tracker, response));
                     }
                     Ok(TrackerResponse::Failed(failure)) => {
@@ -509,6 +509,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         self.request(tracker, &event_request).await
     }
 
+    // Keep lifecycle state and async signals explicit: each has distinct ownership,
+    // update, and shutdown semantics inside the announce loop.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_periodic_announces<S: TrackerSleeper>(
         &self,
         mut tracker_tiers: Vec<Vec<String>>,
@@ -527,22 +530,10 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         periodic_request.event = None;
         let mut completed_announced = request.left == 0;
         let mut stats_open = true;
-        loop {
+        'announce: loop {
             periodic_request.update_transfer_stats(*transfer_stats.borrow());
             if *shutdown.borrow() {
-                if let Err(error) = self
-                    .request_event_to_started_trackers(
-                        &mut tracker_tiers,
-                        &mut started_trackers,
-                        (!source_ips.is_empty()).then_some(source_ips.as_slice()),
-                        &periodic_request,
-                        TrackerAnnouncementEvent::Stopped,
-                    )
-                    .await
-                {
-                    tracing::warn!(%error, "stopped tracker announce failed");
-                }
-                return Ok(latest_response);
+                break;
             }
             let delay = next_announce_delay(&latest_response)?;
             let wait = sleeper.sleep(delay);
@@ -552,20 +543,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     biased;
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
-                            periodic_request.update_transfer_stats(*transfer_stats.borrow());
-                            if let Err(error) = self
-                                .request_event_to_started_trackers(
-                                    &mut tracker_tiers,
-                                    &mut started_trackers,
-                                    (!source_ips.is_empty()).then_some(source_ips.as_slice()),
-                                    &periodic_request,
-                                    TrackerAnnouncementEvent::Stopped,
-                                )
-                                .await
-                            {
-                                tracing::warn!(%error, "stopped tracker announce failed");
-                            }
-                            return Ok(latest_response);
+                            break 'announce;
                         }
                     }
                     changed = transfer_stats.changed(), if stats_open => {
@@ -629,6 +607,54 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 }
             }
         }
+
+        let stats = *transfer_stats.borrow();
+        periodic_request.update_transfer_stats(stats);
+        if stats.left == 0 && !completed_announced {
+            let completed_result = if source_ips.is_empty() {
+                self.request_completed(
+                    &mut tracker_tiers,
+                    &mut started_trackers,
+                    &periodic_request,
+                    stats,
+                )
+                .await
+            } else {
+                self.request_completed_from_sources(
+                    &mut tracker_tiers,
+                    &mut started_trackers,
+                    &source_ips,
+                    &periodic_request,
+                    stats,
+                )
+                .await
+            };
+            match completed_result {
+                Ok(Some((tracker, response))) => {
+                    if let (Some(observations), TrackerResponse::Success(success)) =
+                        (&peer_observations, &response)
+                    {
+                        let _ = observations.send((tracker, success.peers.clone()));
+                    }
+                    latest_response = response;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "completed tracker announce failed"),
+            }
+        }
+        if let Err(error) = self
+            .request_event_to_started_trackers(
+                &mut tracker_tiers,
+                &mut started_trackers,
+                (!source_ips.is_empty()).then_some(source_ips.as_slice()),
+                &periodic_request,
+                TrackerAnnouncementEvent::Stopped,
+            )
+            .await
+        {
+            tracing::warn!(%error, "stopped tracker announce failed");
+        }
+        Ok(latest_response)
     }
 }
 
@@ -704,8 +730,8 @@ mod tests {
     }
 
     impl TrackerHttpClient for MockTrackerHttpClient {
-        fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-            async move { Ok(self.response.clone()) }
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            Ok(self.response.clone())
         }
     }
 
@@ -719,8 +745,8 @@ mod tests {
     }
 
     impl TrackerHttpClient for SourceAwareTrackerHttpClient {
-        fn get(&self, _url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-            async move { Err("default HTTP path is not expected".into()) }
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            Err("default HTTP path is not expected".into())
         }
 
         fn get_from(
@@ -2246,6 +2272,70 @@ mod tests {
                 Some("completed".to_string()),
                 Some("stopped".to_string()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_zero_left_announces_completed_before_stopped() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingTrackerHttpClient {
+            response: b"d8:intervali30e5:peerslee".to_vec(),
+            urls: Arc::clone(&urls),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 5,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let initial_response =
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: 10,
+                peers: Vec::new(),
+            });
+        let stats_receiver = tokio::sync::watch::channel(TrackerTransferStats {
+            downloaded: 5,
+            uploaded: 0,
+            left: 0,
+        })
+        .1;
+        let shutdown_receiver = tokio::sync::watch::channel(true).1;
+        let sleeper = RecordingTrackerSleeper {
+            durations: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        manager
+            .run_periodic_announces(
+                vec![vec!["http://active/announce".to_string()]],
+                HashSet::from(["http://active/announce".to_string()]),
+                Vec::new(),
+                &request,
+                initial_response,
+                &sleeper,
+                stats_receiver,
+                None,
+                shutdown_receiver,
+            )
+            .await
+            .unwrap();
+
+        let events = urls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|url| {
+                url.query_pairs()
+                    .find(|(key, _)| key == "event")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![Some("completed".to_string()), Some("stopped".to_string()),]
         );
     }
 

@@ -127,18 +127,18 @@ async fn test_all_torrent_files_parseable() {
         // 读取文件内容
         let buffer = tokio::fs::read(&path)
             .await
-            .expect(&format!("无法读取 {}", torrent_file));
+            .unwrap_or_else(|_| panic!("无法读取 {}", torrent_file));
 
         // 解码 Bencode
         let bencode_value =
-            BencodeValue::decode(&buffer).expect(&format!("无法解码 {}", torrent_file));
+            BencodeValue::decode(&buffer).unwrap_or_else(|_| panic!("无法解码 {}", torrent_file));
 
         // 转换为 BittorrentValue
         let bittorrent_value = BittorrentValue::from(bencode_value);
 
         // 解析为 Metainfo
-        let metainfo =
-            Metainfo::try_from(bittorrent_value).expect(&format!("无法解析 {}", torrent_file));
+        let metainfo = Metainfo::try_from(bittorrent_value)
+            .unwrap_or_else(|_| panic!("无法解析 {}", torrent_file));
 
         println!("  ✓ 成功解析");
         println!("    - 文件名: {}", metainfo.info.name);

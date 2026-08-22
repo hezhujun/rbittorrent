@@ -21,6 +21,8 @@ pub struct NodeWant {
     pub ipv6: bool,
 }
 
+type DecodedNodeFields = (NodeWant, Vec<CompactNode>, Vec<CompactNode6>);
+
 impl NodeWant {
     pub const IPV4: Self = Self {
         ipv4: true,
@@ -570,7 +572,7 @@ fn encode_node_fields(
 fn decode_node_fields(
     response: &BTreeMap<Vec<u8>, BencodeValue>,
     message: &str,
-) -> Result<(NodeWant, Vec<CompactNode>, Vec<CompactNode6>), Box<dyn Error>> {
+) -> Result<DecodedNodeFields, Box<dyn Error>> {
     let families = NodeWant {
         ipv4: response.contains_key(b"nodes".as_slice()),
         ipv6: response.contains_key(b"nodes6".as_slice()),

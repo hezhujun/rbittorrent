@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
@@ -9,6 +9,7 @@ use crate::peer::session::{
     PeerServiceResult, PeerSession, RoutedInboundPeer, SharedDownloadState,
     run_peer_service_with_routed_inbound, run_peer_service_with_shared_state,
 };
+use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
@@ -278,6 +279,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
 #[allow(clippy::too_many_arguments)]
 async fn connect_tracker_peers(
     file_manager: std::sync::Arc<RuntimeDataManager>,
+    connector: OutboundPeerConnector,
     peers: Vec<PeerInfo>,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
@@ -292,7 +294,11 @@ async fn connect_tracker_peers(
     handshake_timeout: Duration,
     message_timeout: Duration,
     max_outbound_sessions: usize,
-    connected: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    connected: tokio::sync::mpsc::Sender<(
+        std::net::SocketAddr,
+        Handshake,
+        PeerSession<PeerTransport>,
+    )>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<OutboundPeerFailure>, String> {
@@ -319,6 +325,7 @@ async fn connect_tracker_peers(
         };
         spawn_outbound_connect(
             &mut tasks,
+            connector.clone(),
             peer,
             address,
             info_hash,
@@ -369,6 +376,7 @@ async fn connect_tracker_peers(
         if let Some((peer, address)) = pending.pop_front() {
             spawn_outbound_connect(
                 &mut tasks,
+                connector.clone(),
                 peer,
                 address,
                 info_hash,
@@ -395,6 +403,7 @@ async fn connect_tracker_peers(
 #[allow(clippy::too_many_arguments)]
 async fn connect_peer_batches(
     file_manager: std::sync::Arc<RuntimeDataManager>,
+    connector: OutboundPeerConnector,
     mut peer_batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
     local_listener: std::net::SocketAddr,
     info_hash: [u8; 20],
@@ -409,7 +418,11 @@ async fn connect_peer_batches(
     handshake_timeout: Duration,
     message_timeout: Duration,
     max_outbound_sessions: usize,
-    connected: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    connected: tokio::sync::mpsc::Sender<(
+        std::net::SocketAddr,
+        Handshake,
+        PeerSession<PeerTransport>,
+    )>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     retryable_endpoints: std::collections::HashSet<(String, u16)>,
     connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -442,6 +455,7 @@ async fn connect_peer_batches(
         connecting.store(true, std::sync::atomic::Ordering::Release);
         let batch_result = connect_tracker_peers(
             std::sync::Arc::clone(&file_manager),
+            connector.clone(),
             peers,
             info_hash,
             local_peer_id,
@@ -564,6 +578,7 @@ fn private_tracker_scope_allows_peer(
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_connect(
     tasks: &mut tokio::task::JoinSet<(PeerInfo, Result<Option<PeerInfo>, String>)>,
+    connector: OutboundPeerConnector,
     peer: PeerInfo,
     address: std::net::SocketAddr,
     info_hash: [u8; 20],
@@ -578,7 +593,11 @@ fn spawn_outbound_connect(
     connection_timeout: Duration,
     handshake_timeout: Duration,
     message_timeout: Duration,
-    connected: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Handshake, PeerSession<TcpStream>)>,
+    connected: tokio::sync::mpsc::Sender<(
+        std::net::SocketAddr,
+        Handshake,
+        PeerSession<PeerTransport>,
+    )>,
     session_slots: std::sync::Arc<tokio::sync::Semaphore>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -606,8 +625,16 @@ fn spawn_outbound_connect(
             biased;
             _ = shutdown.changed() => return (peer, Ok(None)),
             result = async {
-                crate::peer::session::connect_peer_session_with_policy(
-                    &peer,
+                if peer.peer_id == Some(local_peer_id) {
+                    return Err("peer id matches local peer id".to_string());
+                }
+                let stream = connector
+                    .connect(address, connection_timeout)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                crate::peer::session::establish_outbound_peer_session_with_policy(
+                    stream,
+                    peer.peer_id,
                     info_hash,
                     local_peer_id,
                     local_metadata_size,
@@ -616,7 +643,6 @@ fn spawn_outbound_connect(
                     allow_pex,
                     &verified,
                     max_message_length,
-                    connection_timeout,
                     handshake_timeout,
                     message_timeout,
                 )
@@ -650,6 +676,7 @@ fn spawn_outbound_connect(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bep03_lifecycle<C, S>(
     file_manager: std::sync::Arc<RuntimeDataManager>,
+    outbound_connector: OutboundPeerConnector,
     tracker_manager: &TrackerManager<C>,
     sleeper: &S,
     tracker_tiers: Vec<Vec<String>>,
@@ -753,6 +780,7 @@ where
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
+        outbound_connector,
         peer_batch_receiver,
         listener.local_addr()?,
         info_hash,
@@ -906,8 +934,7 @@ where
     let outbound_failures = connector.await??;
 
     Ok(Bep03LifecycleResult {
-        latest_tracker_response: latest_tracker_response
-            .map_err(|error| std::io::Error::other(error))?,
+        latest_tracker_response: latest_tracker_response.map_err(std::io::Error::other)?,
         peer_service: peer_service.map_err(std::io::Error::other)?,
         outbound_failures,
     })
@@ -916,6 +943,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn run_static_peer_lifecycle(
     file_manager: std::sync::Arc<RuntimeDataManager>,
+    outbound_connector: OutboundPeerConnector,
     peers: Vec<PeerInfo>,
     listener: &TcpListener,
     routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
@@ -982,6 +1010,7 @@ pub async fn run_static_peer_lifecycle(
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
+        outbound_connector,
         peer_batch_receiver,
         listener.local_addr()?,
         info_hash,
@@ -1096,16 +1125,17 @@ mod tests {
             ip: "198.51.100.1".to_string(),
             port: 7000,
         };
-        let mut scope = PrivateTrackerScope::new("tracker-a".to_string(), &[first.clone()]);
+        let mut scope =
+            PrivateTrackerScope::new("tracker-a".to_string(), std::slice::from_ref(&first));
 
-        assert!(!scope.observe("tracker-a".to_string(), &[second.clone()]));
+        assert!(!scope.observe("tracker-a".to_string(), std::slice::from_ref(&second)));
         assert_eq!(scope.generation, 0);
         assert_eq!(
             scope.peers,
             std::collections::HashSet::from([(first.ip, first.port), (second.ip, second.port),])
         );
 
-        assert!(scope.observe("tracker-b".to_string(), &[replacement.clone()]));
+        assert!(scope.observe("tracker-b".to_string(), std::slice::from_ref(&replacement)));
         assert_eq!(scope.tracker, "tracker-b");
         assert_eq!(scope.generation, 1);
         assert_eq!(
@@ -1482,6 +1512,7 @@ mod tests {
 
         let result = run_bep03_lifecycle(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             &manager,
             &PendingSleeper,
             vec![vec!["http://tracker.example/announce".to_string()]],
@@ -1671,6 +1702,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
             )),
+            OutboundPeerConnector::tcp_only(),
             &manager,
             &sleeper,
             vec![vec![
@@ -1740,6 +1772,7 @@ mod tests {
         ));
         let result = connect_tracker_peers(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             Vec::new(),
             [1; 20],
             [2; 20],
@@ -1808,6 +1841,7 @@ mod tests {
 
         let failures = connect_tracker_peers(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             vec![PeerInfo {
                 peer_id: Some(remote_peer_id),
                 ip: peer_address.ip().to_string(),
@@ -1834,8 +1868,9 @@ mod tests {
         .unwrap();
 
         assert!(failures.is_empty());
-        let (_, remote_handshake, _session) = receiver.recv().await.unwrap();
+        let (_, remote_handshake, session) = receiver.recv().await.unwrap();
         assert!(remote_handshake.supports_dht());
+        assert!(matches!(session.into_inner(), PeerTransport::Tcp(_)));
         mock_peer.await.unwrap();
     }
 
@@ -1864,6 +1899,7 @@ mod tests {
 
         let failures = connect_peer_batches(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             batch_receiver,
             "0.0.0.0:0".parse().unwrap(),
             [1; 20],
@@ -1923,6 +1959,7 @@ mod tests {
 
         let failures = connect_peer_batches(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             batch_receiver,
             "0.0.0.0:0".parse().unwrap(),
             [1; 20],
@@ -2222,6 +2259,7 @@ mod tests {
 
         let result = run_static_peer_lifecycle(
             file_manager,
+            OutboundPeerConnector::tcp_only(),
             vec![PeerInfo {
                 peer_id: None,
                 ip: "not-an-ip".to_string(),
@@ -2363,6 +2401,7 @@ mod tests {
             Duration::from_secs(2),
             run_static_peer_lifecycle(
                 file_manager,
+                OutboundPeerConnector::tcp_only(),
                 vec![PeerInfo {
                     peer_id: None,
                     ip: initial_address.ip().to_string(),
@@ -2467,6 +2506,7 @@ mod tests {
             Duration::from_secs(3),
             run_static_peer_lifecycle(
                 file_manager,
+                OutboundPeerConnector::tcp_only(),
                 vec![PeerInfo {
                     peer_id: None,
                     ip: peer_address.ip().to_string(),

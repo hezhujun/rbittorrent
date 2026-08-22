@@ -9,3 +9,4 @@ pub mod pex;
 pub mod piece_availability;
 pub mod session;
 pub mod state;
+pub mod transport;

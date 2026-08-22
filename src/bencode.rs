@@ -9,6 +9,9 @@ pub enum BencodeValue {
     Dict(BTreeMap<Vec<u8>, BencodeValue>),
 }
 
+type ByteRange = (usize, usize);
+type DecodedDictEntry = (Vec<u8>, BencodeValue, ByteRange);
+
 impl BencodeValue {
     // 输入必须是字典
     // 输出是 字典中 value 的起始索引和结束索引
@@ -262,29 +265,17 @@ impl BencodeValue {
     fn decode_dict_entry(
         encoded: &[u8],
         index: &mut usize,
-    ) -> Result<(Vec<u8>, BencodeValue, (usize, usize)), Box<dyn Error>> {
+    ) -> Result<DecodedDictEntry, Box<dyn Error>> {
         if *index > encoded.len() {
             return Err("invalid dict entry".into());
         }
-        let mut dict_index = index;
-        loop {
-            match Self::decode_inner(encoded, &mut dict_index) {
-                Ok(first) => match first {
-                    BencodeValue::String(key) => {
-                        let value_start = *dict_index;
-                        let value = Self::decode_inner(encoded, &mut dict_index)?;
-                        let value_end = *dict_index;
-                        return Ok((key, value, (value_start, value_end)));
-                    }
-                    _ => {
-                        return Err("invalid dict key".into());
-                    }
-                },
-                Err(e) => {
-                    return Err(e);
-                }
-            }
-        }
+        let BencodeValue::String(key) = Self::decode_inner(encoded, index)? else {
+            return Err("invalid dict key".into());
+        };
+        let value_start = *index;
+        let value = Self::decode_inner(encoded, index)?;
+        let value_end = *index;
+        Ok((key, value, (value_start, value_end)))
     }
 }
 
@@ -557,6 +548,14 @@ mod test {
             assert!(result.is_err(), "{encoded:?} should be rejected");
             assert_eq!(result.unwrap_err().to_string(), "duplicate dict key");
         }
+    }
+
+    #[test]
+    fn test_decode_dict_rejects_non_string_key() {
+        let result = BencodeValue::decode(b"di1e1:ae");
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), "invalid dict key");
     }
 
     #[test]

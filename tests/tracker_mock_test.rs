@@ -41,11 +41,9 @@ impl TrackerHttpClient for Bep12FallbackMockHttpClient {
 }
 
 impl TrackerHttpClient for RecordingMockHttpClient {
-    fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-        async move {
-            *self.requested_url.lock().unwrap() = Some(url);
-            Ok(self.response.clone())
-        }
+    async fn get(&self, url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+        *self.requested_url.lock().unwrap() = Some(url);
+        Ok(self.response.clone())
     }
 }
 
@@ -200,9 +198,9 @@ async fn bep12_metainfo_falls_back_across_tiers_and_promotes_successful_tracker(
         ),
     ]))
     .encode();
-    let metainfo = Metainfo::try_from(
-        BittorrentValue::try_from(BencodeValue::decode(&encoded_metainfo).unwrap()).unwrap(),
-    )
+    let metainfo = Metainfo::try_from(BittorrentValue::from(
+        BencodeValue::decode(&encoded_metainfo).unwrap(),
+    ))
     .unwrap();
     let mut tiers = metainfo.tracker_tiers();
     let tracker_response = BencodeValue::Dict(BTreeMap::from([

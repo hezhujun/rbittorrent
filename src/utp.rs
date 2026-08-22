@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -14,16 +17,42 @@ pub type UtpError = Box<dyn Error + Send + Sync + 'static>;
 pub const UTP_VERSION: u8 = 1;
 pub const UTP_HEADER_LENGTH: usize = 20;
 pub const UTP_MIN_PACKET_SIZE: usize = 150;
+pub const UTP_DEFAULT_MAX_PAYLOAD_SIZE: usize = 1200;
 pub const UTP_BASE_DELAY_WINDOW_MICROSECONDS: u32 = 120_000_000;
 pub const UTP_CCONTROL_TARGET_MICROSECONDS: u32 = 100_000;
 pub const UTP_MAX_CWND_INCREASE_BYTES_PER_RTT: usize = 3000;
-pub const UTP_SESSION_CHANNEL_CAPACITY: usize = 64;
+pub const UTP_SESSION_CHANNEL_CAPACITY: usize = UTP_SACK_WINDOW_PACKETS as usize;
 pub const UTP_INCOMING_SYN_CHANNEL_CAPACITY: usize = 64;
+pub const UTP_STREAM_BUFFER_CAPACITY: usize = 1024 * 1024;
+const UTP_SACK_WINDOW_PACKETS: u16 = 1024;
 pub const UTP_SYN_MAX_RETRANSMISSIONS: u32 = 3;
 pub const UTP_DEFAULT_CLOSE_LINGER_MIN_MS: u64 = 500;
 pub const UTP_DEFAULT_CLOSE_LINGER_MAX_MS: u64 = 5000;
+// Largest whole-millisecond interval representable by the 32-bit microsecond clock.
+const UTP_MAX_RETRANSMISSION_TIMEOUT_MS: u64 = 4_294_967;
 
 static UTP_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum UtpSequenceRelation {
+    Equal,
+    Ahead(u16),
+    Behind,
+    Ambiguous,
+}
+
+fn compare_utp_sequence(reference: u16, candidate: u16) -> UtpSequenceRelation {
+    match candidate.wrapping_sub(reference) {
+        0 => UtpSequenceRelation::Equal,
+        distance @ 1..=32767 => UtpSequenceRelation::Ahead(distance),
+        32768 => UtpSequenceRelation::Ambiguous,
+        32769..=u16::MAX => UtpSequenceRelation::Behind,
+    }
+}
+
+fn packet_rtt_milliseconds(sent_microseconds: u32, now_microseconds: u32) -> u64 {
+    u64::from(now_microseconds.wrapping_sub(sent_microseconds)) / 1000
+}
 
 fn utp_now_microseconds() -> u32 {
     UTP_CLOCK_EPOCH
@@ -167,10 +196,15 @@ pub struct UtpPacket {
 }
 
 impl UtpPacket {
-    pub fn encode(&self) -> Result<Vec<u8>, UtpError> {
+    fn validate_extensions(&self) -> Result<(), UtpError> {
         for extension in &self.extensions {
             extension.validate()?;
         }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, UtpError> {
+        self.validate_extensions()?;
         let first_extension = self
             .extensions
             .first()
@@ -348,6 +382,7 @@ pub struct UtpConnection {
     phase: UtpConnectionPhase,
     syn_seq_nr: u16,
     in_flight_fin: Option<UtpPacket>,
+    last_acked_fin_seq_nr: Option<u16>,
     eof_pkt: Option<u16>,
     in_flight_data: VecDeque<UtpPacket>,
     out_of_order_data: Vec<UtpPacket>,
@@ -387,6 +422,7 @@ impl UtpConnection {
             phase: UtpConnectionPhase::SynSent,
             syn_seq_nr,
             in_flight_fin: None,
+            last_acked_fin_seq_nr: None,
             eof_pkt: None,
             in_flight_data: VecDeque::new(),
             out_of_order_data: Vec::new(),
@@ -401,8 +437,8 @@ impl UtpConnection {
             retransmission_timeout_ms: 1000,
             last_activity_microseconds: timestamp_microseconds,
             consecutive_timeouts: 0,
-            packet_size: wnd_size as usize,
-            maximum_packet_size: wnd_size as usize,
+            packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
+            maximum_packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             max_window: wnd_size as usize,
             peer_wnd_size: usize::MAX,
             reply_microseconds: 0,
@@ -439,15 +475,17 @@ impl UtpConnection {
         if !syn.payload.is_empty() {
             return Err("uTP ST_SYN packet must not contain payload".into());
         }
+        syn.validate_extensions()?;
 
         let connection = Self {
             send_connection_id: syn.header.connection_id,
             receive_connection_id: syn.header.connection_id.wrapping_add(1),
-            next_seq_nr: initial_seq_nr.wrapping_add(1),
+            next_seq_nr: initial_seq_nr,
             ack_nr: syn.header.seq_nr,
             phase: UtpConnectionPhase::SynReceived,
             syn_seq_nr: syn.header.seq_nr,
             in_flight_fin: None,
+            last_acked_fin_seq_nr: None,
             eof_pkt: None,
             in_flight_data: VecDeque::new(),
             out_of_order_data: Vec::new(),
@@ -456,14 +494,14 @@ impl UtpConnection {
             duplicate_ack_count: 0,
             pending_retransmissions: VecDeque::new(),
             transmission_counts: HashMap::new(),
-            last_cumulative_data_ack_nr: initial_seq_nr,
+            last_cumulative_data_ack_nr: initial_seq_nr.wrapping_sub(1),
             rtt_ms: 0,
             rtt_var_ms: 0,
             retransmission_timeout_ms: 1000,
             last_activity_microseconds: timestamp_microseconds,
             consecutive_timeouts: 0,
-            packet_size: wnd_size as usize,
-            maximum_packet_size: wnd_size as usize,
+            packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
+            maximum_packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             max_window: wnd_size as usize,
             peer_wnd_size: syn.header.wnd_size as usize,
             reply_microseconds: 0,
@@ -500,10 +538,23 @@ impl UtpConnection {
         if state.header.ack_nr != self.syn_seq_nr {
             return Err("uTP SYN acknowledgement has wrong ACK number".into());
         }
+        state.validate_extensions()?;
 
-        self.ack_nr = state.header.seq_nr;
+        self.ack_nr = state.header.seq_nr.wrapping_sub(1);
         self.peer_wnd_size = state.header.wnd_size as usize;
         self.phase = UtpConnectionPhase::Connected;
+        Ok(())
+    }
+
+    pub fn complete_initiator_handshake_at(
+        &mut self,
+        state: &UtpPacket,
+        now_microseconds: u32,
+    ) -> Result<(), UtpError> {
+        self.complete_initiator_handshake(state)?;
+        self.observe_packet_timing(state, now_microseconds);
+        self.last_activity_microseconds = now_microseconds;
+        self.consecutive_timeouts = 0;
         Ok(())
     }
 
@@ -523,6 +574,7 @@ impl UtpConnection {
         if data.header.ack_nr != self.next_seq_nr.wrapping_sub(1) {
             return Err("uTP first DATA packet has wrong ACK number".into());
         }
+        data.validate_extensions()?;
 
         self.ack_nr = data.header.seq_nr;
         self.peer_wnd_size = data.header.wnd_size as usize;
@@ -614,11 +666,11 @@ impl UtpConnection {
                 connection_id: self.send_connection_id,
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
+                wnd_size: self.available_receive_window(wnd_size),
                 seq_nr,
                 ack_nr: self.ack_nr,
             },
-            extensions: Vec::new(),
+            extensions: self.selective_ack_extensions(),
             payload,
         };
         self.in_flight_data.push_back(packet.clone());
@@ -644,11 +696,11 @@ impl UtpConnection {
                 connection_id: self.send_connection_id,
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
+                wnd_size: self.available_receive_window(wnd_size),
                 seq_nr,
                 ack_nr: self.ack_nr,
             },
-            extensions: Vec::new(),
+            extensions: self.selective_ack_extensions(),
             payload: Vec::new(),
         };
         self.in_flight_fin = Some(fin.clone());
@@ -674,17 +726,7 @@ impl UtpConnection {
         if fin.header.connection_id != self.receive_connection_id {
             return Err("uTP FIN packet has wrong connection ID".into());
         }
-        let ack_advance = fin
-            .header
-            .ack_nr
-            .wrapping_sub(self.last_cumulative_data_ack_nr);
-        let maximum_ack_advance = self
-            .next_seq_nr
-            .wrapping_sub(1)
-            .wrapping_sub(self.last_cumulative_data_ack_nr);
-        if ack_advance > maximum_ack_advance {
-            return Err("uTP FIN packet has wrong ACK number".into());
-        }
+        fin.validate_extensions()?;
         let duplicate_fin = self.eof_pkt == Some(fin.header.seq_nr)
             && matches!(
                 self.phase,
@@ -700,12 +742,51 @@ impl UtpConnection {
             return Err("uTP FIN requires a connected socket".into());
         }
         let local_fin_pending = self.phase == UtpConnectionPhase::FinSent;
+        let acknowledged_local_fin = self
+            .in_flight_fin
+            .as_ref()
+            .filter(|local_fin| local_fin.header.seq_nr == fin.header.ack_nr)
+            .map(|local_fin| {
+                let sent_once = self.transmission_counts.get(&local_fin.header.seq_nr) == Some(&1);
+                (
+                    local_fin.header.seq_nr,
+                    local_fin.header.timestamp_microseconds,
+                    sent_once,
+                )
+            });
+        let sequence_relation = compare_utp_sequence(self.ack_nr, fin.header.seq_nr);
 
         if !duplicate_fin {
-            let forward_distance = fin.header.seq_nr.wrapping_sub(self.ack_nr);
-            match forward_distance {
-                1 => {
-                    self.eof_pkt = Some(fin.header.seq_nr);
+            match sequence_relation {
+                UtpSequenceRelation::Ahead(1) => {}
+                UtpSequenceRelation::Ahead(forward_distance @ 2..=1025) => {
+                    if self.out_of_order_data.iter().any(|packet| {
+                        matches!(
+                            compare_utp_sequence(self.ack_nr, packet.header.seq_nr),
+                            UtpSequenceRelation::Ahead(data_distance)
+                                if data_distance > forward_distance
+                        )
+                    }) {
+                        return Err("uTP FIN packet precedes already received DATA".into());
+                    }
+                }
+                UtpSequenceRelation::Equal
+                | UtpSequenceRelation::Behind
+                | UtpSequenceRelation::Ambiguous
+                | UtpSequenceRelation::Ahead(_) => {
+                    return Err("uTP FIN packet is outside the 1024-packet receive window".into());
+                }
+            }
+        }
+        let data_ack_observed_timing = !self.in_flight_data.is_empty();
+        if data_ack_observed_timing {
+            self.accept_data_ack_at(fin, Some(timestamp_microseconds))?;
+        }
+
+        if !duplicate_fin {
+            self.eof_pkt = Some(fin.header.seq_nr);
+            match sequence_relation {
+                UtpSequenceRelation::Ahead(1) => {
                     self.ack_nr = fin.header.seq_nr;
                     self.phase = if local_fin_pending {
                         UtpConnectionPhase::Closing
@@ -713,25 +794,30 @@ impl UtpConnection {
                         UtpConnectionPhase::Closed
                     };
                 }
-                2..=33 => {
-                    if self.out_of_order_data.iter().any(|packet| {
-                        packet.header.seq_nr.wrapping_sub(self.ack_nr) > forward_distance
-                    }) {
-                        return Err("uTP FIN packet precedes already received DATA".into());
-                    }
-                    self.eof_pkt = Some(fin.header.seq_nr);
+                UtpSequenceRelation::Ahead(2..=1025) => {
                     self.phase = if local_fin_pending {
                         UtpConnectionPhase::Closing
                     } else {
                         UtpConnectionPhase::FinReceived
                     };
                 }
-                _ => return Err("uTP FIN packet is outside the 32-packet receive window".into()),
+                _ => unreachable!("FIN sequence relation was validated above"),
             }
         }
 
+        if let Some((sequence, _, _)) = acknowledged_local_fin {
+            self.finish_fin_acknowledgement(sequence);
+        }
         self.peer_wnd_size = fin.header.wnd_size as usize;
-        self.observe_packet_timing(fin, timestamp_microseconds);
+        if !data_ack_observed_timing {
+            self.observe_packet_timing(fin, timestamp_microseconds);
+        }
+        if let Some((_, sent_microseconds, true)) = acknowledged_local_fin {
+            self.update_rtt(packet_rtt_milliseconds(
+                sent_microseconds,
+                timestamp_microseconds,
+            ));
+        }
         self.last_activity_microseconds = timestamp_microseconds;
         self.consecutive_timeouts = 0;
         Ok(UtpPacket {
@@ -740,8 +826,8 @@ impl UtpConnection {
                 connection_id: self.send_connection_id,
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
-                seq_nr: self.next_seq_nr.wrapping_sub(1),
+                wnd_size: self.available_receive_window(wnd_size),
+                seq_nr: self.next_seq_nr,
                 ack_nr: self.ack_nr,
             },
             extensions: self.selective_ack_extensions(),
@@ -752,35 +838,86 @@ impl UtpConnection {
     pub fn accept_fin_ack(&mut self, state: &UtpPacket) -> Result<(), UtpError> {
         if !matches!(
             self.phase,
-            UtpConnectionPhase::FinSent | UtpConnectionPhase::Closing
+            UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
+                | UtpConnectionPhase::Closing
         ) {
             return Err("uTP socket is not waiting for a FIN acknowledgement".into());
         }
-        let peer_fin_pending = self.phase == UtpConnectionPhase::Closing;
         if state.header.packet_type != UtpPacketType::State || !state.payload.is_empty() {
             return Err("uTP FIN acknowledgement must be an empty ST_STATE packet".into());
         }
         if state.header.connection_id != self.receive_connection_id {
             return Err("uTP FIN acknowledgement has wrong connection ID".into());
         }
-        let fin_seq_nr = self.in_flight_fin.as_ref().map(|fin| fin.header.seq_nr);
+        let fin_seq_nr = self
+            .in_flight_fin
+            .as_ref()
+            .map(|fin| fin.header.seq_nr)
+            .or(self.last_acked_fin_seq_nr);
         if fin_seq_nr != Some(state.header.ack_nr) {
             return Err("uTP FIN acknowledgement has wrong ACK number".into());
         }
+        state.validate_extensions()?;
 
-        self.ack_nr = state.header.seq_nr;
         self.peer_wnd_size = state.header.wnd_size as usize;
+        self.finish_fin_acknowledgement(fin_seq_nr.expect("validated above"));
+        Ok(())
+    }
+
+    fn finish_fin_acknowledgement(&mut self, fin_seq_nr: u16) {
+        let peer_fin_pending = matches!(
+            self.phase,
+            UtpConnectionPhase::FinReceived | UtpConnectionPhase::Closing
+        );
         self.in_flight_data.clear();
+        self.last_duplicate_ack_nr = None;
+        self.duplicate_ack_count = 0;
         self.pending_retransmissions.clear();
         self.transmission_counts.clear();
-        self.last_cumulative_data_ack_nr = fin_seq_nr.expect("validated above").wrapping_sub(1);
+        self.last_cumulative_data_ack_nr = fin_seq_nr.wrapping_sub(1);
         self.in_flight_fin = None;
+        self.last_acked_fin_seq_nr = Some(fin_seq_nr);
         self.consecutive_timeouts = 0;
         self.phase = if peer_fin_pending && self.eof_pkt != Some(self.ack_nr) {
             UtpConnectionPhase::FinReceived
         } else {
             UtpConnectionPhase::Closed
         };
+        if self.phase == UtpConnectionPhase::Closed {
+            self.last_acked_fin_seq_nr = None;
+        }
+    }
+
+    pub fn accept_fin_ack_at(
+        &mut self,
+        state: &UtpPacket,
+        now_microseconds: u32,
+    ) -> Result<(), UtpError> {
+        let acknowledged_data_bytes = self
+            .in_flight_data
+            .iter()
+            .map(|packet| packet.payload.len())
+            .sum::<usize>();
+        let mut acknowledged_packet_timestamps = self
+            .in_flight_data
+            .iter()
+            .filter(|packet| self.transmission_counts.get(&packet.header.seq_nr) == Some(&1))
+            .map(|packet| packet.header.timestamp_microseconds)
+            .collect::<Vec<_>>();
+        if let Some(fin) = self.in_flight_fin.as_ref()
+            && self.transmission_counts.get(&fin.header.seq_nr) == Some(&1)
+        {
+            acknowledged_packet_timestamps.push(fin.header.timestamp_microseconds);
+        }
+        self.accept_fin_ack(state)?;
+        self.observe_packet_timing(state, now_microseconds);
+        self.last_activity_microseconds = now_microseconds;
+        for sent_microseconds in acknowledged_packet_timestamps {
+            self.update_rtt(packet_rtt_milliseconds(sent_microseconds, now_microseconds));
+        }
+        self.adjust_max_window(acknowledged_data_bytes);
+        self.adjust_packet_size_to_window();
         Ok(())
     }
 
@@ -803,7 +940,7 @@ impl UtpConnection {
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
                 wnd_size,
-                seq_nr: self.next_seq_nr.wrapping_sub(1),
+                seq_nr: self.next_seq_nr,
                 ack_nr: self.ack_nr,
             },
             extensions: Vec::new(),
@@ -835,6 +972,7 @@ impl UtpConnection {
         if reset.header.connection_id != self.receive_connection_id {
             return Err("uTP RESET packet has wrong connection ID".into());
         }
+        reset.validate_extensions()?;
 
         self.discard_reliable_state();
         self.last_activity_microseconds = now_microseconds;
@@ -867,16 +1005,19 @@ impl UtpConnection {
             if data.header.connection_id != self.receive_connection_id {
                 return Err("uTP DATA packet has wrong connection ID".into());
             }
-            let forward_distance = data.header.seq_nr.wrapping_sub(self.ack_nr);
-            if let Some(eof_pkt) = self.eof_pkt {
+            data.validate_extensions()?;
+            let sequence_relation = compare_utp_sequence(self.ack_nr, data.header.seq_nr);
+            if let UtpSequenceRelation::Ahead(forward_distance) = sequence_relation
+                && let Some(eof_pkt) = self.eof_pkt
+            {
                 let eof_distance = eof_pkt.wrapping_sub(self.ack_nr);
                 if forward_distance >= eof_distance {
                     return Err("uTP DATA packet is at or beyond the recorded FIN".into());
                 }
             }
-            match forward_distance {
-                0 => {}
-                1 => {
+            match sequence_relation {
+                UtpSequenceRelation::Equal | UtpSequenceRelation::Behind => {}
+                UtpSequenceRelation::Ahead(1) => {
                     self.ack_nr = data.header.seq_nr;
                     self.received_payloads.push_back(data.payload.clone());
                     while let Some(position) = self
@@ -889,7 +1030,7 @@ impl UtpConnection {
                         self.received_payloads.push_back(packet.payload);
                     }
                 }
-                2..=33 => {
+                UtpSequenceRelation::Ahead(2..=1025) => {
                     if !self
                         .out_of_order_data
                         .iter()
@@ -898,7 +1039,9 @@ impl UtpConnection {
                         self.out_of_order_data.push(data.clone());
                     }
                 }
-                _ => return Err("uTP DATA packet is outside the 32-packet receive window".into()),
+                UtpSequenceRelation::Ahead(_) | UtpSequenceRelation::Ambiguous => {
+                    return Err("uTP DATA packet is outside the 1024-packet receive window".into());
+                }
             }
             if matches!(
                 self.phase,
@@ -908,6 +1051,7 @@ impl UtpConnection {
                 self.ack_nr = self.eof_pkt.expect("checked above");
                 if self.in_flight_fin.is_none() {
                     self.phase = UtpConnectionPhase::Closed;
+                    self.last_acked_fin_seq_nr = None;
                 }
             }
         }
@@ -922,8 +1066,8 @@ impl UtpConnection {
                 connection_id: self.send_connection_id,
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
-                seq_nr: self.next_seq_nr.wrapping_sub(1),
+                wnd_size: self.available_receive_window(wnd_size),
+                seq_nr: self.next_seq_nr,
                 ack_nr: self.ack_nr,
             },
             extensions,
@@ -947,12 +1091,20 @@ impl UtpConnection {
             self.phase,
             UtpConnectionPhase::Connected
                 | UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
                 | UtpConnectionPhase::Closing
         ) {
             return Err("uTP DATA acknowledgement requires a connected socket".into());
         }
-        if state.header.packet_type != UtpPacketType::State || !state.payload.is_empty() {
-            return Err("uTP DATA acknowledgement must be an empty ST_STATE packet".into());
+        if !matches!(
+            state.header.packet_type,
+            UtpPacketType::State | UtpPacketType::Data | UtpPacketType::Fin
+        ) || (matches!(
+            state.header.packet_type,
+            UtpPacketType::State | UtpPacketType::Fin
+        ) && !state.payload.is_empty())
+        {
+            return Err("uTP DATA acknowledgement must be ST_STATE, ST_DATA, or ST_FIN".into());
         }
         if state.header.connection_id != self.receive_connection_id {
             return Err("uTP DATA acknowledgement has wrong connection ID".into());
@@ -960,7 +1112,8 @@ impl UtpConnection {
         if self.in_flight_data.is_empty() {
             return Err("uTP socket has no DATA packet waiting for an ACK".into());
         }
-        let selectively_acknowledged = state
+        state.validate_extensions()?;
+        let mut selectively_acknowledged = state
             .extensions
             .iter()
             .filter_map(|extension| match extension {
@@ -973,30 +1126,44 @@ impl UtpConnection {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        let sack_loss = self
-            .in_flight_data
-            .iter()
-            .enumerate()
-            .find(|(position, _)| {
-                self.in_flight_data
-                    .iter()
-                    .skip(position + 1)
-                    .filter(|packet| selectively_acknowledged.contains(&packet.header.seq_nr))
-                    .count()
-                    >= 3
-            })
-            .map(|(_, packet)| packet.header.seq_nr);
-        let cumulative_advance = state
-            .header
-            .ack_nr
-            .wrapping_sub(self.last_cumulative_data_ack_nr);
+        selectively_acknowledged.sort_unstable();
+        selectively_acknowledged.dedup();
         let maximum_advance = self
             .next_seq_nr
             .wrapping_sub(1)
             .wrapping_sub(self.last_cumulative_data_ack_nr);
-        if cumulative_advance > maximum_advance {
-            return Err("uTP DATA acknowledgement has wrong ACK number".into());
-        }
+        let sack_losses = self
+            .in_flight_data
+            .iter()
+            .filter(|packet| {
+                let packet_distance = packet
+                    .header
+                    .seq_nr
+                    .wrapping_sub(self.last_cumulative_data_ack_nr);
+                selectively_acknowledged
+                    .iter()
+                    .filter(|sequence| {
+                        let acknowledged_distance =
+                            (**sequence).wrapping_sub(self.last_cumulative_data_ack_nr);
+                        acknowledged_distance > packet_distance
+                            && acknowledged_distance <= maximum_advance
+                    })
+                    .count()
+                    >= 3
+            })
+            .map(|packet| packet.header.seq_nr)
+            .collect::<Vec<_>>();
+        let (cumulative_advance, stale_ack) =
+            match compare_utp_sequence(self.last_cumulative_data_ack_nr, state.header.ack_nr) {
+                UtpSequenceRelation::Equal => (0, false),
+                UtpSequenceRelation::Ahead(distance) if distance <= maximum_advance => {
+                    (distance, false)
+                }
+                UtpSequenceRelation::Behind => (0, true),
+                UtpSequenceRelation::Ahead(_) | UtpSequenceRelation::Ambiguous => {
+                    return Err("uTP DATA acknowledgement has wrong ACK number".into());
+                }
+            };
         let acknowledged_bytes = self
             .in_flight_data
             .iter()
@@ -1024,8 +1191,7 @@ impl UtpConnection {
                         && self.transmission_counts.get(&packet.header.seq_nr) == Some(&1)
                 })
                 .map(|packet| {
-                    u64::from(now_microseconds.wrapping_sub(packet.header.timestamp_microseconds))
-                        / 1000
+                    packet_rtt_milliseconds(packet.header.timestamp_microseconds, now_microseconds)
                 })
                 .collect::<Vec<_>>();
             for sample_ms in samples {
@@ -1043,6 +1209,9 @@ impl UtpConnection {
             self.last_cumulative_data_ack_nr = state.header.ack_nr;
             self.last_duplicate_ack_nr = None;
             self.duplicate_ack_count = 0;
+        } else if stale_ack {
+            self.last_duplicate_ack_nr = None;
+            self.duplicate_ack_count = 0;
         } else if self.last_duplicate_ack_nr == Some(state.header.ack_nr) {
             self.duplicate_ack_count = self.duplicate_ack_count.saturating_add(1);
         } else {
@@ -1055,11 +1224,12 @@ impl UtpConnection {
         let duplicate_ack_loss =
             (self.duplicate_ack_count >= 3).then(|| state.header.ack_nr.wrapping_add(1));
         let mut new_loss_detected = false;
-        for sequence in [sack_loss, duplicate_ack_loss].into_iter().flatten() {
+        for sequence in sack_losses.into_iter().chain(duplicate_ack_loss) {
             if self
                 .in_flight_data
                 .iter()
                 .any(|packet| packet.header.seq_nr == sequence)
+                && self.transmission_counts.get(&sequence) == Some(&1)
                 && !self.pending_retransmissions.contains(&sequence)
             {
                 self.pending_retransmissions.push_back(sequence);
@@ -1067,16 +1237,18 @@ impl UtpConnection {
             }
         }
         if new_loss_detected {
-            self.max_window /= 2;
+            self.max_window = (self.max_window / 2).max(UTP_MIN_PACKET_SIZE);
         }
         self.adjust_packet_size_to_window();
+        let in_flight_fin_sequence = self.in_flight_fin.as_ref().map(|fin| fin.header.seq_nr);
         self.transmission_counts.retain(|sequence, _| {
-            self.in_flight_data
-                .iter()
-                .any(|packet| packet.header.seq_nr == *sequence)
+            in_flight_fin_sequence == Some(*sequence)
+                || self
+                    .in_flight_data
+                    .iter()
+                    .any(|packet| packet.header.seq_nr == *sequence)
         });
 
-        self.ack_nr = state.header.seq_nr;
         self.peer_wnd_size = state.header.wnd_size as usize;
         if let Some(now_microseconds) = now_microseconds {
             self.last_activity_microseconds = now_microseconds;
@@ -1095,11 +1267,12 @@ impl UtpConnection {
         self.retransmission_timeout_ms = self
             .rtt_ms
             .saturating_add(self.rtt_var_ms.saturating_mul(4))
-            .max(500);
+            .clamp(500, UTP_MAX_RETRANSMISSION_TIMEOUT_MS);
     }
 
     fn discard_reliable_state(&mut self) {
         self.in_flight_fin = None;
+        self.last_acked_fin_seq_nr = None;
         self.eof_pkt = None;
         self.in_flight_data.clear();
         self.out_of_order_data.clear();
@@ -1112,7 +1285,7 @@ impl UtpConnection {
     }
 
     fn selective_ack_extensions(&self) -> Vec<UtpExtension> {
-        let mut selective_ack = [0_u8; 4];
+        let mut selective_ack = vec![0_u8; usize::from(UTP_SACK_WINDOW_PACKETS / 8)];
         for sequence in self
             .out_of_order_data
             .iter()
@@ -1120,16 +1293,33 @@ impl UtpConnection {
             .chain(self.eof_pkt)
         {
             let forward_distance = sequence.wrapping_sub(self.ack_nr);
-            if (2..=33).contains(&forward_distance) {
+            if (2..=UTP_SACK_WINDOW_PACKETS + 1).contains(&forward_distance) {
                 let bit_index = usize::from(forward_distance - 2);
                 selective_ack[bit_index / 8] |= 1 << (bit_index % 8);
             }
         }
         if selective_ack.iter().any(|byte| *byte != 0) {
-            vec![UtpExtension::SelectiveAck(selective_ack.to_vec())]
+            while selective_ack.len() > 4
+                && selective_ack[selective_ack.len() - 4..]
+                    .iter()
+                    .all(|byte| *byte == 0)
+            {
+                selective_ack.truncate(selective_ack.len() - 4);
+            }
+            vec![UtpExtension::SelectiveAck(selective_ack)]
         } else {
             Vec::new()
         }
+    }
+
+    fn available_receive_window(&self, configured_window: u32) -> u32 {
+        let buffered_bytes = self
+            .out_of_order_data
+            .iter()
+            .map(|packet| packet.payload.len())
+            .chain(self.received_payloads.iter().map(|payload| payload.len()))
+            .sum::<usize>();
+        configured_window.saturating_sub(u32::try_from(buffered_bytes).unwrap_or(u32::MAX))
     }
 
     pub fn in_flight_data_packets(&self) -> usize {
@@ -1210,7 +1400,10 @@ impl UtpConnection {
         }
 
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
-        self.retransmission_timeout_ms = self.retransmission_timeout_ms.saturating_mul(2);
+        self.retransmission_timeout_ms = self
+            .retransmission_timeout_ms
+            .saturating_mul(2)
+            .min(UTP_MAX_RETRANSMISSION_TIMEOUT_MS);
         self.packet_size = self.maximum_packet_size.min(UTP_MIN_PACKET_SIZE);
         self.max_window = UTP_MIN_PACKET_SIZE;
         if let Some(oldest_sequence) = oldest_data_sequence {
@@ -1227,6 +1420,31 @@ impl UtpConnection {
                 wnd_size,
             )
         }
+    }
+
+    fn recover_idle_send_window_after_timeout(&mut self) -> bool {
+        if self.max_window != 0
+            || self.peer_wnd_size == 0
+            || !self.in_flight_data.is_empty()
+            || self.in_flight_fin.is_some()
+        {
+            return false;
+        }
+        let recovery_window = self
+            .maximum_packet_size
+            .min(UTP_MIN_PACKET_SIZE)
+            .min(self.peer_wnd_size);
+        if recovery_window == 0 {
+            return false;
+        }
+        self.max_window = recovery_window;
+        self.packet_size = recovery_window;
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.retransmission_timeout_ms = self
+            .retransmission_timeout_ms
+            .saturating_mul(2)
+            .min(UTP_MAX_RETRANSMISSION_TIMEOUT_MS);
+        true
     }
 
     pub fn build_zero_window_probe(
@@ -1251,11 +1469,42 @@ impl UtpConnection {
                 connection_id: self.send_connection_id,
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
-                seq_nr: self.next_seq_nr.wrapping_sub(1),
+                wnd_size: self.available_receive_window(wnd_size),
+                seq_nr: self.next_seq_nr,
                 ack_nr: self.ack_nr,
             },
-            extensions: Vec::new(),
+            extensions: self.selective_ack_extensions(),
+            payload: Vec::new(),
+        })
+    }
+
+    pub fn build_window_update(
+        &mut self,
+        timestamp_microseconds: u32,
+        timestamp_difference_microseconds: u32,
+        wnd_size: u32,
+    ) -> Result<UtpPacket, UtpError> {
+        if !matches!(
+            self.phase,
+            UtpConnectionPhase::Connected
+                | UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
+                | UtpConnectionPhase::Closing
+        ) {
+            return Err("uTP window update requires a connected socket".into());
+        }
+        self.last_activity_microseconds = timestamp_microseconds;
+        Ok(UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: self.send_connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds,
+                wnd_size: self.available_receive_window(wnd_size),
+                seq_nr: self.next_seq_nr,
+                ack_nr: self.ack_nr,
+            },
+            extensions: self.selective_ack_extensions(),
             payload: Vec::new(),
         })
     }
@@ -1265,7 +1514,13 @@ impl UtpConnection {
         state: &UtpPacket,
         now_microseconds: u32,
     ) -> Result<(), UtpError> {
-        if self.phase != UtpConnectionPhase::Connected {
+        if !matches!(
+            self.phase,
+            UtpConnectionPhase::Connected
+                | UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
+                | UtpConnectionPhase::Closing
+        ) {
             return Err("uTP zero-window update requires a connected socket".into());
         }
         if state.header.packet_type != UtpPacketType::State || !state.payload.is_empty() {
@@ -1277,8 +1532,8 @@ impl UtpConnection {
         if state.header.ack_nr != self.last_cumulative_data_ack_nr {
             return Err("uTP zero-window update has wrong ACK number".into());
         }
+        state.validate_extensions()?;
 
-        self.ack_nr = state.header.seq_nr;
         self.peer_wnd_size = state.header.wnd_size as usize;
         self.observe_packet_timing(state, now_microseconds);
         self.last_activity_microseconds = now_microseconds;
@@ -1293,14 +1548,17 @@ impl UtpConnection {
         timestamp_difference_microseconds: u32,
         wnd_size: u32,
     ) -> Option<UtpPacket> {
+        let extensions = self.selective_ack_extensions();
+        let available_receive_window = self.available_receive_window(wnd_size);
         let packet = self
             .in_flight_data
             .iter_mut()
             .find(|packet| packet.header.seq_nr == sequence)?;
         packet.header.timestamp_microseconds = timestamp_microseconds;
         packet.header.timestamp_difference_microseconds = timestamp_difference_microseconds;
-        packet.header.wnd_size = wnd_size;
+        packet.header.wnd_size = available_receive_window;
         packet.header.ack_nr = self.ack_nr;
+        packet.extensions = extensions;
         *self.transmission_counts.entry(sequence).or_insert(1) += 1;
         self.last_activity_microseconds = timestamp_microseconds;
         Some(packet.clone())
@@ -1312,11 +1570,14 @@ impl UtpConnection {
         timestamp_difference_microseconds: u32,
         wnd_size: u32,
     ) -> Option<UtpPacket> {
+        let extensions = self.selective_ack_extensions();
+        let available_receive_window = self.available_receive_window(wnd_size);
         let fin = self.in_flight_fin.as_mut()?;
         fin.header.timestamp_microseconds = timestamp_microseconds;
         fin.header.timestamp_difference_microseconds = timestamp_difference_microseconds;
-        fin.header.wnd_size = wnd_size;
+        fin.header.wnd_size = available_receive_window;
         fin.header.ack_nr = self.ack_nr;
+        fin.extensions = extensions;
         *self
             .transmission_counts
             .entry(fin.header.seq_nr)
@@ -1415,13 +1676,82 @@ impl UtpConnection {
 pub struct UtpIncomingSyn {
     pub remote: SocketAddr,
     pub packet: UtpPacket,
+    received_at_microseconds: u32,
+}
+
+#[derive(Debug)]
+struct UtpReceivedPacket {
+    packet: UtpPacket,
+    received_at_microseconds: u32,
+}
+
+#[derive(Debug)]
+pub struct UtpPacketReceiver {
+    inner: mpsc::Receiver<UtpReceivedPacket>,
+    resets: mpsc::UnboundedReceiver<UtpReceivedPacket>,
+}
+
+impl UtpPacketReceiver {
+    pub async fn recv(&mut self) -> Option<UtpPacket> {
+        self.recv_timed().await.map(|received| received.packet)
+    }
+
+    async fn recv_timed(&mut self) -> Option<UtpReceivedPacket> {
+        if let Some(reset) = self.try_recv_reset_timed() {
+            return Some(reset);
+        }
+        if self.resets.is_closed() {
+            return self.inner.recv().await;
+        }
+
+        tokio::select! {
+            biased;
+            reset = self.resets.recv() => match reset {
+                Some(reset) => Some(self.take_reset(reset)),
+                None => self.inner.recv().await,
+            },
+            packet = self.inner.recv() => packet,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<UtpPacket, mpsc::error::TryRecvError> {
+        if let Some(reset) = self.try_recv_reset_timed() {
+            return Ok(reset.packet);
+        }
+        self.inner.try_recv().map(|received| received.packet)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len().saturating_add(self.resets.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty() && self.resets.is_empty()
+    }
+
+    fn take_reset(&mut self, reset: UtpReceivedPacket) -> UtpReceivedPacket {
+        while self.inner.try_recv().is_ok() {}
+        reset
+    }
+
+    fn try_recv_reset_timed(&mut self) -> Option<UtpReceivedPacket> {
+        self.resets
+            .try_recv()
+            .ok()
+            .map(|reset| self.take_reset(reset))
+    }
+
+    async fn recv_reset_timed(&mut self) -> Option<UtpReceivedPacket> {
+        self.resets.recv().await.map(|reset| self.take_reset(reset))
+    }
 }
 
 enum UtpListenerCommand {
     Register {
         key: UtpRouteKey,
         registration_id: u64,
-        packets: mpsc::Sender<UtpPacket>,
+        packets: mpsc::Sender<UtpReceivedPacket>,
+        resets: mpsc::UnboundedSender<UtpReceivedPacket>,
         response: oneshot::Sender<bool>,
     },
     Unregister {
@@ -1432,6 +1762,12 @@ enum UtpListenerCommand {
         key: UtpRouteKey,
         registration_id: u64,
     },
+    CacheSynAcknowledgement {
+        syn_key: UtpRouteKey,
+        session_key: UtpRouteKey,
+        encoded_state: Vec<u8>,
+        response: oneshot::Sender<bool>,
+    },
     Shutdown {
         response: oneshot::Sender<()>,
     },
@@ -1439,16 +1775,13 @@ enum UtpListenerCommand {
 
 #[derive(Clone)]
 pub struct UtpListenerHandle {
-    commands: mpsc::Sender<UtpListenerCommand>,
+    commands: mpsc::UnboundedSender<UtpListenerCommand>,
     session_capacity: usize,
     next_registration_id: Arc<AtomicU64>,
 }
 
 impl UtpListenerHandle {
-    pub async fn register_session(
-        &self,
-        key: UtpRouteKey,
-    ) -> Result<mpsc::Receiver<UtpPacket>, UtpError> {
+    pub async fn register_session(&self, key: UtpRouteKey) -> Result<UtpPacketReceiver, UtpError> {
         self.register_session_with_id(key)
             .await
             .map(|(packets, _)| packets)
@@ -1457,8 +1790,9 @@ impl UtpListenerHandle {
     async fn register_session_with_id(
         &self,
         key: UtpRouteKey,
-    ) -> Result<(mpsc::Receiver<UtpPacket>, u64), UtpError> {
+    ) -> Result<(UtpPacketReceiver, u64), UtpError> {
         let (packets, receiver) = mpsc::channel(self.session_capacity);
+        let (resets, reset_receiver) = mpsc::unbounded_channel();
         let (response, registered) = oneshot::channel();
         let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
         self.commands
@@ -1466,21 +1800,26 @@ impl UtpListenerHandle {
                 key,
                 registration_id,
                 packets,
+                resets,
                 response,
             })
-            .await
             .map_err(|_| "uTP listener has stopped")?;
         if !registered.await.map_err(|_| "uTP listener has stopped")? {
             return Err("uTP session route is already registered".into());
         }
-        Ok((receiver, registration_id))
+        Ok((
+            UtpPacketReceiver {
+                inner: receiver,
+                resets: reset_receiver,
+            },
+            registration_id,
+        ))
     }
 
     pub async fn unregister_session(&self, key: UtpRouteKey) -> Result<bool, UtpError> {
         let (response, unregistered) = oneshot::channel();
         self.commands
             .send(UtpListenerCommand::Unregister { key, response })
-            .await
             .map_err(|_| "uTP listener has stopped")?;
         Ok(unregistered.await.map_err(|_| "uTP listener has stopped")?)
     }
@@ -1489,7 +1828,6 @@ impl UtpListenerHandle {
         let (response, stopped) = oneshot::channel();
         self.commands
             .send(UtpListenerCommand::Shutdown { response })
-            .await
             .map_err(|_| "uTP listener has stopped")?;
         stopped.await.map_err(|_| "uTP listener has stopped")?;
         Ok(())
@@ -1519,7 +1857,7 @@ fn spawn_utp_listener_with_capacity(
     mpsc::Receiver<UtpIncomingSyn>,
     JoinHandle<()>,
 ) {
-    let (commands, mut command_receiver) = mpsc::channel(64);
+    let (commands, mut command_receiver) = mpsc::unbounded_channel();
     let (incoming_syn, incoming_receiver) = mpsc::channel(incoming_syn_capacity);
     let handle = UtpListenerHandle {
         commands,
@@ -1529,31 +1867,62 @@ fn spawn_utp_listener_with_capacity(
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let mut demux = UtpDemux::new();
-        let mut sessions = HashMap::<UtpRouteKey, (u64, mpsc::Sender<UtpPacket>)>::new();
+        let mut sessions = HashMap::<
+            UtpRouteKey,
+            (
+                u64,
+                mpsc::Sender<UtpReceivedPacket>,
+                mpsc::UnboundedSender<UtpReceivedPacket>,
+            ),
+        >::new();
+        let mut syn_acknowledgements = HashMap::<UtpRouteKey, (UtpRouteKey, Vec<u8>)>::new();
         let mut buffer = [0_u8; u16::MAX as usize];
         loop {
             tokio::select! {
                 command = command_receiver.recv() => match command {
-                    Some(UtpListenerCommand::Register { key, registration_id, packets, response }) => {
+                    Some(UtpListenerCommand::Register {
+                        key,
+                        registration_id,
+                        packets,
+                        resets,
+                        response,
+                    }) => {
                         let registered = demux.register(key);
                         if registered {
-                            sessions.insert(key, (registration_id, packets));
+                            sessions.insert(key, (registration_id, packets, resets));
                         }
                         let _ = response.send(registered);
                     }
                     Some(UtpListenerCommand::Unregister { key, response }) => {
                         let unregistered = demux.unregister(key);
                         sessions.remove(&key);
+                        syn_acknowledgements
+                            .retain(|_, (session_key, _)| *session_key != key);
                         let _ = response.send(unregistered);
                     }
                     Some(UtpListenerCommand::UnregisterDetached { key, registration_id }) => {
                         if sessions
                             .get(&key)
-                            .is_some_and(|(current_id, _)| *current_id == registration_id)
+                            .is_some_and(|(current_id, _, _)| *current_id == registration_id)
                         {
                             sessions.remove(&key);
                             demux.unregister(key);
+                            syn_acknowledgements
+                                .retain(|_, (session_key, _)| *session_key != key);
                         }
+                    }
+                    Some(UtpListenerCommand::CacheSynAcknowledgement {
+                        syn_key,
+                        session_key,
+                        encoded_state,
+                        response,
+                    }) => {
+                        let registered = sessions.contains_key(&session_key);
+                        if registered {
+                            syn_acknowledgements
+                                .insert(syn_key, (session_key, encoded_state));
+                        }
+                        let _ = response.send(registered);
                     }
                     Some(UtpListenerCommand::Shutdown { response }) => {
                         let _ = response.send(());
@@ -1565,24 +1934,75 @@ fn spawn_utp_listener_with_capacity(
                     let Ok((length, remote)) = received else {
                         break;
                     };
+                    let received_at_microseconds = utp_now_microseconds();
                     let Ok(route) = demux.route(remote, &buffer[..length]) else {
                         continue;
                     };
                     match route {
+                        UtpDatagramRoute::Session { packet, .. }
+                            if packet.header.packet_type == UtpPacketType::Syn => {}
                         UtpDatagramRoute::Session { key, packet } => {
-                            let closed = sessions.get(&key).is_none_or(|(_, session)| {
-                                matches!(
-                                    session.try_send(packet),
-                                    Err(mpsc::error::TrySendError::Closed(_))
-                                )
-                            });
-                            if closed {
+                            let is_reset = packet.header.packet_type == UtpPacketType::Reset;
+                            let valid_reset = is_reset && packet.payload.is_empty();
+                            let closed_packet = if valid_reset {
+                                if let Some((_, _, resets)) = sessions.remove(&key) {
+                                    let _ = resets.send(UtpReceivedPacket {
+                                        packet,
+                                        received_at_microseconds,
+                                    });
+                                }
+                                demux.unregister(key);
+                                syn_acknowledgements
+                                    .retain(|_, (session_key, _)| *session_key != key);
+                                None
+                            } else if is_reset {
+                                // A malformed ST_RESET must not tear down a live route.
+                                None
+                            } else {
+                                match sessions.get(&key) {
+                                    Some((_, session, _)) => {
+                                        match session.try_send(UtpReceivedPacket {
+                                            packet,
+                                            received_at_microseconds,
+                                        }) {
+                                            Ok(()) => None,
+                                            Err(mpsc::error::TrySendError::Full(_)) => None,
+                                            Err(mpsc::error::TrySendError::Closed(received)) => {
+                                                Some(received.packet)
+                                            }
+                                        }
+                                    }
+                                    None => Some(packet),
+                                }
+                            };
+                            if let Some(packet) = closed_packet {
                                 sessions.remove(&key);
                                 demux.unregister(key);
+                                syn_acknowledgements
+                                    .retain(|_, (session_key, _)| *session_key != key);
+                                if let Some(reset) = build_unmatched_reset(
+                                    &packet,
+                                    started.elapsed().as_micros() as u32,
+                                ) && let Ok(encoded) = reset.encode()
+                                {
+                                    let _ = socket.try_send_to(&encoded, key.remote);
+                                }
                             }
                         }
                         UtpDatagramRoute::IncomingSyn { remote, packet } => {
-                            let _ = incoming_syn.try_send(UtpIncomingSyn { remote, packet });
+                            let syn_key = UtpRouteKey {
+                                remote,
+                                connection_id: packet.header.connection_id,
+                            };
+                            if let Some((_, encoded_state)) = syn_acknowledgements.get(&syn_key) {
+                                let _ = socket.try_send_to(encoded_state, remote);
+                            } else {
+                                let _ = incoming_syn.try_send(UtpIncomingSyn {
+                                    remote,
+                                    packet,
+                                    received_at_microseconds,
+                                });
+                            }
                         }
                         UtpDatagramRoute::Unmatched { remote, packet } => {
                             if let Some(reset) = build_unmatched_reset(
@@ -1605,25 +2025,42 @@ pub struct UtpRegisteredSession {
     pub connection: UtpConnection,
     remote: SocketAddr,
     key: UtpRouteKey,
-    packets: mpsc::Receiver<UtpPacket>,
+    packets: UtpPacketReceiver,
     pending_receives: VecDeque<UtpSessionReceive>,
+    stream_buffered_bytes: Option<Arc<AtomicUsize>>,
     route_cleanup: Option<UtpSessionRouteCleanup>,
 }
 
+#[derive(Clone, Copy)]
+enum UtpHandshakeTiming {
+    Clock,
+    Arrival,
+}
+
+impl UtpHandshakeTiming {
+    fn received_microseconds<F>(self, received: &UtpReceivedPacket, now_microseconds: &mut F) -> u32
+    where
+        F: FnMut() -> u32,
+    {
+        match self {
+            Self::Clock => now_microseconds(),
+            Self::Arrival => received.received_at_microseconds,
+        }
+    }
+}
+
 struct UtpSessionRouteCleanup {
-    commands: mpsc::Sender<UtpListenerCommand>,
+    commands: mpsc::UnboundedSender<UtpListenerCommand>,
     key: UtpRouteKey,
     registration_id: u64,
 }
 
 impl Drop for UtpSessionRouteCleanup {
     fn drop(&mut self) {
-        let _ = self
-            .commands
-            .try_send(UtpListenerCommand::UnregisterDetached {
-                key: self.key,
-                registration_id: self.registration_id,
-            });
+        let _ = self.commands.send(UtpListenerCommand::UnregisterDetached {
+            key: self.key,
+            registration_id: self.registration_id,
+        });
     }
 }
 
@@ -1634,6 +2071,20 @@ impl UtpRegisteredSession {
 
     pub fn route_key(&self) -> UtpRouteKey {
         self.key
+    }
+
+    fn available_receive_window(&self, configured_window: u32) -> u32 {
+        let pending_bytes = self
+            .pending_receives
+            .iter()
+            .map(UtpSessionReceive::buffered_payload_bytes)
+            .sum::<usize>();
+        let stream_bytes = self
+            .stream_buffered_bytes
+            .as_ref()
+            .map_or(0, |buffered| buffered.load(Ordering::Acquire));
+        let buffered_bytes = pending_bytes.saturating_add(stream_bytes);
+        configured_window.saturating_sub(u32::try_from(buffered_bytes).unwrap_or(u32::MAX))
     }
 
     fn disarm_route_cleanup(&mut self) {
@@ -1670,13 +2121,17 @@ pub async fn connect_via_listener(
     remote: SocketAddr,
     wnd_size: u32,
 ) -> Result<UtpRegisteredSession, UtpError> {
-    connect_via_listener_at(
+    connect_via_listener_with_timing(
         socket,
         listener,
         remote,
         rand::random(),
         utp_now_microseconds(),
         wnd_size,
+        UTP_SYN_MAX_RETRANSMISSIONS,
+        UtpHandshakeTiming::Arrival,
+        utp_now_microseconds,
+        Duration::from_millis,
     )
     .await
 }
@@ -1699,11 +2154,48 @@ where
     F: FnMut() -> u32,
     T: FnMut(u64) -> Duration,
 {
+    connect_via_listener_with_timing(
+        socket,
+        listener,
+        remote,
+        receive_connection_id,
+        timestamp_microseconds,
+        wnd_size,
+        max_retransmissions,
+        UtpHandshakeTiming::Clock,
+        &mut now_microseconds,
+        &mut timeout_duration,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_via_listener_with_timing<F, T>(
+    socket: &UdpSocket,
+    listener: &UtpListenerHandle,
+    remote: SocketAddr,
+    receive_connection_id: u16,
+    timestamp_microseconds: u32,
+    wnd_size: u32,
+    max_retransmissions: u32,
+    timing: UtpHandshakeTiming,
+    mut now_microseconds: F,
+    mut timeout_duration: T,
+) -> Result<UtpRegisteredSession, UtpError>
+where
+    F: FnMut() -> u32,
+    T: FnMut(u64) -> Duration,
+{
     let key = UtpRouteKey {
         remote,
         connection_id: receive_connection_id,
     };
     let (mut packets, registration_id) = listener.register_session_with_id(key).await?;
+    let route_cleanup = Some(UtpSessionRouteCleanup {
+        commands: listener.commands.clone(),
+        key,
+        registration_id,
+    });
     let (mut connection, mut syn) =
         UtpConnection::initiate(receive_connection_id, timestamp_microseconds, wnd_size);
     let handshake = async {
@@ -1716,12 +2208,17 @@ where
 
         loop {
             let wait = timeout_duration(connection.retransmission_timeout_ms());
-            match tokio::time::timeout(wait, packets.recv()).await {
-                Ok(Some(state)) => {
+            match tokio::time::timeout(wait, packets.recv_timed()).await {
+                Ok(Some(received)) => {
+                    let now = timing.received_microseconds(&received, &mut now_microseconds);
                     connection
-                        .complete_initiator_handshake(&state)
+                        .complete_initiator_handshake_at(&received.packet, now)
                         .map_err(|error| error.to_string())?;
-                    connection.consecutive_timeouts = 0;
+                    if retransmissions == 0 {
+                        let syn_rtt_ms =
+                            packet_rtt_milliseconds(syn.header.timestamp_microseconds, now);
+                        connection.update_rtt(syn_rtt_ms);
+                    }
                     return Ok::<(), String>(());
                 }
                 Ok(None) => {
@@ -1734,8 +2231,10 @@ where
                     retransmissions += 1;
                     connection.consecutive_timeouts =
                         connection.consecutive_timeouts.saturating_add(1);
-                    connection.retransmission_timeout_ms =
-                        connection.retransmission_timeout_ms.saturating_mul(2);
+                    connection.retransmission_timeout_ms = connection
+                        .retransmission_timeout_ms
+                        .saturating_mul(2)
+                        .min(UTP_MAX_RETRANSMISSION_TIMEOUT_MS);
                     let now = now_microseconds();
                     connection.last_activity_microseconds = now;
                     syn.header.timestamp_microseconds = now;
@@ -1750,7 +2249,6 @@ where
     }
     .await;
     if let Err(error) = handshake {
-        let _ = listener.unregister_session(key).await;
         return Err(error.into());
     }
     Ok(UtpRegisteredSession {
@@ -1759,11 +2257,8 @@ where
         key,
         packets,
         pending_receives: VecDeque::new(),
-        route_cleanup: Some(UtpSessionRouteCleanup {
-            commands: listener.commands.clone(),
-            key,
-            registration_id,
-        }),
+        stream_buffered_bytes: None,
+        route_cleanup,
     })
 }
 
@@ -1802,9 +2297,19 @@ pub async fn accept_via_listener(
         .recv()
         .await
         .ok_or("uTP listener stopped before an incoming SYN arrived")?;
+    accept_incoming_syn_via_listener(socket, listener, incoming, wnd_size).await
+}
+
+pub async fn accept_incoming_syn_via_listener(
+    socket: &UdpSocket,
+    listener: &UtpListenerHandle,
+    incoming: UtpIncomingSyn,
+    wnd_size: u32,
+) -> Result<UtpRegisteredSession, UtpError> {
     let timestamp_microseconds = utp_now_microseconds();
-    let timestamp_difference_microseconds =
-        timestamp_microseconds.wrapping_sub(incoming.packet.header.timestamp_microseconds);
+    let timestamp_difference_microseconds = incoming
+        .received_at_microseconds
+        .wrapping_sub(incoming.packet.header.timestamp_microseconds);
     accept_incoming_syn(
         socket,
         listener,
@@ -1845,6 +2350,25 @@ async fn accept_incoming_syn(
             return Err(message.into());
         }
     };
+    let syn_key = UtpRouteKey {
+        remote: incoming.remote,
+        connection_id: incoming.packet.header.connection_id,
+    };
+    let (response, cached) = oneshot::channel();
+    if listener
+        .commands
+        .send(UtpListenerCommand::CacheSynAcknowledgement {
+            syn_key,
+            session_key: key,
+            encoded_state: encoded_state.clone(),
+            response,
+        })
+        .is_err()
+        || !cached.await.unwrap_or(false)
+    {
+        let _ = listener.unregister_session(key).await;
+        return Err("uTP listener stopped before caching SYN acknowledgement".into());
+    }
     if let Err(error) = socket.send_to(&encoded_state, incoming.remote).await {
         let _ = listener.unregister_session(key).await;
         return Err(error.into());
@@ -1855,6 +2379,7 @@ async fn accept_incoming_syn(
         key,
         packets,
         pending_receives: VecDeque::new(),
+        stream_buffered_bytes: None,
         route_cleanup: Some(UtpSessionRouteCleanup {
             commands: listener.commands.clone(),
             key,
@@ -1947,14 +2472,56 @@ fn send_batch_is_pending(connection: &UtpConnection, sequences: &[u16]) -> bool 
     })
 }
 
+#[derive(Clone, Copy)]
+enum UtpSessionTiming {
+    Fixed(u32),
+    Arrival,
+}
+
+impl UtpSessionTiming {
+    fn outgoing_reply_microseconds(self, connection: &UtpConnection) -> u32 {
+        match self {
+            Self::Fixed(timestamp_difference_microseconds) => timestamp_difference_microseconds,
+            Self::Arrival => connection.reply_microseconds(),
+        }
+    }
+
+    fn received_timing<F>(
+        self,
+        received: &UtpReceivedPacket,
+        now_microseconds: &mut F,
+    ) -> (u32, u32)
+    where
+        F: FnMut() -> u32,
+    {
+        match self {
+            Self::Fixed(timestamp_difference_microseconds) => {
+                (now_microseconds(), timestamp_difference_microseconds)
+            }
+            Self::Arrival => (
+                received.received_at_microseconds,
+                received
+                    .received_at_microseconds
+                    .wrapping_sub(received.packet.header.timestamp_microseconds),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct UtpSendTestConfig {
+    timestamp_difference_microseconds: u32,
+    wnd_size: u32,
+}
+
 #[cfg(test)]
 async fn send_batch_until_ack_on_exclusive_socket_with_clock<F, T>(
     socket: &UdpSocket,
     remote: SocketAddr,
     connection: &mut UtpConnection,
     batch: &UtpSendBatch,
-    timestamp_difference_microseconds: u32,
-    wnd_size: u32,
+    config: UtpSendTestConfig,
     mut now_microseconds: F,
     mut timeout_duration: T,
 ) -> Result<(), UtpError>
@@ -1982,8 +2549,8 @@ where
                 connection.accept_data_ack_at(&acknowledgement, Some(now))?;
                 if let Some(retransmission) = connection.prepare_retransmission(
                     now,
-                    timestamp_difference_microseconds,
-                    wnd_size,
+                    config.timestamp_difference_microseconds,
+                    config.wnd_size,
                 ) {
                     socket.send_to(&retransmission.encode()?, remote).await?;
                 }
@@ -1992,8 +2559,8 @@ where
                 let retransmission = connection
                     .handle_timeout(
                         now_microseconds(),
-                        timestamp_difference_microseconds,
-                        wnd_size,
+                        config.timestamp_difference_microseconds,
+                        config.wnd_size,
                     )
                     .ok_or("uTP timeout had no packet to retransmit")?;
                 socket.send_to(&retransmission.encode()?, remote).await?;
@@ -2016,6 +2583,31 @@ where
     F: FnMut() -> u32,
     T: FnMut(u64) -> Duration,
 {
+    send_batch_via_session_with_timing(
+        socket,
+        session,
+        batch,
+        UtpSessionTiming::Fixed(timestamp_difference_microseconds),
+        wnd_size,
+        &mut now_microseconds,
+        &mut timeout_duration,
+    )
+    .await
+}
+
+async fn send_batch_via_session_with_timing<F, T>(
+    socket: &UdpSocket,
+    session: &mut UtpRegisteredSession,
+    batch: &UtpSendBatch,
+    timing: UtpSessionTiming,
+    wnd_size: u32,
+    mut now_microseconds: F,
+    mut timeout_duration: T,
+) -> Result<(), UtpError>
+where
+    F: FnMut() -> u32,
+    T: FnMut(u64) -> Duration,
+{
     let batch_sequences = validate_send_batch(&session.connection, batch)?;
     let encoded_packets = batch
         .packets
@@ -2028,13 +2620,14 @@ where
 
     while send_batch_is_pending(&session.connection, &batch_sequences) {
         let wait = timeout_duration(session.connection.retransmission_timeout_ms());
-        match tokio::time::timeout(wait, session.packets.recv()).await {
-            Ok(Some(packet)) => {
-                let now = now_microseconds();
+        match tokio::time::timeout(wait, session.packets.recv_timed()).await {
+            Ok(Some(received)) => {
+                let (now, timestamp_difference_microseconds) =
+                    timing.received_timing(&received, &mut now_microseconds);
                 let receive = process_session_packet(
                     socket,
                     session,
-                    packet,
+                    received.packet,
                     now,
                     timestamp_difference_microseconds,
                     wnd_size,
@@ -2051,12 +2644,15 @@ where
             }
             Ok(None) => return Err("uTP session packet channel has closed".into()),
             Err(_) => {
+                let timestamp_difference_microseconds =
+                    timing.outgoing_reply_microseconds(&session.connection);
+                let available_receive_window = session.available_receive_window(wnd_size);
                 let retransmission = session
                     .connection
                     .handle_timeout(
                         now_microseconds(),
                         timestamp_difference_microseconds,
-                        wnd_size,
+                        available_receive_window,
                     )
                     .ok_or("uTP timeout had no packet to retransmit")?;
                 let encoded = retransmission.encode()?;
@@ -2080,22 +2676,92 @@ where
     F: FnMut() -> u32,
     T: FnMut(u64) -> Duration,
 {
+    send_bytes_via_session_with_timing(
+        socket,
+        session,
+        bytes,
+        UtpSessionTiming::Fixed(timestamp_difference_microseconds),
+        wnd_size,
+        &mut now_microseconds,
+        &mut timeout_duration,
+    )
+    .await
+}
+
+async fn send_bytes_via_session_with_timing<F, T>(
+    socket: &UdpSocket,
+    session: &mut UtpRegisteredSession,
+    bytes: &[u8],
+    timing: UtpSessionTiming,
+    wnd_size: u32,
+    mut now_microseconds: F,
+    mut timeout_duration: T,
+) -> Result<usize, UtpError>
+where
+    F: FnMut() -> u32,
+    T: FnMut(u64) -> Duration,
+{
     let mut bytes_sent = 0;
     while bytes_sent < bytes.len() {
+        let timestamp_difference_microseconds =
+            timing.outgoing_reply_microseconds(&session.connection);
+        let available_receive_window = session.available_receive_window(wnd_size);
         let batch = session.connection.queue_bytes(
             &bytes[bytes_sent..],
             now_microseconds(),
             timestamp_difference_microseconds,
-            wnd_size,
+            available_receive_window,
         )?;
         if batch.bytes_queued == 0 {
-            return Err("uTP byte stream has no available send window".into());
+            let wait = timeout_duration(session.connection.retransmission_timeout_ms());
+            match tokio::time::timeout(wait, session.packets.recv_timed()).await {
+                Ok(Some(received)) => {
+                    let (now, timestamp_difference_microseconds) =
+                        timing.received_timing(&received, &mut now_microseconds);
+                    let receive = process_session_packet(
+                        socket,
+                        session,
+                        received.packet,
+                        now,
+                        timestamp_difference_microseconds,
+                        wnd_size,
+                    )
+                    .await?;
+                    if matches!(
+                        receive,
+                        UtpSessionReceive::Data(_)
+                            | UtpSessionReceive::DataAndEof(_)
+                            | UtpSessionReceive::Eof
+                    ) {
+                        session.pending_receives.push_back(receive);
+                    }
+                }
+                Ok(None) => return Err("uTP session packet channel has closed".into()),
+                Err(_) => {
+                    if session.connection.peer_wnd_size != 0 {
+                        if session.connection.recover_idle_send_window_after_timeout() {
+                            continue;
+                        }
+                        return Err("uTP byte stream has no available send window".into());
+                    }
+                    let timestamp_difference_microseconds =
+                        timing.outgoing_reply_microseconds(&session.connection);
+                    let available_receive_window = session.available_receive_window(wnd_size);
+                    let probe = session.connection.build_zero_window_probe(
+                        now_microseconds(),
+                        timestamp_difference_microseconds,
+                        available_receive_window,
+                    )?;
+                    socket.send_to(&probe.encode()?, session.remote).await?;
+                }
+            }
+            continue;
         }
-        send_batch_via_session_with_clock(
+        send_batch_via_session_with_timing(
             socket,
             session,
             &batch,
-            timestamp_difference_microseconds,
+            timing,
             wnd_size,
             &mut now_microseconds,
             &mut timeout_duration,
@@ -2112,12 +2778,11 @@ pub async fn send_bytes_via_session(
     bytes: &[u8],
     wnd_size: u32,
 ) -> Result<usize, UtpError> {
-    let timestamp_difference_microseconds = session.connection.reply_microseconds();
-    send_bytes_via_session_with_clock(
+    send_bytes_via_session_with_timing(
         socket,
         session,
         bytes,
-        timestamp_difference_microseconds,
+        UtpSessionTiming::Arrival,
         wnd_size,
         utp_now_microseconds,
         Duration::from_millis,
@@ -2135,6 +2800,17 @@ pub enum UtpSessionReceive {
     Eof,
 }
 
+impl UtpSessionReceive {
+    fn buffered_payload_bytes(&self) -> usize {
+        match self {
+            Self::Data(payloads) | Self::DataAndEof(payloads) => {
+                payloads.iter().map(Vec::len).sum()
+            }
+            Self::State | Self::Pending | Self::Eof => 0,
+        }
+    }
+}
+
 async fn process_session_packet(
     socket: &UdpSocket,
     session: &mut UtpRegisteredSession,
@@ -2143,8 +2819,24 @@ async fn process_session_packet(
     timestamp_difference_microseconds: u32,
     wnd_size: u32,
 ) -> Result<UtpSessionReceive, UtpError> {
+    let wnd_size = session.available_receive_window(wnd_size);
     match packet.header.packet_type {
         UtpPacketType::Data => {
+            if session.connection.in_flight_data_packets() > 0 {
+                session
+                    .connection
+                    .accept_data_ack_at(&packet, Some(timestamp_microseconds))?;
+                if let Some(retransmission) = session.connection.prepare_retransmission(
+                    timestamp_microseconds,
+                    timestamp_difference_microseconds,
+                    wnd_size,
+                ) {
+                    let encoded_retransmission = retransmission.encode()?;
+                    socket
+                        .send_to(&encoded_retransmission, session.remote)
+                        .await?;
+                }
+            }
             let acknowledgement = session.connection.accept_data_and_build_ack(
                 &packet,
                 timestamp_microseconds,
@@ -2165,18 +2857,34 @@ async fn process_session_packet(
         }
         UtpPacketType::State => {
             match session.connection.phase {
-                UtpConnectionPhase::FinSent | UtpConnectionPhase::Closing
+                UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
+                | UtpConnectionPhase::Closing
                     if session
                         .connection
                         .in_flight_fin
                         .as_ref()
-                        .is_some_and(|fin| fin.header.seq_nr == packet.header.ack_nr) =>
+                        .map(|fin| fin.header.seq_nr)
+                        .or(session.connection.last_acked_fin_seq_nr)
+                        == Some(packet.header.ack_nr) =>
                 {
-                    session.connection.accept_fin_ack(&packet)?;
-                    return Ok(UtpSessionReceive::Eof);
+                    let duplicate_fin_ack = session.connection.in_flight_fin.is_none();
+                    session
+                        .connection
+                        .accept_fin_ack_at(&packet, timestamp_microseconds)?;
+                    return Ok(
+                        if duplicate_fin_ack
+                            || session.connection.phase != UtpConnectionPhase::Closed
+                        {
+                            UtpSessionReceive::State
+                        } else {
+                            UtpSessionReceive::Eof
+                        },
+                    );
                 }
                 UtpConnectionPhase::Connected
                 | UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
                 | UtpConnectionPhase::Closing
                     if session.connection.in_flight_data_packets() > 0 =>
                 {
@@ -2194,7 +2902,10 @@ async fn process_session_packet(
                             .await?;
                     }
                 }
-                UtpConnectionPhase::Connected => session
+                UtpConnectionPhase::Connected
+                | UtpConnectionPhase::FinSent
+                | UtpConnectionPhase::FinReceived
+                | UtpConnectionPhase::Closing => session
                     .connection
                     .accept_zero_window_update(&packet, timestamp_microseconds)?,
                 _ => return Err("uTP STATE packet is invalid in the current session phase".into()),
@@ -2227,7 +2938,32 @@ async fn process_session_packet(
                 .accept_reset(&packet, timestamp_microseconds)?;
             Err("uTP connection reset by peer".into())
         }
-        UtpPacketType::Syn => Err("uTP established session received an ST_SYN packet".into()),
+        UtpPacketType::Syn => Ok(UtpSessionReceive::Pending),
+    }
+}
+
+async fn process_priority_reset(
+    socket: &UdpSocket,
+    session: &mut UtpRegisteredSession,
+    reset: UtpReceivedPacket,
+    wnd_size: u32,
+) -> Result<(), UtpError> {
+    session.pending_receives.clear();
+    let timestamp_difference_microseconds = reset
+        .received_at_microseconds
+        .wrapping_sub(reset.packet.header.timestamp_microseconds);
+    match process_session_packet(
+        socket,
+        session,
+        reset.packet,
+        reset.received_at_microseconds,
+        timestamp_difference_microseconds,
+        wnd_size,
+    )
+    .await
+    {
+        Ok(_) => Err("uTP priority RESET did not terminate the session".into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -2238,6 +2974,18 @@ pub async fn receive_via_session_at(
     timestamp_difference_microseconds: u32,
     wnd_size: u32,
 ) -> Result<UtpSessionReceive, UtpError> {
+    if let Some(reset) = session.packets.try_recv_reset_timed() {
+        session.pending_receives.clear();
+        return process_session_packet(
+            socket,
+            session,
+            reset.packet,
+            timestamp_microseconds,
+            timestamp_difference_microseconds,
+            wnd_size,
+        )
+        .await;
+    }
     if let Some(receive) = session.pending_receives.pop_front() {
         return Ok(receive);
     }
@@ -2262,12 +3010,37 @@ pub async fn receive_via_session(
     session: &mut UtpRegisteredSession,
     wnd_size: u32,
 ) -> Result<UtpSessionReceive, UtpError> {
-    let timestamp_microseconds = utp_now_microseconds();
-    let timestamp_difference_microseconds = session.connection.reply_microseconds();
-    receive_via_session_at(
+    if let Some(reset) = session.packets.try_recv_reset_timed() {
+        session.pending_receives.clear();
+        let timestamp_difference_microseconds = reset
+            .received_at_microseconds
+            .wrapping_sub(reset.packet.header.timestamp_microseconds);
+        return process_session_packet(
+            socket,
+            session,
+            reset.packet,
+            reset.received_at_microseconds,
+            timestamp_difference_microseconds,
+            wnd_size,
+        )
+        .await;
+    }
+    if let Some(receive) = session.pending_receives.pop_front() {
+        return Ok(receive);
+    }
+    let received = session
+        .packets
+        .recv_timed()
+        .await
+        .ok_or("uTP session packet channel has closed")?;
+    let timestamp_difference_microseconds = received
+        .received_at_microseconds
+        .wrapping_sub(received.packet.header.timestamp_microseconds);
+    process_session_packet(
         socket,
         session,
-        timestamp_microseconds,
+        received.packet,
+        received.received_at_microseconds,
         timestamp_difference_microseconds,
         wnd_size,
     )
@@ -2322,12 +3095,13 @@ pub async fn close_via_session(
     let timestamp_microseconds = utp_now_microseconds();
     let timestamp_difference_microseconds = session.connection.reply_microseconds();
     let linger_duration = recommended_close_linger(session.connection.retransmission_timeout_ms());
-    close_via_session_with_linger_and_clock(
+    close_via_session_with_linger_and_timing(
         socket,
         listener,
         session,
         timestamp_microseconds,
         timestamp_difference_microseconds,
+        UtpSessionTiming::Arrival,
         wnd_size,
         UTP_SYN_MAX_RETRANSMISSIONS,
         linger_duration,
@@ -2355,13 +3129,48 @@ where
     F: FnMut() -> u32,
     T: FnMut(u64) -> Duration,
 {
+    close_via_session_with_linger_and_timing(
+        socket,
+        listener,
+        session,
+        timestamp_microseconds,
+        timestamp_difference_microseconds,
+        UtpSessionTiming::Fixed(timestamp_difference_microseconds),
+        wnd_size,
+        max_retransmissions,
+        linger_duration,
+        &mut now_microseconds,
+        &mut timeout_duration,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn close_via_session_with_linger_and_timing<F, T>(
+    socket: &UdpSocket,
+    listener: &UtpListenerHandle,
+    session: &mut UtpRegisteredSession,
+    timestamp_microseconds: u32,
+    timestamp_difference_microseconds: u32,
+    timing: UtpSessionTiming,
+    wnd_size: u32,
+    max_retransmissions: u32,
+    linger_duration: Duration,
+    mut now_microseconds: F,
+    mut timeout_duration: T,
+) -> Result<(), UtpError>
+where
+    F: FnMut() -> u32,
+    T: FnMut(u64) -> Duration,
+{
     let close_result = async {
+        let available_receive_window = session.available_receive_window(wnd_size);
         let fin = session
             .connection
             .send_fin(
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
-                wnd_size,
+                available_receive_window,
             )
             .map_err(|error| error.to_string())?;
         let encoded_fin = fin.encode().map_err(|error| error.to_string())?;
@@ -2373,13 +3182,15 @@ where
 
         loop {
             let wait = timeout_duration(session.connection.retransmission_timeout_ms());
-            match tokio::time::timeout(wait, session.packets.recv()).await {
-                Ok(Some(packet)) => {
+            match tokio::time::timeout(wait, session.packets.recv_timed()).await {
+                Ok(Some(received)) => {
+                    let (now, timestamp_difference_microseconds) =
+                        timing.received_timing(&received, &mut now_microseconds);
                     let receive = process_session_packet(
                         socket,
                         session,
-                        packet,
-                        now_microseconds(),
+                        received.packet,
+                        now,
                         timestamp_difference_microseconds,
                         wnd_size,
                     )
@@ -2405,12 +3216,15 @@ where
                 }
                 Err(_) => {
                     retransmissions += 1;
+                    let timestamp_difference_microseconds =
+                        timing.outgoing_reply_microseconds(&session.connection);
+                    let available_receive_window = session.available_receive_window(wnd_size);
                     let retransmission = session
                         .connection
                         .handle_timeout(
                             now_microseconds(),
                             timestamp_difference_microseconds,
-                            wnd_size,
+                            available_receive_window,
                         )
                         .ok_or("uTP FIN timeout had no packet to retransmit")?;
                     let encoded = retransmission.encode().map_err(|error| error.to_string())?;
@@ -2427,16 +3241,18 @@ where
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(remaining, session.packets.recv()).await {
-                Ok(Some(packet))
-                    if packet.header.packet_type == UtpPacketType::Fin
-                        && session.connection.eof_pkt == Some(packet.header.seq_nr) =>
+            match tokio::time::timeout(remaining, session.packets.recv_timed()).await {
+                Ok(Some(received))
+                    if received.packet.header.packet_type == UtpPacketType::Fin
+                        && session.connection.eof_pkt == Some(received.packet.header.seq_nr) =>
                 {
+                    let (now, timestamp_difference_microseconds) =
+                        timing.received_timing(&received, &mut now_microseconds);
                     let _ = process_session_packet(
                         socket,
                         session,
-                        packet,
-                        now_microseconds(),
+                        received.packet,
+                        now,
                         timestamp_difference_microseconds,
                         wnd_size,
                     )
@@ -2517,14 +3333,381 @@ pub async fn abort_via_session(
     .await
 }
 
+#[derive(Debug)]
+pub struct UtpStream {
+    inner: DuplexStream,
+    buffered_bytes: Arc<AtomicUsize>,
+    window_updates: mpsc::Sender<()>,
+    terminal_state: Arc<AtomicU8>,
+}
+
+const UTP_STREAM_OPEN: u8 = 0;
+const UTP_STREAM_CONNECTION_RESET: u8 = 1;
+const UTP_STREAM_CONNECTION_ABORTED: u8 = 2;
+
+fn utp_stream_terminal_error(terminal_state: &AtomicU8) -> Option<std::io::Error> {
+    match terminal_state.load(Ordering::Acquire) {
+        UTP_STREAM_OPEN => None,
+        UTP_STREAM_CONNECTION_RESET => Some(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "uTP connection reset by peer",
+        )),
+        UTP_STREAM_CONNECTION_ABORTED => Some(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "uTP byte stream driver stopped",
+        )),
+        _ => unreachable!("unknown uTP stream terminal state"),
+    }
+}
+
+impl AsyncRead for UtpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            return Poll::Ready(Err(error));
+        }
+        let filled_before = buffer.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            let bytes_read = buffer.filled().len().saturating_sub(filled_before);
+            release_buffered_bytes(&this.buffered_bytes, bytes_read);
+            if bytes_read > 0 {
+                let _ = this.window_updates.try_send(());
+            } else if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+                return Poll::Ready(Err(error));
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for UtpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_write_vectored(cx, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+fn release_buffered_bytes(buffered_bytes: &AtomicUsize, bytes: usize) {
+    let _ = buffered_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(bytes))
+    });
+}
+
+struct UtpStreamDriverControl {
+    buffered_bytes: Arc<AtomicUsize>,
+    window_updates: mpsc::Receiver<()>,
+    terminal_state: Arc<AtomicU8>,
+}
+
+pub fn registered_session_into_stream(
+    socket: Arc<UdpSocket>,
+    listener: UtpListenerHandle,
+    mut session: UtpRegisteredSession,
+    wnd_size: u32,
+) -> UtpStream {
+    let effective_wnd_size = wnd_size.min(UTP_STREAM_BUFFER_CAPACITY as u32);
+    let stream_capacity = usize::try_from(effective_wnd_size)
+        .unwrap_or(usize::MAX)
+        .clamp(1, UTP_STREAM_BUFFER_CAPACITY);
+    let (stream, driver_stream) = tokio::io::duplex(stream_capacity);
+    let buffered_bytes = Arc::new(AtomicUsize::new(0));
+    let terminal_state = Arc::new(AtomicU8::new(UTP_STREAM_OPEN));
+    let (window_updates, window_update_receiver) = mpsc::channel(1);
+    session.stream_buffered_bytes = Some(Arc::clone(&buffered_bytes));
+    let driver_control = UtpStreamDriverControl {
+        buffered_bytes: Arc::clone(&buffered_bytes),
+        window_updates: window_update_receiver,
+        terminal_state: Arc::clone(&terminal_state),
+    };
+    tokio::spawn(async move {
+        if let Err(error) = drive_registered_session_stream(
+            socket,
+            listener,
+            session,
+            driver_stream,
+            driver_control,
+            effective_wnd_size,
+        )
+        .await
+        {
+            tracing::debug!(%error, "uTP byte stream driver stopped");
+        }
+    });
+    UtpStream {
+        inner: stream,
+        buffered_bytes,
+        window_updates,
+        terminal_state,
+    }
+}
+
+pub async fn connect_stream_via_listener(
+    socket: Arc<UdpSocket>,
+    listener: UtpListenerHandle,
+    remote: SocketAddr,
+    wnd_size: u32,
+) -> Result<UtpStream, UtpError> {
+    let effective_wnd_size = wnd_size.min(UTP_STREAM_BUFFER_CAPACITY as u32);
+    let session = connect_via_listener(&socket, &listener, remote, effective_wnd_size).await?;
+    Ok(registered_session_into_stream(
+        socket,
+        listener,
+        session,
+        effective_wnd_size,
+    ))
+}
+
+async fn drive_registered_session_stream(
+    socket: Arc<UdpSocket>,
+    listener: UtpListenerHandle,
+    mut session: UtpRegisteredSession,
+    mut stream: DuplexStream,
+    control: UtpStreamDriverControl,
+    wnd_size: u32,
+) -> Result<(), UtpError> {
+    let UtpStreamDriverControl {
+        buffered_bytes,
+        mut window_updates,
+        terminal_state,
+    } = control;
+    let mut outgoing = vec![0_u8; UTP_STREAM_BUFFER_CAPACITY];
+    let mut remote_eof = false;
+    let mut window_updates_open = true;
+    let result = async {
+        loop {
+            if let Some(reset) = session.packets.try_recv_reset_timed() {
+                return process_priority_reset(&socket, &mut session, reset, wnd_size).await;
+            }
+            if window_updates.try_recv().is_ok() {
+                send_receive_window_update(&socket, &mut session, wnd_size).await?;
+            } else if window_updates.is_closed() {
+                window_updates_open = false;
+            }
+            let receive = if let Some(receive) = session.pending_receives.pop_front() {
+                Some(receive)
+            } else {
+                tokio::select! {
+                    read = stream.read(&mut outgoing) => {
+                        let length = read?;
+                        if length == 0 {
+                            close_via_session(&socket, &listener, &mut session, wnd_size).await?;
+                            return Ok(());
+                        }
+                        send_bytes_via_session(
+                            &socket,
+                            &mut session,
+                            &outgoing[..length],
+                            wnd_size,
+                        )
+                        .await?;
+                        None
+                    }
+                    received = session.packets.recv_timed() => {
+                        let received = received.ok_or("uTP session packet channel has closed")?;
+                        let timestamp_difference_microseconds = received
+                            .received_at_microseconds
+                            .wrapping_sub(received.packet.header.timestamp_microseconds);
+                        Some(process_session_packet(
+                            &socket,
+                            &mut session,
+                            received.packet,
+                            received.received_at_microseconds,
+                            timestamp_difference_microseconds,
+                            wnd_size,
+                        ).await?)
+                    }
+                    window_update = window_updates.recv(), if window_updates_open => {
+                        if window_update.is_some() {
+                            send_receive_window_update(&socket, &mut session, wnd_size).await?;
+                        } else {
+                            window_updates_open = false;
+                        }
+                        None
+                    }
+                }
+            };
+            let Some(receive) = receive else {
+                continue;
+            };
+            match receive {
+                UtpSessionReceive::Data(payloads) => {
+                    for payload in payloads {
+                        if let Some(reset) = write_buffered_payload(
+                            &mut stream,
+                            &buffered_bytes,
+                            &mut session.packets,
+                            &payload,
+                        )
+                        .await?
+                        {
+                            return process_priority_reset(&socket, &mut session, reset, wnd_size)
+                                .await;
+                        }
+                    }
+                }
+                UtpSessionReceive::DataAndEof(payloads) => {
+                    for payload in payloads {
+                        if let Some(reset) = write_buffered_payload(
+                            &mut stream,
+                            &buffered_bytes,
+                            &mut session.packets,
+                            &payload,
+                        )
+                        .await?
+                        {
+                            return process_priority_reset(&socket, &mut session, reset, wnd_size)
+                                .await;
+                        }
+                    }
+                    if !remote_eof {
+                        stream.shutdown().await?;
+                        remote_eof = true;
+                    }
+                }
+                UtpSessionReceive::Eof => {
+                    if !remote_eof {
+                        stream.shutdown().await?;
+                        remote_eof = true;
+                    }
+                }
+                UtpSessionReceive::State | UtpSessionReceive::Pending => {}
+            }
+        }
+    }
+    .await;
+    if result.is_err() {
+        let terminal = if session.connection.phase == UtpConnectionPhase::Reset {
+            UTP_STREAM_CONNECTION_RESET
+        } else {
+            UTP_STREAM_CONNECTION_ABORTED
+        };
+        terminal_state.store(terminal, Ordering::Release);
+    }
+    result
+}
+
+async fn send_receive_window_update(
+    socket: &UdpSocket,
+    session: &mut UtpRegisteredSession,
+    wnd_size: u32,
+) -> Result<(), UtpError> {
+    if !matches!(
+        session.connection.phase,
+        UtpConnectionPhase::Connected
+            | UtpConnectionPhase::FinSent
+            | UtpConnectionPhase::FinReceived
+            | UtpConnectionPhase::Closing
+    ) {
+        return Ok(());
+    }
+    let available_receive_window = session.available_receive_window(wnd_size);
+    let update = session.connection.build_window_update(
+        utp_now_microseconds(),
+        session.connection.reply_microseconds(),
+        available_receive_window,
+    )?;
+    socket.send_to(&update.encode()?, session.remote).await?;
+    Ok(())
+}
+
+async fn write_buffered_payload(
+    stream: &mut DuplexStream,
+    buffered_bytes: &AtomicUsize,
+    packets: &mut UtpPacketReceiver,
+    payload: &[u8],
+) -> Result<Option<UtpReceivedPacket>, UtpError> {
+    let mut written = 0;
+    while written < payload.len() {
+        let remaining = payload.len() - written;
+        buffered_bytes.fetch_add(remaining, Ordering::AcqRel);
+        if let Some(reset) = packets.try_recv_reset_timed() {
+            release_buffered_bytes(buffered_bytes, remaining);
+            return Ok(Some(reset));
+        }
+        if packets.resets.is_closed() {
+            release_buffered_bytes(buffered_bytes, remaining);
+            return Err("uTP session RESET channel has closed".into());
+        }
+        let write = tokio::select! {
+            biased;
+            reset = packets.recv_reset_timed() => {
+                release_buffered_bytes(buffered_bytes, remaining);
+                return match reset {
+                    Some(reset) => Ok(Some(reset)),
+                    None => Err("uTP session RESET channel has closed".into()),
+                };
+            }
+            write = stream.write(&payload[written..]) => write,
+        };
+        match write {
+            Ok(0) => {
+                release_buffered_bytes(buffered_bytes, remaining);
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            Ok(length) => {
+                release_buffered_bytes(buffered_bytes, remaining - length);
+                written += length;
+            }
+            Err(error) => {
+                release_buffered_bytes(buffered_bytes, remaining);
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 async fn send_bytes_until_ack_on_exclusive_socket_with_clock<F, T>(
     socket: &UdpSocket,
     remote: SocketAddr,
     connection: &mut UtpConnection,
     bytes: &[u8],
-    timestamp_difference_microseconds: u32,
-    wnd_size: u32,
+    config: UtpSendTestConfig,
     mut now_microseconds: F,
     mut timeout_duration: T,
 ) -> Result<usize, UtpError>
@@ -2537,8 +3720,8 @@ where
         let batch = connection.queue_bytes(
             &bytes[bytes_sent..],
             now_microseconds(),
-            timestamp_difference_microseconds,
-            wnd_size,
+            config.timestamp_difference_microseconds,
+            config.wnd_size,
         )?;
         if batch.bytes_queued == 0 {
             return Err("uTP byte stream has no available send window".into());
@@ -2548,8 +3731,7 @@ where
             remote,
             connection,
             &batch,
-            timestamp_difference_microseconds,
-            wnd_size,
+            config,
             &mut now_microseconds,
             &mut timeout_duration,
         )
@@ -2565,8 +3747,7 @@ async fn send_data_until_ack_on_exclusive_socket_with_clock<F, T>(
     remote: SocketAddr,
     connection: &mut UtpConnection,
     data: UtpPacket,
-    timestamp_difference_microseconds: u32,
-    wnd_size: u32,
+    config: UtpSendTestConfig,
     mut now_microseconds: F,
     mut timeout_duration: T,
 ) -> Result<(), UtpError>
@@ -2594,8 +3775,8 @@ where
                 let retransmission = connection
                     .handle_timeout(
                         now_microseconds(),
-                        timestamp_difference_microseconds,
-                        wnd_size,
+                        config.timestamp_difference_microseconds,
+                        config.wnd_size,
                     )
                     .ok_or("uTP timeout had no DATA packet to retransmit")?;
                 let encoded_retransmission = retransmission.encode()?;
@@ -2608,6 +3789,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_packet_receiver(inner: mpsc::Receiver<UtpReceivedPacket>) -> UtpPacketReceiver {
+        let (_resets, reset_receiver) = mpsc::unbounded_channel();
+        UtpPacketReceiver {
+            inner,
+            resets: reset_receiver,
+        }
+    }
 
     #[test]
     fn bep29_public_error_is_send_and_sync() {
@@ -2659,6 +3848,13 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn bep29_packet_rtt_milliseconds_truncates_submillisecond_and_handles_clock_wrap() {
+        assert_eq!(packet_rtt_milliseconds(1_000, 1_999), 0);
+        assert_eq!(packet_rtt_milliseconds(1_000, 2_000), 1);
+        assert_eq!(packet_rtt_milliseconds(u32::MAX - 499, 500), 1);
     }
 
     #[test]
@@ -2736,7 +3932,7 @@ mod tests {
                 connection_id: connection.send_connection_id,
                 timestamp_microseconds: 11,
                 timestamp_difference_microseconds: 0,
-                wnd_size: 4096,
+                wnd_size: 123,
                 seq_nr: 2,
                 ack_nr: 0,
             },
@@ -2880,6 +4076,49 @@ mod tests {
     }
 
     #[test]
+    fn bep29_data_and_fin_reject_invalid_extensions_before_receive_state_changes() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data = sender.send_data(vec![1], 100_000, 0, 4096).unwrap();
+        let invalid_data = UtpPacket {
+            extensions: vec![UtpExtension::SelectiveAck(vec![1])],
+            ..data.clone()
+        };
+        assert!(
+            receiver
+                .accept_data_and_build_ack(&invalid_data, 200_000, 0, 4096)
+                .is_err()
+        );
+        assert_eq!(receiver.phase, UtpConnectionPhase::SynReceived);
+        assert_eq!(receiver.acknowledgement_number(), 1);
+        assert!(receiver.take_received_payloads().is_empty());
+        assert_eq!(receiver.last_activity_microseconds, 0);
+
+        receiver
+            .accept_data_and_build_ack(&data, 300_000, 0, 4096)
+            .unwrap();
+        assert_eq!(receiver.take_received_payloads(), vec![vec![1]]);
+        let fin = sender.send_fin(400_000, 0, 4096).unwrap();
+        let invalid_fin = UtpPacket {
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            }],
+            ..fin
+        };
+        assert!(
+            receiver
+                .accept_fin_and_build_ack(&invalid_fin, 500_000, 0, 4096)
+                .is_err()
+        );
+        assert_eq!(receiver.phase, UtpConnectionPhase::Connected);
+        assert_eq!(receiver.acknowledgement_number(), data.header.seq_nr);
+        assert_eq!(receiver.eof_packet_sequence(), None);
+        assert_eq!(receiver.last_activity_microseconds, 300_000);
+    }
+
+    #[test]
     fn bep29_selective_ack_maps_least_significant_bits_from_ack_plus_two() {
         let sack = UtpExtension::SelectiveAck(vec![0b1000_0101, 0b0000_0010, 0, 0]);
 
@@ -2910,6 +4149,20 @@ mod tests {
     }
 
     #[test]
+    fn bep29_sequence_comparison_uses_half_range_serial_arithmetic() {
+        assert_eq!(compare_utp_sequence(10, 10), UtpSequenceRelation::Equal);
+        assert_eq!(
+            compare_utp_sequence(u16::MAX, 0),
+            UtpSequenceRelation::Ahead(1)
+        );
+        assert_eq!(compare_utp_sequence(10, 9), UtpSequenceRelation::Behind);
+        assert_eq!(
+            compare_utp_sequence(10, 10_u16.wrapping_add(32768)),
+            UtpSequenceRelation::Ambiguous
+        );
+    }
+
+    #[test]
     fn bep29_syn_state_handshake_assigns_directional_connection_ids_and_sequences() {
         let (mut initiator, syn) = UtpConnection::initiate(u16::MAX, 10, 4096);
         assert_eq!(syn.header.packet_type, UtpPacketType::Syn);
@@ -2921,7 +4174,7 @@ mod tests {
         let (acceptor, state) = UtpConnection::accept_syn(&syn, u16::MAX, 20, 7, 8192).unwrap();
         assert_eq!(acceptor.send_connection_id(), u16::MAX);
         assert_eq!(acceptor.receive_connection_id(), 0);
-        assert_eq!(acceptor.next_sequence_number(), 0);
+        assert_eq!(acceptor.next_sequence_number(), u16::MAX);
         assert_eq!(acceptor.acknowledgement_number(), 1);
         assert_eq!(acceptor.phase(), UtpConnectionPhase::SynReceived);
         assert_eq!(state.header.connection_id, u16::MAX);
@@ -2929,8 +4182,22 @@ mod tests {
         assert_eq!(state.header.ack_nr, 1);
 
         initiator.complete_initiator_handshake(&state).unwrap();
-        assert_eq!(initiator.acknowledgement_number(), u16::MAX);
+        assert_eq!(initiator.acknowledgement_number(), u16::MAX - 1);
         assert_eq!(initiator.phase(), UtpConnectionPhase::Connected);
+    }
+
+    #[test]
+    fn bep29_state_exposes_next_data_sequence_without_consuming_it() {
+        let (mut initiator, syn) = UtpConnection::initiate(7, 10, 4096);
+        let (acceptor, state) = UtpConnection::accept_syn(&syn, 40, 20, 0, 4096).unwrap();
+
+        assert_eq!(state.header.seq_nr, 40);
+        assert_eq!(acceptor.next_sequence_number(), 40);
+        initiator.complete_initiator_handshake(&state).unwrap();
+        assert_eq!(initiator.acknowledgement_number(), 39);
+
+        let data = initiator.send_data(b"hello".to_vec(), 30, 0, 4096).unwrap();
+        assert_eq!(data.header.ack_nr, 39);
     }
 
     #[test]
@@ -2983,12 +4250,74 @@ mod tests {
             let mut connection = initiator.clone();
             assert_eq!(
                 connection
-                    .complete_initiator_handshake(&invalid)
+                    .complete_initiator_handshake_at(&invalid, 100)
                     .unwrap_err()
                     .to_string(),
                 expected
             );
+            assert_eq!(connection.phase, UtpConnectionPhase::SynSent);
+            assert_eq!(connection.reply_microseconds(), 0);
+            assert_eq!(connection.last_activity_microseconds, 0);
         }
+    }
+
+    #[test]
+    fn bep29_syn_state_window_update_and_reset_reject_invalid_extensions() {
+        let (mut initiator, syn) = UtpConnection::initiate(7, 0, 4096);
+        let invalid_syn = UtpPacket {
+            extensions: vec![UtpExtension::SelectiveAck(vec![1])],
+            ..syn.clone()
+        };
+        assert!(UtpConnection::accept_syn(&invalid_syn, 40, 10, 0, 4096).is_err());
+
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        let invalid_state = UtpPacket {
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            }],
+            ..state.clone()
+        };
+        assert!(
+            initiator
+                .complete_initiator_handshake(&invalid_state)
+                .is_err()
+        );
+        assert_eq!(initiator.phase, UtpConnectionPhase::SynSent);
+        assert_eq!(initiator.acknowledgement_number(), 0);
+        assert_eq!(initiator.peer_wnd_size(), usize::MAX);
+
+        initiator.complete_initiator_handshake(&state).unwrap();
+        let invalid_window_update = UtpPacket {
+            header: UtpHeader {
+                wnd_size: 123,
+                ..state.header
+            },
+            extensions: vec![UtpExtension::SelectiveAck(vec![1])],
+            ..state.clone()
+        };
+        assert!(
+            initiator
+                .accept_zero_window_update(&invalid_window_update, 20)
+                .is_err()
+        );
+        assert_eq!(initiator.peer_wnd_size(), 4096);
+        assert_eq!(initiator.last_activity_microseconds, 0);
+
+        let invalid_reset = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Reset,
+                ..state.header
+            },
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            }],
+            ..state
+        };
+        assert!(initiator.accept_reset(&invalid_reset, 30).is_err());
+        assert_eq!(initiator.phase, UtpConnectionPhase::Connected);
+        assert_eq!(initiator.last_activity_microseconds, 0);
     }
 
     #[test]
@@ -3003,7 +4332,7 @@ mod tests {
                 timestamp_difference_microseconds: 0,
                 wnd_size: 1024,
                 seq_nr: initiator.next_seq_nr,
-                ack_nr: state.header.seq_nr,
+                ack_nr: state.header.seq_nr.wrapping_sub(1),
             },
             extensions: Vec::new(),
             payload: b"x".to_vec(),
@@ -3036,7 +4365,7 @@ mod tests {
                 0 => packet.payload.clear(),
                 1 => packet.header.connection_id = 99,
                 2 => packet.header.seq_nr = 3,
-                3 => packet.header.ack_nr = 19,
+                3 => packet.header.ack_nr = 18,
                 _ => unreachable!(),
             }
             (packet, expected)
@@ -3062,7 +4391,7 @@ mod tests {
         let data = sender.send_data(b"hello".to_vec(), 30, 4, 4096).unwrap();
         assert_eq!(data.header.connection_id, 8);
         assert_eq!(data.header.seq_nr, 2);
-        assert_eq!(data.header.ack_nr, 40);
+        assert_eq!(data.header.ack_nr, 39);
         assert_eq!(sender.next_seq_nr, 3);
 
         let ack = receiver
@@ -3074,12 +4403,38 @@ mod tests {
         assert_eq!(ack.header.seq_nr, 40);
         assert_eq!(ack.header.ack_nr, 2);
         assert!(ack.payload.is_empty());
-        assert_eq!(receiver.next_seq_nr, 41);
+        assert_eq!(receiver.next_seq_nr, 40);
 
         sender.accept_data_ack(&ack).unwrap();
-        assert_eq!(sender.ack_nr, 40);
+        assert_eq!(sender.ack_nr, 39);
         let next = sender.send_data(b"again".to_vec(), 50, 6, 4096).unwrap();
         assert_eq!(next.header.seq_nr, 3);
+    }
+
+    #[test]
+    fn bep29_peer_data_can_piggyback_acknowledgement_for_outbound_data() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 10, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 20, 3, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+
+        let outbound = sender.send_data(b"outbound".to_vec(), 30, 4, 4096).unwrap();
+        let peer_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: sender.receive_connection_id(),
+                timestamp_microseconds: 40,
+                timestamp_difference_microseconds: 5,
+                wnd_size: 2048,
+                seq_nr: state.header.seq_nr,
+                ack_nr: outbound.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: b"inbound".to_vec(),
+        };
+
+        sender.accept_data_ack_at(&peer_data, Some(50)).unwrap();
+
+        assert_eq!(sender.in_flight_data_packets(), 0);
     }
 
     #[test]
@@ -3118,6 +4473,46 @@ mod tests {
         };
         sender.accept_data_ack(&final_ack).unwrap();
         assert_eq!(sender.in_flight_data_packets(), 0);
+    }
+
+    #[test]
+    fn bep29_delayed_older_ack_is_ignored_without_triggering_duplicate_ack_loss() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        for payload in [vec![1], vec![2], vec![3]] {
+            sender.send_data(payload, 0, 0, 4096).unwrap();
+        }
+        let cumulative_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: 7,
+                timestamp_microseconds: 0,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 3,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        sender.accept_data_ack(&cumulative_ack).unwrap();
+        assert_eq!(sender.in_flight_data_sequences(), vec![4]);
+
+        let delayed_ack = UtpPacket {
+            header: UtpHeader {
+                ack_nr: 1,
+                ..cumulative_ack.header
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        for _ in 0..3 {
+            sender.accept_data_ack(&delayed_ack).unwrap();
+        }
+        assert_eq!(sender.in_flight_data_sequences(), vec![4]);
+        assert_eq!(sender.duplicate_ack_count, 0);
+        assert!(sender.prepare_retransmission(1, 0, 4096).is_none());
     }
 
     #[test]
@@ -3161,7 +4556,7 @@ mod tests {
             (
                 UtpPacket {
                     header: UtpHeader {
-                        packet_type: UtpPacketType::Data,
+                        packet_type: UtpPacketType::Syn,
                         connection_id: 7,
                         timestamp_microseconds: 0,
                         timestamp_difference_microseconds: 0,
@@ -3170,9 +4565,9 @@ mod tests {
                         ack_nr: 2,
                     },
                     extensions: Vec::new(),
-                    payload: vec![1],
+                    payload: Vec::new(),
                 },
-                "uTP DATA acknowledgement must be an empty ST_STATE packet",
+                "uTP DATA acknowledgement must be ST_STATE, ST_DATA, or ST_FIN",
             ),
             (
                 UtpPacket {
@@ -3199,7 +4594,7 @@ mod tests {
                         timestamp_difference_microseconds: 0,
                         wnd_size: 4096,
                         seq_nr: 40,
-                        ack_nr: 0,
+                        ack_nr: 5,
                     },
                     extensions: Vec::new(),
                     payload: Vec::new(),
@@ -3279,9 +4674,166 @@ mod tests {
         assert_eq!(retransmission.header.timestamp_microseconds, 100);
         assert_eq!(retransmission.header.timestamp_difference_microseconds, 7);
         assert_eq!(retransmission.header.wnd_size, 2048);
-        assert_eq!(retransmission.header.ack_nr, 40);
+        assert_eq!(retransmission.header.ack_nr, 39);
         assert_eq!(sender.transmission_count(2), Some(2));
         assert!(sender.prepare_retransmission(200, 8, 1024).is_none());
+    }
+
+    #[test]
+    fn bep29_selective_ack_schedules_every_packet_with_three_later_acks() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        for payload in 2_u8..=6 {
+            sender.send_data(vec![payload], 0, 0, 4096).unwrap();
+        }
+        let mut selective_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: 7,
+                timestamp_microseconds: 0,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            // ack_nr + 2 is sequence 3. Later packets arrive one at a time, so
+            // the sender must retain the evidence from the cumulative SACK mask.
+            extensions: vec![UtpExtension::SelectiveAck(vec![0b0000_0010, 0, 0, 0])],
+            payload: Vec::new(),
+        };
+
+        sender.accept_data_ack(&selective_ack).unwrap();
+        assert_eq!(sender.in_flight_data_sequences(), vec![2, 3, 5, 6]);
+        assert_eq!(sender.max_window(), 4096);
+        selective_ack.extensions = vec![UtpExtension::SelectiveAck(vec![0b0000_0110, 0, 0, 0])];
+        sender.accept_data_ack(&selective_ack).unwrap();
+        assert_eq!(sender.in_flight_data_sequences(), vec![2, 3, 6]);
+        assert_eq!(sender.max_window(), 4096);
+        selective_ack.extensions = vec![UtpExtension::SelectiveAck(vec![0b0000_1110, 0, 0, 0])];
+        sender.accept_data_ack(&selective_ack).unwrap();
+        assert_eq!(sender.in_flight_data_sequences(), vec![2, 3]);
+        assert_eq!(sender.max_window(), 2048);
+        assert_eq!(
+            sender
+                .prepare_retransmission(100, 0, 4096)
+                .unwrap()
+                .header
+                .seq_nr,
+            2
+        );
+        assert_eq!(
+            sender
+                .prepare_retransmission(101, 0, 4096)
+                .unwrap()
+                .header
+                .seq_nr,
+            3
+        );
+        assert!(sender.prepare_retransmission(102, 0, 4096).is_none());
+        sender.accept_data_ack(&selective_ack).unwrap();
+        assert_eq!(sender.max_window(), 2048);
+        assert!(sender.prepare_retransmission(103, 0, 4096).is_none());
+    }
+
+    #[test]
+    fn bep29_data_and_fin_retransmissions_refresh_piggyback_sack() {
+        fn peer_data(sequence: u16) -> UtpPacket {
+            UtpPacket {
+                header: UtpHeader {
+                    packet_type: UtpPacketType::Data,
+                    connection_id: 7,
+                    timestamp_microseconds: 0,
+                    timestamp_difference_microseconds: 0,
+                    wnd_size: 4096,
+                    seq_nr: sequence,
+                    ack_nr: 1,
+                },
+                extensions: Vec::new(),
+                payload: vec![sequence as u8],
+            }
+        }
+
+        let (mut data_sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        data_sender.complete_initiator_handshake(&state).unwrap();
+        let data = data_sender.send_data(vec![1], 100, 0, 4096).unwrap();
+
+        data_sender
+            .accept_data_and_build_ack(&peer_data(41), 110, 0, 4096)
+            .unwrap();
+        data_sender
+            .pending_retransmissions
+            .push_back(data.header.seq_nr);
+        let retransmission = data_sender.prepare_retransmission(120, 0, 4096).unwrap();
+        assert_eq!(retransmission.header.ack_nr, 39);
+        assert_eq!(retransmission.header.wnd_size, 4095);
+        assert_eq!(
+            retransmission.extensions,
+            vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
+        );
+
+        data_sender
+            .accept_data_and_build_ack(&peer_data(40), 130, 0, 4096)
+            .unwrap();
+        data_sender
+            .pending_retransmissions
+            .push_back(data.header.seq_nr);
+        let retransmission = data_sender.prepare_retransmission(140, 0, 4096).unwrap();
+        assert_eq!(retransmission.header.ack_nr, 41);
+        assert_eq!(retransmission.header.wnd_size, 4094);
+        assert!(retransmission.extensions.is_empty());
+
+        let (mut fin_sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        fin_sender.complete_initiator_handshake(&state).unwrap();
+        fin_sender.send_fin(200, 0, 4096).unwrap();
+
+        fin_sender
+            .accept_data_and_build_ack(&peer_data(41), 210, 0, 4096)
+            .unwrap();
+        let retransmission = fin_sender.prepare_fin_retransmission(220, 0, 4096).unwrap();
+        assert_eq!(retransmission.header.ack_nr, 39);
+        assert_eq!(retransmission.header.wnd_size, 4095);
+        assert_eq!(
+            retransmission.extensions,
+            vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
+        );
+
+        fin_sender
+            .accept_data_and_build_ack(&peer_data(40), 230, 0, 4096)
+            .unwrap();
+        let retransmission = fin_sender.prepare_fin_retransmission(240, 0, 4096).unwrap();
+        assert_eq!(retransmission.header.ack_nr, 41);
+        assert_eq!(retransmission.header.wnd_size, 4094);
+        assert!(retransmission.extensions.is_empty());
+    }
+
+    #[test]
+    fn bep29_loss_never_reduces_congestion_window_below_one_packet() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        for payload in [&b"two"[..], &b"three"[..], &b"four"[..], &b"five"[..]] {
+            sender.send_data(payload.to_vec(), 0, 0, 4096).unwrap();
+        }
+        sender.max_window = UTP_MIN_PACKET_SIZE;
+        let selective_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: 7,
+                timestamp_microseconds: 0,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: vec![UtpExtension::SelectiveAck(vec![0b0000_0111, 0, 0, 0])],
+            payload: Vec::new(),
+        };
+
+        sender.accept_data_ack(&selective_ack).unwrap();
+        assert_eq!(sender.max_window(), UTP_MIN_PACKET_SIZE);
     }
 
     #[test]
@@ -3361,6 +4913,21 @@ mod tests {
         assert_eq!(sender.rtt_var_ms(), 225);
         assert_eq!(sender.retransmission_timeout_ms(), 1037);
         assert_eq!(sender.transmission_count(4), None);
+    }
+
+    #[test]
+    fn bep29_zero_millisecond_rtt_sample_keeps_rto_floor_and_allows_later_updates() {
+        let (mut connection, _) = UtpConnection::initiate(7, 0, 4096);
+
+        connection.update_rtt(0);
+        assert_eq!(connection.rtt_ms(), 0);
+        assert_eq!(connection.rtt_var_ms(), 0);
+        assert_eq!(connection.retransmission_timeout_ms(), 500);
+
+        connection.update_rtt(800);
+        assert_eq!(connection.rtt_ms(), 100);
+        assert_eq!(connection.rtt_var_ms(), 200);
+        assert_eq!(connection.retransmission_timeout_ms(), 900);
     }
 
     #[test]
@@ -3469,7 +5036,7 @@ mod tests {
             .accept_data_ack_at(&low_delay_ack, Some(1_200_000))
             .unwrap();
         assert_eq!(sender.max_window(), 2150);
-        assert_eq!(sender.packet_size(), 2150);
+        assert_eq!(sender.packet_size(), UTP_DEFAULT_MAX_PAYLOAD_SIZE);
 
         sender.send_data(vec![2; 1000], 1_300_000, 0, 4096).unwrap();
         let high_delay_ack = UtpPacket {
@@ -3545,10 +5112,38 @@ mod tests {
             "uTP DATA would exceed peer advertised receive window"
         );
 
+        let mut sender_with_gap = sender.clone();
+        let out_of_order_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: 7,
+                timestamp_microseconds: 50,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 0,
+                seq_nr: 41,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: vec![41],
+        };
+        sender_with_gap
+            .accept_data_and_build_ack(&out_of_order_data, 60, 0, 4000)
+            .unwrap();
+        let sack_probe = sender_with_gap
+            .build_zero_window_probe(70, 3, 4000)
+            .unwrap();
+        assert_eq!(sack_probe.header.ack_nr, 39);
+        assert_eq!(sack_probe.header.wnd_size, 3999);
+        assert_eq!(
+            sack_probe.extensions,
+            vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
+        );
+
         let probe = sender.build_zero_window_probe(100, 3, 4000).unwrap();
         assert_eq!(probe.header.packet_type, UtpPacketType::State);
-        assert_eq!(probe.header.seq_nr, 1);
-        assert_eq!(probe.header.ack_nr, 40);
+        assert_eq!(probe.header.seq_nr, 2);
+        assert_eq!(probe.header.ack_nr, 39);
+        assert_eq!(probe.header.wnd_size, 4000);
         assert!(probe.payload.is_empty());
         assert_eq!(sender.next_seq_nr, 2);
 
@@ -3569,6 +5164,25 @@ mod tests {
             .accept_zero_window_update(&window_update, 120)
             .unwrap();
         assert_eq!(sender.peer_wnd_size(), 200);
+        assert_eq!(sender.acknowledgement_number(), 39);
+        let first_remote_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: 7,
+                timestamp_microseconds: 125,
+                timestamp_difference_microseconds: 4,
+                wnd_size: 200,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: b"first".to_vec(),
+        };
+        let acknowledgement = sender
+            .accept_data_and_build_ack(&first_remote_data, 126, 4, 4000)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, 40);
+        assert_eq!(sender.take_received_payloads(), vec![b"first".to_vec()]);
         sender.send_data(vec![2; 200], 130, 4, 4000).unwrap();
         assert_eq!(
             sender
@@ -3594,7 +5208,7 @@ mod tests {
         let fin = sender.send_fin(40, 0, 4096).unwrap();
         assert_eq!(fin.header.packet_type, UtpPacketType::Fin);
         assert_eq!(fin.header.seq_nr, 3);
-        assert_eq!(fin.header.ack_nr, 40);
+        assert_eq!(fin.header.ack_nr, 39);
         assert!(fin.payload.is_empty());
         assert_eq!(sender.phase, UtpConnectionPhase::FinSent);
 
@@ -3622,6 +5236,115 @@ mod tests {
         assert_eq!(repeated_fin_ack.header.ack_nr, fin_ack.header.ack_nr);
         assert_eq!(receiver.phase, UtpConnectionPhase::Closed);
         assert_eq!(receiver.eof_packet_sequence(), Some(3));
+    }
+
+    #[test]
+    fn bep29_fin_piggyback_ack_releases_reverse_in_flight_data() {
+        let (mut initiator, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut acceptor, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        initiator.complete_initiator_handshake(&state).unwrap();
+
+        let warmup = initiator
+            .send_data(b"warmup".to_vec(), 20, 0, 4096)
+            .unwrap();
+        let warmup_ack = acceptor
+            .accept_data_and_build_ack(&warmup, 30, 0, 4096)
+            .unwrap();
+        initiator.accept_data_ack(&warmup_ack).unwrap();
+
+        let reply = acceptor.send_data(b"reply".to_vec(), 40, 0, 4096).unwrap();
+        initiator
+            .accept_data_and_build_ack(&reply, 50, 0, 4096)
+            .unwrap();
+        assert_eq!(acceptor.in_flight_data_packets(), 1);
+
+        let fin = initiator.send_fin(60, 0, 4096).unwrap();
+        assert_eq!(fin.header.ack_nr, reply.header.seq_nr);
+        acceptor
+            .accept_fin_and_build_ack(&fin, 70, 0, 4096)
+            .unwrap();
+
+        assert_eq!(acceptor.in_flight_data_packets(), 0);
+    }
+
+    #[test]
+    fn bep29_fin_piggyback_sack_releases_only_selected_reverse_data() {
+        let (mut initiator, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut acceptor, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        initiator.complete_initiator_handshake(&state).unwrap();
+
+        let warmup = initiator
+            .send_data(b"warmup".to_vec(), 20, 0, 4096)
+            .unwrap();
+        let warmup_ack = acceptor
+            .accept_data_and_build_ack(&warmup, 30, 0, 4096)
+            .unwrap();
+        initiator.accept_data_ack(&warmup_ack).unwrap();
+
+        let reply_40 = acceptor.send_data(vec![40], 40, 0, 4096).unwrap();
+        let reply_41 = acceptor.send_data(vec![41], 41, 0, 4096).unwrap();
+        let reply_42 = acceptor.send_data(vec![42], 42, 0, 4096).unwrap();
+        initiator
+            .accept_data_and_build_ack(&reply_40, 50, 0, 4096)
+            .unwrap();
+        let selective_ack = initiator
+            .accept_data_and_build_ack(&reply_42, 51, 0, 4096)
+            .unwrap();
+        assert_eq!(selective_ack.header.ack_nr, reply_40.header.seq_nr);
+        assert_eq!(
+            selective_ack.extensions,
+            vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
+        );
+
+        let mut fin = initiator.send_fin(60, 0, 4096).unwrap();
+        fin.extensions = selective_ack.extensions;
+        acceptor
+            .accept_fin_and_build_ack(&fin, 70, 0, 4096)
+            .unwrap();
+
+        assert_eq!(acceptor.in_flight_data_packets(), 1);
+        assert_eq!(
+            acceptor.in_flight_data.front().unwrap().header.seq_nr,
+            reply_41.header.seq_nr
+        );
+    }
+
+    #[test]
+    fn bep29_peer_fin_piggyback_acknowledges_local_fin() {
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let local_fin = connection.send_fin(20, 0, 4096).unwrap();
+        let mut peer_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: local_fin.header.seq_nr.wrapping_sub(1),
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+
+        let first_acknowledgement = connection
+            .accept_fin_and_build_ack(&peer_fin, 40, 0, 4096)
+            .unwrap();
+        assert_eq!(first_acknowledgement.header.ack_nr, peer_fin.header.seq_nr);
+        assert_eq!(connection.phase(), UtpConnectionPhase::Closing);
+        assert!(connection.in_flight_fin.is_some());
+
+        peer_fin.header.ack_nr = local_fin.header.seq_nr;
+        let acknowledgement = connection
+            .accept_fin_and_build_ack(&peer_fin, 50, 0, 4096)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, peer_fin.header.seq_nr);
+        assert_eq!(connection.phase(), UtpConnectionPhase::Closed);
+        assert!(connection.in_flight_fin.is_none());
+        assert_eq!(connection.transmission_count(local_fin.header.seq_nr), None);
+        assert!(connection.handle_timeout(2_000_000, 0, 4096).is_none());
     }
 
     #[test]
@@ -3657,12 +5380,12 @@ mod tests {
             (
                 UtpPacket {
                     header: UtpHeader {
-                        seq_nr: 36,
+                        seq_nr: 1028,
                         ..fin.header
                     },
                     ..fin.clone()
                 },
-                "uTP FIN packet is outside the 32-packet receive window",
+                "uTP FIN packet is outside the 1024-packet receive window",
             ),
         ] {
             assert_eq!(
@@ -3671,6 +5394,53 @@ mod tests {
                     .unwrap_err()
                     .to_string(),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn bep29_fin_sequence_comparison_handles_wrap_stale_and_half_range() {
+        let (sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, _) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        receiver.phase = UtpConnectionPhase::Connected;
+        receiver.ack_nr = u16::MAX;
+        let wrapped_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                connection_id: sender.send_connection_id,
+                timestamp_microseconds: 20,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 0,
+                ack_nr: 0,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let acknowledgement = receiver
+            .accept_fin_and_build_ack(&wrapped_fin, 30, 0, 4096)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, 0);
+        assert_eq!(receiver.eof_packet_sequence(), Some(0));
+        assert_eq!(receiver.phase, UtpConnectionPhase::Closed);
+
+        for seq_nr in [u16::MAX - 1, 32767] {
+            let (mut receiver, _) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+            receiver.phase = UtpConnectionPhase::Connected;
+            receiver.ack_nr = u16::MAX;
+            let invalid_fin = UtpPacket {
+                header: UtpHeader {
+                    seq_nr,
+                    ..wrapped_fin.header
+                },
+                ..wrapped_fin.clone()
+            };
+            assert_eq!(
+                receiver
+                    .accept_fin_and_build_ack(&invalid_fin, 30, 0, 4096)
+                    .unwrap_err()
+                    .to_string(),
+                "uTP FIN packet is outside the 1024-packet receive window"
             );
         }
     }
@@ -3710,6 +5480,21 @@ mod tests {
             fin_sack.extensions,
             vec![UtpExtension::SelectiveAck(vec![0b0000_0011, 0, 0, 0])]
         );
+        let stale_data = UtpPacket {
+            header: UtpHeader {
+                seq_nr: 1,
+                ..data_4.header
+            },
+            payload: b"stale".to_vec(),
+            ..data_4.clone()
+        };
+        let stale_ack = receiver
+            .accept_data_and_build_ack(&stale_data, 51, 0, 4096)
+            .unwrap();
+        assert_eq!(stale_ack.header.ack_nr, 2);
+        assert_eq!(receiver.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(receiver.eof_packet_sequence(), Some(5));
+
         let data_after_fin = UtpPacket {
             header: UtpHeader {
                 seq_nr: 6,
@@ -3740,6 +5525,74 @@ mod tests {
         sender.accept_fin_ack(&final_ack).unwrap();
         assert_eq!(sender.in_flight_data_packets(), 0);
         assert_eq!(sender.phase, UtpConnectionPhase::Closed);
+    }
+
+    #[test]
+    fn bep29_crossed_fin_ack_state_sequence_does_not_advance_receive_ack() {
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let local_fin = connection.send_fin(20, 0, 4096).unwrap();
+        let peer_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 41,
+                ack_nr: local_fin.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection
+            .accept_fin_and_build_ack(&peer_fin, 40, 0, 4096)
+            .unwrap();
+        assert_eq!(connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(connection.acknowledgement_number(), 39);
+
+        let local_fin_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 50,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 123,
+                seq_nr: 50_000,
+                ack_nr: local_fin.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection.accept_fin_ack_at(&local_fin_ack, 60).unwrap();
+        assert_eq!(connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(
+            connection.last_acked_fin_seq_nr,
+            Some(local_fin.header.seq_nr)
+        );
+        assert_eq!(connection.acknowledgement_number(), 39);
+        assert_eq!(connection.peer_wnd_size(), 123);
+
+        let missing_peer_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                wnd_size: 456,
+                seq_nr: 40,
+                timestamp_microseconds: 70,
+                ..peer_fin.header
+            },
+            extensions: Vec::new(),
+            payload: vec![40],
+        };
+        let acknowledgement = connection
+            .accept_data_and_build_ack(&missing_peer_data, 80, 0, 4096)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, 41);
+        assert_eq!(connection.phase, UtpConnectionPhase::Closed);
+        assert_eq!(connection.last_acked_fin_seq_nr, None);
+        assert_eq!(connection.peer_wnd_size(), 456);
+        assert_eq!(connection.take_received_payloads(), vec![vec![40]]);
     }
 
     #[test]
@@ -3787,9 +5640,445 @@ mod tests {
         let fin_ack = receiver
             .accept_fin_and_build_ack(&second_retransmission, 3_200_000, 0, 4096)
             .unwrap();
-        sender.accept_fin_ack(&fin_ack).unwrap();
+        sender.accept_fin_ack_at(&fin_ack, 3_300_000).unwrap();
         assert_eq!(sender.consecutive_timeouts(), 0);
+        assert_eq!(sender.retransmission_timeout_ms(), 4000);
+        assert_eq!(sender.reply_microseconds(), 100_000);
+        assert_eq!(sender.last_activity_microseconds, 3_300_000);
         assert!(sender.handle_timeout(10_000_000, 0, 4096).is_none());
+    }
+
+    #[test]
+    fn bep29_first_fin_ack_updates_rtt_timing_and_socket_activity() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data = sender
+            .send_data(vec![1; UTP_DEFAULT_MAX_PAYLOAD_SIZE], 100_000, 0, 4096)
+            .unwrap();
+        let _dropped_data_ack = receiver
+            .accept_data_and_build_ack(&data, 110_000, 0, 4096)
+            .unwrap();
+        sender.accept_data_ack(&state).unwrap();
+        sender.accept_data_ack(&state).unwrap();
+        assert_eq!(sender.last_duplicate_ack_nr, Some(state.header.ack_nr));
+        assert_eq!(sender.duplicate_ack_count, 2);
+        sender.pending_retransmissions.push_back(data.header.seq_nr);
+        let fin = sender.send_fin(200_000, 0, 4096).unwrap();
+        let fin_ack = receiver
+            .accept_fin_and_build_ack(&fin, 300_000, 0, 4096)
+            .unwrap();
+
+        sender.accept_fin_ack_at(&fin_ack, 900_000).unwrap();
+        assert_eq!(sender.rtt_ms(), 175);
+        assert_eq!(sender.rtt_var_ms(), 300);
+        assert_eq!(sender.retransmission_timeout_ms(), 1375);
+        assert_eq!(sender.max_window(), 4974);
+        assert_eq!(sender.reply_microseconds(), 600_000);
+        assert_eq!(sender.last_activity_microseconds, 900_000);
+        assert_eq!(sender.phase, UtpConnectionPhase::Closed);
+        assert_eq!(
+            sender.last_cumulative_data_ack_nr,
+            fin.header.seq_nr.wrapping_sub(1)
+        );
+        assert!(sender.in_flight_data.is_empty());
+        assert!(sender.in_flight_fin.is_none());
+        assert!(sender.pending_retransmissions.is_empty());
+        assert!(sender.transmission_counts.is_empty());
+        assert_eq!(sender.last_duplicate_ack_nr, None);
+        assert_eq!(sender.duplicate_ack_count, 0);
+        assert_eq!(sender.last_acked_fin_seq_nr, None);
+        assert!(sender.prepare_retransmission(1_000_000, 0, 4096).is_none());
+    }
+
+    #[test]
+    fn bep29_fin_ack_cleanup_tracks_data_across_sequence_wrap() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        sender.next_seq_nr = u16::MAX;
+        let data = sender.send_data(vec![1], 100, 0, 4096).unwrap();
+        let fin = sender.send_fin(200, 0, 4096).unwrap();
+        assert_eq!(data.header.seq_nr, u16::MAX);
+        assert_eq!(fin.header.seq_nr, 0);
+
+        let fin_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: sender.receive_connection_id,
+                timestamp_microseconds: 300,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 0,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        sender.accept_fin_ack_at(&fin_ack, 400).unwrap();
+
+        assert_eq!(sender.last_cumulative_data_ack_nr, u16::MAX);
+        assert!(sender.in_flight_data.is_empty());
+        assert!(sender.in_flight_fin.is_none());
+        assert!(sender.pending_retransmissions.is_empty());
+        assert!(sender.transmission_counts.is_empty());
+        assert_eq!(sender.phase, UtpConnectionPhase::Closed);
+    }
+
+    #[test]
+    fn bep29_data_and_fin_share_socket_activity_timeout_counter() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data = sender.send_data(vec![1], 100_000, 0, 4096).unwrap();
+        let fin = sender.send_fin(900_000, 0, 4096).unwrap();
+
+        assert!(sender.handle_timeout(1_899_999, 0, 4096).is_none());
+        let retransmitted_data = sender.handle_timeout(1_900_000, 0, 4096).unwrap();
+        assert_eq!(retransmitted_data.header.seq_nr, data.header.seq_nr);
+        assert_eq!(sender.retransmission_timeout_ms(), 2000);
+
+        let data_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: sender.receive_connection_id,
+                timestamp_microseconds: 2_000_000,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        sender
+            .accept_data_ack_at(&data_ack, Some(2_000_000))
+            .unwrap();
+        assert_eq!(sender.in_flight_data_packets(), 0);
+
+        assert!(sender.handle_timeout(3_999_999, 0, 4096).is_none());
+        let retransmitted_fin = sender.handle_timeout(4_000_000, 0, 4096).unwrap();
+        assert_eq!(retransmitted_fin.header.seq_nr, fin.header.seq_nr);
+        assert_eq!(sender.transmission_count(fin.header.seq_nr), Some(2));
+    }
+
+    #[test]
+    fn bep29_ack_removal_resets_timeout_counter_for_remaining_data() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data_2 = sender.send_data(vec![2], 100_000, 0, 4096).unwrap();
+        let data_3 = sender.send_data(vec![3], 300_000, 0, 4096).unwrap();
+        let data_4 = sender.send_data(vec![4], 500_000, 0, 4096).unwrap();
+        let acknowledgement = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: sender.receive_connection_id,
+                timestamp_microseconds: 600_000,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data_2.header.seq_nr,
+            },
+            extensions: vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])],
+            payload: Vec::new(),
+        };
+        sender
+            .accept_data_ack_at(&acknowledgement, Some(600_000))
+            .unwrap();
+
+        assert_eq!(
+            sender.in_flight_data_sequences(),
+            vec![data_3.header.seq_nr]
+        );
+        assert_eq!(sender.transmission_count(data_2.header.seq_nr), None);
+        assert_eq!(sender.transmission_count(data_4.header.seq_nr), None);
+        let timeout_microseconds =
+            u32::try_from(sender.retransmission_timeout_ms()).unwrap() * 1000;
+        let deadline = 600_000_u32.wrapping_add(timeout_microseconds);
+        assert!(
+            sender
+                .handle_timeout(deadline.wrapping_sub(1), 0, 4096)
+                .is_none()
+        );
+        let retransmission = sender.handle_timeout(deadline, 0, 4096).unwrap();
+        assert_eq!(retransmission.header.seq_nr, data_3.header.seq_nr);
+    }
+
+    #[test]
+    fn bep29_timeout_deadline_survives_32_bit_timestamp_wrap() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let sent_at = u32::MAX - 499_999;
+        let data = sender.send_data(vec![1], sent_at, 0, 4096).unwrap();
+
+        assert!(sender.handle_timeout(499_999, 0, 4096).is_none());
+        let first_retransmission = sender.handle_timeout(500_000, 0, 4096).unwrap();
+        assert_eq!(first_retransmission.header.seq_nr, data.header.seq_nr);
+        assert_eq!(first_retransmission.header.timestamp_microseconds, 500_000);
+        assert_eq!(sender.retransmission_timeout_ms(), 2000);
+
+        assert!(sender.handle_timeout(2_499_999, 0, 4096).is_none());
+        let second_retransmission = sender.handle_timeout(2_500_000, 0, 4096).unwrap();
+        assert_eq!(second_retransmission.header.seq_nr, data.header.seq_nr);
+        assert_eq!(
+            second_retransmission.header.timestamp_microseconds,
+            2_500_000
+        );
+        assert_eq!(sender.transmission_count(data.header.seq_nr), Some(3));
+    }
+
+    #[test]
+    fn bep29_timeout_backoff_stays_within_32_bit_activity_counter_range() {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data = sender.send_data(vec![1], 0, 0, 4096).unwrap();
+        let maximum_rto_ms = u64::from(u32::MAX) / 1000;
+        let maximum_rto_microseconds = u32::try_from(maximum_rto_ms * 1000).unwrap();
+        sender.retransmission_timeout_ms = maximum_rto_ms;
+
+        let first_retransmission = sender.handle_timeout(u32::MAX, 0, 4096).unwrap();
+        assert_eq!(first_retransmission.header.seq_nr, data.header.seq_nr);
+        assert_eq!(sender.retransmission_timeout_ms(), maximum_rto_ms);
+
+        let second_deadline = u32::MAX.wrapping_add(maximum_rto_microseconds);
+        assert!(
+            sender
+                .handle_timeout(second_deadline.wrapping_sub(1), 0, 4096)
+                .is_none()
+        );
+        let second_retransmission = sender.handle_timeout(second_deadline, 0, 4096).unwrap();
+        assert_eq!(second_retransmission.header.seq_nr, data.header.seq_nr);
+        assert_eq!(sender.transmission_count(data.header.seq_nr), Some(3));
+
+        sender.rtt_ms = maximum_rto_ms * 2;
+        sender.rtt_var_ms = maximum_rto_ms * 2;
+        sender.update_rtt(maximum_rto_ms * 2);
+        assert_eq!(sender.retransmission_timeout_ms(), maximum_rto_ms);
+    }
+
+    #[test]
+    fn bep29_rejected_packets_do_not_reset_timeout_counter() {
+        let (mut baseline, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        baseline.complete_initiator_handshake(&state).unwrap();
+        let data = baseline.send_data(vec![1], 100_000, 0, 4096).unwrap();
+        let invalid_state = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: baseline.receive_connection_id,
+                timestamp_microseconds: 900_000,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data.header.seq_nr.wrapping_add(1),
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let invalid_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: baseline.receive_connection_id.wrapping_add(1),
+                seq_nr: 40,
+                ack_nr: 1,
+                ..invalid_state.header
+            },
+            extensions: Vec::new(),
+            payload: vec![2],
+        };
+        let invalid_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                seq_nr: 1065,
+                ack_nr: 1,
+                ..invalid_state.header
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let invalid_reset = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Reset,
+                connection_id: baseline.receive_connection_id.wrapping_add(1),
+                seq_nr: 40,
+                ack_nr: 1,
+                ..invalid_state.header
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+
+        let mut cases = [
+            (baseline.clone(), UtpPacketType::State),
+            (baseline.clone(), UtpPacketType::Data),
+            (baseline.clone(), UtpPacketType::Fin),
+            (baseline, UtpPacketType::Reset),
+        ];
+        for (connection, packet_type) in &mut cases {
+            let result = match packet_type {
+                UtpPacketType::State => connection
+                    .accept_data_ack_at(&invalid_state, Some(900_000))
+                    .map(|_| ()),
+                UtpPacketType::Data => connection
+                    .accept_data_and_build_ack(&invalid_data, 900_000, 0, 4096)
+                    .map(|_| ()),
+                UtpPacketType::Fin => connection
+                    .accept_fin_and_build_ack(&invalid_fin, 900_000, 0, 4096)
+                    .map(|_| ()),
+                UtpPacketType::Reset => connection.accept_reset(&invalid_reset, 900_000),
+                UtpPacketType::Syn => unreachable!(),
+            };
+            assert!(result.is_err());
+            assert_eq!(connection.last_activity_microseconds, 100_000);
+            let retransmission = connection.handle_timeout(1_100_000, 0, 4096).unwrap();
+            assert_eq!(retransmission.header.seq_nr, data.header.seq_nr);
+        }
+    }
+
+    #[test]
+    fn bep29_data_ack_extension_validation_is_transactional() {
+        let (mut baseline, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        baseline.complete_initiator_handshake(&state).unwrap();
+        let data_2 = baseline.send_data(vec![2], 100_000, 0, 4096).unwrap();
+        let data_3 = baseline.send_data(vec![3], 110_000, 0, 4096).unwrap();
+        let acknowledgement = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: baseline.receive_connection_id,
+                timestamp_microseconds: 900_000,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 123,
+                seq_nr: 40,
+                ack_nr: data_2.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+
+        for invalid_extension in [
+            UtpExtension::SelectiveAck(vec![1]),
+            UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            },
+        ] {
+            let mut connection = baseline.clone();
+            let invalid_acknowledgement = UtpPacket {
+                extensions: vec![invalid_extension],
+                ..acknowledgement.clone()
+            };
+            assert!(
+                connection
+                    .accept_data_ack_at(&invalid_acknowledgement, Some(900_000))
+                    .is_err()
+            );
+            assert_eq!(
+                connection.in_flight_data_sequences(),
+                vec![data_2.header.seq_nr, data_3.header.seq_nr]
+            );
+            assert_eq!(connection.peer_wnd_size(), 4096);
+            assert_eq!(connection.last_activity_microseconds, 110_000);
+        }
+
+        let mut connection = baseline;
+        let unknown_extension_acknowledgement = UtpPacket {
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 9,
+                data: vec![1, 2, 3],
+            }],
+            ..acknowledgement
+        };
+        connection
+            .accept_data_ack_at(&unknown_extension_acknowledgement, Some(900_000))
+            .unwrap();
+        assert_eq!(
+            connection.in_flight_data_sequences(),
+            vec![data_3.header.seq_nr]
+        );
+        assert_eq!(connection.peer_wnd_size(), 123);
+        assert_eq!(connection.last_activity_microseconds, 900_000);
+    }
+
+    #[test]
+    fn bep29_valid_stale_and_duplicate_packets_reset_timeout_counter() {
+        let (mut data_sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut data_receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        data_sender.complete_initiator_handshake(&state).unwrap();
+        let data_2 = data_sender.send_data(vec![2], 100_000, 0, 4096).unwrap();
+        data_receiver
+            .accept_data_and_build_ack(&data_2, 200_000, 0, 4096)
+            .unwrap();
+        let stale_data = UtpPacket {
+            header: UtpHeader {
+                seq_nr: data_2.header.seq_nr.wrapping_sub(1),
+                ..data_2.header
+            },
+            ..data_2.clone()
+        };
+        data_receiver.consecutive_timeouts = 2;
+        data_receiver
+            .accept_data_and_build_ack(&stale_data, 900_000, 0, 4096)
+            .unwrap();
+        assert_eq!(data_receiver.last_activity_microseconds, 900_000);
+        assert_eq!(data_receiver.consecutive_timeouts(), 0);
+
+        let (mut ack_sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        ack_sender.complete_initiator_handshake(&state).unwrap();
+        let data_2 = ack_sender.send_data(vec![2], 100_000, 0, 4096).unwrap();
+        ack_sender.send_data(vec![3], 110_000, 0, 4096).unwrap();
+        let acknowledgement = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: ack_sender.receive_connection_id,
+                timestamp_microseconds: 200_000,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data_2.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        ack_sender
+            .accept_data_ack_at(&acknowledgement, Some(200_000))
+            .unwrap();
+        let stale_acknowledgement = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 900_000,
+                ack_nr: data_2.header.seq_nr.wrapping_sub(1),
+                ..acknowledgement.header
+            },
+            ..acknowledgement
+        };
+        ack_sender.consecutive_timeouts = 2;
+        ack_sender
+            .accept_data_ack_at(&stale_acknowledgement, Some(900_000))
+            .unwrap();
+        assert_eq!(ack_sender.last_activity_microseconds, 900_000);
+        assert_eq!(ack_sender.consecutive_timeouts(), 0);
+
+        let (mut fin_sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut fin_receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        fin_sender.complete_initiator_handshake(&state).unwrap();
+        let data = fin_sender.send_data(vec![1], 100_000, 0, 4096).unwrap();
+        fin_receiver
+            .accept_data_and_build_ack(&data, 200_000, 0, 4096)
+            .unwrap();
+        let fin = fin_sender.send_fin(300_000, 0, 4096).unwrap();
+        fin_receiver
+            .accept_fin_and_build_ack(&fin, 400_000, 0, 4096)
+            .unwrap();
+        fin_receiver.consecutive_timeouts = 2;
+        fin_receiver
+            .accept_fin_and_build_ack(&fin, 900_000, 0, 4096)
+            .unwrap();
+        assert_eq!(fin_receiver.last_activity_microseconds, 900_000);
+        assert_eq!(fin_receiver.consecutive_timeouts(), 0);
     }
 
     #[test]
@@ -3805,8 +6094,8 @@ mod tests {
         let reset = sender.send_reset(30, 4, 2048).unwrap();
         assert_eq!(reset.header.packet_type, UtpPacketType::Reset);
         assert_eq!(reset.header.connection_id, 8);
-        assert_eq!(reset.header.seq_nr, 2);
-        assert_eq!(reset.header.ack_nr, 40);
+        assert_eq!(reset.header.seq_nr, 3);
+        assert_eq!(reset.header.ack_nr, 39);
         assert!(reset.payload.is_empty());
         assert_eq!(sender.next_seq_nr, 3);
         assert_eq!(sender.phase, UtpConnectionPhase::Reset);
@@ -3958,7 +6247,7 @@ mod tests {
         sender
             .send_data(b"newer".to_vec(), 100_000, 0, 4096)
             .unwrap();
-        assert_eq!(sender.packet_size(), 4096);
+        assert_eq!(sender.packet_size(), UTP_DEFAULT_MAX_PAYLOAD_SIZE);
         assert_eq!(sender.max_window(), 4096);
 
         assert!(sender.handle_timeout(1_099_999, 7, 2048).is_none());
@@ -4030,6 +6319,7 @@ mod tests {
             .accept_data_and_build_ack(&data_4, 0, 0, 4096)
             .unwrap();
         assert_eq!(selective_ack.header.ack_nr, 2);
+        assert_eq!(selective_ack.header.wnd_size, 4092);
         assert_eq!(
             selective_ack.extensions,
             vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
@@ -4045,11 +6335,44 @@ mod tests {
             .accept_data_and_build_ack(&data_3, 0, 0, 4096)
             .unwrap();
         assert_eq!(cumulative_ack.header.ack_nr, 4);
+        assert_eq!(cumulative_ack.header.wnd_size, 4087);
         assert!(cumulative_ack.extensions.is_empty());
         assert_eq!(
             receiver.take_received_payloads(),
             vec![b"three".to_vec(), b"four".to_vec()]
         );
+    }
+
+    #[test]
+    fn bep29_outbound_data_and_fin_piggyback_current_selective_ack() {
+        let (mut initiator, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut acceptor, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        initiator.complete_initiator_handshake(&state).unwrap();
+
+        let data_2 = initiator.send_data(vec![2], 20, 0, 4096).unwrap();
+        let ack_2 = acceptor
+            .accept_data_and_build_ack(&data_2, 30, 0, 4096)
+            .unwrap();
+        initiator.accept_data_ack(&ack_2).unwrap();
+        let _missing_data_3 = initiator.send_data(vec![3], 40, 0, 4096).unwrap();
+        let data_4 = initiator.send_data(vec![4], 41, 0, 4096).unwrap();
+        let selective_ack = acceptor
+            .accept_data_and_build_ack(&data_4, 50, 0, 4096)
+            .unwrap();
+        assert_eq!(
+            selective_ack.extensions,
+            vec![UtpExtension::SelectiveAck(vec![1, 0, 0, 0])]
+        );
+
+        let reply_data = acceptor.send_data(vec![40], 60, 0, 4096).unwrap();
+        assert_eq!(reply_data.header.ack_nr, 2);
+        assert_eq!(reply_data.header.wnd_size, 4094);
+        assert_eq!(reply_data.extensions, selective_ack.extensions);
+
+        let reply_fin = acceptor.send_fin(70, 0, 4096).unwrap();
+        assert_eq!(reply_fin.header.ack_nr, 2);
+        assert_eq!(reply_fin.header.wnd_size, 4094);
+        assert_eq!(reply_fin.extensions, selective_ack.extensions);
     }
 
     #[test]
@@ -4064,7 +6387,7 @@ mod tests {
                 timestamp_difference_microseconds: 0,
                 wnd_size: 4096,
                 seq_nr: 2,
-                ack_nr: state.header.seq_nr,
+                ack_nr: state.header.seq_nr.wrapping_sub(1),
             },
             extensions: Vec::new(),
             payload: vec![1],
@@ -4074,7 +6397,7 @@ mod tests {
             .unwrap();
         let outside_window = UtpPacket {
             header: UtpHeader {
-                seq_nr: 36,
+                seq_nr: 1028,
                 ..first.header
             },
             payload: vec![2],
@@ -4086,8 +6409,84 @@ mod tests {
                 .accept_data_and_build_ack(&outside_window, 0, 0, 4096)
                 .unwrap_err()
                 .to_string(),
-            "uTP DATA packet is outside the 32-packet receive window"
+            "uTP DATA packet is outside the 1024-packet receive window"
         );
+    }
+
+    #[test]
+    fn bep29_stale_retransmitted_data_is_acknowledged_without_duplicate_delivery() {
+        let (sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
+        let first = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: sender.send_connection_id,
+                timestamp_microseconds: 0,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 2,
+                ack_nr: state.header.seq_nr.wrapping_sub(1),
+            },
+            extensions: Vec::new(),
+            payload: b"current".to_vec(),
+        };
+        receiver
+            .accept_data_and_build_ack(&first, 0, 0, 4096)
+            .unwrap();
+        assert_eq!(receiver.take_received_payloads(), vec![b"current".to_vec()]);
+        let stale = UtpPacket {
+            header: UtpHeader {
+                seq_nr: 1,
+                ..first.header
+            },
+            payload: b"stale".to_vec(),
+            ..first
+        };
+
+        let acknowledgement = receiver
+            .accept_data_and_build_ack(&stale, 0, 0, 4096)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, 2);
+        assert!(receiver.take_received_payloads().is_empty());
+    }
+
+    #[test]
+    fn bep29_out_of_order_data_sacks_high_packet_within_advertised_window() {
+        let (sender, syn) = UtpConnection::initiate(7, 0, 1_048_576);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 1_048_576).unwrap();
+        let first = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: sender.send_connection_id,
+                timestamp_microseconds: 0,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 1_048_576,
+                seq_nr: 2,
+                ack_nr: state.header.seq_nr.wrapping_sub(1),
+            },
+            extensions: Vec::new(),
+            payload: vec![1],
+        };
+        receiver
+            .accept_data_and_build_ack(&first, 0, 0, 1_048_576)
+            .unwrap();
+        let high_out_of_order = UtpPacket {
+            header: UtpHeader {
+                seq_nr: 1026,
+                ..first.header
+            },
+            payload: vec![2],
+            ..first
+        };
+
+        let ack = receiver
+            .accept_data_and_build_ack(&high_out_of_order, 0, 0, 1_048_576)
+            .unwrap();
+        let UtpExtension::SelectiveAck(mask) = &ack.extensions[0] else {
+            panic!("expected selective ACK");
+        };
+        assert_eq!(mask.len(), 128);
+        assert_eq!(mask[127], 0b0100_0000);
     }
 
     #[tokio::test]
@@ -4261,8 +6660,10 @@ mod tests {
             server_address,
             &mut sender,
             &batch,
-            0,
-            4096,
+            UtpSendTestConfig {
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+            },
             || clock_values.next().unwrap(),
             |_| Duration::from_secs(1),
         )
@@ -4290,8 +6691,10 @@ mod tests {
             remote,
             &mut sender,
             &empty,
-            0,
-            4096,
+            UtpSendTestConfig {
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+            },
             || 0,
             |_| Duration::ZERO,
         )
@@ -4319,8 +6722,10 @@ mod tests {
                 remote,
                 &mut sender,
                 &stale,
-                0,
-                4096,
+                UtpSendTestConfig {
+                    timestamp_difference_microseconds: 0,
+                    wnd_size: 4096,
+                },
                 || 0,
                 |_| Duration::ZERO,
             )
@@ -4344,6 +6749,7 @@ mod tests {
             .accept_data_and_build_ack(&warmup, 20, 0, 4)
             .unwrap();
         sender.accept_data_ack(&warmup_ack).unwrap();
+        assert_eq!(receiver.take_received_payloads(), vec![b"w".to_vec()]);
         sender.packet_size = 2;
         sender.maximum_packet_size = 2;
         sender.max_window = 4;
@@ -4354,11 +6760,12 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let mut buffer = [0_u8; 128];
             let mut payloads = Vec::new();
-            for expected_sequence in 3_u16..=7 {
+            let mut expected_sequence = 3_u16;
+            while payloads.iter().map(Vec::len).sum::<usize>() < 10 {
                 let (length, source) = server.recv_from(&mut buffer).await.unwrap();
                 let packet = UtpPacket::decode(&buffer[..length]).unwrap();
                 assert_eq!(packet.header.seq_nr, expected_sequence);
-                payloads.push(packet.payload.clone());
+                expected_sequence = expected_sequence.wrapping_add(1);
                 let acknowledgement = receiver
                     .accept_data_and_build_ack(
                         &packet,
@@ -4367,39 +6774,36 @@ mod tests {
                         4,
                     )
                     .unwrap();
+                payloads.extend(receiver.take_received_payloads());
                 server
                     .send_to(&acknowledgement.encode().unwrap(), source)
                     .await
                     .unwrap();
             }
-            assert_eq!(
-                payloads,
-                vec![
-                    b"ab".to_vec(),
-                    b"cd".to_vec(),
-                    b"ef".to_vec(),
-                    b"gh".to_vec(),
-                    b"ij".to_vec()
-                ]
-            );
+            assert_eq!(payloads.concat(), b"abcdefghij");
         });
-        let mut clock_values = [30, 100, 101, 40, 102, 103, 50, 104].into_iter();
+        let mut clock_value = 30_u32;
 
         let sent = send_bytes_until_ack_on_exclusive_socket_with_clock(
             &client,
             server_address,
             &mut sender,
             b"abcdefghij",
-            0,
-            4,
-            || clock_values.next().unwrap(),
+            UtpSendTestConfig {
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4,
+            },
+            || {
+                let now = clock_value;
+                clock_value = clock_value.wrapping_add(10);
+                now
+            },
             |_| Duration::from_secs(1),
         )
         .await
         .unwrap();
         server_task.await.unwrap();
         assert_eq!(sent, 10);
-        assert_eq!(sender.next_seq_nr, 8);
         assert_eq!(sender.in_flight_data_packets(), 0);
         assert_eq!(sender.max_window(), 4);
 
@@ -4410,8 +6814,10 @@ mod tests {
                 server_address,
                 &mut sender,
                 b"blocked",
-                0,
-                4,
+                UtpSendTestConfig {
+                    timestamp_difference_microseconds: 0,
+                    wnd_size: 4,
+                },
                 || 200,
                 |_| Duration::from_secs(1),
             )
@@ -4508,11 +6914,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bep29_shared_listener_resets_unmatched_packet_without_reset_loop() {
+    async fn bep29_shared_listener_resets_data_after_route_unregister_without_recreating_session() {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let server_address = server.local_addr().unwrap();
         let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(server);
+        let (handle, mut incoming_syn, listener_task) = spawn_utp_listener(server);
+        let key = UtpRouteKey {
+            remote: client.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let mut old_session = handle.register_session(key).await.unwrap();
+        assert!(handle.unregister_session(key).await.unwrap());
+        assert!(old_session.recv().await.is_none());
         let unmatched_data = UtpPacket {
             header: UtpHeader {
                 packet_type: UtpPacketType::Data,
@@ -4547,6 +6960,7 @@ mod tests {
         assert_eq!(reset.header.ack_nr, 9);
         assert!(reset.extensions.is_empty());
         assert!(reset.payload.is_empty());
+        assert!(incoming_syn.try_recv().is_err());
 
         client
             .send_to(&reset.encode().unwrap(), server_address)
@@ -4558,12 +6972,285 @@ mod tests {
                 .is_err()
         );
 
+        let replacement = handle.register_session(key).await.unwrap();
+        drop(replacement);
+        assert!(handle.unregister_session(key).await.unwrap());
+
         handle.shutdown().await.unwrap();
         listener_task.await.unwrap();
     }
 
     #[tokio::test]
-    async fn bep29_dropped_registered_session_releases_only_its_route_generation() {
+    async fn bep29_detached_cleanup_uses_nonblocking_unbounded_command_queue() {
+        let (commands, mut command_receiver) = mpsc::unbounded_channel();
+        let key = UtpRouteKey {
+            remote: "127.0.0.1:6001".parse().unwrap(),
+            connection_id: 7,
+        };
+        drop(UtpSessionRouteCleanup {
+            commands: commands.clone(),
+            key,
+            registration_id: 42,
+        });
+
+        match tokio::time::timeout(Duration::from_secs(1), command_receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            UtpListenerCommand::UnregisterDetached {
+                key: cleanup_key,
+                registration_id,
+            } => {
+                assert_eq!(cleanup_key, key);
+                assert_eq!(registration_id, 42);
+            }
+            _ => panic!("expected detached uTP route cleanup"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bep29_detached_cleanup_after_listener_shutdown_is_infallible() {
+        let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(socket);
+        let key = UtpRouteKey {
+            remote: "127.0.0.1:6002".parse().unwrap(),
+            connection_id: 8,
+        };
+        let (mut packets, registration_id) = handle.register_session_with_id(key).await.unwrap();
+        let cleanup = UtpSessionRouteCleanup {
+            commands: handle.commands.clone(),
+            key,
+            registration_id,
+        };
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+        assert!(packets.recv().await.is_none());
+        assert!(handle.commands.is_closed());
+        drop(cleanup);
+        assert_eq!(
+            handle.register_session(key).await.unwrap_err().to_string(),
+            "uTP listener has stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn bep29_listener_shutdown_finishes_prior_commands_and_rejects_later_ones() {
+        let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(socket);
+        let key = UtpRouteKey {
+            remote: "127.0.0.1:6003".parse().unwrap(),
+            connection_id: 9,
+        };
+        let (packets, mut packet_receiver) = mpsc::channel(1);
+        let (resets, _reset_receiver) = mpsc::unbounded_channel();
+        let (register_response, registered) = oneshot::channel();
+        let (unregister_response, unregistered) = oneshot::channel();
+        let (shutdown_response, stopped) = oneshot::channel();
+        let (late_response, late_registered) = oneshot::channel();
+
+        handle
+            .commands
+            .send(UtpListenerCommand::Register {
+                key,
+                registration_id: 1,
+                packets,
+                resets,
+                response: register_response,
+            })
+            .unwrap();
+        handle
+            .commands
+            .send(UtpListenerCommand::Unregister {
+                key,
+                response: unregister_response,
+            })
+            .unwrap();
+        handle
+            .commands
+            .send(UtpListenerCommand::Shutdown {
+                response: shutdown_response,
+            })
+            .unwrap();
+        let (late_packets, _late_packet_receiver) = mpsc::channel(1);
+        let (late_resets, _late_reset_receiver) = mpsc::unbounded_channel();
+        handle
+            .commands
+            .send(UtpListenerCommand::Register {
+                key,
+                registration_id: 2,
+                packets: late_packets,
+                resets: late_resets,
+                response: late_response,
+            })
+            .unwrap();
+
+        assert!(registered.await.unwrap());
+        assert!(unregistered.await.unwrap());
+        stopped.await.unwrap();
+        listener_task.await.unwrap();
+        assert!(packet_receiver.recv().await.is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), late_registered)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn bep29_concurrent_listener_shutdown_has_one_winner_without_hanging() {
+        let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(socket);
+        let other_handle = handle.clone();
+
+        let (first, second) = tokio::join!(handle.shutdown(), other_handle.shutdown());
+        assert_ne!(first.is_ok(), second.is_ok());
+        let error = first.err().or_else(|| second.err()).unwrap();
+        assert_eq!(error.to_string(), "uTP listener has stopped");
+        listener_task.await.unwrap();
+        assert!(handle.commands.is_closed());
+    }
+
+    #[tokio::test]
+    async fn bep29_listener_shutdown_closes_incoming_and_all_session_receivers() {
+        let socket = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (handle, mut incoming_syn, listener_task) = spawn_utp_listener(socket);
+        let key_a = UtpRouteKey {
+            remote: "127.0.0.1:6004".parse().unwrap(),
+            connection_id: 10,
+        };
+        let key_b = UtpRouteKey {
+            remote: "127.0.0.1:6005".parse().unwrap(),
+            connection_id: 11,
+        };
+        let mut packets_a = handle.register_session(key_a).await.unwrap();
+        let mut packets_b = handle.register_session(key_b).await.unwrap();
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+        assert!(incoming_syn.recv().await.is_none());
+        assert!(packets_a.recv().await.is_none());
+        assert!(packets_b.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bep29_listener_shutdown_preserves_buffered_incoming_and_session_events() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let syn_peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let session_peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (handle, mut incoming_syn, listener_task) = spawn_utp_listener(server);
+        let key = UtpRouteKey {
+            remote: session_peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let mut packets = handle.register_session(key).await.unwrap();
+        let (_, syn) = UtpConnection::initiate(33, 100, 4096);
+        let state = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: key.connection_id,
+                timestamp_microseconds: 200,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        syn_peer
+            .send_to(&syn.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        session_peer
+            .send_to(&state.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while incoming_syn.len() != 1 || packets.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+        let routed_syn = incoming_syn.recv().await.unwrap();
+        assert_eq!(routed_syn.remote, syn_peer.local_addr().unwrap());
+        assert_eq!(routed_syn.packet, syn);
+        assert!(incoming_syn.recv().await.is_none());
+        assert_eq!(packets.recv().await.unwrap(), state);
+        assert!(packets.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bep29_listener_shutdown_race_stops_consuming_new_datagrams() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(Arc::clone(&server));
+        let key = UtpRouteKey {
+            remote: client.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let mut packets = handle.register_session(key).await.unwrap();
+        let packet = |timestamp_microseconds| UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id: key.connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 9,
+                ack_nr: 4,
+            },
+            extensions: Vec::new(),
+            payload: b"shutdown race".to_vec(),
+        };
+        let ready_packet = packet(100);
+        client
+            .send_to(&ready_packet.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+        let mut routed_packets = Vec::new();
+        while let Ok(packet) = packets.try_recv() {
+            routed_packets.push(packet);
+        }
+        assert!(routed_packets.len() <= 1);
+        assert!(routed_packets.iter().all(|packet| packet == &ready_packet));
+        assert!(packets.recv().await.is_none());
+
+        let late_packet = packet(200);
+        client
+            .send_to(&late_packet.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 128];
+        let mut observed_late_packet = false;
+        for _ in 0..2 {
+            let (length, source) =
+                tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(source, client.local_addr().unwrap());
+            if UtpPacket::decode(&buffer[..length]).unwrap() == late_packet {
+                observed_late_packet = true;
+                break;
+            }
+        }
+        assert!(observed_late_packet);
+    }
+
+    #[tokio::test]
+    async fn bep29_stale_detached_cleanup_preserves_new_route_generation() {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let server_address = server.local_addr().unwrap();
         let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
@@ -4572,7 +7259,6 @@ mod tests {
             spawn_utp_listener(Arc::clone(&server));
         let (client_handle, _client_incoming, client_listener) =
             spawn_utp_listener(Arc::clone(&client));
-
         let server_socket = Arc::clone(&server);
         let server_session_handle = server_handle.clone();
         let accept_task = tokio::spawn(async move {
@@ -4623,7 +7309,43 @@ mod tests {
             state
         );
 
-        client_handle.unregister_session(key).await.unwrap();
+        assert!(client_handle.unregister_session(key).await.unwrap());
+        let (stale_route, stale_registration_id) =
+            client_handle.register_session_with_id(key).await.unwrap();
+        assert!(client_handle.unregister_session(key).await.unwrap());
+        drop(stale_route);
+        let mut newest_route = client_handle.register_session(key).await.unwrap();
+        client_handle
+            .commands
+            .send(UtpListenerCommand::UnregisterDetached {
+                key,
+                registration_id: stale_registration_id,
+            })
+            .unwrap();
+        let barrier_key = UtpRouteKey {
+            remote: key.remote,
+            connection_id: key.connection_id.wrapping_add(100),
+        };
+        assert!(!client_handle.unregister_session(barrier_key).await.unwrap());
+        let newest_state = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 301,
+                ..state.header
+            },
+            ..state
+        };
+        server
+            .send_to(&newest_state.encode().unwrap(), client_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), newest_route.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            newest_state
+        );
+        assert!(client_handle.unregister_session(key).await.unwrap());
         server_handle
             .unregister_session(server_session.key)
             .await
@@ -4700,6 +7422,350 @@ mod tests {
             .unwrap();
         assert_eq!(resumed_a.header.timestamp_microseconds, 13);
 
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_active_route_ignores_colliding_syn_without_closing_session() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let (handle, mut incoming_syn, listener_task) = spawn_utp_listener(server);
+        let mut packets = handle.register_session(key).await.unwrap();
+        let (_, syn) = UtpConnection::initiate(key.connection_id, 100, 4096);
+
+        peer.send_to(&syn.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), packets.recv())
+                .await
+                .is_err()
+        );
+        assert!(incoming_syn.try_recv().is_err());
+        assert!(handle.unregister_session(key).await.unwrap());
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_full_session_queue_reset_closes_route_instead_of_being_dropped() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let healthy_key = UtpRouteKey {
+            connection_id: 18,
+            ..key
+        };
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener_with_capacity(server, 1, 1);
+        let mut packets = handle.register_session(key).await.unwrap();
+        let mut healthy_packets = handle.register_session(healthy_key).await.unwrap();
+        let packet = |packet_type, timestamp_microseconds| UtpPacket {
+            header: UtpHeader {
+                packet_type,
+                connection_id: key.connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: match packet_type {
+                UtpPacketType::Data => b"queued".to_vec(),
+                _ => Vec::new(),
+            },
+        };
+        let queued = packet(UtpPacketType::State, 100);
+        peer.send_to(&queued.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while packets.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let reset = packet(UtpPacketType::Reset, 101);
+        let invalid_reset = UtpPacket {
+            payload: b"invalid reset payload".to_vec(),
+            ..reset.clone()
+        };
+        peer.send_to(&invalid_reset.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert_eq!(packets.recv().await.unwrap(), queued);
+
+        let queued_again = packet(UtpPacketType::State, 102);
+        peer.send_to(&queued_again.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while packets.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        peer.send_to(&reset.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let healthy = UtpPacket {
+            header: UtpHeader {
+                connection_id: healthy_key.connection_id,
+                timestamp_microseconds: 103,
+                ..queued.header
+            },
+            ..queued.clone()
+        };
+        peer.send_to(&healthy.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), healthy_packets.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            healthy
+        );
+        assert!(!handle.unregister_session(key).await.unwrap());
+        assert_eq!(packets.recv().await.unwrap(), reset);
+        assert!(packets.recv().await.is_none());
+
+        let stale = packet(UtpPacketType::Data, 104);
+        peer.send_to(&stale.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 128];
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(source, server_address);
+        assert_eq!(
+            UtpPacket::decode(&buffer[..length])
+                .unwrap()
+                .header
+                .packet_type,
+            UtpPacketType::Reset
+        );
+
+        assert!(handle.unregister_session(healthy_key).await.unwrap());
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_full_incoming_syn_queue_does_not_block_sessions_and_recovers_capacity() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let (handle, mut incoming_syn, listener_task) =
+            spawn_utp_listener_with_capacity(server, 1, 1);
+        let mut packets = handle.register_session(key).await.unwrap();
+        let (_, syn_1) = UtpConnection::initiate(20, 100, 4096);
+        let (_, syn_2) = UtpConnection::initiate(21, 200, 4096);
+        let (_, syn_3) = UtpConnection::initiate(22, 300, 4096);
+        let state = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: key.connection_id,
+                timestamp_microseconds: 250,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+
+        peer.send_to(&syn_1.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while incoming_syn.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        peer.send_to(&syn_2.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        peer.send_to(&state.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), packets.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            state
+        );
+        assert_eq!(incoming_syn.recv().await.unwrap().packet, syn_1);
+
+        peer.send_to(&syn_3.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), incoming_syn.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .packet,
+            syn_3
+        );
+        assert!(incoming_syn.try_recv().is_err());
+
+        assert!(handle.unregister_session(key).await.unwrap());
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_dropped_incoming_syn_receiver_does_not_stop_session_routing() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let (handle, incoming_syn, listener_task) = spawn_utp_listener_with_capacity(server, 1, 1);
+        drop(incoming_syn);
+        let mut packets = handle.register_session(key).await.unwrap();
+        let (_, syn) = UtpConnection::initiate(20, 100, 4096);
+        let state = |timestamp_microseconds| UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: key.connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: 1,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+
+        peer.send_to(&syn.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        for timestamp in [200, 201] {
+            let expected = state(timestamp);
+            peer.send_to(&expected.encode().unwrap(), server_address)
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+
+        assert!(handle.unregister_session(key).await.unwrap());
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_dropped_session_receiver_removes_only_its_route_and_resets_same_packet() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let dropped_key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 17,
+        };
+        let healthy_key = UtpRouteKey {
+            remote: peer.local_addr().unwrap(),
+            connection_id: 18,
+        };
+        let (handle, _incoming_syn, listener_task) = spawn_utp_listener(server);
+        let dropped_packets = handle.register_session(dropped_key).await.unwrap();
+        let mut healthy_packets = handle.register_session(healthy_key).await.unwrap();
+        drop(dropped_packets);
+        let packet = |connection_id, timestamp_microseconds| UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds: 5,
+                wnd_size: 4096,
+                seq_nr: 9,
+                ack_nr: 4,
+            },
+            extensions: Vec::new(),
+            payload: b"stale".to_vec(),
+        };
+
+        let cleanup_trigger = packet(dropped_key.connection_id, 100);
+        peer.send_to(&cleanup_trigger.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 128];
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(source, server_address);
+        let reset = UtpPacket::decode(&buffer[..length]).unwrap();
+        assert_eq!(reset.header.packet_type, UtpPacketType::Reset);
+        assert_eq!(reset.header.connection_id, dropped_key.connection_id);
+        assert_eq!(reset.header.seq_nr, cleanup_trigger.header.ack_nr);
+        assert_eq!(reset.header.ack_nr, cleanup_trigger.header.seq_nr);
+
+        let healthy_packet = packet(healthy_key.connection_id, 101);
+        peer.send_to(&healthy_packet.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), healthy_packets.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            healthy_packet
+        );
+        assert!(!handle.unregister_session(dropped_key).await.unwrap());
+
+        let unmatched = packet(dropped_key.connection_id, 102);
+        peer.send_to(&unmatched.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(source, server_address);
+        let reset = UtpPacket::decode(&buffer[..length]).unwrap();
+        assert_eq!(reset.header.packet_type, UtpPacketType::Reset);
+        assert_eq!(reset.header.connection_id, dropped_key.connection_id);
+        assert_eq!(reset.header.seq_nr, unmatched.header.ack_nr);
+        assert_eq!(reset.header.ack_nr, unmatched.header.seq_nr);
+
+        assert!(handle.unregister_session(healthy_key).await.unwrap());
         handle.shutdown().await.unwrap();
         listener_task.await.unwrap();
     }
@@ -4862,7 +7928,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut clock_values = [200].into_iter();
+        let mut clock_values = [200, 260].into_iter();
 
         let session = connect_via_listener_with_clock(
             &client,
@@ -4878,6 +7944,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(session.connection.phase, UtpConnectionPhase::Connected);
+        assert_eq!(session.connection.consecutive_timeouts(), 0);
+        assert_eq!(session.connection.reply_microseconds(), 50);
+        assert_eq!(session.connection.rtt_ms(), 0);
+        assert_eq!(session.connection.retransmission_timeout_ms(), 2000);
         client_handle.unregister_session(session.key).await.unwrap();
 
         server_task.await.unwrap();
@@ -4885,6 +7955,138 @@ mod tests {
         server_handle.shutdown().await.unwrap();
         client_listener.await.unwrap();
         server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_cancelled_shared_connect_releases_registered_route() {
+        let silent_peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = silent_peer.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (handle, _incoming, listener_task) = spawn_utp_listener(Arc::clone(&client));
+        let connection_id = 7;
+
+        let connect = connect_via_listener_with_clock(
+            &client,
+            &handle,
+            remote,
+            connection_id,
+            100,
+            4096,
+            3,
+            || 200,
+            |_| Duration::from_secs(1),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), connect)
+                .await
+                .is_err()
+        );
+
+        let key = UtpRouteKey {
+            remote,
+            connection_id,
+        };
+        let replacement = handle.register_session(key).await.unwrap();
+        drop(replacement);
+        assert!(handle.unregister_session(key).await.unwrap());
+
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_shared_connect_uses_first_syn_ack_as_rtt_sample() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (server_handle, mut server_incoming, server_listener) =
+            spawn_utp_listener(Arc::clone(&server));
+        let (client_handle, _client_incoming, client_listener) =
+            spawn_utp_listener(Arc::clone(&client));
+
+        let server_socket = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            let incoming = server_incoming.recv().await.unwrap();
+            let (_, state) =
+                UtpConnection::accept_syn(&incoming.packet, 40, 200_000, 0, 4096).unwrap();
+            server_socket
+                .send_to(&state.encode().unwrap(), incoming.remote)
+                .await
+                .unwrap();
+        });
+        let mut clock_values = [500_000].into_iter();
+
+        let session = connect_via_listener_with_clock(
+            &client,
+            &client_handle,
+            server_address,
+            7,
+            100_000,
+            4096,
+            0,
+            || clock_values.next().unwrap(),
+            |_| Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.connection.reply_microseconds(), 300_000);
+        assert_eq!(session.connection.rtt_ms(), 50);
+        assert_eq!(session.connection.rtt_var_ms(), 100);
+        assert_eq!(session.connection.retransmission_timeout_ms(), 500);
+        client_handle.unregister_session(session.key).await.unwrap();
+
+        server_task.await.unwrap();
+        client_handle.shutdown().await.unwrap();
+        server_handle.shutdown().await.unwrap();
+        client_listener.await.unwrap();
+        server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_shared_connect_caps_syn_retransmission_timeout_to_u32_clock() {
+        let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (client_handle, _client_incoming, client_listener) =
+            spawn_utp_listener(Arc::clone(&client));
+        let observed_timeouts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let timeout_samples = Arc::clone(&observed_timeouts);
+
+        let result = connect_via_listener_with_clock(
+            &client,
+            &client_handle,
+            server_address,
+            7,
+            100,
+            4096,
+            14,
+            || 200,
+            move |timeout_ms| {
+                timeout_samples.lock().unwrap().push(timeout_ms);
+                Duration::ZERO
+            },
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("dropped SYN packets unexpectedly established a uTP connection"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "uTP SYN acknowledgement timed out");
+        {
+            let observed_timeouts = observed_timeouts.lock().unwrap();
+            assert_eq!(
+                observed_timeouts.last(),
+                Some(&UTP_MAX_RETRANSMISSION_TIMEOUT_MS)
+            );
+            assert!(
+                observed_timeouts
+                    .iter()
+                    .all(|timeout| *timeout <= UTP_MAX_RETRANSMISSION_TIMEOUT_MS)
+            );
+        }
+
+        client_handle.shutdown().await.unwrap();
+        client_listener.await.unwrap();
     }
 
     #[tokio::test]
@@ -5054,25 +8256,65 @@ mod tests {
             )
             .await
             .unwrap();
+            let mut payloads = Vec::new();
             for now in 400..=404 {
                 let data = session.packets.recv().await.unwrap();
                 let acknowledgement = session
                     .connection
                     .accept_data_and_build_ack(&data, now, UTP_CCONTROL_TARGET_MICROSECONDS, 4)
                     .unwrap();
+                payloads.extend(session.connection.take_received_payloads());
                 server_socket
                     .send_to(&acknowledgement.encode().unwrap(), session.remote)
                     .await
                     .unwrap();
             }
             assert_eq!(
-                session.connection.take_received_payloads(),
+                payloads,
                 vec![
                     b"ab".to_vec(),
                     b"cd".to_vec(),
                     b"ef".to_vec(),
                     b"gh".to_vec(),
                     b"ij".to_vec()
+                ]
+            );
+            let window_update = UtpPacket {
+                header: UtpHeader {
+                    packet_type: UtpPacketType::State,
+                    connection_id: session.connection.send_connection_id,
+                    timestamp_microseconds: 405,
+                    timestamp_difference_microseconds: 0,
+                    wnd_size: 4,
+                    seq_nr: session.connection.next_seq_nr,
+                    ack_nr: session.connection.ack_nr,
+                },
+                extensions: Vec::new(),
+                payload: Vec::new(),
+            };
+            server_socket
+                .send_to(&window_update.encode().unwrap(), session.remote)
+                .await
+                .unwrap();
+            for now in 406..=409 {
+                let data = session.packets.recv().await.unwrap();
+                let acknowledgement = session
+                    .connection
+                    .accept_data_and_build_ack(&data, now, UTP_CCONTROL_TARGET_MICROSECONDS, 4)
+                    .unwrap();
+                payloads.extend(session.connection.take_received_payloads());
+                server_socket
+                    .send_to(&acknowledgement.encode().unwrap(), session.remote)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                payloads.split_off(5),
+                vec![
+                    b"bl".to_vec(),
+                    b"oc".to_vec(),
+                    b"ke".to_vec(),
+                    b"d".to_vec()
                 ]
             );
             server_session_handle
@@ -5102,7 +8344,7 @@ mod tests {
             payload: Vec::new(),
         };
         session.connection.observe_packet_timing(&baseline, 250);
-        let mut clock_values = [300, 410, 420, 500, 510, 520, 600, 610].into_iter();
+        let mut clock_value = 300_u32;
 
         let sent = send_bytes_via_session_with_clock(
             &client,
@@ -5110,7 +8352,11 @@ mod tests {
             b"abcdefghij",
             0,
             4,
-            || clock_values.next().unwrap(),
+            || {
+                let now = clock_value;
+                clock_value = clock_value.wrapping_add(10);
+                now
+            },
             |_| Duration::from_secs(1),
         )
         .await
@@ -5131,10 +8377,10 @@ mod tests {
                 |_| Duration::from_secs(1),
             )
             .await
-            .unwrap_err()
-            .to_string(),
-            "uTP byte stream has no available send window"
+            .unwrap(),
+            7
         );
+        assert_eq!(session.connection.acknowledgement_number(), 39);
         client_handle.unregister_session(session.key).await.unwrap();
 
         server_task.await.unwrap();
@@ -5195,6 +8441,110 @@ mod tests {
         assert_eq!(session.connection.in_flight_data_packets(), 0);
 
         server_task.await.unwrap();
+        client_handle.shutdown().await.unwrap();
+        server_handle.shutdown().await.unwrap();
+        client_listener.await.unwrap();
+        server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_duplicate_syn_retransmits_cached_state_without_second_accept() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (handle, mut incoming_syn, listener_task) = spawn_utp_listener(Arc::clone(&server));
+        let (_, syn) = UtpConnection::initiate(17, 100, 4096);
+        peer.send_to(&syn.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let session =
+            accept_via_listener_at(&server, &handle, &mut incoming_syn, 40, 200, 100, 4096)
+                .await
+                .unwrap();
+        let mut buffer = [0_u8; 128];
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(source, server_address);
+        let first_state = UtpPacket::decode(&buffer[..length]).unwrap();
+
+        peer.send_to(&syn.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(source, server_address);
+        assert_eq!(UtpPacket::decode(&buffer[..length]).unwrap(), first_state);
+        assert!(incoming_syn.try_recv().is_err());
+
+        assert!(handle.unregister_session(session.key).await.unwrap());
+        handle.shutdown().await.unwrap();
+        listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_registered_session_stream_round_trips_multiple_packets() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (server_handle, mut server_incoming, server_listener) =
+            spawn_utp_listener(Arc::clone(&server));
+        let (client_handle, _client_incoming, client_listener) =
+            spawn_utp_listener(Arc::clone(&client));
+
+        let server_socket = Arc::clone(&server);
+        let server_session_handle = server_handle.clone();
+        let server_task = tokio::spawn(async move {
+            let session = accept_via_listener(
+                &server_socket,
+                &server_session_handle,
+                &mut server_incoming,
+                4096,
+            )
+            .await
+            .unwrap();
+            let mut stream =
+                registered_session_into_stream(server_socket, server_session_handle, session, 4096);
+            let mut request = vec![0_u8; 32 * 1024];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut request))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                request
+                    .iter()
+                    .copied()
+                    .eq((0_u8..=255).cycle().take(request.len()))
+            );
+            stream.write_all(b"stream reply").await.unwrap();
+            stream
+        });
+
+        let mut stream = connect_stream_via_listener(
+            Arc::clone(&client),
+            client_handle.clone(),
+            server_address,
+            4096,
+        )
+        .await
+        .unwrap();
+        let request: Vec<_> = (0_u8..=255).cycle().take(32 * 1024).collect();
+        stream.write_all(&request).await.unwrap();
+        let mut reply = [0_u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"stream reply");
+
+        drop(stream);
+        drop(server_task.await.unwrap());
+        tokio::task::yield_now().await;
         client_handle.shutdown().await.unwrap();
         server_handle.shutdown().await.unwrap();
         client_listener.await.unwrap();
@@ -5561,6 +8911,14 @@ mod tests {
         connection.accept_data_ack(&data_ack).unwrap();
         assert_eq!(connection.phase, UtpConnectionPhase::FinSent);
         assert_eq!(connection.in_flight_data_packets(), 0);
+        assert_eq!(connection.transmission_count(data.header.seq_nr), None);
+        assert_eq!(connection.transmission_count(fin.header.seq_nr), Some(1));
+
+        let fin_timeout_at = 130_u32
+            .wrapping_add(u32::try_from(connection.retransmission_timeout_ms()).unwrap() * 1000);
+        let retransmitted_fin = connection.handle_timeout(fin_timeout_at, 0, 4096).unwrap();
+        assert_eq!(retransmitted_fin.header.seq_nr, fin.header.seq_nr);
+        assert_eq!(connection.transmission_count(fin.header.seq_nr), Some(2));
 
         let fin_ack = UtpPacket {
             header: UtpHeader {
@@ -5570,8 +8928,51 @@ mod tests {
             extensions: Vec::new(),
             payload: Vec::new(),
         };
-        connection.accept_fin_ack(&fin_ack).unwrap();
+        let invalid_fin_ack = UtpPacket {
+            header: UtpHeader {
+                wnd_size: 123,
+                ..fin_ack.header
+            },
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            }],
+            ..fin_ack.clone()
+        };
+        let activity_before_invalid_ack = connection.last_activity_microseconds;
+        assert!(
+            connection
+                .accept_fin_ack_at(&invalid_fin_ack, fin_timeout_at.wrapping_add(100))
+                .is_err()
+        );
+        assert_eq!(connection.phase, UtpConnectionPhase::FinSent);
+        assert_eq!(connection.transmission_count(fin.header.seq_nr), Some(2));
+        assert_eq!(connection.consecutive_timeouts(), 1);
+        assert_eq!(connection.peer_wnd_size(), 4096);
+        assert_eq!(connection.rtt_ms(), 0);
+        assert_eq!(connection.rtt_var_ms(), 0);
+        assert_eq!(connection.retransmission_timeout_ms(), 2000);
+        assert_eq!(connection.reply_microseconds(), 0);
+        assert_eq!(
+            connection.last_activity_microseconds,
+            activity_before_invalid_ack
+        );
+
+        connection
+            .accept_fin_ack_at(&fin_ack, fin_timeout_at.wrapping_add(200))
+            .unwrap();
         assert_eq!(connection.phase, UtpConnectionPhase::Closed);
+        assert_eq!(connection.transmission_count(fin.header.seq_nr), None);
+        assert_eq!(connection.consecutive_timeouts(), 0);
+        assert_eq!(connection.retransmission_timeout_ms(), 2000);
+        assert_eq!(
+            connection.reply_microseconds(),
+            fin_timeout_at.wrapping_add(60)
+        );
+        assert_eq!(
+            connection.last_activity_microseconds,
+            fin_timeout_at.wrapping_add(200)
+        );
     }
 
     #[tokio::test]
@@ -5870,7 +9271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bep29_close_linger_reacknowledges_late_duplicate_fin_then_unregisters() {
+    async fn bep29_close_linger_ends_after_peer_reset_and_resets_duplicate_fin() {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let server_address = server.local_addr().unwrap();
         let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
@@ -5878,6 +9279,8 @@ mod tests {
             spawn_utp_listener(Arc::clone(&server));
         let (client_handle, _client_incoming, client_listener) =
             spawn_utp_listener(Arc::clone(&client));
+        let (route_unregistered, wait_for_route_unregister) = oneshot::channel();
+        let (late_fin_checked, wait_for_late_fin_check) = oneshot::channel();
 
         let server_socket = Arc::clone(&server);
         let server_session_handle = server_handle.clone();
@@ -5927,6 +9330,47 @@ mod tests {
                 .await
                 .unwrap();
 
+            let duplicate_fin_ack = UtpPacket {
+                header: UtpHeader {
+                    timestamp_microseconds: 325,
+                    wnd_size: 123,
+                    ..client_fin_ack.header
+                },
+                ..client_fin_ack.clone()
+            };
+            server_socket
+                .send_to(&duplicate_fin_ack.encode().unwrap(), session.remote)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), session.packets.recv())
+                    .await
+                    .is_err()
+            );
+
+            let late_data = UtpPacket {
+                header: UtpHeader {
+                    packet_type: UtpPacketType::Data,
+                    connection_id: session.connection.send_connection_id,
+                    timestamp_microseconds: 327,
+                    timestamp_difference_microseconds: 0,
+                    wnd_size: 222,
+                    seq_nr: client_fin.header.seq_nr.wrapping_sub(1),
+                    ack_nr: peer_fin.header.seq_nr,
+                },
+                extensions: Vec::new(),
+                payload: b"warmup".to_vec(),
+            };
+            server_socket
+                .send_to(&late_data.encode().unwrap(), session.remote)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), session.packets.recv())
+                    .await
+                    .is_err()
+            );
+
             let reset = session.connection.send_reset(330, 0, 4096).unwrap();
             server_socket
                 .send_to(&reset.encode().unwrap(), session.remote)
@@ -5934,16 +9378,57 @@ mod tests {
                 .unwrap();
 
             tokio::time::sleep(Duration::from_millis(5)).await;
+            let reset_key = UtpRouteKey {
+                remote: session.remote,
+                connection_id: peer_fin.header.connection_id,
+            };
+            let mut duplicate_fin_reset_packets = server_session_handle
+                .register_session(reset_key)
+                .await
+                .unwrap();
             server_socket
                 .send_to(&peer_fin.encode().unwrap(), session.remote)
                 .await
                 .unwrap();
-            let repeated_ack = tokio::time::timeout(Duration::from_secs(1), session.packets.recv())
+            let repeated_reset =
+                tokio::time::timeout(Duration::from_secs(1), duplicate_fin_reset_packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(repeated_reset.header.packet_type, UtpPacketType::Reset);
+            assert_eq!(repeated_reset.header.ack_nr, peer_fin.header.seq_nr);
+            assert!(
+                !server_session_handle
+                    .unregister_session(reset_key)
+                    .await
+                    .unwrap()
+            );
+
+            wait_for_route_unregister.await.unwrap();
+            let mut reset_packets = server_session_handle
+                .register_session(reset_key)
+                .await
+                .unwrap();
+            server_socket
+                .send_to(&peer_fin.encode().unwrap(), session.remote)
+                .await
+                .unwrap();
+            let reset = tokio::time::timeout(Duration::from_secs(1), reset_packets.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(repeated_ack.header.packet_type, UtpPacketType::State);
-            assert_eq!(repeated_ack.header.ack_nr, peer_fin.header.seq_nr);
+            assert_eq!(reset.header.packet_type, UtpPacketType::Reset);
+            assert_eq!(reset.header.connection_id, peer_fin.header.connection_id);
+            assert_eq!(reset.header.seq_nr, peer_fin.header.ack_nr);
+            assert_eq!(reset.header.ack_nr, peer_fin.header.seq_nr);
+            drop(reset_packets);
+            assert!(
+                !server_session_handle
+                    .unregister_session(reset_key)
+                    .await
+                    .unwrap()
+            );
+            late_fin_checked.send(()).unwrap();
         });
 
         let mut session =
@@ -5978,6 +9463,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(session.connection.phase, UtpConnectionPhase::Closed);
+        assert_eq!(session.connection.peer_wnd_size(), 4096);
+        assert_eq!(
+            session.pending_receives,
+            VecDeque::from([UtpSessionReceive::Eof])
+        );
+        route_unregistered.send(()).unwrap();
+        wait_for_late_fin_check.await.unwrap();
         let replacement = client_handle.register_session(key).await.unwrap();
         drop(replacement);
         client_handle.unregister_session(key).await.unwrap();
@@ -6175,6 +9667,540 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bep29_fin_received_dispatcher_consumes_missing_data_piggyback_ack() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut initiator, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut acceptor, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        initiator.complete_initiator_handshake(&state).unwrap();
+
+        let data_2 = initiator.send_data(vec![2], 20, 0, 4096).unwrap();
+        let ack_2 = acceptor
+            .accept_data_and_build_ack(&data_2, 30, 0, 4096)
+            .unwrap();
+        assert_eq!(acceptor.take_received_payloads(), vec![vec![2]]);
+        initiator.accept_data_ack(&ack_2).unwrap();
+
+        let reply_40 = acceptor.send_data(vec![40], 35, 0, 4096).unwrap();
+        let mut missing_data_3 = initiator.send_data(vec![3], 40, 0, 4096).unwrap();
+        let data_4 = initiator.send_data(vec![4], 41, 0, 4096).unwrap();
+        let fin_5 = initiator.send_fin(42, 0, 4096).unwrap();
+        acceptor
+            .accept_data_and_build_ack(&data_4, 50, 0, 4096)
+            .unwrap();
+        acceptor
+            .accept_fin_and_build_ack(&fin_5, 51, 0, 4096)
+            .unwrap();
+        assert_eq!(acceptor.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(acceptor.in_flight_data_packets(), 1);
+
+        missing_data_3.header.ack_nr = reply_40.header.seq_nr;
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection: acceptor,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+        assert_eq!(
+            process_session_packet(&socket, &mut session, missing_data_3, 60, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::DataAndEof(vec![vec![3], vec![4]])
+        );
+        assert_eq!(session.connection.in_flight_data_packets(), 0);
+        assert_eq!(session.connection.phase, UtpConnectionPhase::Closed);
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_received_dispatcher_consumes_state_ack_for_in_flight_data() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let data = connection.send_data(vec![1], 20, 0, 4096).unwrap();
+        connection.phase = UtpConnectionPhase::FinReceived;
+        connection.eof_pkt = Some(42);
+        let acknowledgement = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, acknowledgement.clone(), 40, 0, 4096,)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.in_flight_data_packets(), 0);
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+
+        let window_update = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 50,
+                wnd_size: 123,
+                ..acknowledgement.header
+            },
+            ..acknowledgement
+        };
+        assert_eq!(
+            process_session_packet(&socket, &mut session, window_update, 60, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.peer_wnd_size(), 123);
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_received_without_local_fin_does_not_guess_duplicate_fin_ack() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let peer_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 20,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 41,
+                ack_nr: connection.last_cumulative_data_ack_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection
+            .accept_fin_and_build_ack(&peer_fin, 30, 0, 4096)
+            .unwrap();
+        assert_eq!(connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(connection.last_acked_fin_seq_nr, None);
+
+        let guessed_fin_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 40,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 123,
+                seq_nr: 50,
+                ack_nr: connection.last_cumulative_data_ack_nr.wrapping_add(1),
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let valid_window_update = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 60,
+                wnd_size: 456,
+                ack_nr: connection.last_cumulative_data_ack_nr,
+                ..guessed_fin_ack.header
+            },
+            ..guessed_fin_ack.clone()
+        };
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, guessed_fin_ack, 50, 0, 4096)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "uTP zero-window update has wrong ACK number"
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(session.connection.last_acked_fin_seq_nr, None);
+        assert_eq!(session.connection.peer_wnd_size(), 4096);
+        assert_eq!(session.connection.last_activity_microseconds, 30);
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, valid_window_update, 70, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.peer_wnd_size(), 456);
+        assert_eq!(session.connection.last_activity_microseconds, 70);
+    }
+
+    #[tokio::test]
+    async fn bep29_crossed_fin_ack_waits_for_missing_peer_data_before_eof() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let local_fin = connection.send_fin(20, 0, 4096).unwrap();
+        let peer_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 41,
+                ack_nr: local_fin.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection
+            .accept_fin_and_build_ack(&peer_fin, 40, 0, 4096)
+            .unwrap();
+        let local_fin_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 50,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 50,
+                ack_nr: local_fin.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let missing_peer_data = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Data,
+                timestamp_microseconds: 70,
+                seq_nr: 40,
+                ..peer_fin.header
+            },
+            extensions: Vec::new(),
+            payload: vec![40],
+        };
+        let empty_missing_peer_data = UtpPacket {
+            payload: Vec::new(),
+            ..missing_peer_data.clone()
+        };
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, local_fin_ack, 60, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(session.connection.acknowledgement_number(), 39);
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, empty_missing_peer_data, 70, 0, 4096)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "uTP connected packet must be non-empty ST_DATA"
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(session.connection.acknowledgement_number(), 39);
+        assert_eq!(session.connection.last_activity_microseconds, 60);
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, missing_peer_data, 80, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::DataAndEof(vec![vec![40]])
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::Closed);
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_received_dispatcher_accepts_duplicate_fin_ack_at_sequence_zero() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        connection.next_seq_nr = u16::MAX;
+        let in_flight_data = connection.send_data(vec![1], 15, 0, 4096).unwrap();
+        assert_eq!(in_flight_data.header.seq_nr, u16::MAX);
+        let local_fin = connection.send_fin(20, 0, 4096).unwrap();
+        assert_eq!(local_fin.header.seq_nr, 0);
+        assert_eq!(connection.in_flight_data_packets(), 1);
+        connection.phase = UtpConnectionPhase::Closing;
+        connection.eof_pkt = Some(42);
+        let fin_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: local_fin.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection.accept_fin_ack_at(&fin_ack, 40).unwrap();
+        assert_eq!(connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(connection.last_cumulative_data_ack_nr, u16::MAX);
+        assert_eq!(connection.in_flight_data_packets(), 0);
+        assert_eq!(
+            connection.transmission_count(in_flight_data.header.seq_nr),
+            None
+        );
+        assert_eq!(connection.transmission_count(local_fin.header.seq_nr), None);
+        assert_eq!(
+            connection
+                .send_data(vec![2], 45, 0, 4096)
+                .unwrap_err()
+                .to_string(),
+            "uTP DATA requires a connected socket"
+        );
+
+        let invalid_duplicate_fin_ack = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 50,
+                wnd_size: 123,
+                ..fin_ack.header
+            },
+            extensions: vec![UtpExtension::Unknown {
+                extension_type: 0,
+                data: Vec::new(),
+            }],
+            ..fin_ack.clone()
+        };
+        let duplicate_fin_ack = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 70,
+                wnd_size: 123,
+                ..fin_ack.header
+            },
+            ..fin_ack
+        };
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+
+        assert_eq!(
+            process_session_packet(
+                &socket,
+                &mut session,
+                invalid_duplicate_fin_ack,
+                60,
+                0,
+                4096,
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "uTP extension type zero terminates the extension chain"
+        );
+        assert_eq!(session.connection.peer_wnd_size(), 4096);
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(session.connection.acknowledgement_number(), 39);
+        assert_eq!(session.connection.reply_microseconds(), 10);
+        assert_eq!(session.connection.last_activity_microseconds, 40);
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, duplicate_fin_ack, 90, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.peer_wnd_size(), 123);
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinReceived);
+        assert_eq!(session.connection.acknowledgement_number(), 39);
+        assert_eq!(session.connection.reply_microseconds(), 20);
+        assert_eq!(session.connection.last_activity_microseconds, 90);
+        assert_eq!(
+            session.connection.last_acked_fin_seq_nr,
+            Some(local_fin.header.seq_nr)
+        );
+
+        let reset = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Reset,
+                connection_id: session.connection.receive_connection_id,
+                timestamp_microseconds: 100,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 0,
+                seq_nr: 41,
+                ack_nr: 39,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        session.connection.accept_reset(&reset, 110).unwrap();
+        assert_eq!(session.connection.phase, UtpConnectionPhase::Reset);
+        assert_eq!(session.connection.last_acked_fin_seq_nr, None);
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_sent_and_closing_dispatcher_accept_delayed_data_state() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, handshake) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&handshake).unwrap();
+        let data = connection.send_data(vec![1], 20, 0, 4096).unwrap();
+        let data_ack = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: connection.receive_connection_id,
+                timestamp_microseconds: 30,
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+                seq_nr: 40,
+                ack_nr: data.header.seq_nr,
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        connection.accept_data_ack(&data_ack).unwrap();
+        let local_fin = connection.send_fin(40, 0, 4096).unwrap();
+        assert_ne!(data_ack.header.ack_nr, local_fin.header.seq_nr);
+
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+        let wrong_ack = UtpPacket {
+            header: UtpHeader {
+                ack_nr: data_ack.header.ack_nr.wrapping_sub(1),
+                ..data_ack.header
+            },
+            ..data_ack.clone()
+        };
+        assert_eq!(
+            process_session_packet(&socket, &mut session, wrong_ack, 50, 0, 4096)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "uTP zero-window update has wrong ACK number"
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinSent);
+
+        let fin_sent_update = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 50,
+                wnd_size: 123,
+                ..data_ack.header
+            },
+            ..data_ack.clone()
+        };
+        assert_eq!(
+            process_session_packet(&socket, &mut session, fin_sent_update, 60, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::FinSent);
+        assert_eq!(session.connection.peer_wnd_size(), 123);
+
+        let peer_fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                timestamp_microseconds: 70,
+                seq_nr: 40,
+                wnd_size: 123,
+                ..data_ack.header
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        session
+            .connection
+            .accept_fin_and_build_ack(&peer_fin, 80, 0, 4096)
+            .unwrap();
+        assert_eq!(session.connection.phase, UtpConnectionPhase::Closing);
+
+        let closing_update = UtpPacket {
+            header: UtpHeader {
+                timestamp_microseconds: 90,
+                wnd_size: 456,
+                seq_nr: 41,
+                ..data_ack.header
+            },
+            ..data_ack
+        };
+        assert_eq!(
+            process_session_packet(&socket, &mut session, closing_update, 100, 0, 4096)
+                .await
+                .unwrap(),
+            UtpSessionReceive::State
+        );
+        assert_eq!(session.connection.phase, UtpConnectionPhase::Closing);
+        assert_eq!(session.connection.peer_wnd_size(), 456);
+    }
+
+    #[tokio::test]
     async fn bep29_session_receive_driver_reports_peer_reset() {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let server_address = server.local_addr().unwrap();
@@ -6198,11 +10224,21 @@ mod tests {
         let (client_session, server_session) = tokio::join!(client_session, server_session);
         let mut client_session = client_session.unwrap();
         let mut server_session = server_session.unwrap();
+        server_session
+            .pending_receives
+            .push_back(UtpSessionReceive::Data(vec![b"stale".to_vec()]));
         let reset = client_session.connection.send_reset(300, 0, 4096).unwrap();
         client
             .send_to(&reset.encode().unwrap(), server_address)
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while server_session.packets.resets.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
 
         assert_eq!(
             receive_via_session_at(&server, &mut server_session, 310, 0, 4096)
@@ -6212,6 +10248,7 @@ mod tests {
             "uTP connection reset by peer"
         );
         assert_eq!(server_session.connection.phase, UtpConnectionPhase::Reset);
+        assert!(server_session.pending_receives.is_empty());
 
         client_handle.shutdown().await.unwrap();
         server_handle.shutdown().await.unwrap();
@@ -6352,8 +10389,10 @@ mod tests {
             server_address,
             &mut sender,
             data,
-            0,
-            4096,
+            UtpSendTestConfig {
+                timestamp_difference_microseconds: 0,
+                wnd_size: 4096,
+            },
             || clock_values.next().unwrap(),
             |_| Duration::from_millis(20),
         )
@@ -6364,5 +10403,288 @@ mod tests {
         assert_eq!(sender.consecutive_timeouts(), 0);
         assert_eq!(sender.packet_size(), 250);
         assert_eq!(sender.max_window(), 250);
+    }
+
+    #[test]
+    fn bep29_production_handshake_timing_uses_listener_arrival_instead_of_consumer_clock() {
+        let (mut connection, syn) = UtpConnection::initiate(7, 100_000, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 200_000, 0, 4096).unwrap();
+        let received = UtpReceivedPacket {
+            packet: state,
+            received_at_microseconds: 350_000,
+        };
+        let mut delayed_consumer_clock = || 900_000;
+
+        let observed_at = UtpHandshakeTiming::Arrival
+            .received_microseconds(&received, &mut delayed_consumer_clock);
+        connection
+            .complete_initiator_handshake_at(&received.packet, observed_at)
+            .unwrap();
+        connection.update_rtt(packet_rtt_milliseconds(
+            syn.header.timestamp_microseconds,
+            observed_at,
+        ));
+
+        assert_eq!(observed_at, 350_000);
+        assert_eq!(connection.reply_microseconds(), 150_000);
+        assert_eq!(connection.last_activity_microseconds, 350_000);
+        assert_eq!(connection.rtt_ms(), 31);
+    }
+
+    #[tokio::test]
+    async fn bep29_session_ack_window_counts_pending_stream_and_new_receive_payloads() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 8);
+        let (receiver, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 8).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let data = sender.send_data(vec![1; 4], 20, 0, 8).unwrap();
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection: receiver,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::from([UtpSessionReceive::Data(vec![vec![0; 3]])]),
+            stream_buffered_bytes: Some(Arc::new(AtomicUsize::new(2))),
+            route_cleanup: None,
+        };
+
+        assert_eq!(
+            process_session_packet(&socket, &mut session, data, 30, 0, 8)
+                .await
+                .unwrap(),
+            UtpSessionReceive::Data(vec![vec![1; 4]])
+        );
+        let mut buffer = [0_u8; 128];
+        let (length, _) = peer.recv_from(&mut buffer).await.unwrap();
+        let acknowledgement = UtpPacket::decode(&buffer[..length]).unwrap();
+        assert_eq!(acknowledgement.header.wnd_size, 0);
+    }
+
+    #[tokio::test]
+    async fn bep29_utp_stream_read_releases_buffered_receive_window() {
+        let buffered_bytes = Arc::new(AtomicUsize::new(5));
+        let terminal_state = Arc::new(AtomicU8::new(UTP_STREAM_OPEN));
+        let (window_updates, mut window_update_receiver) = mpsc::channel(1);
+        let (inner, mut driver) = tokio::io::duplex(8);
+        let mut stream = UtpStream {
+            inner,
+            buffered_bytes: Arc::clone(&buffered_bytes),
+            window_updates,
+            terminal_state,
+        };
+        driver.write_all(b"hello").await.unwrap();
+
+        let mut first = [0_u8; 2];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"he");
+        assert_eq!(buffered_bytes.load(Ordering::Acquire), 3);
+        assert_eq!(window_update_receiver.recv().await, Some(()));
+
+        let mut rest = [0_u8; 3];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"llo");
+        assert_eq!(buffered_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(window_update_receiver.recv().await, Some(()));
+    }
+
+    #[tokio::test]
+    async fn bep29_stream_consumption_builds_receive_window_update() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut peer_connection, syn) = UtpConnection::initiate(7, 0, 8);
+        let (mut local_connection, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 8).unwrap();
+        peer_connection
+            .complete_initiator_handshake(&state)
+            .unwrap();
+        let first_data = peer_connection.send_data(vec![1], 20, 0, 8).unwrap();
+        local_connection.accept_first_data(&first_data).unwrap();
+        assert_eq!(local_connection.take_received_payloads(), vec![vec![1]]);
+        let (_packets, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection: local_connection,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: Some(Arc::new(AtomicUsize::new(3))),
+            route_cleanup: None,
+        };
+
+        send_receive_window_update(&socket, &mut session, 8)
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 128];
+        let (length, _) = peer.recv_from(&mut buffer).await.unwrap();
+        let update = UtpPacket::decode(&buffer[..length]).unwrap();
+        assert_eq!(update.header.packet_type, UtpPacketType::State);
+        assert_eq!(update.header.wnd_size, 5);
+        peer_connection.accept_data_ack(&update).unwrap();
+        assert_eq!(peer_connection.peer_wnd_size(), 5);
+    }
+
+    #[tokio::test]
+    async fn bep29_utp_stream_surfaces_reset_before_buffered_bytes() {
+        let buffered_bytes = Arc::new(AtomicUsize::new(5));
+        let terminal_state = Arc::new(AtomicU8::new(UTP_STREAM_CONNECTION_RESET));
+        let (window_updates, _window_update_receiver) = mpsc::channel(1);
+        let (inner, mut driver) = tokio::io::duplex(8);
+        driver.write_all(b"stale").await.unwrap();
+        let mut stream = UtpStream {
+            inner,
+            buffered_bytes,
+            window_updates,
+            terminal_state,
+        };
+
+        let mut byte = [0_u8; 1];
+        let error = stream.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn bep29_full_stream_buffer_does_not_delay_peer_reset() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let server_address = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (server_handle, mut server_incoming, server_listener) =
+            spawn_utp_listener(Arc::clone(&server));
+        let (client_handle, _client_incoming, client_listener) =
+            spawn_utp_listener(Arc::clone(&client));
+
+        let server_session = accept_via_listener_at(
+            &server,
+            &server_handle,
+            &mut server_incoming,
+            40,
+            200,
+            0,
+            4096,
+        );
+        let client_session =
+            connect_via_listener_at(&client, &client_handle, server_address, 7, 100, 4096);
+        let (server_session, client_session) = tokio::join!(server_session, client_session);
+        let mut server_session = server_session.unwrap();
+        let mut client_session = client_session.unwrap();
+        server_session
+            .pending_receives
+            .push_back(UtpSessionReceive::Data(vec![vec![7; 8]]));
+        let mut stream = registered_session_into_stream(
+            Arc::clone(&server),
+            server_handle.clone(),
+            server_session,
+            4,
+        );
+        let buffered_bytes = Arc::clone(&stream.buffered_bytes);
+        let terminal_state = Arc::clone(&stream.terminal_state);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while buffered_bytes.load(Ordering::Acquire) < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let reset = client_session.connection.send_reset(300, 0, 4096).unwrap();
+        client
+            .send_to(&reset.encode().unwrap(), server_address)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while terminal_state.load(Ordering::Acquire) != UTP_STREAM_CONNECTION_RESET {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut byte = [0_u8; 1];
+        let error = stream.read_exact(&mut byte).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+
+        assert!(
+            client_handle
+                .unregister_session(client_session.key)
+                .await
+                .unwrap()
+        );
+        client_handle.shutdown().await.unwrap();
+        server_handle.shutdown().await.unwrap();
+        client_listener.await.unwrap();
+        server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_send_bytes_recovers_zero_congestion_window_after_idle_timeout() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 0;
+        sender.packet_size = UTP_MIN_PACKET_SIZE;
+        let (packet_sender, packet_receiver) = mpsc::channel(1);
+        let mut session = UtpRegisteredSession {
+            connection: sender,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+        let peer_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 256];
+            let (length, _) = peer.recv_from(&mut buffer).await.unwrap();
+            let data = UtpPacket::decode(&buffer[..length]).unwrap();
+            assert_eq!(data.payload, b"probe");
+            let acknowledgement = receiver
+                .accept_data_and_build_ack(&data, 200, 0, 4096)
+                .unwrap();
+            packet_sender
+                .send(UtpReceivedPacket {
+                    packet: acknowledgement,
+                    received_at_microseconds: 200,
+                })
+                .await
+                .unwrap();
+        });
+        let timeout_count = std::cell::Cell::new(0_u8);
+
+        assert_eq!(
+            send_bytes_via_session_with_clock(
+                &socket,
+                &mut session,
+                b"probe",
+                0,
+                4096,
+                || 100,
+                |_| {
+                    let count = timeout_count.get();
+                    timeout_count.set(count + 1);
+                    if count == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    }
+                },
+            )
+            .await
+            .unwrap(),
+            5
+        );
+        peer_task.await.unwrap();
+        assert!(session.connection.max_window() >= UTP_MIN_PACKET_SIZE);
+        assert_eq!(session.connection.in_flight_data_packets(), 0);
     }
 }

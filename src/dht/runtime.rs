@@ -60,6 +60,11 @@ pub struct BucketRefreshConfig {
     pub interval: Duration,
 }
 
+struct DhtRuntimeSchedules {
+    maintenance: Option<MaintenanceConfig>,
+    bucket_refresh: Option<BucketRefreshConfig>,
+}
+
 impl BucketRefreshConfig {
     pub fn bep5_default() -> Self {
         Self {
@@ -939,8 +944,10 @@ pub fn spawn_dht_runtime_with_options(
         seeds,
         Vec::new(),
         query_timeout,
-        maintenance,
-        bucket_refresh,
+        DhtRuntimeSchedules {
+            maintenance,
+            bucket_refresh,
+        },
     )
 }
 
@@ -958,8 +965,10 @@ pub fn spawn_dht_runtime_with_ipv6(
         seeds,
         Vec::new(),
         query_timeout,
-        None,
-        Some(BucketRefreshConfig::bep5_default()),
+        DhtRuntimeSchedules {
+            maintenance: None,
+            bucket_refresh: Some(BucketRefreshConfig::bep5_default()),
+        },
     )
 }
 
@@ -978,8 +987,10 @@ pub fn spawn_dht_runtime_with_ipv6_seeds(
         seeds,
         seeds6,
         query_timeout,
-        None,
-        Some(BucketRefreshConfig::bep5_default()),
+        DhtRuntimeSchedules {
+            maintenance: None,
+            bucket_refresh: Some(BucketRefreshConfig::bep5_default()),
+        },
     )
 }
 
@@ -990,9 +1001,12 @@ fn spawn_dht_runtime_with_sockets(
     seeds: Vec<CompactNode>,
     seeds6: Vec<CompactNode6>,
     query_timeout: Duration,
-    maintenance: Option<MaintenanceConfig>,
-    bucket_refresh: Option<BucketRefreshConfig>,
+    schedules: DhtRuntimeSchedules,
 ) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
+    let DhtRuntimeSchedules {
+        maintenance,
+        bucket_refresh,
+    } = schedules;
     let local_address = match socket
         .local_addr()
         .expect("bound DHT UDP socket must have a local address")
@@ -1609,11 +1623,13 @@ fn spawn_dht_runtime_with_sockets(
                                 &socket,
                                 incoming,
                                 source,
-                                &mut routing_table,
-                                &mut peer_store,
-                                &mut token_manager,
-                                local_node_id,
-                                unix_time_seconds(),
+                                IncomingQueryContext {
+                                    routing_table: &mut routing_table,
+                                    peer_store: &mut peer_store,
+                                    token_manager: &mut token_manager,
+                                    local_node_id,
+                                    now_seconds: unix_time_seconds(),
+                                },
                             )
                             .await
                             {
@@ -1946,42 +1962,39 @@ fn spawn_dht_runtime_with_sockets(
     (handle, task)
 }
 
+struct IncomingQueryContext<'a> {
+    routing_table: &'a mut RoutingTable,
+    peer_store: &'a mut PeerStore,
+    token_manager: &'a mut TokenManager,
+    local_node_id: NodeId,
+    now_seconds: u64,
+}
+
 #[cfg(test)]
 async fn serve_incoming_query(
     socket: &UdpSocket,
     encoded: &[u8],
     source: SocketAddrV4,
     transactions: &mut TransactionManager,
-    routing_table: &mut RoutingTable,
-    peer_store: &mut PeerStore,
-    token_manager: &mut TokenManager,
-    local_node_id: NodeId,
-    now_seconds: u64,
+    context: IncomingQueryContext<'_>,
 ) -> bool {
-    let incoming = classify_incoming_datagram(encoded, source, transactions, now_seconds);
-    serve_classified_incoming(
-        socket,
-        incoming,
-        source,
-        routing_table,
-        peer_store,
-        token_manager,
-        local_node_id,
-        now_seconds,
-    )
-    .await
+    let incoming = classify_incoming_datagram(encoded, source, transactions, context.now_seconds);
+    serve_classified_incoming(socket, incoming, source, context).await
 }
 
 async fn serve_classified_incoming(
     socket: &UdpSocket,
     incoming: IncomingKrpc,
     source: SocketAddrV4,
-    routing_table: &mut RoutingTable,
-    peer_store: &mut PeerStore,
-    token_manager: &mut TokenManager,
-    local_node_id: NodeId,
-    now_seconds: u64,
+    context: IncomingQueryContext<'_>,
 ) -> bool {
+    let IncomingQueryContext {
+        routing_table,
+        peer_store,
+        token_manager,
+        local_node_id,
+        now_seconds,
+    } = context;
     let query = match incoming {
         IncomingKrpc::Query(query) => query,
         IncomingKrpc::Error(response) => {
@@ -2066,6 +2079,9 @@ async fn receive_optional_datagram(
     }
 }
 
+// Keep independently owned actor state as short, explicit borrows across this
+// scheduling call instead of hiding multiple mutable borrows in a context bag.
+#[allow(clippy::too_many_arguments)]
 async fn schedule_maintenance(
     socket: &UdpSocket,
     transactions: &mut TransactionManager,
@@ -2143,10 +2159,10 @@ fn finish_scheduling_maintenance(
     batch.result.pinged += scheduled.pinged;
     batch.result.failed += scheduled.failed;
     batch.result.expired_peers += scheduled.expired_peers;
-    if batch.remaining == 0 {
-        if let Some(response) = batch.response.take() {
-            let _ = response.send(batch.result);
-        }
+    if batch.remaining == 0
+        && let Some(response) = batch.response.take()
+    {
+        let _ = response.send(batch.result);
     }
 }
 
@@ -2161,10 +2177,10 @@ fn finish_maintenance_ping(batch: Option<Arc<Mutex<MaintenanceBatch>>>, responde
         batch.result.failed += 1;
     }
     batch.remaining -= 1;
-    if batch.remaining == 0 {
-        if let Some(response) = batch.response.take() {
-            let _ = response.send(batch.result);
-        }
+    if batch.remaining == 0
+        && let Some(response) = batch.response.take()
+    {
+        let _ = response.send(batch.result);
     }
 }
 
@@ -2183,6 +2199,36 @@ mod tests {
     use crate::dht::krpc::KrpcMessage;
     use crate::dht::routing::{GOOD_NODE_WINDOW_SECONDS, NodeHealth};
     use crate::dht::token::TokenManager;
+
+    #[test]
+    fn maintenance_ping_sends_summary_only_after_last_result() {
+        let (response, mut result) = oneshot::channel();
+        let batch = Arc::new(Mutex::new(MaintenanceBatch {
+            remaining: 2,
+            result: MaintenanceResult {
+                pinged: 2,
+                ..MaintenanceResult::default()
+            },
+            response: Some(response),
+        }));
+
+        finish_maintenance_ping(Some(batch.clone()), true);
+        assert!(matches!(
+            result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        finish_maintenance_ping(Some(batch), false);
+        assert_eq!(
+            result.try_recv().unwrap(),
+            MaintenanceResult {
+                pinged: 2,
+                responded: 1,
+                failed: 1,
+                expired_peers: 0,
+            }
+        );
+    }
 
     #[test]
     fn bep5_bucket_refresh_config_uses_routing_stale_window() {
@@ -3632,18 +3678,22 @@ mod tests {
             info_hash,
             want: None,
         };
+        let mut transactions = TransactionManager::default();
+        let mut routing_table = RoutingTable::new([1; 20]);
 
         assert!(
             serve_incoming_query(
                 &actor_socket,
                 &query.encode().unwrap(),
                 source,
-                &mut TransactionManager::default(),
-                &mut RoutingTable::new([1; 20]),
-                &mut peer_store,
-                &mut token_manager,
-                [1; 20],
-                0,
+                &mut transactions,
+                IncomingQueryContext {
+                    routing_table: &mut routing_table,
+                    peer_store: &mut peer_store,
+                    token_manager: &mut token_manager,
+                    local_node_id: [1; 20],
+                    now_seconds: 0,
+                },
             )
             .await
         );

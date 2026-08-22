@@ -14,6 +14,27 @@ use crate::tracker::response::PeerInfo;
 static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PieceFileChunk {
+    file_index: usize,
+    file_offset: u64,
+    length: u64,
+}
+
+impl PieceFileChunk {
+    pub fn file_index(&self) -> usize {
+        self.file_index
+    }
+
+    pub fn file_offset(&self) -> u64 {
+        self.file_offset
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerSource {
@@ -61,14 +82,12 @@ pub struct FileItem {
     pub upload_speed: u64,
 
     #[serde(skip)]
-    pub piece_to_files_map: OnceCell<HashMap<u64, Vec<(usize, u64, u64)>>>,
+    pub piece_to_files_map: OnceCell<HashMap<u64, Vec<PieceFileChunk>>>,
 }
 
 impl FileItem {
     pub fn get_path(&self) -> Option<PathBuf> {
-        self.dir_path
-            .as_deref()
-            .map(|dir_path| PathBuf::from(dir_path))
+        self.dir_path.as_deref().map(PathBuf::from)
     }
 
     fn migrate_missing_piece_selection(&mut self) {
@@ -131,15 +150,15 @@ impl FileItem {
     }
 
     /// 构建 piece 到文件的映射
-    /// 返回 HashMap<piece_index, Vec<(file_index, file_offset, length)>>
-    fn build_piece_to_files_map(&self) -> HashMap<u64, Vec<(usize, u64, u64)>> {
+    /// 返回 piece index 到文件片段列表的映射。
+    fn build_piece_to_files_map(&self) -> HashMap<u64, Vec<PieceFileChunk>> {
         let mut map = HashMap::new();
         let piece_length = self.metainfo.info.piece_length as u64;
 
         match &self.metainfo.info.file_info {
             crate::metainfo::MetainfoFile::File(file_info) => {
                 // 单文件模式
-                let total_pieces = (file_info.length + piece_length - 1) / piece_length;
+                let total_pieces = file_info.length.div_ceil(piece_length);
                 for piece_idx in 0..total_pieces {
                     let piece_offset = piece_idx * piece_length;
                     let length = if piece_offset + piece_length > file_info.length {
@@ -147,7 +166,14 @@ impl FileItem {
                     } else {
                         piece_length
                     };
-                    map.insert(piece_idx, vec![(0, piece_offset, length)]);
+                    map.insert(
+                        piece_idx,
+                        vec![PieceFileChunk {
+                            file_index: 0,
+                            file_offset: piece_offset,
+                            length,
+                        }],
+                    );
                 }
             }
             crate::metainfo::MetainfoFile::Directory(dir_info) => {
@@ -163,11 +189,13 @@ impl FileItem {
                         let piece_remaining = piece_length - piece_offset_in_file;
                         let chunk_length = remaining_file_length.min(piece_remaining);
 
-                        map.entry(current_piece).or_insert_with(Vec::new).push((
-                            file_idx,
-                            file_offset,
-                            chunk_length,
-                        ));
+                        map.entry(current_piece)
+                            .or_insert_with(Vec::new)
+                            .push(PieceFileChunk {
+                                file_index: file_idx,
+                                file_offset,
+                                length: chunk_length,
+                            });
 
                         file_offset += chunk_length;
                         remaining_file_length -= chunk_length;
@@ -578,7 +606,7 @@ impl RuntimeDataManager {
             return Err("dir path is not a directory".into());
         }
 
-        let download_info_filename = format!("{}.rbittorrent", &file.metainfo.info.name);
+        let download_info_filename = format!("{}.rbittorrent", file.metainfo.info.name);
         let download_info_path = dir.join(&download_info_filename);
         if download_info_path.exists() {
             let buffer = tokio::fs::read(&download_info_path).await?;
@@ -711,7 +739,7 @@ impl FileManager {
         match &file.metainfo.info.file_info {
             MetainfoFile::File(inner) => {
                 let piece_size = if piece_idx == file.metainfo.info.pieces.len() as u64 - 1 {
-                    inner.length as u64
+                    inner.length
                         - (file.metainfo.info.pieces.len() - 1) as u64
                             * file.metainfo.info.piece_length as u64
                 } else {
@@ -742,27 +770,27 @@ impl FileManager {
                     .get(&piece_idx)
                     .ok_or("piece index out of range")?;
                 let mut piece_offset = 0u64;
-                let piece_size = chunks.iter().map(|(_, _, length)| *length).sum::<u64>();
+                let piece_size = chunks.iter().map(PieceFileChunk::length).sum::<u64>();
                 let mut piece = vec![0; usize::try_from(piece_size)?];
-                for (file_idx, file_offset, chunk_length) in chunks {
-                    if *file_idx >= inner.files.len() {
+                for chunk in chunks {
+                    if chunk.file_index >= inner.files.len() {
                         return Err("file index out of range".into());
                     }
-                    let file_info = &inner.files[*file_idx];
+                    let file_info = &inner.files[chunk.file_index];
                     if file_info.attributes.padding {
-                        piece_offset += *chunk_length;
-                    } else if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
+                        piece_offset += chunk.length;
+                    } else if let Some(file_path) = file.get_file_absolute_path(chunk.file_index) {
                         let mut file = tokio::fs::File::options()
                             .read(true)
                             .open(file_path)
                             .await?;
-                        file.seek(SeekFrom::Start(*file_offset)).await?;
+                        file.seek(SeekFrom::Start(chunk.file_offset)).await?;
                         file.read_exact(
                             &mut piece
-                                [piece_offset as usize..(piece_offset + *chunk_length) as usize],
+                                [piece_offset as usize..(piece_offset + chunk.length) as usize],
                         )
                         .await?;
-                        piece_offset += *chunk_length;
+                        piece_offset += chunk.length;
                     } else {
                         return Err("file path is none".into());
                     }
@@ -786,7 +814,7 @@ impl FileManager {
         match &file.metainfo.info.file_info {
             MetainfoFile::File(inner) => {
                 if piece_idx == file.metainfo.info.pieces.len() as u64 - 1 {
-                    let expect_size = inner.length as u64
+                    let expect_size = inner.length
                         - (file.metainfo.info.pieces.len() - 1) as u64
                             * file.metainfo.info.piece_length as u64;
                     if piece.len() as u64 != expect_size {
@@ -820,17 +848,17 @@ impl FileManager {
                     .get()
                     .ok_or("piece to files map is none")?;
                 let mut piece_offset = 0u64;
-                for (file_idx, file_offset, chunk_length) in piece_to_files_map
+                for chunk in piece_to_files_map
                     .get(&piece_idx)
                     .ok_or("piece index out of range")?
                 {
-                    if *file_idx >= inner.files.len() {
+                    if chunk.file_index >= inner.files.len() {
                         return Err("file index out of range".into());
                     }
-                    let file_info = &inner.files[*file_idx];
+                    let file_info = &inner.files[chunk.file_index];
                     if file_info.attributes.padding {
-                        piece_offset += *chunk_length;
-                    } else if let Some(file_path) = file.get_file_absolute_path(*file_idx) {
+                        piece_offset += chunk.length;
+                    } else if let Some(file_path) = file.get_file_absolute_path(chunk.file_index) {
                         if let Some(parent) = file_path.parent() {
                             tokio::fs::create_dir_all(parent).await?;
                         }
@@ -840,12 +868,12 @@ impl FileManager {
                             .truncate(false)
                             .open(file_path)
                             .await?;
-                        file.seek(SeekFrom::Start(*file_offset)).await?;
+                        file.seek(SeekFrom::Start(chunk.file_offset)).await?;
                         file.write_all(
-                            &piece[piece_offset as usize..(piece_offset + *chunk_length) as usize],
+                            &piece[piece_offset as usize..(piece_offset + chunk.length) as usize],
                         )
                         .await?;
-                        piece_offset += *chunk_length;
+                        piece_offset += chunk.length;
                     } else {
                         return Err("file path is none".into());
                     }
@@ -1069,8 +1097,10 @@ mod tests {
 
     #[cfg(unix)]
     fn bep47_symlink_file_item(root: &Path) -> FileItem {
-        let mut symlink_attributes = crate::metainfo::MetainfoFileAttributes::default();
-        symlink_attributes.symlink = true;
+        let symlink_attributes = crate::metainfo::MetainfoFileAttributes {
+            symlink: true,
+            ..Default::default()
+        };
         FileItem {
             id: "symlink-file".to_string(),
             metainfo: Metainfo {
@@ -1115,6 +1145,25 @@ mod tests {
             download_speed: 0,
             upload_speed: 0,
             piece_to_files_map: OnceCell::new(),
+        }
+    }
+
+    #[test]
+    fn single_file_piece_map_rounds_up_only_partial_final_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        for (length, piece_hashes, expected_lengths) in [
+            (0, vec![], vec![]),
+            (8, vec![[0; 20]; 2], vec![4, 4]),
+            (9, vec![[0; 20]; 3], vec![4, 4, 1]),
+        ] {
+            let file = single_file_item(temp_dir.path(), "pieces.bin", 4, piece_hashes, length);
+            let map = file.build_piece_to_files_map();
+            let actual_lengths = (0..map.len() as u64)
+                .map(|piece_index| map[&piece_index][0].length())
+                .collect::<Vec<_>>();
+
+            assert_eq!(actual_lengths, expected_lengths);
         }
     }
 
@@ -2073,8 +2122,10 @@ mod tests {
     #[tokio::test]
     async fn bep47_padding_bytes_remain_in_piece_space_without_creating_a_file() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let mut padding_attributes = crate::metainfo::MetainfoFileAttributes::default();
-        padding_attributes.padding = true;
+        let padding_attributes = crate::metainfo::MetainfoFileAttributes {
+            padding: true,
+            ..Default::default()
+        };
         let mut file = FileItem {
             id: "padding-file".to_string(),
             metainfo: Metainfo {

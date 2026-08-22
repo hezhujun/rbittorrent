@@ -460,6 +460,9 @@ pub async fn resolve_udp_tracker_url_for_source<R: UdpTrackerResolver>(
         .ok_or_else(|| "UDP tracker domain did not resolve to the source address family".into())
 }
 
+// The flat dependency list keeps transport, timeout, clock, DNS, and ID generation
+// independently replaceable in deterministic BEP 15 tests.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_udp<T, W, C, R, G>(
     client: &mut UdpTrackerClient,
     transport: &T,
@@ -545,15 +548,11 @@ fn parse_udp_tracker_host_and_port(tracker: &str) -> Result<(String, u16), Box<d
 }
 
 impl UdpTrackerTimeout for TokioUdpTrackerTimeout {
-    fn timeout<F>(
-        &self,
-        duration: Duration,
-        future: F,
-    ) -> impl Future<Output = Option<F::Output>> + Send
+    async fn timeout<F>(&self, duration: Duration, future: F) -> Option<F::Output>
     where
         F: Future + Send,
     {
-        async move { tokio::time::timeout(duration, future).await.ok() }
+        tokio::time::timeout(duration, future).await.ok()
     }
 }
 
@@ -564,12 +563,8 @@ impl UdpTrackerClock for SystemUdpTrackerClock {
 }
 
 impl UdpTrackerResolver for TokioUdpTrackerResolver {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> impl Future<Output = Result<Vec<SocketAddr>, Box<dyn Error>>> + Send {
-        async move { Ok(lookup_host((host, port)).await?.collect()) }
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Box<dyn Error>> {
+        Ok(lookup_host((host, port)).await?.collect())
     }
 }
 
@@ -632,18 +627,16 @@ async fn exchange_udp_tracker_datagram(
 }
 
 impl UdpTrackerTransport for TokioUdpTrackerTransport {
-    fn exchange(
+    async fn exchange(
         &self,
         tracker: SocketAddr,
         request: &[u8],
-    ) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
-        async move {
-            let source_ip = match tracker {
-                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            };
-            exchange_udp_tracker_datagram(tracker, source_ip, request).await
-        }
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let source_ip = match tracker {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        exchange_udp_tracker_datagram(tracker, source_ip, request).await
     }
 }
 
@@ -1260,6 +1253,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tokio_timeout_returns_output_or_none_at_deadline() {
+        let timeout = TokioUdpTrackerTimeout;
+
+        assert_eq!(
+            timeout.timeout(Duration::from_secs(1), async { 7 }).await,
+            Some(7)
+        );
+        assert_eq!(
+            timeout
+                .timeout(Duration::ZERO, std::future::pending::<u8>())
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn tokio_transport_exchanges_one_datagram_with_local_tracker() {
         let tracker = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let tracker_address = tracker.local_addr().unwrap();
@@ -1593,6 +1602,17 @@ mod tests {
         assert!(parse_udp_tracker_url("udp://127.0.0.1:0/announce").is_err());
         assert!(parse_udp_tracker_url("udp://tracker.example:6969/announce").is_err());
         assert!(parse_udp_tracker_url("udp://user@127.0.0.1:6969/announce").is_err());
+    }
+
+    #[tokio::test]
+    async fn tokio_resolver_resolves_localhost_with_requested_port() {
+        let addresses = TokioUdpTrackerResolver
+            .resolve("localhost", 6969)
+            .await
+            .unwrap();
+
+        assert!(!addresses.is_empty());
+        assert!(addresses.iter().all(|address| address.port() == 6969));
     }
 
     #[tokio::test]

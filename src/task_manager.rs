@@ -10,6 +10,7 @@ use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::FileManager;
 use crate::lsd::SharedLsdService;
 use crate::peer::session::SharedDownloadState;
+use crate::peer::transport::SharedUtpService;
 use crate::torrent_runner::{
     PreparedTorrent, prepare_torrent_with_dht_handle_and_services, run_prepared_torrent,
 };
@@ -43,6 +44,7 @@ pub struct TorrentTaskManager {
     dht_runtime: Option<DhtRuntimeHandle>,
     peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
     lsd_service: Arc<Mutex<Option<SharedLsdService>>>,
+    utp_service: Arc<Mutex<Option<SharedUtpService>>>,
 }
 
 impl TorrentTaskManager {
@@ -56,6 +58,7 @@ impl TorrentTaskManager {
             dht_runtime: Some(dht_runtime),
             peer_listener: Arc::default(),
             lsd_service: Arc::default(),
+            utp_service: Arc::default(),
         }
     }
 
@@ -65,6 +68,7 @@ impl TorrentTaskManager {
             dht_runtime: None,
             peer_listener: Arc::new(Mutex::new(Some(peer_listener))),
             lsd_service: Arc::default(),
+            utp_service: Arc::default(),
         }
     }
 
@@ -139,12 +143,14 @@ impl TorrentTaskManager {
     ) -> Result<String, String> {
         let peer_listener = self.peer_listener().await?;
         let lsd_service = self.lsd_service(&peer_listener).await?;
+        let utp_service = self.utp_service(&peer_listener).await?;
         let prepared = prepare_torrent_with_dht_handle_and_services(
             source,
             download_directory,
             self.dht_runtime.clone(),
             peer_listener,
             Some(lsd_service),
+            Some(utp_service),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -185,6 +191,29 @@ impl TorrentTaskManager {
         .await
         .map_err(|error| format!("failed to bind shared LSD service: {error}"))?;
         *lsd_service = Some(service.clone());
+        Ok(service)
+    }
+
+    async fn utp_service(
+        &self,
+        peer_listener: &crate::peer::session::SharedPeerListener,
+    ) -> Result<SharedUtpService, String> {
+        let mut utp_service = self.utp_service.lock().await;
+        if let Some(service) = utp_service.as_ref() {
+            return Ok(service.clone());
+        }
+        let listener_address = peer_listener
+            .local_addr()
+            .map_err(|error| format!("failed to read peer listener address: {error}"))?;
+        let service = SharedUtpService::bind_with_inbound_router(
+            listener_address,
+            peer_listener.router(),
+            peer_listener.handshake_timeout(),
+            1024 * 1024,
+        )
+        .await
+        .map_err(|error| format!("failed to bind shared uTP service: {error}"))?;
+        *utp_service = Some(service.clone());
         Ok(service)
     }
 
@@ -236,16 +265,19 @@ impl TorrentTaskManager {
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().await;
-        let entry = tasks
-            .get_mut(id)
-            .ok_or_else(|| "torrent task was not found".to_string())?;
-        if entry.status != TorrentTaskStatus::Running {
-            return Err("torrent task is not running".to_string());
-        }
-        entry.status = TorrentTaskStatus::Stopping;
-        entry
-            .shutdown
+        let (shutdown, shared_state) = {
+            let mut tasks = self.tasks.lock().await;
+            let entry = tasks
+                .get_mut(id)
+                .ok_or_else(|| "torrent task was not found".to_string())?;
+            if entry.status != TorrentTaskStatus::Running {
+                return Err("torrent task is not running".to_string());
+            }
+            entry.status = TorrentTaskStatus::Stopping;
+            (entry.shutdown.clone(), Arc::clone(&entry.shared_state))
+        };
+        shared_state.lock().await.publish_transfer_stats();
+        shutdown
             .send(true)
             .map_err(|_| "torrent task shutdown receiver was dropped".to_string())
     }
@@ -363,6 +395,168 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn manager_reuses_one_utp_service_for_all_torrents() {
+        let manager = TorrentTaskManager::new();
+        let listener = manager.peer_listener().await.unwrap();
+
+        let first = manager.utp_service(&listener).await.unwrap();
+        let second = manager.utp_service(&listener).await.unwrap();
+
+        assert_eq!(first.local_addr().unwrap(), second.local_addr().unwrap());
+        assert_eq!(
+            manager
+                .utp_service
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            first.local_addr().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_shared_utp_service_routes_inbound_peer_by_info_hash() {
+        let manager = TorrentTaskManager::new();
+        let peer_listener = manager.peer_listener().await.unwrap();
+        let mut routed = peer_listener.register([0x44; 20], 1).await.unwrap();
+        let utp_service = manager.utp_service(&peer_listener).await.unwrap();
+        assert_eq!(
+            utp_service.local_addr().unwrap().port(),
+            peer_listener.local_addr().unwrap().port()
+        );
+        let client_socket = Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let (client_listener, client_incoming, client_listener_task) =
+            crate::utp::spawn_utp_listener(Arc::clone(&client_socket));
+        drop(client_incoming);
+        let utp_address = std::net::SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            utp_service.local_addr().unwrap().port(),
+        );
+        let mut stream = crate::utp::connect_stream_via_listener(
+            Arc::clone(&client_socket),
+            client_listener.clone(),
+            utp_address,
+            4096,
+        )
+        .await
+        .unwrap();
+        let handshake = crate::peer::handshake::Handshake {
+            reserved: [0; 8],
+            info_hash: [0x44; 20],
+            peer_id: *b"-RB0001-REMOTE-PEER1",
+        };
+        handshake.write_to(&mut stream).await.unwrap();
+
+        let inbound = tokio::time::timeout(std::time::Duration::from_secs(1), routed.recv())
+            .await
+            .expect("shared uTP listener did not route inbound handshake")
+            .unwrap();
+        assert_eq!(inbound.handshake, handshake);
+        assert!(matches!(
+            inbound.stream,
+            crate::peer::transport::PeerTransport::Utp(_)
+        ));
+
+        drop(stream);
+        tokio::task::yield_now().await;
+        client_listener.shutdown().await.unwrap();
+        client_listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_shared_ipv6_utp_service_routes_inbound_peer_by_info_hash() {
+        let peer_listener = crate::peer::session::SharedPeerListener::bind(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            &[0],
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let manager = TorrentTaskManager::with_peer_listener(peer_listener.clone());
+        let mut routed = peer_listener.register([0x66; 20], 1).await.unwrap();
+        let utp_service = manager.utp_service(&peer_listener).await.unwrap();
+        assert_eq!(
+            utp_service.local_addr().unwrap().port(),
+            peer_listener.local_addr().unwrap().port()
+        );
+        assert!(utp_service.local_addr().unwrap().is_ipv6());
+        let client_socket = Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let (client_listener, client_incoming, client_listener_task) =
+            crate::utp::spawn_utp_listener(Arc::clone(&client_socket));
+        drop(client_incoming);
+        let utp_address = std::net::SocketAddr::new(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            utp_service.local_addr().unwrap().port(),
+        );
+        let mut stream = crate::utp::connect_stream_via_listener(
+            Arc::clone(&client_socket),
+            client_listener.clone(),
+            utp_address,
+            4096,
+        )
+        .await
+        .unwrap();
+        let handshake = crate::peer::handshake::Handshake {
+            reserved: [0; 8],
+            info_hash: [0x66; 20],
+            peer_id: *b"-RB0001-IPV6--PEER1X",
+        };
+        handshake.write_to(&mut stream).await.unwrap();
+
+        let inbound = tokio::time::timeout(std::time::Duration::from_secs(1), routed.recv())
+            .await
+            .expect("shared IPv6 uTP listener did not route inbound handshake")
+            .unwrap();
+        assert_eq!(inbound.handshake, handshake);
+        assert!(matches!(
+            inbound.stream,
+            crate::peer::transport::PeerTransport::Utp(_)
+        ));
+
+        drop(stream);
+        tokio::task::yield_now().await;
+        client_listener.shutdown().await.unwrap();
+        client_listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_manager_releases_shared_utp_port() {
+        let manager = TorrentTaskManager::new();
+        let peer_listener = manager.peer_listener().await.unwrap();
+        let utp_service = manager.utp_service(&peer_listener).await.unwrap();
+        let address = utp_service.local_addr().unwrap();
+
+        drop(utp_service);
+        drop(peer_listener);
+        drop(manager);
+
+        let rebound = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                match tokio::net::UdpSocket::bind(address).await {
+                    Ok(socket) => return socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("failed to rebind released uTP port: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("shared uTP listener retained its UDP port after manager drop");
+        assert_eq!(rebound.local_addr().unwrap(), address);
+    }
+
     async fn wait_for_status(manager: &TorrentTaskManager, id: &str, expected: TorrentTaskStatus) {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
@@ -461,6 +655,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manager_publishes_latest_transfer_stats_before_shutdown() {
+        let manager = TorrentTaskManager::new();
+        let configured = Arc::new(tokio::sync::Notify::new());
+        let (stats_sender, mut stats_receiver) =
+            watch::channel(crate::tracker::request_param::TrackerTransferStats {
+                downloaded: 0,
+                uploaded: 0,
+                left: 1,
+            });
+        manager
+            .start("finishing".to_string(), file_manager("finishing"), {
+                let configured = Arc::clone(&configured);
+                move |shared_state, shutdown| async move {
+                    {
+                        let mut shared = shared_state.lock().await;
+                        shared.configure_service(None, None, stats_sender);
+                        shared.file_manager.file_mut().downloaded = 1;
+                        shared.file_manager.file_mut().left = 0;
+                    }
+                    configured.notify_one();
+                    let mut shutdown = shutdown.subscribe();
+                    if !*shutdown.borrow() {
+                        shutdown
+                            .changed()
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        configured.notified().await;
+
+        manager.stop("finishing").await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), stats_receiver.changed())
+            .await
+            .expect("stop should publish current transfer stats")
+            .unwrap();
+        assert_eq!(stats_receiver.borrow().downloaded, 1);
+        assert_eq!(stats_receiver.borrow().left, 0);
+        wait_for_status(&manager, "finishing", TorrentTaskStatus::Stopped).await;
+    }
+
+    #[tokio::test]
     async fn manager_rejects_duplicate_active_task_and_records_failure() {
         let manager = TorrentTaskManager::new();
         let release = Arc::new(tokio::sync::Notify::new());
@@ -535,6 +775,7 @@ mod tests {
                     port: 6881,
                 }],
                 listener,
+                outbound_connector: crate::peer::transport::OutboundPeerConnector::tcp_only(),
                 routed_inbound,
                 info_hash: [0; 20],
                 local_peer_id: [1; 20],

@@ -6,3 +6,5 @@
 /tools/bep03-lab/bep03-fixture.torrent
 /tools/bep03-lab/bep12-fixture.torrent
 /tools/bep03-lab/bep15-fixture.torrent
+.codegraph/
+.codegraph-cache/

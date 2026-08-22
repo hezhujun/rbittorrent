@@ -246,8 +246,10 @@ mod tests {
     #[test]
     fn bep47_piece_plan_prefills_and_skips_blocks_fully_inside_padding() {
         let piece_length = 32 * 1024;
-        let mut padding_attributes = MetainfoFileAttributes::default();
-        padding_attributes.padding = true;
+        let padding_attributes = MetainfoFileAttributes {
+            padding: true,
+            ..Default::default()
+        };
         let mut expected_piece = vec![b'x'];
         expected_piece.resize(piece_length, 0);
         let info = MetainfoContent {
