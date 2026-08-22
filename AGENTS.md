@@ -27,7 +27,7 @@
 
 ## 当前阶段
 
-详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 已全部完成并提交；首轮集中 Clippy 重构及 BEP 29 生产下载接入已完成。TCP/uTP 通过 `PeerTransport` 复用同一 peer lifecycle，出站策略为 uTP 优先、TCP 回退；`TorrentTaskManager` 内所有 torrent 共用一个 UDP socket/listener actor，该 UDP listener 与共享 TCP listener 使用同一端口，并在入站 uTP handshake 后按 raw info hash 路由到 torrent。取消中的 SYN route、peer keep-alive、未知入站 torrent、listener 释放与完成/停止 announce 竞态均有回归测试。严格 `cargo clippy --all-targets -- -D warnings` 已零 warning；默认测试现有 869 个 lib 测试和 44 个 binary/集成测试，新增离线双向 uTP stream soak 已通过；完整回归当前仅被既有 `multi_torrent_download_test` manifest 竞态阻挡。ignored WebTorrent/`utp-native` 实战也已通过。当前进入独立 uTP 测试加固阶段；公网 DHT bootstrap 继续暂缓。
+详细状态和路线见 `docs/learning-roadmap.md`。本地计划内 16 个 BEP 已全部完成并提交；首轮集中 Clippy 重构及 BEP 29 生产下载接入已完成。TCP/uTP 通过 `PeerTransport` 复用同一 peer lifecycle，出站策略为 uTP 优先、TCP 回退；`TorrentTaskManager` 内所有 torrent 共用一个 UDP socket/listener actor，该 UDP listener 与共享 TCP listener 使用同一端口，并在入站 uTP handshake 后按 raw info hash 路由到 torrent。取消中的 SYN route、peer keep-alive、未知入站 torrent、listener 释放与完成/停止 announce 竞态均有回归测试。严格 `cargo clippy --all-targets -- -D warnings` 已零 warning；完整默认回归现有 870 个 lib 测试和 44 个 binary/集成测试通过。离线双向 uTP stream soak 已提升为 1 MiB/方向并在约 0.29 秒完成；ignored WebTorrent/`utp-native` 实战也已通过。当前进入独立 uTP 测试加固阶段；公网 DHT bootstrap 继续暂缓。
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 

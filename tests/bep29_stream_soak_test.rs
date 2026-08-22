@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 const RECEIVE_WINDOW: u32 = 1024 * 1024;
-const PAYLOAD_LENGTH: usize = 256 * 1024;
+const PAYLOAD_LENGTH: usize = 1024 * 1024;
 
 fn deterministic_payload(seed: u8) -> Vec<u8> {
     (0..PAYLOAD_LENGTH)

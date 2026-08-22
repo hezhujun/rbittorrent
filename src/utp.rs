@@ -439,7 +439,7 @@ impl UtpConnection {
             consecutive_timeouts: 0,
             packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             maximum_packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
-            max_window: wnd_size as usize,
+            max_window: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             peer_wnd_size: usize::MAX,
             reply_microseconds: 0,
             delay_samples: VecDeque::new(),
@@ -502,7 +502,7 @@ impl UtpConnection {
             consecutive_timeouts: 0,
             packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             maximum_packet_size: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
-            max_window: wnd_size as usize,
+            max_window: (wnd_size as usize).min(UTP_DEFAULT_MAX_PAYLOAD_SIZE),
             peer_wnd_size: syn.header.wnd_size as usize,
             reply_microseconds: 0,
             delay_samples: VecDeque::new(),
@@ -4648,6 +4648,7 @@ mod tests {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
         sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 4096;
         for payload in [&b"two"[..], &b"three"[..], &b"four"[..], &b"five"[..]] {
             sender.send_data(payload.to_vec(), 0, 0, 4096).unwrap();
         }
@@ -4685,6 +4686,7 @@ mod tests {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
         sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 4096;
         for payload in 2_u8..=6 {
             sender.send_data(vec![payload], 0, 0, 4096).unwrap();
         }
@@ -4973,6 +4975,7 @@ mod tests {
             let (mut sender, syn) = UtpConnection::initiate(7, 0, 4000);
             let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4000).unwrap();
             sender.complete_initiator_handshake(&state).unwrap();
+            sender.max_window = 4000;
             sender
         }
 
@@ -5654,6 +5657,7 @@ mod tests {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
         sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 4096;
         let data = sender
             .send_data(vec![1; UTP_DEFAULT_MAX_PAYLOAD_SIZE], 100_000, 0, 4096)
             .unwrap();
@@ -6214,6 +6218,27 @@ mod tests {
     }
 
     #[test]
+    fn bep29_large_receive_window_starts_with_one_packet_congestion_window() {
+        let receive_window = UTP_STREAM_BUFFER_CAPACITY as u32;
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, receive_window);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, receive_window).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+
+        let batch = sender
+            .queue_bytes(
+                &vec![0; UTP_DEFAULT_MAX_PAYLOAD_SIZE * 2],
+                10,
+                0,
+                receive_window,
+            )
+            .unwrap();
+
+        assert_eq!(sender.max_window(), UTP_DEFAULT_MAX_PAYLOAD_SIZE);
+        assert_eq!(batch.bytes_queued(), UTP_DEFAULT_MAX_PAYLOAD_SIZE);
+        assert_eq!(batch.packets().len(), 1);
+    }
+
+    #[test]
     fn bep29_stream_queue_pauses_on_zero_window_and_rejects_closed_socket() {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 10);
         let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 0).unwrap();
@@ -6242,6 +6267,7 @@ mod tests {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (_, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
         sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 4096;
         sender
             .send_data(b"oldest".to_vec(), 100_000, 0, 4096)
             .unwrap();
