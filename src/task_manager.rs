@@ -276,10 +276,24 @@ impl TorrentTaskManager {
             entry.status = TorrentTaskStatus::Stopping;
             (entry.shutdown.clone(), Arc::clone(&entry.shared_state))
         };
-        shared_state.lock().await.publish_transfer_stats();
-        shutdown
+        let persistence_snapshot = {
+            let shared_state = shared_state.lock().await;
+            shared_state.publish_transfer_stats();
+            shared_state.persistence_snapshot()
+        };
+        let persistence_result = if let Some((runtime_data_manager, file)) = persistence_snapshot {
+            runtime_data_manager
+                .save_file_state(&file)
+                .await
+                .map_err(|error| format!("failed to checkpoint torrent state: {error}"))
+        } else {
+            Ok(())
+        };
+        let shutdown_result = shutdown
             .send(true)
-            .map_err(|_| "torrent task shutdown receiver was dropped".to_string())
+            .map_err(|_| "torrent task shutdown receiver was dropped".to_string());
+        persistence_result?;
+        shutdown_result
     }
 
     pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
@@ -698,6 +712,62 @@ mod tests {
         assert_eq!(stats_receiver.borrow().downloaded, 1);
         assert_eq!(stats_receiver.borrow().left, 0);
         wait_for_status(&manager, "finishing", TorrentTaskStatus::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn manager_checkpoints_latest_file_state_before_shutdown() {
+        let manager = TorrentTaskManager::new();
+        let temp_dir = tempdir().unwrap();
+        let data_path = temp_dir.path().join(".rbittorrent/files.json");
+        let runtime_data_manager = Arc::new(crate::file_manager::RuntimeDataManager::new(
+            data_path.to_string_lossy().into_owned(),
+        ));
+        let mut file_manager = file_manager("checkpoint");
+        file_manager.file_mut().dir_path = Some(temp_dir.path().to_string_lossy().into_owned());
+        runtime_data_manager
+            .save_file_state(file_manager.file())
+            .await
+            .unwrap();
+
+        manager
+            .start(
+                "checkpoint".to_string(),
+                file_manager,
+                |_, shutdown| async move {
+                    let mut shutdown = shutdown.subscribe();
+                    shutdown
+                        .wait_for(|stopping| *stopping)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let shared_state = manager.shared_state("checkpoint").await.unwrap();
+            let mut shared = shared_state.lock().await;
+            let (stats_sender, _) =
+                watch::channel(crate::tracker::request_param::TrackerTransferStats {
+                    downloaded: 0,
+                    uploaded: 0,
+                    left: 1,
+                });
+            shared.configure_service(None, Some(Arc::clone(&runtime_data_manager)), stats_sender);
+            shared.file_manager.file_mut().downloaded = 1;
+            shared.file_manager.file_mut().left = 0;
+            shared.file_manager.file_mut().finished_pieces[0] = true;
+            shared.file_manager.file_mut().verified_pieces[0] = true;
+        }
+
+        manager.stop("checkpoint").await.unwrap();
+
+        let mut persisted =
+            crate::file_manager::RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        persisted.load_data().await.unwrap();
+        let file = persisted.files.get("checkpoint").unwrap();
+        assert_eq!(file.left, 0);
+        assert_eq!(file.verified_pieces, vec![true]);
     }
 
     #[tokio::test]

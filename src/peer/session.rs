@@ -485,6 +485,17 @@ impl SharedDownloadState {
         }
     }
 
+    pub(crate) fn persistence_snapshot(
+        &self,
+    ) -> Option<(std::sync::Arc<RuntimeDataManager>, FileItem)> {
+        self.runtime_data_manager.as_ref().map(|manager| {
+            (
+                std::sync::Arc::clone(manager),
+                self.file_manager.file().clone(),
+            )
+        })
+    }
+
     fn new_with_transfer_stats(
         file: FileItem,
         verified_metadata: Option<std::sync::Arc<[u8]>>,
