@@ -454,6 +454,12 @@ pub enum MetainfoDocument {
         info_hash: [u8; 32],
         wire_info_hash: [u8; 20],
     },
+    Hybrid {
+        metainfo_v1: Metainfo,
+        metainfo_v2: MetainfoV2,
+        v1_info_hash: [u8; 20],
+        v2_info_hash: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -495,12 +501,25 @@ impl MetainfoDocument {
                 info_hash: Metainfo::calculate_info_hash(encoded)?,
             }),
             MetainfoVersion::V2 => {
-                let info_hash = Metainfo::calculate_v2_info_hash(encoded)?;
-                Ok(Self::V2 {
-                    metainfo: MetainfoV2::try_from(decoded)?,
-                    info_hash,
-                    wire_info_hash: Metainfo::truncate_v2_info_hash(info_hash),
-                })
+                let v2_info_hash = Metainfo::calculate_v2_info_hash(encoded)?;
+                let metainfo_v2 = MetainfoV2::try_from(decoded.clone())?;
+                let is_hybrid = matches!(strict_bittorrent_value(raw_info.clone())?, BittorrentValue::Dict(ref info) if info.contains_key("pieces"));
+                if is_hybrid {
+                    let metainfo_v1 = parse_hybrid_v1_view(decoded)?;
+                    validate_hybrid_file_alignment(&metainfo_v1, &metainfo_v2)?;
+                    Ok(Self::Hybrid {
+                        metainfo_v1,
+                        metainfo_v2,
+                        v1_info_hash: Metainfo::calculate_info_hash(encoded)?,
+                        v2_info_hash,
+                    })
+                } else {
+                    Ok(Self::V2 {
+                        metainfo: metainfo_v2,
+                        info_hash: v2_info_hash,
+                        wire_info_hash: Metainfo::truncate_v2_info_hash(v2_info_hash),
+                    })
+                }
             }
         }
     }
@@ -509,8 +528,70 @@ impl MetainfoDocument {
         match self {
             Self::V1 { info_hash, .. } => TorrentIdentity::V1(*info_hash),
             Self::V2 { info_hash, .. } => TorrentIdentity::V2(*info_hash),
+            Self::Hybrid {
+                v1_info_hash,
+                v2_info_hash,
+                ..
+            } => TorrentIdentity::Hybrid {
+                v1: *v1_info_hash,
+                v2: *v2_info_hash,
+            },
         }
     }
+}
+
+fn parse_hybrid_v1_view(decoded: BencodeValue) -> Result<Metainfo, Box<dyn std::error::Error>> {
+    let mut metainfo = strict_bittorrent_value(decoded)?;
+    let BittorrentValue::Dict(top_level) = &mut metainfo else {
+        return Err("metainfo must be a dictionary".into());
+    };
+    let BittorrentValue::Dict(info) = top_level.get_mut("info").ok_or("info not found")? else {
+        return Err("info must be a dictionary".into());
+    };
+    info.remove("meta version");
+    info.remove("file tree");
+    Metainfo::try_from(metainfo)
+}
+
+fn validate_hybrid_file_alignment(
+    metainfo_v1: &Metainfo,
+    metainfo_v2: &MetainfoV2,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if metainfo_v1.info.piece_length as u64 != metainfo_v2.info.piece_length {
+        return Err("hybrid v1 and v2 piece lengths must match".into());
+    }
+    let MetainfoFile::Directory(directory) = &metainfo_v1.info.file_info else {
+        return Err("hybrid v1 file view must use multi-file mode".into());
+    };
+    let mut offset = 0_u64;
+    let mut regular_files = Vec::new();
+    for file in &directory.files {
+        if file.attributes.padding {
+            offset = offset
+                .checked_add(file.length)
+                .ok_or("torrent total length overflow")?;
+            continue;
+        }
+        if file.attributes.symlink {
+            return Err("hybrid v1 file view must not contain symlinks".into());
+        }
+        if !offset.is_multiple_of(metainfo_v2.info.piece_length) {
+            return Err("hybrid files must start at piece boundaries".into());
+        }
+        regular_files.push((&file.path, file.length));
+        offset = offset
+            .checked_add(file.length)
+            .ok_or("torrent total length overflow")?;
+    }
+    if regular_files.len() != metainfo_v2.info.files.len()
+        || regular_files
+            .iter()
+            .zip(&metainfo_v2.info.files)
+            .any(|((path, length), v2)| **path != v2.path || *length != v2.length)
+    {
+        return Err("hybrid v1 and v2 file views must match".into());
+    }
+    Ok(())
 }
 
 impl TryFrom<BencodeValue> for MetainfoV2 {
@@ -1676,6 +1757,127 @@ mod tests {
                 BittorrentValue::Integer(32 * 1024),
             ),
         ]))
+    }
+
+    fn hybrid_metainfo(include_padding: bool, v2_second_length: i64) -> Vec<u8> {
+        let mut v1_files = vec![BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_owned(), BittorrentValue::Integer(1)),
+            (
+                "path".to_owned(),
+                BittorrentValue::List(vec![BittorrentValue::Bytes(b"a.bin".to_vec())]),
+            ),
+        ]))];
+        if include_padding {
+            v1_files.push(BittorrentValue::Dict(BTreeMap::from([
+                ("attr".to_owned(), BittorrentValue::Bytes(b"p".to_vec())),
+                ("length".to_owned(), BittorrentValue::Integer(16_383)),
+                (
+                    "path".to_owned(),
+                    BittorrentValue::List(vec![
+                        BittorrentValue::Bytes(b".pad".to_vec()),
+                        BittorrentValue::Bytes(b"16383".to_vec()),
+                    ]),
+                ),
+            ])));
+        }
+        v1_files.push(BittorrentValue::Dict(BTreeMap::from([
+            ("length".to_owned(), BittorrentValue::Integer(1)),
+            (
+                "path".to_owned(),
+                BittorrentValue::List(vec![BittorrentValue::Bytes(b"b.bin".to_vec())]),
+            ),
+        ])));
+        let info = BittorrentValue::Dict(BTreeMap::from([
+            (
+                "file tree".to_owned(),
+                BittorrentValue::Dict(BTreeMap::from([
+                    (
+                        "a.bin".to_owned(),
+                        v2_file_properties(1, Some([0xaa; 32].to_vec())),
+                    ),
+                    (
+                        "b.bin".to_owned(),
+                        v2_file_properties(v2_second_length, Some([0xbb; 32].to_vec())),
+                    ),
+                ])),
+            ),
+            ("files".to_owned(), BittorrentValue::List(v1_files)),
+            ("meta version".to_owned(), BittorrentValue::Integer(2)),
+            (
+                "name".to_owned(),
+                BittorrentValue::Bytes(b"bundle".to_vec()),
+            ),
+            (
+                "piece length".to_owned(),
+                BittorrentValue::Integer(16 * 1024),
+            ),
+            (
+                "pieces".to_owned(),
+                BittorrentValue::Bytes(vec![0; if include_padding { 40 } else { 20 }]),
+            ),
+        ]));
+        BencodeValue::from(BittorrentValue::Dict(BTreeMap::from([
+            (
+                "announce".to_owned(),
+                BittorrentValue::Bytes(b"http://tracker.example/announce".to_vec()),
+            ),
+            ("info".to_owned(), info),
+            (
+                "piece layers".to_owned(),
+                BittorrentValue::Dict(BTreeMap::new()),
+            ),
+        ])))
+        .encode()
+    }
+
+    #[test]
+    fn hybrid_metainfo_preserves_v1_and_v2_identities() {
+        let encoded = hybrid_metainfo(true, 1);
+        let document = MetainfoDocument::parse(&encoded).unwrap();
+        let identity = document.identity();
+        let MetainfoDocument::Hybrid {
+            metainfo_v1,
+            metainfo_v2,
+            v1_info_hash,
+            v2_info_hash,
+        } = document
+        else {
+            panic!("expected hybrid metainfo")
+        };
+
+        assert_eq!(
+            v1_info_hash,
+            Metainfo::calculate_info_hash(&encoded).unwrap()
+        );
+        assert_eq!(
+            v2_info_hash,
+            Metainfo::calculate_v2_info_hash(&encoded).unwrap()
+        );
+        assert_eq!(metainfo_v1.info.pieces.len(), 2);
+        assert_eq!(metainfo_v2.info.files.len(), 2);
+        assert_eq!(
+            identity,
+            TorrentIdentity::Hybrid {
+                v1: v1_info_hash,
+                v2: v2_info_hash,
+            }
+        );
+    }
+
+    #[test]
+    fn hybrid_metainfo_rejects_mismatched_file_views_and_missing_alignment_padding() {
+        assert_eq!(
+            MetainfoDocument::parse(&hybrid_metainfo(true, 2))
+                .unwrap_err()
+                .to_string(),
+            "hybrid v1 and v2 file views must match"
+        );
+        assert_eq!(
+            MetainfoDocument::parse(&hybrid_metainfo(false, 1))
+                .unwrap_err()
+                .to_string(),
+            "hybrid files must start at piece boundaries"
+        );
     }
 
     #[test]

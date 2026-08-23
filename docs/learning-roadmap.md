@@ -931,5 +931,6 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 接入纯 v2 magnet metadata 与在线 hash tree：tracker/DHT/`x.pe` 提供 metadata peer，BEP 9 raw `info` 以完整 SHA-256 校验；多-piece 文件按最多 512 个 hash 的对齐块发送 BEP 52 `hash request`，每块用 uncle proof 验证到 `pieces root`，全部文件通过后才完成 `MetainfoV2Skeleton` 并进入既有 v2 runner。mock tracker + 真实 TCP metadata/hash peer 端到端通过。
 - [x] 为 v2 magnet 增加已验证 metadata/piece-layers 原子缓存：文件名使用完整 32 字节身份，加载时重新校验 raw `info` 的 SHA-256、重复 layer 与 metainfo 结构；真实 TCP peer 首次退出后，第二次 prepare 已验证无需重新连接 metadata peer 即可恢复 hash tree。
 - [x] 完成 `urn:btmh` 默认回归收尾：926 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 978 个；并行全量曾有两个既有 magnet 恢复用例超时，整个 target 单独复跑及串行全量均通过。严格 Clippy、格式与 diff 检查通过。
-- [ ] 校验并接入 hybrid torrent 的 v1/v2 双身份、BEP 47 对齐和双哈希验证。
+- [x] 解析并校验 hybrid metainfo 双视图：同一份 raw `info` 分别保留 SHA-1 v1 topic 与完整 SHA-256 v2 topic，`TorrentIdentity::Hybrid` 使用 v1 wire hash 和双哈希持久 ID；v1 `files` 去除 padding 后必须与 v2 `file tree` 的路径、长度和顺序一致，每个真实文件必须由 BEP 47 padding 对齐到 piece 边界。
+- [ ] 接入 hybrid torrent 的双哈希 piece 验证、peer/tracker/DHT/inbound 与统一恢复状态。
 - [ ] 补充 `urn:btmh` ignored 公网/真实 peer 实战并完成 BEP 52 分支最终收尾。
