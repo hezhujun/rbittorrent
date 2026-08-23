@@ -10,13 +10,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager};
+use crate::metainfo::{
+    Metainfo, MetainfoV2, MetainfoV2Skeleton, V2_LEAF_BLOCK_LENGTH,
+    verify_v2_piece_layer_hash_block,
+};
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
 use crate::peer::handshake::Handshake;
-use crate::peer::message::{PeerMessage, PeerMessageReadError};
+use crate::peer::message::{PeerHashRequest, PeerMessage, PeerMessageReadError};
 use crate::peer::metadata::{
-    MetadataCollector, MetadataMessage, MetadataRequestPlan, UT_METADATA_EXTENSION_ID,
+    MetadataCollector, MetadataInfoHash, MetadataMessage, MetadataRequestPlan,
+    UT_METADATA_EXTENSION_ID,
 };
 use crate::peer::pex::{
     PEX_FLAG_OUTGOING, PexEventQueue, PexMessage, PexPeerEvent, UT_PEX_EXTENSION_ID,
@@ -744,16 +749,91 @@ where
         &mut self,
         expected_info_hash: [u8; 20],
     ) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.download_metadata_with_hash(MetadataInfoHash::V1(expected_info_hash))
+            .await
+    }
+
+    pub async fn download_v2_metadata(
+        &mut self,
+        expected_info_hash: [u8; 32],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.download_metadata_with_hash(MetadataInfoHash::V2(expected_info_hash))
+            .await
+    }
+
+    async fn download_metadata_with_hash(
+        &mut self,
+        expected_info_hash: MetadataInfoHash,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
         let metadata_size = self
             .remote_metadata_size
             .ok_or("peer did not provide metadata_size")?;
-        let mut collector = MetadataCollector::new(metadata_size, expected_info_hash)?;
+        let mut collector = match expected_info_hash {
+            MetadataInfoHash::V1(hash) => MetadataCollector::new(metadata_size, hash)?,
+            MetadataInfoHash::V2(hash) => MetadataCollector::new_v2(metadata_size, hash)?,
+        };
         self.request_all_metadata_pieces().await?;
         loop {
             if let Some(metadata) = self.receive_metadata_response(&mut collector).await? {
                 return Ok(metadata);
             }
         }
+    }
+
+    pub async fn download_v2_piece_layers(
+        &mut self,
+        skeleton: &MetainfoV2Skeleton,
+    ) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
+        let ratio = skeleton.info.piece_length / V2_LEAF_BLOCK_LENGTH as u64;
+        let base_layer = ratio.ilog2();
+        let mut piece_layers = BTreeMap::new();
+        for file in &skeleton.info.files {
+            let piece_count = usize::try_from(file.length.div_ceil(skeleton.info.piece_length))?;
+            if piece_count < 2 {
+                continue;
+            }
+            let pieces_root = file
+                .pieces_root
+                .ok_or("multi-piece v2 file has no pieces root")?;
+            let padded_count = piece_count.next_power_of_two();
+            let request_length = padded_count.min(512);
+            let proof_layers = padded_count.ilog2();
+            let mut layer = Vec::with_capacity(piece_count);
+            for index in (0..padded_count).step_by(request_length) {
+                let request = PeerHashRequest {
+                    pieces_root,
+                    base_layer,
+                    index: u32::try_from(index)?,
+                    length: u32::try_from(request_length)?,
+                    proof_layers,
+                };
+                self.send(&PeerMessage::HashRequest(request)).await?;
+                let hashes = loop {
+                    match self.receive_next().await? {
+                        PeerMessage::Hashes {
+                            request: response,
+                            hashes,
+                        } if response == request => break hashes,
+                        PeerMessage::HashReject(response) if response == request => {
+                            return Err("peer rejected v2 piece layer hash request".into());
+                        }
+                        _ => {}
+                    }
+                };
+                layer.extend(verify_v2_piece_layer_hash_block(
+                    pieces_root,
+                    piece_count,
+                    index,
+                    request_length,
+                    &hashes,
+                )?);
+            }
+            if layer.len() != piece_count {
+                return Err("downloaded v2 piece layer has the wrong hash count".into());
+            }
+            piece_layers.insert(pieces_root, layer);
+        }
+        Ok(piece_layers)
     }
 
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
@@ -1850,6 +1930,87 @@ pub async fn download_metadata_from_peer(
     session.download_metadata(info_hash).await
 }
 
+pub async fn download_v2_metadata_from_peer(
+    peer: &PeerInfo,
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(download_v2_metadata_and_piece_layers_from_peer(
+        peer,
+        full_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await?
+    .raw_info)
+}
+
+#[derive(Debug)]
+pub struct V2MetadataDownload {
+    pub raw_info: Vec<u8>,
+    pub skeleton: MetainfoV2Skeleton,
+    pub piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_and_piece_layers_from_peer(
+    peer: &PeerInfo,
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<V2MetadataDownload, Box<dyn Error>> {
+    let wire_info_hash = Metainfo::truncate_v2_info_hash(full_info_hash);
+    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        PeerHandshakeConfig {
+            info_hash: wire_info_hash,
+            local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: None,
+            local_dht_port: None,
+            allow_pex: true,
+            enable_v2: true,
+            local_verified_pieces: None,
+        },
+        peer.peer_id,
+        false,
+        handshake_timeout,
+    )
+    .await?;
+    if !remote_handshake.supports_v2() {
+        return Err("peer does not advertise BitTorrent v2 support".into());
+    }
+    if !remote_handshake.supports_extension_protocol() {
+        return Err("peer does not support the extension protocol".into());
+    }
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.defer_piece_availability = true;
+    while session.remote_extension_id(b"ut_metadata").is_none()
+        || session.remote_metadata_size().is_none()
+    {
+        session.receive_next().await?;
+    }
+    let raw_info = session.download_v2_metadata(full_info_hash).await?;
+    let skeleton = MetainfoV2::skeleton_from_raw_info(&raw_info)?;
+    let piece_layers = session.download_v2_piece_layers(&skeleton).await?;
+    Ok(V2MetadataDownload {
+        raw_info,
+        skeleton,
+        piece_layers,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn download_metadata_from_candidates(
     peers: &[PeerInfo],
@@ -1881,6 +2042,39 @@ pub async fn download_metadata_from_candidates(
         }
     }
     Err(format!("all metadata peers failed: {}", failures.join("; ")).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_from_candidates(
+    peers: &[PeerInfo],
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if peers.is_empty() {
+        return Err("no v2 metadata peer candidates".into());
+    }
+    let mut failures = Vec::new();
+    for peer in peers {
+        match download_v2_metadata_from_peer(
+            peer,
+            full_info_hash,
+            local_peer_id,
+            max_message_length,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await
+        {
+            Ok(metadata) => return Ok(metadata),
+            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+        }
+    }
+    Err(format!("all v2 metadata peers failed: {}", failures.join("; ")).into())
 }
 
 // Mirror the lower-level inbound handshake inputs while supplying the default
@@ -3273,7 +3467,8 @@ mod tests {
     use crate::file_manager::{FileDownloadStatus, V2FileItem, V2FileManager};
     use crate::metainfo::{
         Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo, MetainfoV2, MetainfoV2Content,
-        MetainfoV2File, calculate_v2_file_root,
+        MetainfoV2File, MetainfoV2Skeleton, calculate_v2_file_root, calculate_v2_piece_hash,
+        calculate_v2_root_from_piece_layer,
     };
     use crate::peer::pex::{PexContact, PexEventQueue, PexMessage};
     use crate::utp::{
@@ -5249,6 +5444,58 @@ mod tests {
             "downloaded metadata does not match the magnet info hash"
         );
         peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_session_downloads_and_verifies_v2_piece_layer_hashes() {
+        let piece_length = 16 * 1024_u64;
+        let piece_hashes = (0_u8..4)
+            .map(|byte| calculate_v2_piece_hash(&vec![byte; piece_length as usize], piece_length))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let file_length = piece_length * 4;
+        let pieces_root =
+            calculate_v2_root_from_piece_layer(&piece_hashes, file_length, piece_length).unwrap();
+        let skeleton = MetainfoV2Skeleton {
+            private: false,
+            info: MetainfoV2Content {
+                name: "v2".to_owned(),
+                piece_length,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: file_length,
+                    pieces_root: Some(pieces_root),
+                }],
+            },
+        };
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        let expected_hashes = piece_hashes.clone();
+        let peer_task = tokio::spawn(async move {
+            let PeerMessage::HashRequest(request) =
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap()
+            else {
+                panic!("expected hash request")
+            };
+            assert_eq!(request.pieces_root, pieces_root);
+            assert_eq!(request.base_layer, 0);
+            assert_eq!(request.index, 0);
+            assert_eq!(request.length, 4);
+            assert_eq!(request.proof_layers, 2);
+            PeerMessage::Hashes {
+                request,
+                hashes: expected_hashes,
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        });
+
+        let layers = session.download_v2_piece_layers(&skeleton).await.unwrap();
+
+        peer_task.await.unwrap();
+        assert_eq!(layers.get(&pieces_root), Some(&piece_hashes));
     }
 
     #[tokio::test]

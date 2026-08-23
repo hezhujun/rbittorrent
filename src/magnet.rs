@@ -13,6 +13,8 @@ use crate::tracker::response::TrackerResponse;
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
 
 const BITTORRENT_V1_TOPIC_PREFIX: &str = "urn:btih:";
+const BITTORRENT_V2_TOPIC_PREFIX: &str = "urn:btmh:";
+const SHA256_MULTIHASH_HEX_PREFIX: &str = "1220";
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -22,6 +24,21 @@ pub struct MagnetLink {
     pub trackers: Vec<String>,
     pub peers: Vec<MagnetPeer>,
     pub select_only: Option<Vec<MagnetFileRange>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct V2MagnetLink {
+    pub info_hash: [u8; 32],
+    pub display_name: Option<String>,
+    pub trackers: Vec<String>,
+    pub peers: Vec<MagnetPeer>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum MagnetDocument {
+    V1(MagnetLink),
+    V2(V2MagnetLink),
+    Hybrid { v1: MagnetLink, v2: V2MagnetLink },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -234,6 +251,144 @@ impl MagnetLink {
             selected_tracker,
             response,
         })
+    }
+}
+
+impl V2MagnetLink {
+    pub fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        let url = Url::parse(value)?;
+        if url.scheme() != "magnet" {
+            return Err("magnet URI scheme must be magnet".into());
+        }
+        let query_pairs = url.query_pairs().collect::<Vec<_>>();
+        let topic = query_pairs
+            .iter()
+            .filter(|(key, _)| key == "xt")
+            .map(|(_, value)| value.as_ref())
+            .find(|value| value.starts_with(BITTORRENT_V2_TOPIC_PREFIX))
+            .ok_or("magnet URI must contain a v2 urn:btmh exact topic")?;
+        let multihash = &topic[BITTORRENT_V2_TOPIC_PREFIX.len()..];
+        if multihash.len() != SHA256_MULTIHASH_HEX_PREFIX.len() + 64 {
+            return Err("btmh SHA-256 multihash must contain exactly 68 hexadecimal digits".into());
+        }
+        if !multihash[..SHA256_MULTIHASH_HEX_PREFIX.len()]
+            .eq_ignore_ascii_case(SHA256_MULTIHASH_HEX_PREFIX)
+        {
+            return Err("btmh multihash must use the SHA-256 code and 32-byte length".into());
+        }
+        let mut info_hash = [0_u8; 32];
+        hex::decode_to_slice(
+            &multihash[SHA256_MULTIHASH_HEX_PREFIX.len()..],
+            &mut info_hash,
+        )
+        .map_err(|_| "btmh SHA-256 digest contains invalid hexadecimal characters")?;
+        let display_name = query_pairs
+            .iter()
+            .find(|(key, _)| key == "dn")
+            .map(|(_, value)| value.to_string());
+        let trackers = query_pairs
+            .iter()
+            .filter(|(key, _)| key == "tr")
+            .map(|(_, value)| value.to_string())
+            .collect();
+        let peers = query_pairs
+            .iter()
+            .filter(|(key, _)| key == "x.pe")
+            .map(|(_, value)| MagnetPeer::parse(value))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            info_hash,
+            display_name,
+            trackers,
+            peers,
+        })
+    }
+
+    pub fn wire_info_hash(&self) -> [u8; 20] {
+        crate::metainfo::Metainfo::truncate_v2_info_hash(self.info_hash)
+    }
+
+    pub fn peer_candidates(&self, discovered: &[PeerInfo]) -> Vec<PeerInfo> {
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for peer in self
+            .peers
+            .iter()
+            .map(|peer| PeerInfo {
+                peer_id: None,
+                ip: peer.host.clone(),
+                port: peer.port,
+            })
+            .chain(discovered.iter().cloned())
+        {
+            if seen.insert((peer.ip.clone(), peer.port)) {
+                candidates.push(peer);
+            }
+        }
+        candidates
+    }
+
+    pub async fn announce_trackers<C: TrackerHttpClient>(
+        &self,
+        tracker_manager: &TrackerManager<C>,
+        peer_id: [u8; 20],
+        port: u16,
+    ) -> Result<MagnetTrackerAnnounce, Box<dyn Error>> {
+        let mut tracker_tiers = self
+            .trackers
+            .iter()
+            .cloned()
+            .map(|tracker| vec![tracker])
+            .collect::<Vec<_>>();
+        let mut started_trackers = HashSet::new();
+        let request = TrackerRequestParam {
+            info_hash: self.wire_info_hash(),
+            peer_id,
+            ip: None,
+            port,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let (selected_tracker, response) = tracker_manager
+            .request_tiers(&mut tracker_tiers, &request, &mut started_trackers)
+            .await?;
+        Ok(MagnetTrackerAnnounce {
+            tracker_tiers,
+            started_trackers,
+            selected_tracker,
+            response,
+        })
+    }
+}
+
+impl MagnetDocument {
+    pub fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        let url = Url::parse(value)?;
+        if url.scheme() != "magnet" {
+            return Err("magnet URI scheme must be magnet".into());
+        }
+        let topics = url
+            .query_pairs()
+            .filter(|(key, _)| key == "xt")
+            .map(|(_, value)| value.into_owned())
+            .collect::<Vec<_>>();
+        let has_v1 = topics
+            .iter()
+            .any(|topic| topic.starts_with(BITTORRENT_V1_TOPIC_PREFIX));
+        let has_v2 = topics
+            .iter()
+            .any(|topic| topic.starts_with(BITTORRENT_V2_TOPIC_PREFIX));
+        match (has_v1, has_v2) {
+            (true, true) => Ok(Self::Hybrid {
+                v1: MagnetLink::parse(value)?,
+                v2: V2MagnetLink::parse(value)?,
+            }),
+            (true, false) => Ok(Self::V1(MagnetLink::parse(value)?)),
+            (false, true) => Ok(Self::V2(V2MagnetLink::parse(value)?)),
+            (false, false) => Err("magnet URI must contain a supported exact topic".into()),
+        }
     }
 }
 
@@ -808,5 +963,52 @@ mod tests {
                 .to_string(),
             "torrent has no tracker URL"
         );
+    }
+
+    #[test]
+    fn v2_magnet_parses_sha256_multihash_and_exposes_truncated_wire_hash() {
+        let digest = core::array::from_fn::<_, 32, _>(|index| index as u8);
+        let uri = format!(
+            "magnet:?xt=urn:btmh:1220{}&dn=v2&tr=http%3A%2F%2Ftracker.example%2Fannounce&x.pe=192.0.2.1%3A6881",
+            hex::encode(digest)
+        );
+
+        let MagnetDocument::V2(magnet) = MagnetDocument::parse(&uri).unwrap() else {
+            panic!("expected a pure v2 magnet")
+        };
+        assert_eq!(magnet.info_hash, digest);
+        assert_eq!(magnet.wire_info_hash(), digest[..20]);
+        assert_eq!(magnet.display_name.as_deref(), Some("v2"));
+        assert_eq!(magnet.trackers, vec!["http://tracker.example/announce"]);
+        assert_eq!(magnet.peers[0].host, "192.0.2.1");
+        assert_eq!(magnet.peers[0].port, 6881);
+    }
+
+    #[test]
+    fn v2_magnet_rejects_wrong_multihash_code_length_and_digest() {
+        for topic in [
+            format!("1320{}", "00".repeat(32)),
+            format!("121f{}", "00".repeat(31)),
+            format!("1220{}zz", "00".repeat(31)),
+        ] {
+            assert!(
+                V2MagnetLink::parse(&format!("magnet:?xt=urn:btmh:{topic}")).is_err(),
+                "accepted invalid multihash {topic}"
+            );
+        }
+    }
+
+    #[test]
+    fn magnet_document_keeps_both_identities_for_hybrid_topic_set() {
+        let v1 = "11".repeat(20);
+        let v2 = "22".repeat(32);
+        let uri = format!("magnet:?xt=urn:btih:{v1}&xt=urn:btmh:1220{v2}");
+
+        let MagnetDocument::Hybrid { v1, v2 } = MagnetDocument::parse(&uri).unwrap() else {
+            panic!("expected hybrid magnet identities")
+        };
+        assert_eq!(v1.info_hash, [0x11; 20]);
+        assert_eq!(v2.info_hash, [0x22; 32]);
+        assert_eq!(v2.wire_info_hash(), [0x22; 20]);
     }
 }

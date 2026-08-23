@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use sha1::{Digest, Sha1};
+use sha2::{Digest as Sha256Digest, Sha256};
 
 use crate::bencode::BencodeValue;
 use crate::peer::message::PeerMessage;
@@ -56,12 +57,29 @@ impl MetadataRequestPlan {
 pub struct MetadataCollector {
     total_size: u64,
     piece_count: u32,
-    expected_info_hash: [u8; 20],
+    expected_info_hash: MetadataInfoHash,
     blocks: BTreeMap<u32, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MetadataInfoHash {
+    V1([u8; 20]),
+    V2([u8; 32]),
 }
 
 impl MetadataCollector {
     pub fn new(total_size: u64, expected_info_hash: [u8; 20]) -> Result<Self, Box<dyn Error>> {
+        Self::with_hash(total_size, MetadataInfoHash::V1(expected_info_hash))
+    }
+
+    pub fn new_v2(total_size: u64, expected_info_hash: [u8; 32]) -> Result<Self, Box<dyn Error>> {
+        Self::with_hash(total_size, MetadataInfoHash::V2(expected_info_hash))
+    }
+
+    fn with_hash(
+        total_size: u64,
+        expected_info_hash: MetadataInfoHash,
+    ) -> Result<Self, Box<dyn Error>> {
         let plan = MetadataRequestPlan::new(total_size)?;
         Ok(Self {
             total_size,
@@ -110,8 +128,13 @@ impl MetadataCollector {
         for block in self.blocks.values() {
             metadata.extend_from_slice(block);
         }
-        let actual_info_hash: [u8; 20] = Sha1::digest(&metadata).into();
-        if actual_info_hash != self.expected_info_hash {
+        let matches = match self.expected_info_hash {
+            MetadataInfoHash::V1(expected) => <[u8; 20]>::from(Sha1::digest(&metadata)) == expected,
+            MetadataInfoHash::V2(expected) => {
+                <[u8; 32]>::from(<Sha256 as Sha256Digest>::digest(&metadata)) == expected
+            }
+        };
+        if !matches {
             return Err("downloaded metadata does not match the magnet info hash".into());
         }
         Ok(Some(metadata))
@@ -375,6 +398,37 @@ mod tests {
 
         assert_eq!(
             result.unwrap_err().to_string(),
+            "downloaded metadata does not match the magnet info hash"
+        );
+    }
+
+    #[test]
+    fn v2_metadata_collector_verifies_the_full_sha256_digest() {
+        let metadata = b"v2 info dictionary";
+        let expected = <[u8; 32]>::from(<Sha256 as Sha256Digest>::digest(metadata));
+        let mut collector = MetadataCollector::new_v2(metadata.len() as u64, expected).unwrap();
+
+        assert_eq!(
+            collector
+                .add_message(MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata.to_vec(),
+                })
+                .unwrap(),
+            Some(metadata.to_vec())
+        );
+
+        let mut wrong = MetadataCollector::new_v2(metadata.len() as u64, [0; 32]).unwrap();
+        assert_eq!(
+            wrong
+                .add_message(MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata.to_vec(),
+                })
+                .unwrap_err()
+                .to_string(),
             "downloaded metadata does not match the magnet info hash"
         );
     }

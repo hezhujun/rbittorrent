@@ -438,6 +438,12 @@ pub struct MetainfoV2 {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MetainfoV2Skeleton {
+    pub private: bool,
+    pub info: MetainfoV2Content,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub enum MetainfoDocument {
     V1 {
         metainfo: Metainfo,
@@ -573,6 +579,17 @@ impl TryFrom<BencodeValue> for MetainfoV2 {
 }
 
 impl MetainfoV2 {
+    pub fn skeleton_from_raw_info(
+        raw_info: &[u8],
+    ) -> Result<MetainfoV2Skeleton, Box<dyn std::error::Error>> {
+        let (private, info) =
+            take_private_flag(strict_bittorrent_value(BencodeValue::decode(raw_info)?)?)?;
+        Ok(MetainfoV2Skeleton {
+            private,
+            info: MetainfoV2Content::try_from(info)?,
+        })
+    }
+
     pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
         let mut tiers = match &self.announce_list {
             Some(tiers) => tiers.clone(),
@@ -645,6 +662,64 @@ impl MetainfoV2 {
         }
         Err("v2 piece index is out of range".into())
     }
+}
+
+impl MetainfoV2Skeleton {
+    pub fn complete(
+        self,
+        announce: String,
+        announce_list: Option<Vec<Vec<String>>>,
+        piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+    ) -> Result<MetainfoV2, Box<dyn std::error::Error>> {
+        validate_v2_piece_layer_structure(&self.info, &piece_layers)?;
+        Ok(MetainfoV2 {
+            announce,
+            announce_list,
+            nodes: None,
+            private: self.private,
+            info: self.info,
+            piece_layers,
+        })
+    }
+}
+
+pub fn verify_v2_piece_layer_hash_block(
+    pieces_root: [u8; 32],
+    total_piece_count: usize,
+    index: usize,
+    length: usize,
+    hashes: &[[u8; 32]],
+) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error>> {
+    if total_piece_count < 2 {
+        return Err("piece layer hash blocks require a multi-piece file".into());
+    }
+    let padded_count = total_piece_count.next_power_of_two();
+    if length < 2 || !length.is_power_of_two() || length > padded_count {
+        return Err("piece layer hash block length must be an in-range power of two".into());
+    }
+    if !index.is_multiple_of(length) || index + length > padded_count {
+        return Err("piece layer hash block index is outside the padded layer".into());
+    }
+    let tree_layers = padded_count.ilog2() as usize;
+    let block_layers = length.ilog2() as usize;
+    let proof_count = tree_layers - block_layers;
+    if hashes.len() != length + proof_count {
+        return Err("piece layer hash response has the wrong proof length".into());
+    }
+    let mut current = reduce_v2_merkle_layer(hashes[..length].to_vec());
+    let mut subtree_index = index / length;
+    for uncle in &hashes[length..] {
+        current = if subtree_index.is_multiple_of(2) {
+            sha256_pair(current, *uncle)
+        } else {
+            sha256_pair(*uncle, current)
+        };
+        subtree_index /= 2;
+    }
+    if current != pieces_root {
+        return Err("piece layer hash proof does not match pieces root".into());
+    }
+    Ok(hashes[..length.min(total_piece_count.saturating_sub(index))].to_vec())
 }
 
 fn strict_bittorrent_value(
@@ -759,6 +834,13 @@ fn validate_v2_piece_length(piece_length: u64) -> Result<usize, Box<dyn std::err
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+fn sha256_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let mut pair = [0_u8; 64];
+    pair[..32].copy_from_slice(&left);
+    pair[32..].copy_from_slice(&right);
+    sha256_bytes(&pair)
 }
 
 fn reduce_v2_merkle_layer(mut hashes: Vec<[u8; 32]>) -> [u8; 32] {
@@ -1854,6 +1936,39 @@ mod tests {
             )
             .unwrap(),
             calculate_v2_file_root(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn v2_piece_layer_hash_blocks_verify_each_aligned_subtree_proof() {
+        let pieces = [
+            sha256_bytes(b"piece 0"),
+            sha256_bytes(b"piece 1"),
+            sha256_bytes(b"piece 2"),
+            sha256_bytes(b"piece 3"),
+        ];
+        let left = sha256_pair(pieces[0], pieces[1]);
+        let right = sha256_pair(pieces[2], pieces[3]);
+        let root = sha256_pair(left, right);
+
+        assert_eq!(
+            verify_v2_piece_layer_hash_block(root, 4, 0, 2, &[pieces[0], pieces[1], right],)
+                .unwrap(),
+            pieces[..2]
+        );
+        assert_eq!(
+            verify_v2_piece_layer_hash_block(root, 4, 2, 2, &[pieces[2], pieces[3], left],)
+                .unwrap(),
+            pieces[2..]
+        );
+
+        let mut corrupt = right;
+        corrupt[0] ^= 1;
+        assert_eq!(
+            verify_v2_piece_layer_hash_block(root, 4, 0, 2, &[pieces[0], pieces[1], corrupt],)
+                .unwrap_err()
+                .to_string(),
+            "piece layer hash proof does not match pieces root"
         );
     }
 

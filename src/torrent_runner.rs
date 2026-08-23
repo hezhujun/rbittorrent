@@ -1,11 +1,13 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::OnceCell;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::Digest as Sha256Digest;
 use tokio::net::UdpSocket;
 
 use crate::bencode::BencodeValue;
@@ -21,15 +23,15 @@ use crate::file_manager::{
 };
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::lsd::SharedLsdService;
-use crate::magnet::MagnetLink;
+use crate::magnet::{MagnetLink, V2MagnetLink};
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{
-    Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver,
-    TorrentIdentity,
+    Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, MetainfoV2,
+    TokioMetainfoNodeResolver, TorrentIdentity,
 };
 use crate::peer::session::{
     PeerServiceResult, PeerSessionStats, V2PeerDownloadConfig, download_v2_from_peer,
-    download_v2_from_routed_peer,
+    download_v2_from_routed_peer, download_v2_metadata_and_piece_layers_from_peer,
 };
 use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
 use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
@@ -98,6 +100,21 @@ pub struct PreparedV2Torrent {
     pub file_manager: V2FileManager,
     pub tracker_tiers: Vec<Vec<String>>,
     pub verified_metadata: Vec<u8>,
+    pub initial_peers: Vec<PeerInfo>,
+    pub started_trackers: HashSet<String>,
+    pub bootstrap_tracker: Option<(String, TrackerResponse)>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct V2MagnetMetadataCache {
+    raw_info: Vec<u8>,
+    piece_layers: Vec<V2MagnetPieceLayerCache>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct V2MagnetPieceLayerCache {
+    pieces_root: [u8; 32],
+    hashes: Vec<[u8; 32]>,
 }
 
 pub struct V2TorrentRunResult {
@@ -149,14 +166,25 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
     if prepared.tracker_tiers.is_empty() && dht_runtime.is_none() {
         return Err("v2 torrent has neither tracker tiers nor DHT discovery".into());
     }
-    let mut started_trackers = HashSet::new();
+    let mut started_trackers = std::mem::take(&mut prepared.started_trackers);
     let request = prepared.tracker_request(
         local_peer_id,
         listen_port,
         Some(TrackerAnnouncementEvent::Started),
     );
     let mut selected_tracker = None;
-    let mut peers = if prepared.tracker_tiers.is_empty() {
+    let mut peers = std::mem::take(&mut prepared.initial_peers);
+    let tracker_peers = if let Some((selected, response)) = prepared.bootstrap_tracker.take() {
+        selected_tracker = Some(selected);
+        match response {
+            TrackerResponse::Success(success) => success.peers,
+            TrackerResponse::Failed(failure) => {
+                return Err(
+                    format!("v2 tracker rejected announce: {}", failure.fail_reason).into(),
+                );
+            }
+        }
+    } else if prepared.tracker_tiers.is_empty() {
         Vec::new()
     } else {
         let (selected, response) = if tracker_source_ips.is_empty() {
@@ -183,6 +211,7 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
             }
         }
     };
+    peers.extend(tracker_peers);
     if let Some(runtime) = dht_runtime {
         peers.extend(
             discover_v2_peers_with_dht(runtime, prepared.identity, listen_port)
@@ -457,6 +486,221 @@ pub async fn prepare_v2_torrent_file(
         file_manager,
         tracker_tiers,
         verified_metadata,
+        initial_peers: Vec::new(),
+        started_trackers: HashSet::new(),
+        bootstrap_tracker: None,
+    })
+}
+
+fn v2_magnet_metadata_cache_path(download_directory: &Path, info_hash: [u8; 32]) -> PathBuf {
+    download_directory
+        .join(".rbittorrent")
+        .join(format!("{}.v2-metadata.json", hex::encode(info_hash)))
+}
+
+async fn load_v2_magnet_metadata_cache(
+    download_directory: &Path,
+    expected_info_hash: [u8; 32],
+) -> Result<Option<crate::peer::session::V2MetadataDownload>, Box<dyn Error>> {
+    let path = v2_magnet_metadata_cache_path(download_directory, expected_info_hash);
+    let encoded = match tokio::fs::read(path).await {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let cache: V2MagnetMetadataCache = serde_json::from_slice(&encoded)?;
+    let actual_info_hash: [u8; 32] = sha2::Sha256::digest(&cache.raw_info).into();
+    if actual_info_hash != expected_info_hash {
+        return Err("cached v2 metadata does not match the expected info hash".into());
+    }
+    let skeleton = MetainfoV2::skeleton_from_raw_info(&cache.raw_info)?;
+    let mut piece_layers = BTreeMap::new();
+    for layer in cache.piece_layers {
+        if piece_layers
+            .insert(layer.pieces_root, layer.hashes)
+            .is_some()
+        {
+            return Err("cached v2 metadata contains a duplicate piece layer".into());
+        }
+    }
+    Ok(Some(crate::peer::session::V2MetadataDownload {
+        raw_info: cache.raw_info,
+        skeleton,
+        piece_layers,
+    }))
+}
+
+async fn save_v2_magnet_metadata_cache(
+    download_directory: &Path,
+    info_hash: [u8; 32],
+    metadata: &crate::peer::session::V2MetadataDownload,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let actual_info_hash: [u8; 32] = sha2::Sha256::digest(&metadata.raw_info).into();
+    if actual_info_hash != info_hash {
+        return Err("v2 metadata does not match the expected info hash".into());
+    }
+    let cache = V2MagnetMetadataCache {
+        raw_info: metadata.raw_info.clone(),
+        piece_layers: metadata
+            .piece_layers
+            .iter()
+            .map(|(&pieces_root, hashes)| V2MagnetPieceLayerCache {
+                pieces_root,
+                hashes: hashes.clone(),
+            })
+            .collect(),
+    };
+    let path = v2_magnet_metadata_cache_path(download_directory, info_hash);
+    let state_directory = path
+        .parent()
+        .ok_or("v2 metadata cache path has no parent directory")?;
+    tokio::fs::create_dir_all(state_directory).await?;
+    let temporary_path = path.with_extension("json.tmp");
+    tokio::fs::write(&temporary_path, serde_json::to_vec(&cache)?).await?;
+    tokio::fs::rename(temporary_path, &path).await?;
+    Ok(path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_v2_magnet<C: TrackerHttpClient>(
+    magnet: &V2MagnetLink,
+    download_directory: impl AsRef<Path>,
+    tracker: &TrackerManager<C>,
+    dht_runtime: Option<&DhtRuntimeHandle>,
+    local_peer_id: [u8; 20],
+    listen_port: u16,
+    tracker_source_ips: &[std::net::IpAddr],
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_message_length: usize,
+) -> Result<PreparedV2Torrent, Box<dyn Error>> {
+    tokio::fs::create_dir_all(download_directory.as_ref()).await?;
+    let mut tracker_tiers = magnet
+        .trackers
+        .iter()
+        .cloned()
+        .map(|tracker| vec![tracker])
+        .collect::<Vec<_>>();
+    let mut started_trackers = HashSet::new();
+    let mut bootstrap_tracker = None;
+    let mut discovered = Vec::new();
+    if !tracker_tiers.is_empty() {
+        let request = TrackerRequestParam {
+            info_hash: magnet.wire_info_hash(),
+            peer_id: local_peer_id,
+            ip: None,
+            port: listen_port,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let response = if tracker_source_ips.is_empty() {
+            tracker
+                .request_tiers(&mut tracker_tiers, &request, &mut started_trackers)
+                .await?
+        } else {
+            tracker
+                .request_tiers_from_sources(
+                    &mut tracker_tiers,
+                    tracker_source_ips,
+                    &request,
+                    &mut started_trackers,
+                )
+                .await?
+        };
+        if let TrackerResponse::Success(success) = &response.1 {
+            discovered.extend(success.peers.iter().cloned());
+        }
+        bootstrap_tracker = Some(response);
+    }
+    if let Some(runtime) = dht_runtime {
+        let wire_hash = magnet.wire_info_hash();
+        let (lookup4, lookup6) =
+            tokio::join!(runtime.discover(wire_hash), runtime.discover6(wire_hash));
+        match (lookup4, lookup6) {
+            (Ok(lookup4), Ok(lookup6)) => {
+                let lookup =
+                    crate::dht::lookup::merge_get_peers_results(wire_hash, [lookup4, lookup6]);
+                discovered.extend(MagnetDhtDiscovery::from_lookup(lookup).peer_candidates);
+            }
+            (lookup4, lookup6) => tracing::warn!(
+                ipv4_error = ?lookup4.err(),
+                ipv6_error = ?lookup6.err(),
+                "v2 magnet DHT metadata discovery failed"
+            ),
+        }
+    }
+    let candidates = magnet.peer_candidates(&discovered);
+    let mut failures = Vec::new();
+    let mut metadata =
+        load_v2_magnet_metadata_cache(download_directory.as_ref(), magnet.info_hash).await?;
+    if metadata.is_none() {
+        if candidates.is_empty() {
+            return Err("v2 magnet discovery returned no metadata peers".into());
+        }
+        for peer in &candidates {
+            match download_v2_metadata_and_piece_layers_from_peer(
+                peer,
+                magnet.info_hash,
+                local_peer_id,
+                max_message_length,
+                connection_timeout,
+                handshake_timeout,
+                message_timeout,
+            )
+            .await
+            {
+                Ok(download) => {
+                    save_v2_magnet_metadata_cache(
+                        download_directory.as_ref(),
+                        magnet.info_hash,
+                        &download,
+                    )
+                    .await?;
+                    metadata = Some(download);
+                    break;
+                }
+                Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+            }
+        }
+    }
+    let metadata = metadata.ok_or_else(|| {
+        format!(
+            "all v2 magnet metadata peers failed: {}",
+            failures.join("; ")
+        )
+    })?;
+    let announce = magnet.trackers.first().cloned().unwrap_or_default();
+    let announce_list = (!magnet.trackers.is_empty()).then(|| {
+        magnet
+            .trackers
+            .iter()
+            .cloned()
+            .map(|tracker| vec![tracker])
+            .collect()
+    });
+    let metainfo = metadata
+        .skeleton
+        .complete(announce, announce_list, metadata.piece_layers)?;
+    let mut file_manager = V2FileManager::new(V2FileItem::new(
+        metainfo,
+        magnet.info_hash,
+        download_directory.as_ref().to_path_buf(),
+    )?);
+    file_manager
+        .enable_persistence(download_directory.as_ref().join(".rbittorrent"))
+        .await?;
+    file_manager.resume_from_disk().await?;
+    Ok(PreparedV2Torrent {
+        identity: TorrentIdentity::V2(magnet.info_hash),
+        file_manager,
+        tracker_tiers,
+        verified_metadata: metadata.raw_info,
+        initial_peers: candidates,
+        started_trackers,
+        bootstrap_tracker,
     })
 }
 
@@ -1924,6 +2168,269 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_magnet_metadata_cache_round_trips_verified_protocol_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw_info = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"file tree".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([(
+                    b"file.bin".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        Vec::new(),
+                        BencodeValue::Dict(BTreeMap::from([
+                            (b"length".to_vec(), BencodeValue::Integer(1)),
+                            (
+                                b"pieces root".to_vec(),
+                                BencodeValue::String([0x55; 32].to_vec()),
+                            ),
+                        ])),
+                    )])),
+                )])),
+            ),
+            (b"meta version".to_vec(), BencodeValue::Integer(2)),
+            (b"name".to_vec(), BencodeValue::String(b"display".to_vec())),
+            (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+        ]))
+        .encode();
+        let info_hash: [u8; 32] = sha2::Sha256::digest(&raw_info).into();
+        let metadata = crate::peer::session::V2MetadataDownload {
+            skeleton: MetainfoV2::skeleton_from_raw_info(&raw_info).unwrap(),
+            raw_info: raw_info.clone(),
+            piece_layers: BTreeMap::new(),
+        };
+
+        let path = save_v2_magnet_metadata_cache(directory.path(), info_hash, &metadata)
+            .await
+            .unwrap();
+        let restored = load_v2_magnet_metadata_cache(directory.path(), info_hash)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            path,
+            v2_magnet_metadata_cache_path(directory.path(), info_hash)
+        );
+        assert_eq!(restored.raw_info, raw_info);
+        assert!(restored.piece_layers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v2_magnet_metadata_cache_rejects_wrong_full_info_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected_info_hash = [0x77; 32];
+        let path = v2_magnet_metadata_cache_path(directory.path(), expected_info_hash);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            path,
+            serde_json::to_vec(&V2MagnetMetadataCache {
+                raw_info: b"d1:ai1ee".to_vec(),
+                piece_layers: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            load_v2_magnet_metadata_cache(directory.path(), expected_info_hash)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cached v2 metadata does not match the expected info hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_magnet_bootstrap_downloads_sha256_metadata_and_piece_layer_proof() {
+        use crate::metainfo::{calculate_v2_piece_hash, calculate_v2_root_from_piece_layer};
+        use crate::peer::extension::ExtendedHandshake;
+        use crate::peer::handshake::Handshake;
+        use crate::peer::message::PeerMessage;
+        use crate::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
+        use sha2::{Digest, Sha256};
+        use tokio::net::TcpListener;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece_length = 16 * 1024_u64;
+        let data = [
+            vec![1_u8; piece_length as usize],
+            vec![2_u8; piece_length as usize],
+        ]
+        .concat();
+        let piece_hashes = data
+            .chunks(piece_length as usize)
+            .map(|piece| calculate_v2_piece_hash(piece, piece_length).unwrap())
+            .collect::<Vec<_>>();
+        let pieces_root =
+            calculate_v2_root_from_piece_layer(&piece_hashes, data.len() as u64, piece_length)
+                .unwrap();
+        let raw_info = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"file tree".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([(
+                    b"magnet.bin".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        Vec::new(),
+                        BencodeValue::Dict(BTreeMap::from([
+                            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+                            (
+                                b"pieces root".to_vec(),
+                                BencodeValue::String(pieces_root.to_vec()),
+                            ),
+                        ])),
+                    )])),
+                )])),
+            ),
+            (b"meta version".to_vec(), BencodeValue::Integer(2)),
+            (b"name".to_vec(), BencodeValue::String(b"magnet".to_vec())),
+            (
+                b"piece length".to_vec(),
+                BencodeValue::Integer(piece_length as i64),
+            ),
+        ]))
+        .encode();
+        let full_hash: [u8; 32] = Sha256::digest(&raw_info).into();
+        let wire_hash = Metainfo::truncate_v2_info_hash(full_hash);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let remote_peer_id = *b"-RB0001-V2MAGNETPEER";
+        let peer_metadata = raw_info.clone();
+        let peer_hashes = piece_hashes.clone();
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(request.info_hash, wire_hash);
+            assert!(request.supports_v2());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: remote_peer_id,
+            };
+            response.enable_v2();
+            response.enable_extension_protocol();
+            response.write_to(&mut stream).await.unwrap();
+            let _local_extended = PeerMessage::read_from(&mut stream, 4096).await.unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(peer_metadata.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 4096).await.unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: peer_metadata.len() as u64,
+                block: peer_metadata,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            let PeerMessage::HashRequest(request) =
+                PeerMessage::read_from(&mut stream, 4096).await.unwrap()
+            else {
+                panic!("expected v2 hash request")
+            };
+            PeerMessage::Hashes {
+                request,
+                hashes: peer_hashes,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        let tracker_response = BencodeValue::Dict(BTreeMap::from([
+            (b"interval".to_vec(), BencodeValue::Integer(60)),
+            (
+                b"peers".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"ip".to_vec(),
+                        BencodeValue::String(peer_address.ip().to_string().into_bytes()),
+                    ),
+                    (
+                        b"peer id".to_vec(),
+                        BencodeValue::String(remote_peer_id.to_vec()),
+                    ),
+                    (
+                        b"port".to_vec(),
+                        BencodeValue::Integer(i64::from(peer_address.port())),
+                    ),
+                ]))]),
+            ),
+        ]))
+        .encode();
+        let tracker = TrackerManager::with_client(V2MockTrackerClient {
+            response: tracker_response,
+            urls: Default::default(),
+        });
+        let magnet = V2MagnetLink::parse(&format!(
+            "magnet:?xt=urn:btmh:1220{}&tr=http%3A%2F%2Ftracker.example%2Fannounce",
+            hex::encode(full_hash)
+        ))
+        .unwrap();
+
+        let prepared = prepare_v2_magnet(
+            &magnet,
+            temp_dir.path(),
+            &tracker,
+            None,
+            [0x33; 20],
+            6881,
+            &[],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4096,
+        )
+        .await
+        .unwrap();
+
+        remote.await.unwrap();
+        assert_eq!(prepared.identity, TorrentIdentity::V2(full_hash));
+        assert_eq!(prepared.verified_metadata, raw_info);
+        assert_eq!(
+            prepared.file_manager.metainfo.piece_layers[&pieces_root],
+            piece_hashes
+        );
+        assert_eq!(prepared.initial_peers.len(), 1);
+        assert_eq!(prepared.started_trackers.len(), 1);
+        assert!(prepared.bootstrap_tracker.is_some());
+
+        let restored = prepare_v2_magnet(
+            &magnet,
+            temp_dir.path(),
+            &tracker,
+            None,
+            [0x33; 20],
+            6881,
+            &[],
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.verified_metadata, raw_info);
+        assert_eq!(
+            restored.file_manager.metainfo.piece_layers[&pieces_root],
+            piece_hashes
+        );
+    }
+
+    #[tokio::test]
     async fn v2_runner_announces_downloads_from_tracker_peer_and_completes() {
         use crate::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
         use crate::peer::handshake::Handshake;
@@ -2028,6 +2535,9 @@ mod tests {
             ),
             tracker_tiers: vec![vec!["http://tracker.example/announce".to_owned()]],
             verified_metadata: Vec::new(),
+            initial_peers: Vec::new(),
+            started_trackers: HashSet::new(),
+            bootstrap_tracker: None,
         };
 
         let result = run_prepared_v2_torrent(

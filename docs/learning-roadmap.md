@@ -927,6 +927,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 接入纯 v2 inbound 与候选 refill：共享 TCP/uTP listener 按 wire hash 路由预读握手，inbound 回写 v2 能力位后复用同一 claim/校验/落盘状态机；tracker/DHT 候选耗尽后按周期补充并按地址去重，保持单 owner 顺序写盘。
 - [x] 接入纯 v2 原子恢复状态：每个完整 info hash 在统一 `.rbittorrent` 目录保存紧凑 sidecar，piece 校验、落盘、内存更新后才以临时文件 rename 提交；恢复时验证完整身份和 piece 数量，并重新扫描磁盘 SHA-256，使磁盘内容优先于 JSON 位图。
 - [x] 完成纯 v2 torrent-file 生产接入收尾：34 个 v2 定向测试、917 个 lib 测试、8 个 CLI 测试及 44 个默认集成测试全部通过，共 969 个默认测试；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。下一步独立实现 `urn:btmh` magnet，再进入 hybrid torrent。
-- [ ] 支持 `urn:btmh` magnet metadata、在线 hash tree 获取与校验。
+- [x] 支持 `urn:btmh` SHA-256 multihash：严格验证 `1220` multihash code/length，类型层分离完整 32 字节身份与 20 字节 wire hash，并在解析层保留 hybrid 双 topic 身份而不提前启用 hybrid 下载。
+- [x] 接入纯 v2 magnet metadata 与在线 hash tree：tracker/DHT/`x.pe` 提供 metadata peer，BEP 9 raw `info` 以完整 SHA-256 校验；多-piece 文件按最多 512 个 hash 的对齐块发送 BEP 52 `hash request`，每块用 uncle proof 验证到 `pieces root`，全部文件通过后才完成 `MetainfoV2Skeleton` 并进入既有 v2 runner。mock tracker + 真实 TCP metadata/hash peer 端到端通过。
+- [x] 为 v2 magnet 增加已验证 metadata/piece-layers 原子缓存：文件名使用完整 32 字节身份，加载时重新校验 raw `info` 的 SHA-256、重复 layer 与 metainfo 结构；真实 TCP peer 首次退出后，第二次 prepare 已验证无需重新连接 metadata peer 即可恢复 hash tree。
+- [x] 完成 `urn:btmh` 默认回归收尾：926 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 978 个；并行全量曾有两个既有 magnet 恢复用例超时，整个 target 单独复跑及串行全量均通过。严格 Clippy、格式与 diff 检查通过。
 - [ ] 校验并接入 hybrid torrent 的 v1/v2 双身份、BEP 47 对齐和双哈希验证。
-- [ ] 完成 `urn:btmh` 后的默认回归、ignored 公网/真实 peer 实战与 BEP 52 分支收尾。
+- [ ] 补充 `urn:btmh` ignored 公网/真实 peer 实战并完成 BEP 52 分支最终收尾。

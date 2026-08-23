@@ -4,12 +4,13 @@ use std::time::Duration;
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
+use rbittorrent::magnet::MagnetDocument;
 use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
     DhtRuntimeConfig, create_peer_id, prepare_torrent_with_dht_and_tracker_sources,
-    prepare_v2_torrent_file, run_prepared_torrent, run_prepared_v2_torrent,
+    prepare_v2_magnet, prepare_v2_torrent_file, run_prepared_torrent, run_prepared_v2_torrent,
     run_torrent_with_tracker_sources, spawn_v2_dht_runtime,
 };
 use rbittorrent::tracker::tracker_manager::TrackerManager;
@@ -151,9 +152,18 @@ async fn run(
     });
 
     println!("download started; press Ctrl-C to stop");
-    if local_torrent_version(&source).await? == Some(MetainfoVersion::V2) {
+    let v2_magnet = if source.starts_with("magnet:") {
+        match MagnetDocument::parse(&source)? {
+            MagnetDocument::V2(magnet) => Some(magnet),
+            MagnetDocument::V1(_) | MagnetDocument::Hybrid { .. } => None,
+        }
+    } else {
+        None
+    };
+    if v2_magnet.is_some() || local_torrent_version(&source).await? == Some(MetainfoVersion::V2) {
         return run_v2_cli(
             &source,
+            v2_magnet.as_ref(),
             &download_directory,
             dht_seeds6,
             dht_bootstrap_hosts,
@@ -233,13 +243,13 @@ async fn local_torrent_version(
 
 async fn run_v2_cli(
     source: &str,
+    magnet: Option<&rbittorrent::magnet::V2MagnetLink>,
     download_directory: &std::path::Path,
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
     tracker_source_ips: &[std::net::IpAddr],
     shutdown: tokio::sync::watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prepared = prepare_v2_torrent_file(source, download_directory).await?;
     let listener = SharedPeerListener::bind(
         "0.0.0.0".parse()?,
         &[6881, 6882, 6883, 0],
@@ -247,8 +257,6 @@ async fn run_v2_cli(
     )
     .await?;
     let listener_address = listener.local_addr()?;
-    let wire_info_hash = prepared.identity.wire_info_hash();
-    let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let utp = SharedUtpService::bind_with_inbound_router(
         listener_address,
         listener.router(),
@@ -276,6 +284,27 @@ async fn run_v2_cli(
         .await?;
         (Some(handle), Some(task))
     };
+    let prepared = match magnet {
+        Some(magnet) => {
+            prepare_v2_magnet(
+                magnet,
+                download_directory,
+                &tracker,
+                dht_handle.as_ref(),
+                local_peer_id,
+                listener_address.port(),
+                tracker_source_ips,
+                Duration::from_secs(15),
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                1024 * 1024,
+            )
+            .await?
+        }
+        None => prepare_v2_torrent_file(source, download_directory).await?,
+    };
+    let wire_info_hash = prepared.identity.wire_info_hash();
+    let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let mut shutdown_receiver = shutdown.subscribe();
     let result = {
         let download = run_prepared_v2_torrent(
