@@ -933,5 +933,6 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 完成 `urn:btmh` 默认回归收尾：926 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 978 个；并行全量曾有两个既有 magnet 恢复用例超时，整个 target 单独复跑及串行全量均通过。严格 Clippy、格式与 diff 检查通过。
 - [x] 解析并校验 hybrid metainfo 双视图：同一份 raw `info` 分别保留 SHA-1 v1 topic 与完整 SHA-256 v2 topic，`TorrentIdentity::Hybrid` 使用 v1 wire hash 和双哈希持久 ID；v1 `files` 去除 padding 后必须与 v2 `file tree` 的路径、长度和顺序一致，每个真实文件必须由 BEP 47 padding 对齐到 piece 边界。
 - [x] 增加 hybrid piece 双哈希模型：先对包含 BEP 47 padding 的完整 wire piece 做 v1 SHA-1，再只取真实文件数据前缀做 v2 file-root 或 piece-layer SHA-256；测试分别证明 padding 被篡改时 v1 拒绝、文件数据在重新匹配 v1 后仍会被 v2 拒绝，任一失败都不会返回可写入 piece。
-- [ ] 将 hybrid 双哈希 plan 接入 peer/tracker/DHT/inbound 与统一恢复状态。
+- [x] 将 hybrid 双哈希 plan 接入共享 peer session 核心：`SharedDownloadState` 以已校验 piece 数量的可选 v2 metainfo 显式区分纯 v1/hybrid，claim 调度在 hybrid 下构造双哈希 plan；mock peer 的真实 `Unchoke → Request → Piece → Have → 写盘` 路径已验证，纯 v1 调用保持原入口。
+- [ ] 将 hybrid 能力位和双身份接入 outbound/inbound、tracker/DHT、CLI 与统一恢复状态。
 - [ ] 补充 `urn:btmh` ignored 公网/真实 peer 实战并完成 BEP 52 分支最终收尾。

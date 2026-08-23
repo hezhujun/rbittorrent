@@ -320,6 +320,7 @@ pub struct PeerSessionStats {
 pub struct SharedDownloadState {
     pub file_manager: FileManager,
     pub claims: PieceClaims,
+    hybrid_v2_metainfo: Option<std::sync::Arc<MetainfoV2>>,
     verified_metadata: Option<std::sync::Arc<[u8]>>,
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
@@ -463,10 +464,19 @@ impl SharedDownloadState {
         Self {
             file_manager,
             claims,
+            hybrid_v2_metainfo: None,
             verified_metadata: None,
             runtime_data_manager: None,
             transfer_stats: None,
         }
+    }
+
+    pub fn with_hybrid_v2_metainfo(mut self, metainfo: MetainfoV2) -> Result<Self, Box<dyn Error>> {
+        if self.file_manager.file().metainfo.info.pieces.len() != metainfo.piece_count() {
+            return Err("hybrid v1 and v2 piece counts must match".into());
+        }
+        self.hybrid_v2_metainfo = Some(std::sync::Arc::new(metainfo));
+        Ok(self)
     }
 
     pub(crate) fn configure_service(
@@ -511,6 +521,7 @@ impl SharedDownloadState {
         Self {
             file_manager: FileManager::new(file),
             claims,
+            hybrid_v2_metainfo: None,
             verified_metadata,
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
@@ -1160,6 +1171,45 @@ where
         Ok(Some(protocol_piece_index))
     }
 
+    pub async fn start_next_hybrid_claimed_piece(
+        &mut self,
+        file: &FileItem,
+        v2: &MetainfoV2,
+        claims: &mut PieceClaims,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        if file.finished_pieces.len() != file.metainfo.info.pieces.len()
+            || file.finished_pieces.len() != v2.piece_count()
+        {
+            return Err("finished piece count does not match hybrid metainfo".into());
+        }
+        let piece_index = claims.claim_next_selected(
+            self.peer_piece_availability
+                .as_ref()
+                .ok_or("peer piece availability is not configured")?,
+            &file.selected_pieces,
+        )?;
+        let Some(piece_index) = piece_index else {
+            return Ok(None);
+        };
+        let protocol_piece_index = u32::try_from(piece_index)?;
+        let plan = match PieceDownloadPlan::from_hybrid_metainfo(
+            &file.metainfo.info,
+            v2,
+            protocol_piece_index,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                claims.release(piece_index)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.start_piece_download(plan).await {
+            claims.release(piece_index)?;
+            return Err(error);
+        }
+        Ok(Some(protocol_piece_index))
+    }
+
     pub async fn start_next_v2_claimed_piece(
         &mut self,
         file: &V2FileItem,
@@ -1354,6 +1404,17 @@ where
         file: &mut FileItem,
         claims: &mut PieceClaims,
     ) -> Result<(bool, bool), Box<dyn Error>> {
+        self.process_received_with_claims_and_v2(message, file, claims, None)
+            .await
+    }
+
+    async fn process_received_with_claims_and_v2(
+        &mut self,
+        message: &PeerMessage,
+        file: &mut FileItem,
+        claims: &mut PieceClaims,
+        hybrid_v2: Option<&MetainfoV2>,
+    ) -> Result<(bool, bool), Box<dyn Error>> {
         let downloaded_piece_index = self.persist_completed_piece(file).await?;
         if let Some(piece_index) = downloaded_piece_index {
             claims.complete(usize::try_from(piece_index)?)?;
@@ -1368,7 +1429,12 @@ where
             && self.state.am_interested
             && self.active_download.is_none()
         {
-            self.start_next_claimed_piece(file, claims).await?;
+            if let Some(v2) = hybrid_v2 {
+                self.start_next_hybrid_claimed_piece(file, v2, claims)
+                    .await?;
+            } else {
+                self.start_next_claimed_piece(file, claims).await?;
+            }
         }
         let uploaded = self.send_next_upload(file).await?;
         Ok((downloaded, uploaded))
@@ -1565,12 +1631,18 @@ where
                 let SharedDownloadState {
                     file_manager,
                     claims,
+                    hybrid_v2_metainfo,
                     verified_metadata: _,
                     runtime_data_manager,
                     transfer_stats,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
-                    .process_received_with_claims(&message, file_manager, claims)
+                    .process_received_with_claims_and_v2(
+                        &message,
+                        file_manager,
+                        claims,
+                        hybrid_v2_metainfo.as_deref(),
+                    )
                     .await
                 {
                     Ok(result) => result,
@@ -7797,6 +7869,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_session_uses_hybrid_hash_plan_before_persisting_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let v2 = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "upload.bin".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["upload.bin".to_owned()],
+                    length: 5,
+                    pieces_root: calculate_v2_file_root(b"hello"),
+                }],
+            },
+            piece_layers: BTreeMap::new(),
+        };
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+        let (client, mut mock_peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+
+        let message = session.receive_next().await.unwrap();
+        session
+            .process_received_with_claims_and_v2(&message, &mut file, &mut claims, Some(&v2))
+            .await
+            .unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Interested
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 64).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 5,
+            }
+        );
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+
+        let message = session.receive_next().await.unwrap();
+        let (downloaded, _) = session
+            .process_received_with_claims_and_v2(&message, &mut file, &mut claims, Some(&v2))
+            .await
+            .unwrap();
+
+        assert!(downloaded);
+        assert_eq!(file.finished_pieces, vec![true]);
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("upload.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
     async fn claimed_session_releases_active_piece_when_peer_disconnects() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut file = upload_file_item(temp_dir.path(), false);
@@ -7980,6 +8130,7 @@ mod tests {
         let shared = tokio::sync::Mutex::new(SharedDownloadState {
             claims: PieceClaims::new(&file.finished_pieces),
             file_manager: FileManager::new(file),
+            hybrid_v2_metainfo: None,
             verified_metadata: None,
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
