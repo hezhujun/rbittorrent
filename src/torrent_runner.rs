@@ -10,6 +10,7 @@ use tokio::net::UdpSocket;
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
+use crate::dht::bootstrap::{DhtBootstrapHost, TokioDhtBootstrapResolver, bootstrap_ipv4};
 use crate::dht::compact::{CompactNode, CompactNode6};
 use crate::dht::runtime::{
     DhtRuntimeHandle, DhtRuntimeState, RoutingNodeSnapshot, RoutingNodeSnapshot6,
@@ -88,6 +89,7 @@ pub struct DhtRuntimeConfig {
     pub socket: UdpSocket,
     pub seeds: Vec<CompactNode>,
     pub seeds6: Vec<CompactNode6>,
+    pub bootstrap_hosts: Vec<DhtBootstrapHost>,
     pub query_timeout: Duration,
 }
 
@@ -194,25 +196,53 @@ async fn spawn_configured_dht_runtime(
     persisted_seeds: Vec<RoutingNodeSnapshot>,
     persisted_seeds6: Vec<RoutingNodeSnapshot6>,
 ) -> Result<(DhtRuntimeHandle, tokio::task::JoinHandle<DhtRuntimeState>), std::io::Error> {
-    let seeds = merge_dht_seeds(runtime.seeds, persisted_seeds);
-    let seeds6 = merge_dht_seeds6(runtime.seeds6, persisted_seeds6);
-    if seeds6.is_empty() {
-        return Ok(spawn_dht_runtime(
-            runtime.socket,
-            local_node_id,
-            seeds,
-            runtime.query_timeout,
-        ));
-    }
-    let socket6 = UdpSocket::bind("[::]:0").await?;
-    Ok(spawn_dht_runtime_with_ipv6_seeds(
-        runtime.socket,
-        socket6,
-        local_node_id,
+    let DhtRuntimeConfig {
+        socket,
         seeds,
         seeds6,
-        runtime.query_timeout,
-    ))
+        bootstrap_hosts,
+        query_timeout,
+    } = runtime;
+    let seeds = merge_dht_seeds(seeds, persisted_seeds);
+    let seeds6 = merge_dht_seeds6(seeds6, persisted_seeds6);
+    let (handle, task) = if seeds6.is_empty() {
+        spawn_dht_runtime(socket, local_node_id, seeds, query_timeout)
+    } else {
+        let socket6 = UdpSocket::bind("[::]:0").await?;
+        spawn_dht_runtime_with_ipv6_seeds(
+            socket,
+            socket6,
+            local_node_id,
+            seeds,
+            seeds6,
+            query_timeout,
+        )
+    };
+    if !bootstrap_hosts.is_empty() {
+        let result = bootstrap_ipv4(&handle, &bootstrap_hosts, &TokioDhtBootstrapResolver).await;
+        for failure in &result.resolution.failures {
+            tracing::warn!(
+                host = %failure.endpoint.host,
+                port = failure.endpoint.port,
+                error = %failure.error,
+                "DHT bootstrap DNS resolution failed"
+            );
+        }
+        for failure in &result.query_failures {
+            tracing::warn!(
+                address = %failure.address,
+                error = %failure.error,
+                "DHT bootstrap query failed"
+            );
+        }
+        tracing::info!(
+            resolved_endpoints = result.resolution.addresses.len(),
+            successful_responses = result.lookup.successful_responses,
+            discovered_nodes = result.lookup.closest_nodes.len(),
+            "DHT bootstrap finished"
+        );
+    }
+    Ok((handle, task))
 }
 
 async fn persist_dht_routing_snapshot(
@@ -1261,6 +1291,7 @@ mod tests {
                 id: [6; 20],
                 address: std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 6881, 0, 0),
             }],
+            bootstrap_hosts: Vec::new(),
             query_timeout: Duration::from_secs(1),
         };
 
@@ -1280,6 +1311,7 @@ mod tests {
             socket,
             seeds: Vec::new(),
             seeds6: Vec::new(),
+            bootstrap_hosts: Vec::new(),
             query_timeout: Duration::from_secs(1),
         };
         let (handle, runtime) =
@@ -1298,6 +1330,7 @@ mod tests {
             socket,
             seeds: Vec::new(),
             seeds6: Vec::new(),
+            bootstrap_hosts: Vec::new(),
             query_timeout: Duration::from_secs(1),
         };
         let persisted6 = RoutingNodeSnapshot6 {
@@ -1310,6 +1343,69 @@ mod tests {
                 .unwrap();
 
         assert!(handle.local_address6().is_some());
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_runtime_bootstraps_unknown_ipv4_endpoint_into_routing_table() {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let bootstrap = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let bootstrap_address = match bootstrap.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!(),
+        };
+        let bootstrap_node_id = [2; 20];
+        let server = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            for _ in 0..2 {
+                let (length, source) = bootstrap.recv_from(&mut buffer).await.unwrap();
+                let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+                bootstrap
+                    .send_to(
+                        &KrpcMessage::FindNodeResponse {
+                            transaction_id: query.transaction_id().to_vec(),
+                            node_id: bootstrap_node_id,
+                            families: crate::dht::krpc::NodeWant::IPV4,
+                            nodes: Vec::new(),
+                            nodes6: Vec::new(),
+                        }
+                        .encode()
+                        .unwrap(),
+                        source,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let config = DhtRuntimeConfig {
+            socket,
+            seeds: Vec::new(),
+            seeds6: Vec::new(),
+            bootstrap_hosts: vec![
+                DhtBootstrapHost::new(bootstrap_address.ip().to_string(), bootstrap_address.port())
+                    .unwrap(),
+            ],
+            query_timeout: Duration::from_secs(1),
+        };
+
+        let (handle, runtime) =
+            spawn_configured_dht_runtime(config, [1; 20], Vec::new(), Vec::new())
+                .await
+                .unwrap();
+
+        assert_eq!(
+            handle.routing_seeds([1; 20]).await.unwrap(),
+            [CompactNode {
+                id: bootstrap_node_id,
+                address: bootstrap_address,
+            }]
+        );
+        server.await.unwrap();
         drop(handle);
         runtime.await.unwrap();
     }

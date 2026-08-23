@@ -891,3 +891,21 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - 数据库/更复杂的任务持久化。
 
 这些项目现在可按独立、可测试的小步骤逐项推进。
+
+## 第二阶段：现代协议与公网可用性
+
+第二阶段先补齐公网发现、BitTorrent v2/hybrid、自动端口映射和 peer 协议加密；这些能力完成后，再进入集中模块重构和性能优化。仍然保持一次只实现一个可独立测试的小功能。
+
+建议顺序：
+
+1. 公网 DHT bootstrap。
+2. BEP 52 BitTorrent v2，再实现 hybrid torrent。
+3. NAT-PMP、PCP、UPnP IGD 自动 TCP/UDP 端口映射。
+4. MSE/PE peer 协议加密。
+
+### 公网 DHT bootstrap
+
+- [x] 在现有 DHT actor 上增加未知 node ID 的 IPv4 bootstrap endpoint 入口：向 endpoint 发送以本机 node ID 为 target 的 `find_node`，仅接受来源地址和 transaction ID 匹配的合法响应；响应者记录为 Good，响应携带的 `nodes` 只作为后续待验证候选。KRPC error 不创建 seed，正常和错误路径均由本地 UDP 测试覆盖。
+- [x] 抽象可注入的 bootstrap 域名解析器，将 `host:port` 解析为去重后的 IPv4 endpoint；数值 IPv4 绕过 DNS，空 host、零端口、DNS 错误和 IPv6-only 结果明确拒绝并逐项记录，不丢弃其他成功地址。
+- [x] 将解析后的 endpoint 依次交给 bootstrap 入口，按 node ID 和地址合并成功候选并继续 K=8 的 bounded iterative `find_node`；单个 endpoint 的 DNS、KRPC error 或超时不阻断后续 endpoint。后续 `discover/get_peers` 在没有显式或持久化静态 seed 时从路由表读取 Good 节点，使纯 bootstrap 结果进入 magnet 发现链路，同时保持既有静态 seed 的请求顺序。
+- [x] CLI 默认启用 `dht.transmissionbt.com:6881`、`router.bittorrent.com:6881`、`dht.libtorrent.org:25401`，重复 `--dht-bootstrap <host:port>` 可整体覆盖默认列表，`--no-dht-bootstrap` 可显式禁用；离线 CLI 测试全部使用禁用开关，不依赖公网。默认公网测试标记为 ignored，2026-08-23 实战成功解析并通过合法 `find_node` 响应建立 Good 路由节点。

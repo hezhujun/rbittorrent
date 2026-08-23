@@ -50,6 +50,20 @@ rbittorrent 'magnet:?xt=urn:btih:...' ./downloads \
   --dht-seed6 '0123456789abcdef0123456789abcdef01234567@[2001:db8::1]:6881'
 ```
 
+IPv4 Mainline DHT bootstrap 默认启用。覆盖默认 bootstrap 列表：
+
+```bash
+rbittorrent 'magnet:?xt=urn:btih:...' ./downloads \
+  --dht-bootstrap dht.example.org:6881 \
+  --dht-bootstrap 192.0.2.10:6881
+```
+
+在离线测试或受限网络中禁用公网 bootstrap：
+
+```bash
+rbittorrent ./example.torrent ./downloads --no-dht-bootstrap
+```
+
 为 tracker 连接指定本机源地址：
 
 ```bash
@@ -85,7 +99,7 @@ cargo test --test bep29_webtorrent_test \
 - 只支持 BitTorrent v1；尚未实现 v2 或 hybrid torrent。
 - 尚未实现 peer protocol encryption。
 - 尚未实现 UPnP、NAT-PMP 或 PCP 自动端口映射。
-- 公网 DHT bootstrap 未配置为默认能力；当前使用 torrent/magnet 提供的节点、运行时已知节点或显式 seed。
+- 公网 DHT bootstrap 当前只自动解析 IPv4 endpoint；IPv6 DHT 仍从显式 seed 或持久化路由节点启动。
 - CLI 尚未提供常驻 daemon、任务列表或交互式多 torrent 管理界面。
 - 这是学习项目，不以成熟客户端的带宽调度、磁盘缓存或长期做种性能为目标。
 

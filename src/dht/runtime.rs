@@ -32,6 +32,7 @@ pub struct DhtRuntimeHandle {
     requests: mpsc::Sender<RuntimeRequest>,
     seeds: Arc<Vec<CompactNode>>,
     seeds6: Arc<Vec<CompactNode6>>,
+    local_node_id: NodeId,
     local_address: SocketAddrV4,
     local_address6: Option<std::net::SocketAddrV6>,
 }
@@ -274,6 +275,10 @@ pub fn classify_incoming_datagram<A: Into<SocketAddr>>(
 }
 
 impl DhtRuntimeHandle {
+    pub fn local_node_id(&self) -> NodeId {
+        self.local_node_id
+    }
+
     pub fn local_address(&self) -> SocketAddrV4 {
         self.local_address
     }
@@ -283,9 +288,11 @@ impl DhtRuntimeHandle {
     }
 
     pub async fn discover(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
-        Ok(self
-            .get_peers_iterative(info_hash, self.seeds.iter().copied())
-            .await)
+        let mut seeds = self.seeds.as_ref().clone();
+        if seeds.is_empty() {
+            seeds = self.routing_seeds(info_hash).await?;
+        }
+        Ok(self.get_peers_iterative(info_hash, seeds).await)
     }
 
     pub async fn discover6(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
@@ -446,6 +453,33 @@ impl DhtRuntimeHandle {
         receiver
             .await
             .map_err(|_| "DHT runtime stopped before replying".to_owned())?
+    }
+
+    pub async fn bootstrap_from_endpoint(
+        &self,
+        remote: SocketAddrV4,
+    ) -> Result<FindNodeResult, String> {
+        let response = self.find_node_from(remote, self.local_node_id).await?;
+        let KrpcMessage::FindNodeResponse {
+            node_id, mut nodes, ..
+        } = response
+        else {
+            return Err("DHT bootstrap endpoint did not return a find_node response".to_owned());
+        };
+        nodes.push(CompactNode {
+            id: node_id,
+            address: remote,
+        });
+        let mut node_ids = HashSet::new();
+        let mut addresses = HashSet::new();
+        nodes.retain(|node| node_ids.insert(node.id) && addresses.insert(node.address));
+        nodes.sort_by(|left, right| compare_distance(self.local_node_id, left.id, right.id));
+        nodes.truncate(BUCKET_SIZE);
+        Ok(FindNodeResult {
+            closest_nodes: nodes,
+            queried_nodes: 1,
+            successful_responses: 1,
+        })
     }
 
     pub async fn find_node_from6(
@@ -641,8 +675,9 @@ impl DhtRuntimeHandle {
         let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
         let mut queried = HashSet::new();
         let mut successful_responses = 0;
-        while let Some(candidate) =
-            super::lookup::next_lookup_candidate(target, &candidates, &queried)
+        while queried.len() < BUCKET_SIZE
+            && let Some(candidate) =
+                super::lookup::next_lookup_candidate(target, &candidates, &queried)
         {
             queried.insert(candidate.id);
             let Ok(KrpcMessage::FindNodeResponse { node_id, nodes, .. }) =
@@ -677,8 +712,9 @@ impl DhtRuntimeHandle {
         let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
         let mut queried = HashSet::new();
         let mut successful_responses = 0;
-        while let Some(candidate) =
-            super::lookup::next_lookup_candidate6(target, &candidates, &queried)
+        while queried.len() < BUCKET_SIZE
+            && let Some(candidate) =
+                super::lookup::next_lookup_candidate6(target, &candidates, &queried)
         {
             queried.insert(candidate.id);
             let Ok(KrpcMessage::FindNodeResponse {
@@ -775,6 +811,17 @@ impl DhtRuntimeHandle {
                 now_seconds,
                 response,
             })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())
+    }
+
+    pub async fn routing_seeds(&self, target: NodeId) -> Result<Vec<CompactNode>, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RoutingSeeds { target, response })
             .await
             .map_err(|_| "DHT runtime has stopped".to_owned())?;
         receiver
@@ -1914,6 +1961,7 @@ fn spawn_dht_runtime_with_sockets(
         requests,
         seeds: handle_seeds,
         seeds6: handle_seeds6,
+        local_node_id,
         local_address,
         local_address6,
     };
@@ -1946,6 +1994,7 @@ fn spawn_dht_runtime_with_sockets(
                     requests,
                     seeds: driver_seeds.clone(),
                     seeds6: driver_seeds6.clone(),
+                    local_node_id,
                     local_address,
                     local_address6,
                 };
@@ -3553,6 +3602,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_uses_verified_routing_node_without_static_seed() {
+        let actor_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let seed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let seed_address = match seed.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let seed_node = CompactNode {
+            id: [9; 20],
+            address: seed_address,
+        };
+        let info_hash = [7; 20];
+        let (handle, runtime) =
+            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+        handle.record_verified_node(seed_node).await.unwrap();
+
+        let discovery_handle = handle.clone();
+        let discovery = tokio::spawn(async move { discovery_handle.discover(info_hash).await });
+        let mut buffer = [0; 2048];
+        let (size, source) = seed.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..size]).unwrap();
+        assert!(matches!(
+            &query,
+            KrpcMessage::GetPeersQuery {
+                info_hash: query_hash,
+                ..
+            } if *query_hash == info_hash
+        ));
+        seed.send_to(
+            &KrpcMessage::GetPeersResponseValues {
+                transaction_id: query.transaction_id().to_vec(),
+                node_id: seed_node.id,
+                token: b"token".to_vec(),
+                values: Vec::new(),
+                values6: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+            source,
+        )
+        .await
+        .unwrap();
+
+        let result = discovery.await.unwrap().unwrap();
+        assert_eq!(result.queried_nodes, 1);
+        assert_eq!(result.tokens[0].node, seed_node);
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn idle_actor_get_peers_miss_returns_nodes_and_ip_bound_token() {
         let actor_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let actor_address = actor_socket.local_addr().unwrap();
@@ -4699,6 +4799,127 @@ mod tests {
 
         drop(handle);
         let state = runtime.await.unwrap();
+        assert_eq!(state.pending_response_waiters, 0);
+        assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_endpoint_discovers_responder_without_preconfigured_node_id() {
+        let actor_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let bootstrap_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let bootstrap_address = match bootstrap_socket.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let local_node_id = [1; 20];
+        let bootstrap_node_id = [2; 20];
+        let returned_node = CompactNode {
+            id: [3; 20],
+            address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 3), 6881),
+        };
+        let (handle, runtime) = spawn_dht_runtime(
+            actor_socket,
+            local_node_id,
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+
+        let bootstrap_handle = handle.clone();
+        let bootstrap = tokio::spawn(async move {
+            bootstrap_handle
+                .bootstrap_from_endpoint(bootstrap_address)
+                .await
+        });
+        let mut buffer = [0; 2048];
+        let (length, actor_source) = bootstrap_socket.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+        assert!(matches!(
+            &query,
+            KrpcMessage::FindNodeQuery { target, .. } if *target == local_node_id
+        ));
+        bootstrap_socket
+            .send_to(
+                &KrpcMessage::FindNodeResponse {
+                    transaction_id: query.transaction_id().to_vec(),
+                    node_id: bootstrap_node_id,
+                    families: NodeWant::IPV4,
+                    nodes: vec![returned_node],
+                    nodes6: Vec::new(),
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        let result = bootstrap.await.unwrap().unwrap();
+        assert_eq!(result.queried_nodes, 1);
+        assert_eq!(result.successful_responses, 1);
+        assert_eq!(
+            result.closest_nodes,
+            vec![
+                returned_node,
+                CompactNode {
+                    id: bootstrap_node_id,
+                    address: bootstrap_address,
+                },
+            ]
+        );
+        assert_eq!(
+            handle.node_health(bootstrap_node_id).await.unwrap(),
+            Some(NodeHealth::Good)
+        );
+        assert_eq!(handle.node_health(returned_node.id).await.unwrap(), None);
+
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert_eq!(state.pending_response_waiters, 0);
+        assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_endpoint_rejects_krpc_error_without_creating_a_seed() {
+        let actor_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let bootstrap_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let bootstrap_address = match bootstrap_socket.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let (handle, runtime) =
+            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
+
+        let bootstrap_handle = handle.clone();
+        let bootstrap = tokio::spawn(async move {
+            bootstrap_handle
+                .bootstrap_from_endpoint(bootstrap_address)
+                .await
+        });
+        let mut buffer = [0; 2048];
+        let (length, actor_source) = bootstrap_socket.recv_from(&mut buffer).await.unwrap();
+        let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+        bootstrap_socket
+            .send_to(
+                &KrpcMessage::Error {
+                    transaction_id: query.transaction_id().to_vec(),
+                    code: KrpcErrorCode::Server,
+                    message: "bootstrap unavailable".to_owned(),
+                }
+                .encode()
+                .unwrap(),
+                actor_source,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            bootstrap.await.unwrap().unwrap_err(),
+            "DHT bootstrap endpoint did not return a find_node response"
+        );
+
+        drop(handle);
+        let state = runtime.await.unwrap();
+        assert!(state.routing_table.buckets()[0].nodes().is_empty());
         assert_eq!(state.pending_response_waiters, 0);
         assert_eq!(state.transactions.pending_len(), 0);
     }
