@@ -4,10 +4,15 @@ use std::time::Duration;
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
+use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
+use rbittorrent::peer::session::SharedPeerListener;
+use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
-    DhtRuntimeConfig, prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
-    run_torrent_with_tracker_sources,
+    DhtRuntimeConfig, create_peer_id, prepare_torrent_with_dht_and_tracker_sources,
+    prepare_v2_torrent_file, run_prepared_torrent, run_prepared_v2_torrent,
+    run_torrent_with_tracker_sources, spawn_v2_dht_runtime,
 };
+use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::net::UdpSocket;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -146,6 +151,17 @@ async fn run(
     });
 
     println!("download started; press Ctrl-C to stop");
+    if local_torrent_version(&source).await? == Some(MetainfoVersion::V2) {
+        return run_v2_cli(
+            &source,
+            &download_directory,
+            dht_seeds6,
+            dht_bootstrap_hosts,
+            &tracker_source_ips,
+            shutdown,
+        )
+        .await;
+    }
     let result = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
         run_torrent_with_tracker_sources(source, download_directory, tracker_source_ips, shutdown)
             .await?
@@ -202,9 +218,172 @@ async fn run(
     Ok(())
 }
 
+async fn local_torrent_version(
+    source: &str,
+) -> Result<Option<MetainfoVersion>, Box<dyn std::error::Error>> {
+    if source.starts_with("magnet:") {
+        return Ok(None);
+    }
+    let encoded = tokio::fs::read(source).await?;
+    Ok(Some(match MetainfoDocument::parse(&encoded)? {
+        MetainfoDocument::V1 { .. } => MetainfoVersion::V1,
+        MetainfoDocument::V2 { .. } => MetainfoVersion::V2,
+    }))
+}
+
+async fn run_v2_cli(
+    source: &str,
+    download_directory: &std::path::Path,
+    dht_seeds6: Vec<CompactNode6>,
+    dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
+    tracker_source_ips: &[std::net::IpAddr],
+    shutdown: tokio::sync::watch::Sender<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prepared = prepare_v2_torrent_file(source, download_directory).await?;
+    let listener = SharedPeerListener::bind(
+        "0.0.0.0".parse()?,
+        &[6881, 6882, 6883, 0],
+        Duration::from_secs(15),
+    )
+    .await?;
+    let listener_address = listener.local_addr()?;
+    let wire_info_hash = prepared.identity.wire_info_hash();
+    let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
+    let utp = SharedUtpService::bind_with_inbound_router(
+        listener_address,
+        listener.router(),
+        listener.handshake_timeout(),
+        1024 * 1024,
+    )
+    .await?;
+    let connector = OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024);
+    let tracker = TrackerManager::new();
+    let local_peer_id = create_peer_id();
+    let (dht_handle, dht_task) = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
+        (None, None)
+    } else {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let (handle, task) = spawn_v2_dht_runtime(
+            DhtRuntimeConfig {
+                socket,
+                seeds: Vec::new(),
+                seeds6: dht_seeds6,
+                bootstrap_hosts: dht_bootstrap_hosts,
+                query_timeout: Duration::from_secs(5),
+            },
+            local_peer_id,
+        )
+        .await?;
+        (Some(handle), Some(task))
+    };
+    let mut shutdown_receiver = shutdown.subscribe();
+    let result = {
+        let download = run_prepared_v2_torrent(
+            prepared,
+            &tracker,
+            dht_handle.as_ref(),
+            Some(&mut routed_inbound),
+            &connector,
+            local_peer_id,
+            listener_address.port(),
+            tracker_source_ips,
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            1024 * 1024,
+        );
+        tokio::pin!(download);
+        tokio::select! {
+            result = &mut download => result?,
+            changed = shutdown_receiver.changed() => {
+                let _ = changed;
+                return Err("v2 download interrupted".into());
+            }
+        }
+    };
+    listener.unregister(&wire_info_hash).await;
+    drop(dht_handle);
+    if let Some(task) = dht_task {
+        task.await?;
+    }
+    println!("info hash: {}", result.identity.persistent_id());
+    println!("peer listener: {listener_address}");
+    println!("selected tracker: {}", result.selected_tracker);
+    println!(
+        "completed: downloaded {}/{} bytes, verified {}/{} pieces",
+        result.file_manager.downloaded,
+        result.file_manager.total_size,
+        result
+            .file_manager
+            .verified_pieces
+            .iter()
+            .filter(|verified| **verified)
+            .count(),
+        result.file_manager.verified_pieces.len()
+    );
+    for failure in result.outbound_failures {
+        eprintln!(
+            "peer {}:{} failed: {}",
+            failure.peer.ip, failure.peer.port, failure.error
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbittorrent::bencode::BencodeValue;
+    use rbittorrent::metainfo::calculate_v2_file_root;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn local_torrent_version_routes_v2_without_treating_magnet_as_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v2.torrent");
+        let data = b"x";
+        let root = calculate_v2_file_root(data).unwrap();
+        let encoded = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"file tree".to_vec(),
+                        BencodeValue::Dict(BTreeMap::from([(
+                            b"x".to_vec(),
+                            BencodeValue::Dict(BTreeMap::from([(
+                                Vec::new(),
+                                BencodeValue::Dict(BTreeMap::from([
+                                    (b"length".to_vec(), BencodeValue::Integer(1)),
+                                    (b"pieces root".to_vec(), BencodeValue::String(root.to_vec())),
+                                ])),
+                            )])),
+                        )])),
+                    ),
+                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
+                    (b"name".to_vec(), BencodeValue::String(b"x".to_vec())),
+                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+                ])),
+            ),
+            (
+                b"piece layers".to_vec(),
+                BencodeValue::Dict(BTreeMap::new()),
+            ),
+        ]))
+        .encode();
+        tokio::fs::write(&path, encoded).await.unwrap();
+
+        assert_eq!(
+            local_torrent_version(path.to_str().unwrap()).await.unwrap(),
+            Some(MetainfoVersion::V2)
+        );
+        assert_eq!(
+            local_torrent_version("magnet:?xt=urn:btih:hash")
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn command_requires_source_and_download_directory() {

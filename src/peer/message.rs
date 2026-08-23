@@ -17,6 +17,15 @@ impl Display for PeerMessageReadError {
 
 impl Error for PeerMessageReadError {}
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct PeerHashRequest {
+    pub pieces_root: [u8; 32],
+    pub base_layer: u32,
+    pub index: u32,
+    pub length: u32,
+    pub proof_layers: u32,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum PeerMessage {
     KeepAlive,
@@ -52,6 +61,12 @@ pub enum PeerMessage {
         extension_id: u8,
         payload: Vec<u8>,
     },
+    HashRequest(PeerHashRequest),
+    Hashes {
+        request: PeerHashRequest,
+        hashes: Vec<[u8; 32]>,
+    },
+    HashReject(PeerHashRequest),
 }
 
 impl PeerMessage {
@@ -129,6 +144,9 @@ impl PeerMessage {
                 encoded.extend_from_slice(payload);
                 encoded
             }
+            Self::HashRequest(request) => encode_hash_message(21, request, &[]),
+            Self::Hashes { request, hashes } => encode_hash_message(22, request, &hashes.concat()),
+            Self::HashReject(request) => encode_hash_message(23, request, &[]),
         }
     }
 
@@ -226,6 +244,31 @@ impl PeerMessage {
                     payload: encoded[6..].to_vec(),
                 })
             }
+            id @ (21 | 23) => {
+                if length != 49 {
+                    return Err("hash request and reject messages must have length 49".into());
+                }
+                let request = decode_hash_request(&encoded[5..53])?;
+                if id == 21 {
+                    Ok(Self::HashRequest(request))
+                } else {
+                    Ok(Self::HashReject(request))
+                }
+            }
+            22 => {
+                if length < 49 || (length - 49) % 32 != 0 {
+                    return Err("hashes message must contain complete 32-byte hashes".into());
+                }
+                let request = decode_hash_request(&encoded[5..53])?;
+                let hashes = encoded[53..]
+                    .chunks_exact(32)
+                    .map(|hash| hash.try_into())
+                    .collect::<Result<Vec<[u8; 32]>, _>>()?;
+                if hashes.len() < usize::try_from(request.length)? {
+                    return Err("hashes message contains fewer base hashes than requested".into());
+                }
+                Ok(Self::Hashes { request, hashes })
+            }
             _ => Err("unsupported peer message id".into()),
         }
     }
@@ -271,9 +314,85 @@ fn encode_state_message(id: u8) -> Vec<u8> {
     encoded
 }
 
+fn encode_hash_message(id: u8, request: &PeerHashRequest, hashes: &[u8]) -> Vec<u8> {
+    let length = 49 + u32::try_from(hashes.len()).expect("hash payload length must fit in u32");
+    let mut encoded = length.to_be_bytes().to_vec();
+    encoded.push(id);
+    encoded.extend_from_slice(&request.pieces_root);
+    encoded.extend_from_slice(&request.base_layer.to_be_bytes());
+    encoded.extend_from_slice(&request.index.to_be_bytes());
+    encoded.extend_from_slice(&request.length.to_be_bytes());
+    encoded.extend_from_slice(&request.proof_layers.to_be_bytes());
+    encoded.extend_from_slice(hashes);
+    encoded
+}
+
+fn decode_hash_request(encoded: &[u8]) -> Result<PeerHashRequest, Box<dyn Error>> {
+    let request = PeerHashRequest {
+        pieces_root: encoded[0..32].try_into()?,
+        base_layer: u32::from_be_bytes(encoded[32..36].try_into()?),
+        index: u32::from_be_bytes(encoded[36..40].try_into()?),
+        length: u32::from_be_bytes(encoded[40..44].try_into()?),
+        proof_layers: u32::from_be_bytes(encoded[44..48].try_into()?),
+    };
+    if request.length < 2 || !request.length.is_power_of_two() {
+        return Err("hash request length must be a power of two and at least 2".into());
+    }
+    if !request.index.is_multiple_of(request.length) {
+        return Err("hash request index must be a multiple of length".into());
+    }
+    Ok(request)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_hash_messages_round_trip_the_fixed_header_and_binary_hashes() {
+        let request = PeerHashRequest {
+            pieces_root: [0x11; 32],
+            base_layer: 1,
+            index: 4,
+            length: 4,
+            proof_layers: 3,
+        };
+        let cases = [
+            PeerMessage::HashRequest(request),
+            PeerMessage::Hashes {
+                request,
+                hashes: vec![[0x22; 32], [0x33; 32], [0x44; 32], [0x55; 32]],
+            },
+            PeerMessage::HashReject(request),
+        ];
+
+        for (expected_id, message) in (21_u8..=23).zip(cases) {
+            let encoded = message.encode();
+            assert_eq!(encoded[4], expected_id);
+            assert_eq!(PeerMessage::decode(&encoded).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn v2_hash_request_rejects_non_power_of_two_length_and_misaligned_index() {
+        let mut encoded = vec![0, 0, 0, 49, 21];
+        encoded.extend_from_slice(&[0; 32]);
+        encoded.extend_from_slice(&0_u32.to_be_bytes());
+        encoded.extend_from_slice(&1_u32.to_be_bytes());
+        encoded.extend_from_slice(&3_u32.to_be_bytes());
+        encoded.extend_from_slice(&0_u32.to_be_bytes());
+        assert_eq!(
+            PeerMessage::decode(&encoded).unwrap_err().to_string(),
+            "hash request length must be a power of two and at least 2"
+        );
+
+        encoded[41..45].copy_from_slice(&3_u32.to_be_bytes());
+        encoded[45..49].copy_from_slice(&4_u32.to_be_bytes());
+        assert_eq!(
+            PeerMessage::decode(&encoded).unwrap_err().to_string(),
+            "hash request index must be a multiple of length"
+        );
+    }
 
     #[test]
     fn keepalive_encodes_and_decodes_four_zero_bytes() {

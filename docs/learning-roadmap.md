@@ -909,3 +909,24 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 抽象可注入的 bootstrap 域名解析器，将 `host:port` 解析为去重后的 IPv4 endpoint；数值 IPv4 绕过 DNS，空 host、零端口、DNS 错误和 IPv6-only 结果明确拒绝并逐项记录，不丢弃其他成功地址。
 - [x] 将解析后的 endpoint 依次交给 bootstrap 入口，按 node ID 和地址合并成功候选并继续 K=8 的 bounded iterative `find_node`；单个 endpoint 的 DNS、KRPC error 或超时不阻断后续 endpoint。后续 `discover/get_peers` 在没有显式或持久化静态 seed 时从路由表读取 Good 节点，使纯 bootstrap 结果进入 magnet 发现链路，同时保持既有静态 seed 的请求顺序。
 - [x] CLI 默认启用 `dht.transmissionbt.com:6881`、`router.bittorrent.com:6881`、`dht.libtorrent.org:25401`，重复 `--dht-bootstrap <host:port>` 可整体覆盖默认列表，`--no-dht-bootstrap` 可显式禁用；离线 CLI 测试全部使用禁用开关，不依赖公网。默认公网测试标记为 ignored，2026-08-23 实战成功解析并通过合法 `find_node` 响应建立 Good 路由节点。
+
+### BEP 52：BitTorrent v2
+
+- [x] 区分缺省 v1 与 `meta version=2`，未知未来版本优先返回明确错误；新增统一 metainfo 解析入口，v2 同时保留完整 32 字节 SHA-256 info hash 和 tracker/DHT/handshake 使用的前 20 字节。
+- [x] 解析并验证 v2 `file tree`、安全 UTF-8 路径、每文件 `pieces root` 与顶层二进制 `piece layers`；piece length 限制为至少 16KiB 的 2 的幂，空文件及多 piece 文件边界均有错误测试。
+- [x] 实现固定 16KiB leaf block 的 SHA-256 Merkle 计算、零哈希平衡、piece-layer 反推根与逐 piece 校验；piece 索引按文件边界对齐，不复用 v1 的跨文件拼接布局。
+- [x] 增加纯 v2 本地落盘与恢复原语：校验成功后才写入对应文件偏移，路径再次做 traversal 防护；恢复扫描将缺失、截断或哈希不符的 piece 保持为未完成。
+- [x] 扩展 peer wire codec 支持 message id 21/22/23 的 `hash request`、`hashes`、`hash reject`，验证固定字段、32 字节哈希边界、请求长度和索引对齐；标准握手可检查/设置 BEP 52 reserved 能力位。
+- [x] 将 block 下载组装器的哈希模型从固定 SHA-1 扩展为 v1 SHA-1、v2 单 piece 文件根和 v2 piece-layer 三种显式模式，现有 request/piece 分块流程可复用 SHA-256 校验。
+- [x] 新增 `TorrentIdentity` 值对象，显式区分 v1、纯 v2 与 hybrid 的完整持久身份和 20 字节 wire 路由身份；纯 v2 tracker request 已复用截断 hash，任务 ID 保持完整 64 hex。
+- [x] 新增独立 `V2FileItem/V2FileManager` 状态聚合与本地 prepare API：错误 piece 不更新进度，校验落盘后才更新 finished/verified/left；启动时从磁盘逐 piece 重验恢复，不直接信任旧状态。
+- [x] 打通首条纯 v2 peer 数据实战链：`PieceClaims → Request → PieceAssembler → SHA-256/Merkle → V2FileManager → 磁盘`，并完成 BEP 52 reserved 位、bitfield/unchoke/request/piece/have 的真实 loopback TCP 下载；connector 可直接复用 TCP 或既有 uTP 优先/TCP 回退 transport。
+- [x] 实现纯 v2 tracker runner：started announce 使用截断 wire hash并保留 source-bound tracker 配置，验证 tracker peer ID后顺序尝试候选，通过现有 connector 下载完成再发送 completed；mock HTTP tracker + 真实 loopback TCP peer 端到端通过。
+- [x] CLI 自动解析本地 torrent 的 meta version：v2 进入独立 runner，v1 与 magnet 保持原路径；v2 绑定真实 TCP/UDP 同端口，使用 uTP 优先/TCP 回退，并可由 Ctrl-C 取消在途 I/O。
+- [x] 接入纯 v2 DHT 发现与 announce：完整 32 字节 SHA-256 身份只用于持久化，BEP 5 `get_peers`/`announce_peer` 使用前 20 字节 wire hash；本地 UDP actor 验证 compact peer、token 与 announce 端口，CLI 复用公网 bootstrap 配置。
+- [x] 接入纯 v2 inbound 与候选 refill：共享 TCP/uTP listener 按 wire hash 路由预读握手，inbound 回写 v2 能力位后复用同一 claim/校验/落盘状态机；tracker/DHT 候选耗尽后按周期补充并按地址去重，保持单 owner 顺序写盘。
+- [x] 接入纯 v2 原子恢复状态：每个完整 info hash 在统一 `.rbittorrent` 目录保存紧凑 sidecar，piece 校验、落盘、内存更新后才以临时文件 rename 提交；恢复时验证完整身份和 piece 数量，并重新扫描磁盘 SHA-256，使磁盘内容优先于 JSON 位图。
+- [x] 完成纯 v2 torrent-file 生产接入收尾：34 个 v2 定向测试、917 个 lib 测试、8 个 CLI 测试及 44 个默认集成测试全部通过，共 969 个默认测试；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。下一步独立实现 `urn:btmh` magnet，再进入 hybrid torrent。
+- [ ] 支持 `urn:btmh` magnet metadata、在线 hash tree 获取与校验。
+- [ ] 校验并接入 hybrid torrent 的 v1/v2 双身份、BEP 47 对齐和双哈希验证。
+- [ ] 完成 `urn:btmh` 后的默认回归、ignored 公网/真实 peer 实战与 BEP 52 分支收尾。

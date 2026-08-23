@@ -1,7 +1,8 @@
 use hex;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
+use sha1::{Digest as Sha1Digest, Sha1};
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::Future;
@@ -404,6 +405,524 @@ pub struct MetainfoContent {
     pub file_info: MetainfoFile,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetainfoV2File {
+    pub path: Vec<String>,
+    pub length: u64,
+    pub pieces_root: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MetainfoV2PieceLocation {
+    pub file_index: usize,
+    pub path: Vec<String>,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetainfoV2Content {
+    pub name: String,
+    pub piece_length: u64,
+    pub files: Vec<MetainfoV2File>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetainfoV2 {
+    pub announce: String,
+    pub announce_list: Option<Vec<Vec<String>>>,
+    pub nodes: Option<Vec<MetainfoNode>>,
+    pub private: bool,
+    pub info: MetainfoV2Content,
+    pub piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum MetainfoDocument {
+    V1 {
+        metainfo: Metainfo,
+        info_hash: [u8; 20],
+    },
+    V2 {
+        metainfo: MetainfoV2,
+        info_hash: [u8; 32],
+        wire_info_hash: [u8; 20],
+    },
+}
+
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub enum TorrentIdentity {
+    V1([u8; 20]),
+    V2([u8; 32]),
+    Hybrid { v1: [u8; 20], v2: [u8; 32] },
+}
+
+impl TorrentIdentity {
+    pub fn wire_info_hash(self) -> [u8; 20] {
+        match self {
+            Self::V1(info_hash) | Self::Hybrid { v1: info_hash, .. } => info_hash,
+            Self::V2(info_hash) => Metainfo::truncate_v2_info_hash(info_hash),
+        }
+    }
+
+    pub fn persistent_id(self) -> String {
+        match self {
+            Self::V1(info_hash) => hex::encode(info_hash),
+            Self::V2(info_hash) => hex::encode(info_hash),
+            Self::Hybrid { v1, v2 } => format!("{}-{}", hex::encode(v1), hex::encode(v2)),
+        }
+    }
+}
+
+impl MetainfoDocument {
+    pub fn parse(encoded: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        let decoded = BencodeValue::decode(encoded)?;
+        let BencodeValue::Dict(top_level) = &decoded else {
+            return Err("metainfo must be a dictionary".into());
+        };
+        let raw_info = top_level.get(b"info".as_slice()).ok_or("info not found")?;
+        let version = MetainfoVersion::from_info(&strict_bittorrent_value(raw_info.clone())?)?;
+
+        match version {
+            MetainfoVersion::V1 => Ok(Self::V1 {
+                metainfo: Metainfo::try_from(strict_bittorrent_value(decoded)?)?,
+                info_hash: Metainfo::calculate_info_hash(encoded)?,
+            }),
+            MetainfoVersion::V2 => {
+                let info_hash = Metainfo::calculate_v2_info_hash(encoded)?;
+                Ok(Self::V2 {
+                    metainfo: MetainfoV2::try_from(decoded)?,
+                    info_hash,
+                    wire_info_hash: Metainfo::truncate_v2_info_hash(info_hash),
+                })
+            }
+        }
+    }
+
+    pub fn identity(&self) -> TorrentIdentity {
+        match self {
+            Self::V1 { info_hash, .. } => TorrentIdentity::V1(*info_hash),
+            Self::V2 { info_hash, .. } => TorrentIdentity::V2(*info_hash),
+        }
+    }
+}
+
+impl TryFrom<BencodeValue> for MetainfoV2 {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: BencodeValue) -> Result<Self, Self::Error> {
+        let BencodeValue::Dict(mut metainfo) = value else {
+            return Err("metainfo must be a dictionary".into());
+        };
+        let raw_info = metainfo
+            .remove(b"info".as_slice())
+            .ok_or("info not found")?;
+        let (private, info) = take_private_flag(strict_bittorrent_value(raw_info)?)?;
+        let info = MetainfoV2Content::try_from(info)?;
+        let raw_piece_layers = match metainfo.remove(b"piece layers".as_slice()) {
+            Some(BencodeValue::Dict(layers)) => layers,
+            Some(_) => return Err("piece layers must be a dictionary".into()),
+            None => return Err("piece layers not found".into()),
+        };
+        let mut piece_layers = BTreeMap::new();
+        for (root, hashes) in raw_piece_layers {
+            let root: [u8; 32] = root
+                .try_into()
+                .map_err(|_| "piece layers key must be a 32-byte pieces root")?;
+            let BencodeValue::String(hashes) = hashes else {
+                return Err("piece layers value must be a byte string".into());
+            };
+            if hashes.len() % 32 != 0 {
+                return Err("piece layers value must contain 32-byte hashes".into());
+            }
+            let hashes = hashes
+                .chunks_exact(32)
+                .map(|hash| {
+                    hash.try_into()
+                        .map_err(|_| "piece layers value must contain 32-byte hashes")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            piece_layers.insert(root, hashes);
+        }
+        validate_v2_piece_layer_structure(&info, &piece_layers)?;
+        let announce = match metainfo.remove(b"announce".as_slice()) {
+            Some(value) => parse_utf8_string(Some(strict_bittorrent_value(value)?), "announce")?,
+            None => String::new(),
+        };
+        let announce_list = metainfo
+            .remove(b"announce-list".as_slice())
+            .map(strict_bittorrent_value)
+            .transpose()?
+            .map(parse_announce_list)
+            .transpose()?;
+        let nodes = metainfo
+            .remove(b"nodes".as_slice())
+            .map(strict_bittorrent_value)
+            .transpose()?
+            .map(parse_nodes)
+            .transpose()?;
+        Ok(Self {
+            announce,
+            announce_list,
+            nodes,
+            private,
+            info,
+            piece_layers,
+        })
+    }
+}
+
+impl MetainfoV2 {
+    pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
+        let mut tiers = match &self.announce_list {
+            Some(tiers) => tiers.clone(),
+            None if self.announce.is_empty() => Vec::new(),
+            None => vec![vec![self.announce.clone()]],
+        };
+        let mut rng = rand::rng();
+        for tier in &mut tiers {
+            tier.shuffle(&mut rng);
+        }
+        tiers
+    }
+
+    pub fn piece_count(&self) -> usize {
+        self.info
+            .files
+            .iter()
+            .map(|file| file.length.div_ceil(self.info.piece_length) as usize)
+            .sum()
+    }
+
+    pub fn piece_location(&self, piece_index: usize) -> Option<MetainfoV2PieceLocation> {
+        let mut remaining_index = piece_index;
+        for (file_index, file) in self.info.files.iter().enumerate() {
+            let file_piece_count = file.length.div_ceil(self.info.piece_length) as usize;
+            if remaining_index >= file_piece_count {
+                remaining_index -= file_piece_count;
+                continue;
+            }
+            let offset = remaining_index as u64 * self.info.piece_length;
+            return Some(MetainfoV2PieceLocation {
+                file_index,
+                path: file.path.clone(),
+                offset,
+                length: (file.length - offset).min(self.info.piece_length),
+            });
+        }
+        None
+    }
+
+    pub fn verify_piece(
+        &self,
+        piece_index: usize,
+        data: &[u8],
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut remaining_index = piece_index;
+        for file in &self.info.files {
+            let file_piece_count = file.length.div_ceil(self.info.piece_length) as usize;
+            if remaining_index >= file_piece_count {
+                remaining_index -= file_piece_count;
+                continue;
+            }
+            let piece_offset = remaining_index as u64 * self.info.piece_length;
+            let expected_length = (file.length - piece_offset).min(self.info.piece_length);
+            if data.len() as u64 != expected_length {
+                return Err("v2 piece payload length does not match file piece boundary".into());
+            }
+            let root = file
+                .pieces_root
+                .expect("a non-empty v2 file always has a pieces root after parsing");
+            if file_piece_count == 1 {
+                return Ok(calculate_v2_file_root(data) == Some(root));
+            }
+            let expected_hash = self
+                .piece_layers
+                .get(&root)
+                .and_then(|hashes| hashes.get(remaining_index))
+                .expect("a multi-piece v2 file always has a complete piece layer after parsing");
+            return Ok(calculate_v2_piece_hash(data, self.info.piece_length)? == *expected_hash);
+        }
+        Err("v2 piece index is out of range".into())
+    }
+}
+
+fn strict_bittorrent_value(
+    value: BencodeValue,
+) -> Result<BittorrentValue, Box<dyn std::error::Error>> {
+    match value {
+        BencodeValue::Integer(value) => Ok(BittorrentValue::Integer(value)),
+        BencodeValue::String(value) => Ok(BittorrentValue::Bytes(value)),
+        BencodeValue::List(values) => Ok(BittorrentValue::List(
+            values
+                .into_iter()
+                .map(strict_bittorrent_value)
+                .collect::<Result<_, _>>()?,
+        )),
+        BencodeValue::Dict(values) => Ok(BittorrentValue::Dict(
+            values
+                .into_iter()
+                .map(|(key, value)| Ok((String::from_utf8(key)?, strict_bittorrent_value(value)?)))
+                .collect::<Result<_, Box<dyn std::error::Error>>>()?,
+        )),
+    }
+}
+
+fn validate_v2_piece_layer_structure(
+    info: &MetainfoV2Content,
+    piece_layers: &BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut expected_roots = HashSet::new();
+    for file in &info.files {
+        let Some(root) = file.pieces_root else {
+            continue;
+        };
+        if file.length > info.piece_length {
+            expected_roots.insert(root);
+            let hashes = piece_layers
+                .get(&root)
+                .ok_or("piece layers missing entry for multi-piece file")?;
+            let expected_hashes = file.length.div_ceil(info.piece_length) as usize;
+            if hashes.len() != expected_hashes {
+                return Err("piece layers hash count does not match file piece count".into());
+            }
+            if calculate_v2_root_from_piece_layer(hashes, file.length, info.piece_length)? != root {
+                return Err("piece layer does not match file pieces root".into());
+            }
+        }
+    }
+    if piece_layers
+        .keys()
+        .any(|root| !expected_roots.contains(root))
+    {
+        return Err("piece layers contains an unexpected entry".into());
+    }
+    Ok(())
+}
+
+pub const V2_LEAF_BLOCK_LENGTH: usize = 16 * 1024;
+
+pub fn calculate_v2_file_root(data: &[u8]) -> Option<[u8; 32]> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut hashes = data
+        .chunks(V2_LEAF_BLOCK_LENGTH)
+        .map(sha256_bytes)
+        .collect::<Vec<_>>();
+    hashes.resize(hashes.len().next_power_of_two(), [0; 32]);
+    Some(reduce_v2_merkle_layer(hashes))
+}
+
+pub fn calculate_v2_piece_hash(
+    data: &[u8],
+    piece_length: u64,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let leaves_per_piece = validate_v2_piece_length(piece_length)?;
+    if data.is_empty() || data.len() as u64 > piece_length {
+        return Err("v2 piece data length must be between 1 and piece length".into());
+    }
+    let mut hashes = data
+        .chunks(V2_LEAF_BLOCK_LENGTH)
+        .map(sha256_bytes)
+        .collect::<Vec<_>>();
+    hashes.resize(leaves_per_piece, [0; 32]);
+    Ok(reduce_v2_merkle_layer(hashes))
+}
+
+pub fn calculate_v2_root_from_piece_layer(
+    piece_hashes: &[[u8; 32]],
+    file_length: u64,
+    piece_length: u64,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let leaves_per_piece = validate_v2_piece_length(piece_length)?;
+    if file_length <= piece_length {
+        return Err("piece layer is only valid for files larger than one piece".into());
+    }
+    let expected_hashes = file_length.div_ceil(piece_length) as usize;
+    if piece_hashes.len() != expected_hashes {
+        return Err("piece layers hash count does not match file piece count".into());
+    }
+    let zero_piece_hash = reduce_v2_merkle_layer(vec![[0; 32]; leaves_per_piece]);
+    let mut hashes = piece_hashes.to_vec();
+    hashes.resize(hashes.len().next_power_of_two(), zero_piece_hash);
+    Ok(reduce_v2_merkle_layer(hashes))
+}
+
+fn validate_v2_piece_length(piece_length: u64) -> Result<usize, Box<dyn std::error::Error>> {
+    if piece_length < V2_LEAF_BLOCK_LENGTH as u64 || !piece_length.is_power_of_two() {
+        return Err("v2 piece length must be a power of two at least 16384".into());
+    }
+    usize::try_from(piece_length / V2_LEAF_BLOCK_LENGTH as u64)
+        .map_err(|_| "v2 piece length is too large for this platform".into())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn reduce_v2_merkle_layer(mut hashes: Vec<[u8; 32]>) -> [u8; 32] {
+    debug_assert!(!hashes.is_empty() && hashes.len().is_power_of_two());
+    while hashes.len() > 1 {
+        hashes = hashes
+            .chunks_exact(2)
+            .map(|pair| {
+                let mut hasher = Sha256::new();
+                hasher.update(pair[0]);
+                hasher.update(pair[1]);
+                hasher.finalize().into()
+            })
+            .collect();
+    }
+    hashes[0]
+}
+
+impl TryFrom<BittorrentValue> for MetainfoV2Content {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
+        let BittorrentValue::Dict(mut info) = value else {
+            return Err("info must be a dictionary".into());
+        };
+        if MetainfoVersion::from_info(&BittorrentValue::Dict(info.clone()))? != MetainfoVersion::V2
+        {
+            return Err("v2 info must contain meta version 2".into());
+        }
+        info.remove("meta version");
+        let name = parse_utf8_string(info.remove("name"), "name")?;
+        if !is_safe_path_component(&name) {
+            return Err("name is not a safe path component".into());
+        }
+        let piece_length = match info.remove("piece length") {
+            Some(BittorrentValue::Integer(value)) => u64::try_from(value)
+                .ok()
+                .filter(|value| *value >= 16 * 1024 && value.is_power_of_two())
+                .ok_or("v2 piece length must be a power of two at least 16384")?,
+            Some(_) => return Err("piece length must be an integer".into()),
+            None => return Err("piece length not found".into()),
+        };
+        let file_tree = match info.remove("file tree") {
+            Some(BittorrentValue::Dict(file_tree)) => file_tree,
+            Some(_) => return Err("file tree must be a dictionary".into()),
+            None => return Err("file tree not found".into()),
+        };
+        let mut files = Vec::new();
+        parse_v2_file_tree(file_tree, &mut Vec::new(), &mut files)?;
+        if files.is_empty() {
+            return Err("v2 file tree must contain at least one file".into());
+        }
+        Ok(Self {
+            name,
+            piece_length,
+            files,
+        })
+    }
+}
+
+fn parse_utf8_string(
+    value: Option<BittorrentValue>,
+    field: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match value {
+        Some(BittorrentValue::String(value)) => Ok(value),
+        Some(BittorrentValue::Bytes(value)) => Ok(String::from_utf8(value)?),
+        Some(_) => Err(format!("{field} must be a string").into()),
+        None => Err(format!("{field} not found").into()),
+    }
+}
+
+fn parse_v2_file_tree(
+    tree: BTreeMap<String, BittorrentValue>,
+    path: &mut Vec<String>,
+    files: &mut Vec<MetainfoV2File>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (component, node) in tree {
+        if !is_safe_path_component(&component) {
+            return Err("v2 file tree contains an unsafe path component".into());
+        }
+        let BittorrentValue::Dict(mut node) = node else {
+            return Err("v2 file tree node must be a dictionary".into());
+        };
+        path.push(component);
+        if let Some(properties) = node.remove("") {
+            if !node.is_empty() {
+                return Err("v2 file node must not contain child entries".into());
+            }
+            files.push(parse_v2_file_properties(path.clone(), properties)?);
+        } else {
+            if node.is_empty() {
+                return Err("v2 directory node must not be empty".into());
+            }
+            parse_v2_file_tree(node, path, files)?;
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+fn parse_v2_file_properties(
+    path: Vec<String>,
+    properties: BittorrentValue,
+) -> Result<MetainfoV2File, Box<dyn std::error::Error>> {
+    let BittorrentValue::Dict(mut properties) = properties else {
+        return Err("v2 file properties must be a dictionary".into());
+    };
+    let length = match properties.remove("length") {
+        Some(BittorrentValue::Integer(value)) if value >= 0 => value as u64,
+        Some(BittorrentValue::Integer(_)) => {
+            return Err("v2 file length must be non-negative".into());
+        }
+        Some(_) => return Err("v2 file length must be an integer".into()),
+        None => return Err("v2 file length not found".into()),
+    };
+    let pieces_root = match properties.remove("pieces root") {
+        Some(BittorrentValue::Bytes(root)) => Some(
+            root.try_into()
+                .map_err(|_| "pieces root must be a 32-byte string")?,
+        ),
+        Some(BittorrentValue::String(root)) => Some(
+            root.into_bytes()
+                .try_into()
+                .map_err(|_| "pieces root must be a 32-byte string")?,
+        ),
+        Some(_) => return Err("pieces root must be a 32-byte string".into()),
+        None => None,
+    };
+    match (length, pieces_root) {
+        (0, Some(_)) => return Err("empty v2 file must not contain pieces root".into()),
+        (1.., None) => return Err("non-empty v2 file must contain pieces root".into()),
+        _ => {}
+    }
+    Ok(MetainfoV2File {
+        path,
+        length,
+        pieces_root,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MetainfoVersion {
+    V1,
+    V2,
+}
+
+impl MetainfoVersion {
+    pub fn from_info(info: &BittorrentValue) -> Result<Self, Box<dyn std::error::Error>> {
+        let BittorrentValue::Dict(info) = info else {
+            return Err("info must be a dictionary".into());
+        };
+        match info.get("meta version") {
+            None => Ok(Self::V1),
+            Some(BittorrentValue::Integer(2)) => Ok(Self::V2),
+            Some(BittorrentValue::Integer(version)) if *version > 2 => {
+                Err(format!("unsupported meta version {version}").into())
+            }
+            Some(BittorrentValue::Integer(_)) => Err("meta version must be 2 when present".into()),
+            Some(_) => Err("meta version must be an integer".into()),
+        }
+    }
+}
+
 impl TryFrom<BittorrentValue> for MetainfoContent {
     type Error = Box<dyn std::error::Error>;
 
@@ -617,6 +1136,10 @@ impl TryFrom<BittorrentValue> for Metainfo {
     fn try_from(value: BittorrentValue) -> Result<Self, Self::Error> {
         match value {
             BittorrentValue::Dict(mut value) => {
+                let raw_info = value.remove("info").ok_or("info not found")?;
+                if MetainfoVersion::from_info(&raw_info)? == MetainfoVersion::V2 {
+                    return Err("v2 metainfo content parsing is not implemented".into());
+                }
                 let nodes = value.remove("nodes").map(parse_nodes).transpose()?;
                 let announce = match value.remove("announce") {
                     Some(BittorrentValue::String(value)) => value,
@@ -636,8 +1159,7 @@ impl TryFrom<BittorrentValue> for Metainfo {
                     .map(parse_announce_list)
                     .transpose()?;
 
-                let (private, info) =
-                    take_private_flag(value.remove("info").ok_or("info not found")?)?;
+                let (private, info) = take_private_flag(raw_info)?;
                 let info = info.try_into()?;
 
                 Ok(Self {
@@ -769,6 +1291,18 @@ impl Metainfo {
         let (info_start, info_end) = BencodeValue::location_value(encoded, b"info")?;
         let digest = Sha1::digest(&encoded[info_start..info_end]);
         Ok(digest.into())
+    }
+
+    /// 对 torrent 文件中原始 bencode `info` 值计算完整 32 字节 v2 SHA-256。
+    pub fn calculate_v2_info_hash(encoded: &[u8]) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        let (info_start, info_end) = BencodeValue::location_value(encoded, b"info")?;
+        Ok(Sha256::digest(&encoded[info_start..info_end]).into())
+    }
+
+    pub fn truncate_v2_info_hash(info_hash: [u8; 32]) -> [u8; 20] {
+        info_hash[..20]
+            .try_into()
+            .expect("a SHA-256 info hash always contains 20 prefix bytes")
     }
 
     pub async fn create_metainfo(
@@ -961,6 +1495,620 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_meta_version_selects_v1() {
+        let info = BittorrentValue::Dict(BTreeMap::new());
+
+        assert_eq!(
+            MetainfoVersion::from_info(&info).unwrap(),
+            MetainfoVersion::V1
+        );
+    }
+
+    #[test]
+    fn meta_version_two_selects_v2() {
+        let info = BittorrentValue::Dict(BTreeMap::from([(
+            "meta version".to_owned(),
+            BittorrentValue::Integer(2),
+        )]));
+
+        assert_eq!(
+            MetainfoVersion::from_info(&info).unwrap(),
+            MetainfoVersion::V2
+        );
+    }
+
+    #[test]
+    fn invalid_or_future_meta_version_is_rejected_before_content_fields() {
+        for (version, expected) in [
+            (-1, "meta version must be 2 when present"),
+            (0, "meta version must be 2 when present"),
+            (1, "meta version must be 2 when present"),
+            (3, "unsupported meta version 3"),
+        ] {
+            let info = BittorrentValue::Dict(BTreeMap::from([(
+                "meta version".to_owned(),
+                BittorrentValue::Integer(version),
+            )]));
+
+            assert_eq!(
+                MetainfoVersion::from_info(&info).unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn non_integer_meta_version_is_rejected() {
+        let info = BittorrentValue::Dict(BTreeMap::from([(
+            "meta version".to_owned(),
+            BittorrentValue::Bytes(b"2".to_vec()),
+        )]));
+
+        assert_eq!(
+            MetainfoVersion::from_info(&info).unwrap_err().to_string(),
+            "meta version must be an integer"
+        );
+    }
+
+    #[test]
+    fn top_level_parser_reports_v2_before_unrelated_v1_fields() {
+        let metainfo = BittorrentValue::Dict(BTreeMap::from([(
+            "info".to_owned(),
+            BittorrentValue::Dict(BTreeMap::from([(
+                "meta version".to_owned(),
+                BittorrentValue::Integer(2),
+            )])),
+        )]));
+
+        assert_eq!(
+            Metainfo::try_from(metainfo).unwrap_err().to_string(),
+            "v2 metainfo content parsing is not implemented"
+        );
+    }
+
+    fn v2_file_properties(length: i64, pieces_root: Option<Vec<u8>>) -> BittorrentValue {
+        let mut properties =
+            BTreeMap::from([("length".to_owned(), BittorrentValue::Integer(length))]);
+        if let Some(pieces_root) = pieces_root {
+            properties.insert(
+                "pieces root".to_owned(),
+                BittorrentValue::Bytes(pieces_root),
+            );
+        }
+        BittorrentValue::Dict(BTreeMap::from([(
+            String::new(),
+            BittorrentValue::Dict(properties),
+        )]))
+    }
+
+    fn v2_info(file_tree: BTreeMap<String, BittorrentValue>) -> BittorrentValue {
+        BittorrentValue::Dict(BTreeMap::from([
+            ("file tree".to_owned(), BittorrentValue::Dict(file_tree)),
+            ("meta version".to_owned(), BittorrentValue::Integer(2)),
+            (
+                "name".to_owned(),
+                BittorrentValue::Bytes(b"bundle".to_vec()),
+            ),
+            (
+                "piece length".to_owned(),
+                BittorrentValue::Integer(32 * 1024),
+            ),
+        ]))
+    }
+
+    #[test]
+    fn v2_file_tree_parses_single_and_nested_files_in_raw_key_order() {
+        let root_a = [0xaa; 32];
+        let root_b = [0xbb; 32];
+        let info = v2_info(BTreeMap::from([
+            (
+                "a.bin".to_owned(),
+                v2_file_properties(40_000, Some(root_a.to_vec())),
+            ),
+            (
+                "dir".to_owned(),
+                BittorrentValue::Dict(BTreeMap::from([(
+                    "b.bin".to_owned(),
+                    v2_file_properties(1, Some(root_b.to_vec())),
+                )])),
+            ),
+            ("empty".to_owned(), v2_file_properties(0, None)),
+        ]));
+
+        let parsed = MetainfoV2Content::try_from(info).unwrap();
+
+        assert_eq!(parsed.name, "bundle");
+        assert_eq!(parsed.piece_length, 32 * 1024);
+        assert_eq!(
+            parsed.files,
+            vec![
+                MetainfoV2File {
+                    path: vec!["a.bin".to_owned()],
+                    length: 40_000,
+                    pieces_root: Some(root_a),
+                },
+                MetainfoV2File {
+                    path: vec!["dir".to_owned(), "b.bin".to_owned()],
+                    length: 1,
+                    pieces_root: Some(root_b),
+                },
+                MetainfoV2File {
+                    path: vec!["empty".to_owned()],
+                    length: 0,
+                    pieces_root: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn v2_file_tree_rejects_file_directory_conflict_and_unsafe_paths() {
+        let conflict = v2_info(BTreeMap::from([(
+            "file".to_owned(),
+            BittorrentValue::Dict(BTreeMap::from([
+                (
+                    String::new(),
+                    BittorrentValue::Dict(BTreeMap::from([(
+                        "length".to_owned(),
+                        BittorrentValue::Integer(0),
+                    )])),
+                ),
+                ("child".to_owned(), v2_file_properties(0, None)),
+            ])),
+        )]));
+        assert_eq!(
+            MetainfoV2Content::try_from(conflict)
+                .unwrap_err()
+                .to_string(),
+            "v2 file node must not contain child entries"
+        );
+
+        for component in ["", ".", "..", "a/b", "a\\b"] {
+            let info = v2_info(BTreeMap::from([(
+                component.to_owned(),
+                v2_file_properties(0, None),
+            )]));
+            assert!(
+                MetainfoV2Content::try_from(info).is_err(),
+                "accepted unsafe path component {component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_file_tree_enforces_length_and_pieces_root_rules() {
+        let cases = [
+            (
+                v2_file_properties(-1, None),
+                "v2 file length must be non-negative",
+            ),
+            (
+                v2_file_properties(1, None),
+                "non-empty v2 file must contain pieces root",
+            ),
+            (
+                v2_file_properties(0, Some(vec![0; 32])),
+                "empty v2 file must not contain pieces root",
+            ),
+            (
+                v2_file_properties(1, Some(vec![0; 31])),
+                "pieces root must be a 32-byte string",
+            ),
+        ];
+        for (file, expected) in cases {
+            let info = v2_info(BTreeMap::from([("file".to_owned(), file)]));
+            assert_eq!(
+                MetainfoV2Content::try_from(info).unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn v2_piece_length_must_be_a_power_of_two_at_least_16_kib() {
+        for piece_length in [0, 16_383, 24_576] {
+            let BittorrentValue::Dict(mut info) = v2_info(BTreeMap::from([(
+                "empty".to_owned(),
+                v2_file_properties(0, None),
+            )])) else {
+                unreachable!();
+            };
+            info.insert(
+                "piece length".to_owned(),
+                BittorrentValue::Integer(piece_length),
+            );
+            assert!(MetainfoV2Content::try_from(BittorrentValue::Dict(info)).is_err());
+        }
+    }
+
+    fn raw_v2_metainfo(
+        info: BittorrentValue,
+        piece_layers: BTreeMap<Vec<u8>, BencodeValue>,
+    ) -> BencodeValue {
+        BencodeValue::Dict(BTreeMap::from([
+            (b"info".to_vec(), info.into()),
+            (b"piece layers".to_vec(), BencodeValue::Dict(piece_layers)),
+        ]))
+    }
+
+    #[test]
+    fn v2_piece_layers_preserve_binary_roots_and_split_hashes() {
+        let first_hash = [1; 32];
+        let second_hash = [2; 32];
+        let root =
+            calculate_v2_root_from_piece_layer(&[first_hash, second_hash], 40_000, 32 * 1024)
+                .unwrap();
+        let info = v2_info(BTreeMap::from([(
+            "large.bin".to_owned(),
+            v2_file_properties(40_000, Some(root.to_vec())),
+        )]));
+        let metainfo = raw_v2_metainfo(
+            info,
+            BTreeMap::from([(
+                root.to_vec(),
+                BencodeValue::String([first_hash, second_hash].concat()),
+            )]),
+        );
+
+        let parsed = MetainfoV2::try_from(metainfo).unwrap();
+
+        assert_eq!(
+            parsed.piece_layers.get(&root).unwrap(),
+            &vec![first_hash, second_hash]
+        );
+    }
+
+    #[test]
+    fn v2_piece_layers_require_exact_entries_for_multi_piece_files() {
+        let root = [3; 32];
+        let large_info = v2_info(BTreeMap::from([(
+            "large.bin".to_owned(),
+            v2_file_properties(40_000, Some(root.to_vec())),
+        )]));
+        assert_eq!(
+            MetainfoV2::try_from(raw_v2_metainfo(large_info, BTreeMap::new()))
+                .unwrap_err()
+                .to_string(),
+            "piece layers missing entry for multi-piece file"
+        );
+
+        let small_root = [4; 32];
+        let small_info = v2_info(BTreeMap::from([(
+            "small.bin".to_owned(),
+            v2_file_properties(1, Some(small_root.to_vec())),
+        )]));
+        assert_eq!(
+            MetainfoV2::try_from(raw_v2_metainfo(
+                small_info,
+                BTreeMap::from([(small_root.to_vec(), BencodeValue::String(vec![0; 32]),)]),
+            ))
+            .unwrap_err()
+            .to_string(),
+            "piece layers contains an unexpected entry"
+        );
+    }
+
+    #[test]
+    fn v2_piece_layers_validate_binary_key_value_and_piece_count() {
+        let root = [5; 32];
+        let make_info = || {
+            v2_info(BTreeMap::from([(
+                "large.bin".to_owned(),
+                v2_file_properties(40_000, Some(root.to_vec())),
+            )]))
+        };
+        let cases = [
+            (
+                BTreeMap::from([(vec![0; 31], BencodeValue::String(vec![0; 64]))]),
+                "piece layers key must be a 32-byte pieces root",
+            ),
+            (
+                BTreeMap::from([(root.to_vec(), BencodeValue::Integer(1))]),
+                "piece layers value must be a byte string",
+            ),
+            (
+                BTreeMap::from([(root.to_vec(), BencodeValue::String(vec![0; 63]))]),
+                "piece layers value must contain 32-byte hashes",
+            ),
+            (
+                BTreeMap::from([(root.to_vec(), BencodeValue::String(vec![0; 32]))]),
+                "piece layers hash count does not match file piece count",
+            ),
+        ];
+        for (layers, expected) in cases {
+            assert_eq!(
+                MetainfoV2::try_from(raw_v2_metainfo(make_info(), layers))
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn v2_single_leaf_file_root_is_sha256_without_piece_length_padding() {
+        let root = calculate_v2_file_root(b"abc").unwrap();
+
+        assert_eq!(
+            hex::encode(root),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(calculate_v2_file_root(b""), None);
+    }
+
+    #[test]
+    fn v2_piece_layer_reconstructs_the_same_root_as_file_bytes() {
+        let piece_length = 32 * 1024;
+        let data: Vec<_> = (0..80 * 1024).map(|index| (index % 251) as u8).collect();
+        let piece_hashes = data
+            .chunks(piece_length)
+            .map(|piece| calculate_v2_piece_hash(piece, piece_length as u64).unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(piece_hashes.len(), 3);
+        assert_eq!(
+            calculate_v2_root_from_piece_layer(
+                &piece_hashes,
+                data.len() as u64,
+                piece_length as u64,
+            )
+            .unwrap(),
+            calculate_v2_file_root(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn v2_merkle_helpers_reject_invalid_lengths_and_corrupted_piece_layer() {
+        assert!(calculate_v2_piece_hash(&vec![0; 16_385], 16 * 1024).is_err());
+        assert!(calculate_v2_piece_hash(&[], 24 * 1024).is_err());
+        assert!(calculate_v2_root_from_piece_layer(&[], 40_000, 32 * 1024).is_err());
+
+        let data = vec![7; 40_000];
+        let mut hashes = data
+            .chunks(32 * 1024)
+            .map(|piece| calculate_v2_piece_hash(piece, 32 * 1024).unwrap())
+            .collect::<Vec<_>>();
+        hashes[0][0] ^= 1;
+        assert_ne!(
+            calculate_v2_root_from_piece_layer(&hashes, 40_000, 32 * 1024).unwrap(),
+            calculate_v2_file_root(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn v2_metainfo_rejects_piece_layer_that_does_not_match_pieces_root() {
+        let root = [9; 32];
+        let info = v2_info(BTreeMap::from([(
+            "large.bin".to_owned(),
+            v2_file_properties(40_000, Some(root.to_vec())),
+        )]));
+        let metainfo = raw_v2_metainfo(
+            info,
+            BTreeMap::from([(root.to_vec(), BencodeValue::String(vec![0; 64]))]),
+        );
+
+        assert_eq!(
+            MetainfoV2::try_from(metainfo).unwrap_err().to_string(),
+            "piece layer does not match file pieces root"
+        );
+    }
+
+    fn valid_v2_file_entry(data: &[u8], piece_length: usize) -> (BittorrentValue, Vec<[u8; 32]>) {
+        let root = calculate_v2_file_root(data).unwrap();
+        let hashes = data
+            .chunks(piece_length)
+            .map(|piece| calculate_v2_piece_hash(piece, piece_length as u64).unwrap())
+            .collect::<Vec<_>>();
+        (
+            v2_file_properties(data.len() as i64, Some(root.to_vec())),
+            hashes,
+        )
+    }
+
+    #[test]
+    fn v2_piece_verification_handles_single_piece_file_without_piece_layer() {
+        let data = b"small file";
+        let root = calculate_v2_file_root(data).unwrap();
+        let info = v2_info(BTreeMap::from([(
+            "small.bin".to_owned(),
+            v2_file_properties(data.len() as i64, Some(root.to_vec())),
+        )]));
+        let metainfo = MetainfoV2::try_from(raw_v2_metainfo(info, BTreeMap::new())).unwrap();
+
+        assert_eq!(metainfo.piece_count(), 1);
+        assert!(metainfo.verify_piece(0, data).unwrap());
+        assert!(!metainfo.verify_piece(0, b"corrupt!!!").unwrap());
+        assert!(metainfo.verify_piece(1, data).is_err());
+    }
+
+    #[test]
+    fn v2_piece_indices_align_each_non_empty_file_to_a_piece_boundary() {
+        let piece_length = 32 * 1024;
+        let first = vec![1; 40_000];
+        let second = vec![2; 10];
+        let (first_entry, first_hashes) = valid_v2_file_entry(&first, piece_length);
+        let (second_entry, _) = valid_v2_file_entry(&second, piece_length);
+        let first_root = calculate_v2_file_root(&first).unwrap();
+        let info = v2_info(BTreeMap::from([
+            ("first.bin".to_owned(), first_entry),
+            ("second.bin".to_owned(), second_entry),
+        ]));
+        let metainfo = MetainfoV2::try_from(raw_v2_metainfo(
+            info,
+            BTreeMap::from([(
+                first_root.to_vec(),
+                BencodeValue::String(first_hashes.concat()),
+            )]),
+        ))
+        .unwrap();
+
+        assert_eq!(metainfo.piece_count(), 3);
+        assert!(metainfo.verify_piece(0, &first[..piece_length]).unwrap());
+        assert!(metainfo.verify_piece(1, &first[piece_length..]).unwrap());
+        assert!(metainfo.verify_piece(2, &second).unwrap());
+        assert!(metainfo.verify_piece(1, &second).is_err());
+    }
+
+    #[test]
+    fn v2_piece_location_never_crosses_a_file_boundary() {
+        let piece_length = 32 * 1024;
+        let first = vec![1; 40_000];
+        let second = vec![2; 10];
+        let (first_entry, first_hashes) = valid_v2_file_entry(&first, piece_length);
+        let (second_entry, _) = valid_v2_file_entry(&second, piece_length);
+        let first_root = calculate_v2_file_root(&first).unwrap();
+        let info = v2_info(BTreeMap::from([
+            ("first.bin".to_owned(), first_entry),
+            ("second.bin".to_owned(), second_entry),
+        ]));
+        let metainfo = MetainfoV2::try_from(raw_v2_metainfo(
+            info,
+            BTreeMap::from([(
+                first_root.to_vec(),
+                BencodeValue::String(first_hashes.concat()),
+            )]),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            metainfo.piece_location(1).unwrap(),
+            MetainfoV2PieceLocation {
+                file_index: 0,
+                path: vec!["first.bin".to_owned()],
+                offset: piece_length as u64,
+                length: (40_000 - piece_length) as u64,
+            }
+        );
+        assert_eq!(
+            metainfo.piece_location(2).unwrap(),
+            MetainfoV2PieceLocation {
+                file_index: 1,
+                path: vec!["second.bin".to_owned()],
+                offset: 0,
+                length: 10,
+            }
+        );
+        assert!(metainfo.piece_location(3).is_none());
+    }
+
+    #[test]
+    fn v2_top_level_parser_keeps_tracker_nodes_and_private_scope() {
+        let root = calculate_v2_file_root(b"x").unwrap();
+        let BittorrentValue::Dict(mut info) = v2_info(BTreeMap::from([(
+            "x.bin".to_owned(),
+            v2_file_properties(1, Some(root.to_vec())),
+        )])) else {
+            unreachable!();
+        };
+        info.insert("private".to_owned(), BittorrentValue::Integer(1));
+        let BencodeValue::Dict(mut metainfo) =
+            raw_v2_metainfo(BittorrentValue::Dict(info), BTreeMap::new())
+        else {
+            unreachable!();
+        };
+        metainfo.insert(
+            b"announce".to_vec(),
+            BencodeValue::String(b"https://tracker.example/announce".to_vec()),
+        );
+        metainfo.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![BencodeValue::List(vec![BencodeValue::String(
+                b"udp://tracker.example:80".to_vec(),
+            )])]),
+        );
+        metainfo.insert(
+            b"nodes".to_vec(),
+            BencodeValue::List(vec![BencodeValue::List(vec![
+                BencodeValue::String(b"node.example".to_vec()),
+                BencodeValue::Integer(6881),
+            ])]),
+        );
+
+        let parsed = MetainfoV2::try_from(BencodeValue::Dict(metainfo)).unwrap();
+
+        assert_eq!(parsed.announce, "https://tracker.example/announce");
+        assert_eq!(
+            parsed.announce_list,
+            Some(vec![vec!["udp://tracker.example:80".to_owned()]])
+        );
+        assert_eq!(
+            parsed.nodes,
+            Some(vec![MetainfoNode {
+                host: "node.example".to_owned(),
+                port: 6881,
+            }])
+        );
+        assert!(parsed.private);
+    }
+
+    #[test]
+    fn metainfo_document_parses_v1_and_v2_without_losing_full_v2_identity() {
+        let v1 = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::String(b"http://tracker".to_vec()),
+            ),
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (b"length".to_vec(), BencodeValue::Integer(1)),
+                    (b"name".to_vec(), BencodeValue::String(b"x".to_vec())),
+                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+                    (b"pieces".to_vec(), BencodeValue::String(vec![0; 20])),
+                ])),
+            ),
+        ]))
+        .encode();
+        assert!(matches!(
+            MetainfoDocument::parse(&v1).unwrap(),
+            MetainfoDocument::V1 { .. }
+        ));
+
+        let root = calculate_v2_file_root(b"x").unwrap();
+        let v2 = raw_v2_metainfo(
+            v2_info(BTreeMap::from([(
+                "x".to_owned(),
+                v2_file_properties(1, Some(root.to_vec())),
+            )])),
+            BTreeMap::new(),
+        )
+        .encode();
+        let expected_full = Metainfo::calculate_v2_info_hash(&v2).unwrap();
+        let MetainfoDocument::V2 {
+            info_hash,
+            wire_info_hash,
+            ..
+        } = MetainfoDocument::parse(&v2).unwrap()
+        else {
+            panic!("expected v2 metainfo document");
+        };
+        assert_eq!(info_hash, expected_full);
+        assert_eq!(
+            wire_info_hash,
+            Metainfo::truncate_v2_info_hash(expected_full)
+        );
+    }
+
+    #[test]
+    fn torrent_identity_keeps_persistent_and_wire_hashes_distinct() {
+        let v1 = [0x11; 20];
+        let v2 = [0x22; 32];
+
+        assert_eq!(TorrentIdentity::V1(v1).wire_info_hash(), v1);
+        assert_eq!(TorrentIdentity::V1(v1).persistent_id(), hex::encode(v1));
+        assert_eq!(
+            TorrentIdentity::V2(v2).wire_info_hash(),
+            Metainfo::truncate_v2_info_hash(v2)
+        );
+        assert_eq!(TorrentIdentity::V2(v2).persistent_id(), hex::encode(v2));
+        assert_eq!(TorrentIdentity::Hybrid { v1, v2 }.wire_info_hash(), v1);
+        assert_eq!(
+            TorrentIdentity::Hybrid { v1, v2 }.persistent_id(),
+            format!("{}-{}", hex::encode(v1), hex::encode(v2))
+        );
+    }
+
+    #[test]
     fn test_calculate_info_hash_from_raw_info_bytes() {
         let torrent = b"d4:infod4:name4:testee";
 
@@ -969,6 +2117,22 @@ mod tests {
         assert_eq!(
             hex::encode(info_hash),
             "1ade8a1a581f338e4fce4ce784da3f7d03f81f3a"
+        );
+    }
+
+    #[test]
+    fn calculate_v2_info_hash_uses_raw_info_bytes_and_truncates_only_for_wire_identity() {
+        let torrent = b"d4:infod4:name4:testee";
+
+        let full = Metainfo::calculate_v2_info_hash(torrent).unwrap();
+
+        assert_eq!(
+            hex::encode(full),
+            "2103314417747750314a4161e1ca02f92c1c020f24ad3739f2b67d88005aca05"
+        );
+        assert_eq!(
+            hex::encode(Metainfo::truncate_v2_info_hash(full)),
+            "2103314417747750314a4161e1ca02f92c1c020f"
         );
     }
 

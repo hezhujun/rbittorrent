@@ -7,6 +7,8 @@ const EXTENSION_PROTOCOL_BYTE: usize = 5;
 const EXTENSION_PROTOCOL_MASK: u8 = 0x10;
 const DHT_BYTE: usize = 7;
 const DHT_MASK: u8 = 0x01;
+const V2_BYTE: usize = 7;
+const V2_MASK: u8 = 0x10;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Handshake {
@@ -30,6 +32,14 @@ impl Handshake {
 
     pub fn enable_dht(&mut self) {
         self.reserved[DHT_BYTE] |= DHT_MASK;
+    }
+
+    pub fn supports_v2(&self) -> bool {
+        self.reserved[V2_BYTE] & V2_MASK != 0
+    }
+
+    pub fn enable_v2(&mut self) {
+        self.reserved[V2_BYTE] |= V2_MASK;
     }
 
     pub fn encode(&self) -> [u8; HANDSHAKE_LENGTH] {
@@ -160,6 +170,26 @@ mod tests {
             Handshake::decode(&handshake.encode())
                 .unwrap()
                 .supports_dht()
+        );
+    }
+
+    #[test]
+    fn handshake_checks_and_enables_bep52_reserved_bit_without_changing_other_bits() {
+        let mut handshake = Handshake {
+            reserved: [0x80, 0, 0, 0, 0, 0x10, 0, 0x01],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!handshake.supports_v2());
+
+        handshake.enable_v2();
+
+        assert!(handshake.supports_v2());
+        assert_eq!(handshake.reserved, [0x80, 0, 0, 0, 0, 0x10, 0, 0x11]);
+        assert!(
+            Handshake::decode(&handshake.encode())
+                .unwrap()
+                .supports_v2()
         );
     }
 

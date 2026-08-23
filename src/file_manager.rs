@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use crate::dht::runtime::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
-use crate::metainfo::{Metainfo, MetainfoFile};
+use crate::metainfo::{Metainfo, MetainfoFile, MetainfoV2};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
 
 static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,240 @@ pub struct FileItem {
 
     #[serde(skip)]
     pub piece_to_files_map: OnceCell<HashMap<u64, Vec<PieceFileChunk>>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct V2FileItem {
+    pub id: String,
+    pub info_hash: [u8; 32],
+    pub metainfo: MetainfoV2,
+    pub download_directory: PathBuf,
+    pub status: FileDownloadStatus,
+    pub total_size: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub left: u64,
+    pub selected_pieces: Vec<bool>,
+    pub finished_pieces: Vec<bool>,
+    pub verified_pieces: Vec<bool>,
+}
+
+impl V2FileItem {
+    pub fn new(
+        metainfo: MetainfoV2,
+        info_hash: [u8; 32],
+        download_directory: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let total_size = metainfo
+            .info
+            .files
+            .iter()
+            .try_fold(0_u64, |total, file| total.checked_add(file.length))
+            .ok_or("v2 torrent total length overflow")?;
+        let piece_count = metainfo.piece_count();
+        Ok(Self {
+            id: hex::encode(info_hash),
+            info_hash,
+            metainfo,
+            download_directory,
+            status: if total_size == 0 {
+                FileDownloadStatus::Completed
+            } else {
+                FileDownloadStatus::Init
+            },
+            total_size,
+            downloaded: 0,
+            uploaded: 0,
+            left: total_size,
+            selected_pieces: vec![true; piece_count],
+            finished_pieces: vec![false; piece_count],
+            verified_pieces: vec![false; piece_count],
+        })
+    }
+}
+
+pub struct V2FileManager {
+    file: V2FileItem,
+    state_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+struct V2ResumeState {
+    info_hash: [u8; 32],
+    total_size: u64,
+    downloaded: u64,
+    uploaded: u64,
+    selected_pieces: Vec<bool>,
+    finished_pieces: Vec<bool>,
+    verified_pieces: Vec<bool>,
+}
+
+impl V2FileManager {
+    pub fn new(file: V2FileItem) -> Self {
+        Self {
+            file,
+            state_path: None,
+        }
+    }
+
+    pub fn file(&self) -> &V2FileItem {
+        &self.file
+    }
+
+    pub async fn enable_persistence(
+        &mut self,
+        state_directory: impl AsRef<Path>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = state_directory
+            .as_ref()
+            .join(format!("{}.v2.json", self.file.id));
+        match tokio::fs::read(&path).await {
+            Ok(data) => {
+                let state: V2ResumeState = serde_json::from_slice(&data)?;
+                self.restore_state(state)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.state_path = Some(path);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, state: V2ResumeState) -> Result<(), Box<dyn std::error::Error>> {
+        let piece_count = self.file.metainfo.piece_count();
+        if state.info_hash != self.file.info_hash || state.total_size != self.file.total_size {
+            return Err("v2 resume state identity does not match metainfo".into());
+        }
+        if state.selected_pieces.len() != piece_count
+            || state.finished_pieces.len() != piece_count
+            || state.verified_pieces.len() != piece_count
+        {
+            return Err("v2 resume state piece count does not match metainfo".into());
+        }
+        self.file.downloaded = state.downloaded;
+        self.file.uploaded = state.uploaded;
+        self.file.selected_pieces = state.selected_pieces;
+        self.file.finished_pieces = state.finished_pieces;
+        self.file.verified_pieces = state.verified_pieces;
+        Ok(())
+    }
+
+    pub async fn persist_state(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let _write_guard = V2_TASK_STATE_WRITE_LOCK.lock().await;
+        let directory = path
+            .parent()
+            .ok_or("v2 resume state path has no parent directory")?;
+        tokio::fs::create_dir_all(directory).await?;
+        let state = V2ResumeState {
+            info_hash: self.file.info_hash,
+            total_size: self.file.total_size,
+            downloaded: self.file.downloaded,
+            uploaded: self.file.uploaded,
+            selected_pieces: self.file.selected_pieces.clone(),
+            finished_pieces: self.file.finished_pieces.clone(),
+            verified_pieces: self.file.verified_pieces.clone(),
+        };
+        let temporary = path.with_extension("json.tmp");
+        tokio::fs::write(&temporary, serde_json::to_vec_pretty(&state)?).await?;
+        tokio::fs::rename(temporary, path).await?;
+        Ok(())
+    }
+
+    pub async fn resume_from_disk(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let verified = FileManager::verify_existing_v2_pieces(
+            &self.file.metainfo,
+            &self.file.download_directory,
+        )
+        .await?;
+        let verified_bytes = verified
+            .iter()
+            .enumerate()
+            .filter(|(_, verified)| **verified)
+            .try_fold(0_u64, |total, (piece_index, _)| {
+                let length = self
+                    .file
+                    .metainfo
+                    .piece_location(piece_index)
+                    .expect("verified piece indices always have a location")
+                    .length;
+                total.checked_add(length)
+            })
+            .ok_or("verified v2 byte count overflow")?;
+        self.file.finished_pieces.clone_from(&verified);
+        self.file.verified_pieces = verified;
+        self.file.left = self.file.total_size.saturating_sub(verified_bytes);
+        self.file.status = if self.file.left == 0 {
+            FileDownloadStatus::Completed
+        } else if verified_bytes > 0 {
+            FileDownloadStatus::Downloading
+        } else {
+            FileDownloadStatus::Init
+        };
+        self.persist_state().await?;
+        Ok(())
+    }
+
+    pub async fn verify_and_write_piece(
+        &mut self,
+        piece_index: usize,
+        piece: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let selected = *self
+            .file
+            .selected_pieces
+            .get(piece_index)
+            .ok_or("piece index out of range")?;
+        if !selected {
+            return Err("piece is not selected for download".into());
+        }
+        if self.file.finished_pieces[piece_index] || self.file.verified_pieces[piece_index] {
+            return Err("piece is already completed".into());
+        }
+        FileManager::verify_and_write_v2_piece(
+            &self.file.metainfo,
+            &self.file.download_directory,
+            piece_index,
+            piece,
+        )
+        .await?;
+        let piece_length = u64::try_from(piece.len())?;
+        self.file.downloaded = self
+            .file
+            .downloaded
+            .checked_add(piece_length)
+            .ok_or("downloaded byte count overflow")?;
+        self.file.left = self
+            .file
+            .left
+            .checked_sub(piece_length)
+            .ok_or("piece length exceeds bytes left")?;
+        self.file.finished_pieces[piece_index] = true;
+        self.file.verified_pieces[piece_index] = true;
+        self.file.status = if self.file.verified_pieces.iter().all(|verified| *verified) {
+            FileDownloadStatus::Completed
+        } else {
+            FileDownloadStatus::Downloading
+        };
+        self.persist_state().await?;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for V2FileManager {
+    type Target = V2FileItem;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for V2FileManager {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.file
+    }
 }
 
 impl FileItem {
@@ -713,6 +948,27 @@ pub struct FileManager {
     file: FileItem,
 }
 
+fn v2_file_path(
+    download_directory: &Path,
+    components: &[String],
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if components.iter().any(|component| {
+        component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('/')
+            || component.contains('\\')
+            || component.contains('\0')
+    }) {
+        return Err("v2 file path contains an unsafe component".into());
+    }
+    Ok(components
+        .iter()
+        .fold(download_directory.to_path_buf(), |path, component| {
+            path.join(component)
+        }))
+}
+
 impl FileManager {
     pub fn new(file: FileItem) -> Self {
         Self { file }
@@ -983,6 +1239,65 @@ impl FileManager {
         Ok(())
     }
 
+    pub async fn verify_and_write_v2_piece(
+        metainfo: &MetainfoV2,
+        download_directory: &Path,
+        piece_index: usize,
+        piece: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !metainfo.verify_piece(piece_index, piece)? {
+            return Err("piece hash does not match metainfo".into());
+        }
+        let location = metainfo
+            .piece_location(piece_index)
+            .ok_or("piece index out of range")?;
+        let file_path = v2_file_path(download_directory, &location.path)?;
+        if let Some(parent) = file_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(file_path)
+            .await?;
+        file.seek(SeekFrom::Start(location.offset)).await?;
+        file.write_all(piece).await?;
+        file.flush().await?;
+        Ok(())
+    }
+
+    pub async fn verify_existing_v2_pieces(
+        metainfo: &MetainfoV2,
+        download_directory: &Path,
+    ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        let mut verified = Vec::with_capacity(metainfo.piece_count());
+        for piece_index in 0..metainfo.piece_count() {
+            let location = metainfo
+                .piece_location(piece_index)
+                .expect("piece indices below piece_count always have a location");
+            let file_path = v2_file_path(download_directory, &location.path)?;
+            let mut file = match tokio::fs::File::open(file_path).await {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    verified.push(false);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            file.seek(SeekFrom::Start(location.offset)).await?;
+            let mut piece = vec![0; usize::try_from(location.length)?];
+            match file.read_exact(&mut piece).await {
+                Ok(_) => verified.push(metainfo.verify_piece(piece_index, &piece)?),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    verified.push(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(verified)
+    }
+
     pub async fn verify_and_write_piece(
         file: &mut FileItem,
         piece_idx: u64,
@@ -1088,6 +1403,7 @@ mod tests {
     use super::*;
     use crate::metainfo::{
         MetainfoContent, MetainfoDirectoryFileInfo, MetainfoDirectoryInfo, MetainfoFileInfo,
+        MetainfoV2Content, MetainfoV2File, calculate_v2_file_root,
     };
     use sha1::{Digest, Sha1};
 
@@ -2289,5 +2605,235 @@ mod tests {
 
         let io_error = error.downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(io_error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn v2_piece_is_verified_before_writing_to_its_own_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let first = b"first";
+        let second = b"second";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display name".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![
+                    MetainfoV2File {
+                        path: vec!["a.bin".to_owned()],
+                        length: first.len() as u64,
+                        pieces_root: calculate_v2_file_root(first),
+                    },
+                    MetainfoV2File {
+                        path: vec!["nested".to_owned(), "b.bin".to_owned()],
+                        length: second.len() as u64,
+                        pieces_root: calculate_v2_file_root(second),
+                    },
+                ],
+            },
+            piece_layers: Default::default(),
+        };
+
+        FileManager::verify_and_write_v2_piece(&metainfo, temp_dir.path(), 1, second)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("nested/b.bin"))
+                .await
+                .unwrap(),
+            second
+        );
+
+        let error = FileManager::verify_and_write_v2_piece(&metainfo, temp_dir.path(), 0, b"bad!!")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "piece hash does not match metainfo");
+        assert!(!temp_dir.path().join("a.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn v2_resume_scan_only_marks_existing_valid_pieces() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let valid = b"valid";
+        let missing = b"missing";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display name".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![
+                    MetainfoV2File {
+                        path: vec!["valid.bin".to_owned()],
+                        length: valid.len() as u64,
+                        pieces_root: calculate_v2_file_root(valid),
+                    },
+                    MetainfoV2File {
+                        path: vec!["missing.bin".to_owned()],
+                        length: missing.len() as u64,
+                        pieces_root: calculate_v2_file_root(missing),
+                    },
+                ],
+            },
+            piece_layers: Default::default(),
+        };
+        tokio::fs::write(temp_dir.path().join("valid.bin"), valid)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            FileManager::verify_existing_v2_pieces(&metainfo, temp_dir.path())
+                .await
+                .unwrap(),
+            vec![true, false]
+        );
+
+        tokio::fs::write(temp_dir.path().join("valid.bin"), b"bad!!")
+            .await
+            .unwrap();
+        assert_eq!(
+            FileManager::verify_existing_v2_pieces(&metainfo, temp_dir.path())
+                .await
+                .unwrap(),
+            vec![false, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_file_manager_updates_progress_only_after_verified_write() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"verified v2";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x44; 32], temp_dir.path().to_path_buf()).unwrap(),
+        );
+
+        let error = manager
+            .verify_and_write_piece(0, &vec![0; piece.len()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "piece hash does not match metainfo");
+        assert_eq!(manager.downloaded, 0);
+        assert_eq!(manager.left, piece.len() as u64);
+        assert_eq!(manager.verified_pieces, vec![false]);
+
+        manager.verify_and_write_piece(0, piece).await.unwrap();
+        assert_eq!(manager.downloaded, piece.len() as u64);
+        assert_eq!(manager.left, 0);
+        assert_eq!(manager.verified_pieces, vec![true]);
+        assert_eq!(manager.status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn v2_resume_state_is_atomic_and_disk_verification_remains_authoritative() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"persistent v2";
+        let info_hash = [0x45; 32];
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        let mut first = V2FileManager::new(
+            V2FileItem::new(metainfo.clone(), info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        first.enable_persistence(&state_directory).await.unwrap();
+        first.verify_and_write_piece(0, piece).await.unwrap();
+        assert!(
+            !state_directory
+                .join(format!("{}.v2.json.tmp", hex::encode(info_hash)))
+                .exists()
+        );
+
+        let mut restored = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        restored.enable_persistence(&state_directory).await.unwrap();
+        restored.resume_from_disk().await.unwrap();
+
+        assert_eq!(restored.downloaded, piece.len() as u64);
+        assert_eq!(restored.verified_pieces, vec![true]);
+        assert_eq!(restored.left, 0);
+    }
+
+    #[tokio::test]
+    async fn v2_resume_state_rejects_a_different_full_info_hash() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"identity";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        tokio::fs::create_dir_all(&state_directory).await.unwrap();
+        let expected_hash = [0x46; 32];
+        let path = state_directory.join(format!("{}.v2.json", hex::encode(expected_hash)));
+        let invalid = V2ResumeState {
+            info_hash: [0x47; 32],
+            total_size: piece.len() as u64,
+            downloaded: 0,
+            uploaded: 0,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+        };
+        tokio::fs::write(path, serde_json::to_vec(&invalid).unwrap())
+            .await
+            .unwrap();
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, expected_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+
+        assert_eq!(
+            manager
+                .enable_persistence(&state_directory)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "v2 resume state identity does not match metainfo"
+        );
     }
 }

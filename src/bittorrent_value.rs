@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::bencode::BencodeValue;
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BittorrentValue {
     String(String),
     Bytes(Vec<u8>),

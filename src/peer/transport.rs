@@ -40,7 +40,7 @@ impl SharedUtpService {
         }
     }
 
-    pub(crate) async fn bind_with_inbound_router(
+    pub async fn bind_with_inbound_router(
         address: impl ToSocketAddrs,
         router: InboundPeerRouter,
         handshake_timeout: Duration,

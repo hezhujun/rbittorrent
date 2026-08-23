@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
-use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
+use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager};
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
@@ -23,7 +23,7 @@ use crate::peer::pex::{
 };
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::state::PeerState;
-use crate::peer::transport::PeerTransport;
+use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
 
@@ -153,11 +153,11 @@ impl SharedPeerListener {
         &self.inner.listener
     }
 
-    pub(crate) fn router(&self) -> InboundPeerRouter {
+    pub fn router(&self) -> InboundPeerRouter {
         self.inner.router.clone()
     }
 
-    pub(crate) fn handshake_timeout(&self) -> Duration {
+    pub fn handshake_timeout(&self) -> Duration {
         self.inner.handshake_timeout
     }
 
@@ -1080,6 +1080,48 @@ where
         Ok(Some(protocol_piece_index))
     }
 
+    pub async fn start_next_v2_claimed_piece(
+        &mut self,
+        file: &V2FileItem,
+        claims: &mut PieceClaims,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        let piece_count = file.metainfo.piece_count();
+        if file.finished_pieces.len() != piece_count {
+            return Err("finished piece count does not match v2 metainfo".into());
+        }
+        if file.selected_pieces.len() != piece_count {
+            return Err("selected piece count does not match v2 metainfo".into());
+        }
+        let piece_index = claims.claim_next_selected(
+            self.peer_piece_availability
+                .as_ref()
+                .ok_or("peer piece availability is not configured")?,
+            &file.selected_pieces,
+        )?;
+        let Some(piece_index) = piece_index else {
+            return Ok(None);
+        };
+        let protocol_piece_index = match u32::try_from(piece_index) {
+            Ok(piece_index) => piece_index,
+            Err(error) => {
+                claims.release(piece_index)?;
+                return Err(error.into());
+            }
+        };
+        let plan = match PieceDownloadPlan::from_v2_metainfo(&file.metainfo, protocol_piece_index) {
+            Ok(plan) => plan,
+            Err(error) => {
+                claims.release(piece_index)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.start_piece_download(plan).await {
+            claims.release(piece_index)?;
+            return Err(error);
+        }
+        Ok(Some(protocol_piece_index))
+    }
+
     async fn resume_active_download(&mut self) -> Result<bool, Box<dyn Error>> {
         let Some(plan) = &self.active_download else {
             return Ok(false);
@@ -1150,6 +1192,32 @@ where
             piece_index,
             piece_length = piece.len(),
             "piece hash verified and persisted"
+        );
+        Ok(Some(piece_index))
+    }
+
+    pub async fn persist_completed_v2_piece(
+        &mut self,
+        file: &mut V2FileManager,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        let Some((piece_index, piece, received_bytes)) = self.completed_piece.take() else {
+            return Ok(None);
+        };
+        if received_bytes != u64::try_from(piece.len())? {
+            self.completed_piece = Some((piece_index, piece, received_bytes));
+            return Err("v2 received byte count does not match assembled piece".into());
+        }
+        if let Err(error) = file
+            .verify_and_write_piece(usize::try_from(piece_index)?, &piece)
+            .await
+        {
+            self.completed_piece = Some((piece_index, piece, received_bytes));
+            return Err(error);
+        }
+        tracing::debug!(
+            piece_index,
+            piece_length = piece.len(),
+            "v2 piece hash verified and persisted"
         );
         Ok(Some(piece_index))
     }
@@ -1723,6 +1791,7 @@ where
             local_listen_port,
             local_dht_port,
             allow_pex,
+            enable_v2: false,
             local_verified_pieces: Some(local_verified_pieces),
         },
         expected_peer_id,
@@ -1759,6 +1828,7 @@ pub async fn download_metadata_from_peer(
             local_listen_port: None,
             local_dht_port: None,
             allow_pex: true,
+            enable_v2: false,
             local_verified_pieces: None,
         },
         peer.peer_id,
@@ -1868,6 +1938,7 @@ where
             local_listen_port,
             local_dht_port,
             allow_pex,
+            enable_v2: false,
             local_verified_pieces: Some(local_verified_pieces),
         },
         handshake_timeout,
@@ -1910,6 +1981,7 @@ async fn accept_routed_peer_session(
             local_listen_port: Some(local_listen_port),
             local_dht_port,
             allow_pex,
+            enable_v2: false,
             local_verified_pieces: Some(local_verified_pieces),
         },
     )
@@ -2671,6 +2743,7 @@ where
             local_listen_port: None,
             local_dht_port: None,
             allow_pex: true,
+            enable_v2: false,
             local_verified_pieces: None,
         },
         None,
@@ -2710,6 +2783,7 @@ struct PeerHandshakeConfig<'a> {
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: Option<&'a [bool]>,
 }
 
@@ -2730,6 +2804,7 @@ where
         local_listen_port,
         local_dht_port,
         allow_pex,
+        enable_v2,
         local_verified_pieces,
     } = config;
     let mut local_handshake = Handshake {
@@ -2738,6 +2813,9 @@ where
         peer_id,
     };
     local_handshake.enable_extension_protocol();
+    if enable_v2 {
+        local_handshake.enable_v2();
+    }
     if let Some(port) = local_dht_port {
         if port == 0 {
             return Err("DHT port must be greater than zero".into());
@@ -2812,6 +2890,7 @@ where
         local_listen_port,
         local_dht_port,
         allow_pex,
+        enable_v2,
         local_verified_pieces,
     } = config;
     let local_verified_pieces = local_verified_pieces.unwrap_or_default();
@@ -2828,6 +2907,9 @@ where
         peer_id,
     };
     local_handshake.enable_extension_protocol();
+    if enable_v2 {
+        local_handshake.enable_v2();
+    }
     if let Some(port) = local_dht_port {
         if port == 0 {
             return Err("DHT port must be greater than zero".into());
@@ -2856,6 +2938,157 @@ where
         extended_handshake.write_to(stream).await?;
     }
     Ok((remote_handshake, PeerState::default()))
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct V2PeerDownloadConfig {
+    pub wire_info_hash: [u8; 20],
+    pub local_peer_id: [u8; 20],
+    pub expected_peer_id: Option<[u8; 20]>,
+    pub connection_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub message_timeout: Duration,
+    pub max_message_length: usize,
+}
+
+pub async fn download_v2_stream<S>(
+    mut stream: S,
+    file: &mut V2FileManager,
+    config: V2PeerDownloadConfig,
+) -> Result<(Handshake, PeerSessionStats), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        PeerHandshakeConfig {
+            info_hash: config.wire_info_hash,
+            local_peer_id: config.local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: None,
+            local_dht_port: None,
+            allow_pex: !file.metainfo.private,
+            enable_v2: true,
+            local_verified_pieces: Some(&file.verified_pieces),
+        },
+        config.expected_peer_id,
+        false,
+        config.handshake_timeout,
+    )
+    .await?;
+    download_v2_after_handshake(stream, state, remote_handshake, file, config).await
+}
+
+async fn download_v2_after_handshake<S>(
+    stream: S,
+    state: PeerState,
+    remote_handshake: Handshake,
+    file: &mut V2FileManager,
+    config: V2PeerDownloadConfig,
+) -> Result<(Handshake, PeerSessionStats), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !remote_handshake.supports_v2() {
+        return Err("peer does not advertise BitTorrent v2 support".into());
+    }
+    let mut session = PeerSession::new(
+        stream,
+        state,
+        config.max_message_length,
+        config.message_timeout,
+    );
+    session.configure_piece_availability(file.metainfo.piece_count())?;
+    session.sent_peer_message = file.verified_pieces.iter().any(|piece| *piece)
+        || remote_handshake.supports_extension_protocol();
+    let mut claims = PieceClaims::new(&file.finished_pieces);
+    let mut stats = PeerSessionStats::default();
+    if file.left == 0 {
+        return Ok((remote_handshake, stats));
+    }
+    session.send(&PeerMessage::Interested).await?;
+
+    while file.left > 0 {
+        let result = async {
+            let message = session.receive_next().await?;
+            stats.received_messages = stats
+                .received_messages
+                .checked_add(1)
+                .ok_or("received message count overflow")?;
+            if let Some(piece_index) = session.persist_completed_v2_piece(file).await? {
+                claims.complete(usize::try_from(piece_index)?)?;
+                session.send(&PeerMessage::Have { piece_index }).await?;
+                stats.downloaded_pieces = stats
+                    .downloaded_pieces
+                    .checked_add(1)
+                    .ok_or("downloaded piece count overflow")?;
+            }
+            if message == PeerMessage::Unchoke && session.resume_active_download().await? {
+                // The active plan was resumed after the peer unchoked us.
+            } else if !session.state.peer_choking && session.active_download.is_none() {
+                session
+                    .start_next_v2_claimed_piece(file, &mut claims)
+                    .await?;
+            }
+            Ok::<(), Box<dyn Error>>(())
+        }
+        .await;
+        if let Err(error) = result {
+            session.release_current_claim(&mut claims)?;
+            return Err(error);
+        }
+    }
+    Ok((remote_handshake, stats))
+}
+
+pub async fn download_v2_from_routed_peer(
+    routed: RoutedInboundPeer,
+    file: &mut V2FileManager,
+    config: V2PeerDownloadConfig,
+    local_listen_port: u16,
+    local_dht_port: Option<u16>,
+) -> Result<(SocketAddr, Handshake, PeerSessionStats), Box<dyn Error>> {
+    let RoutedInboundPeer {
+        mut stream,
+        remote_address,
+        handshake,
+    } = routed;
+    if handshake.info_hash != config.wire_info_hash {
+        return Err("routed v2 peer info hash does not match torrent".into());
+    }
+    if let Some(expected_peer_id) = config.expected_peer_id
+        && handshake.peer_id != expected_peer_id
+    {
+        return Err("peer handshake peer ID does not match expected peer ID".into());
+    }
+    let (remote_handshake, state) = complete_inbound_handshake_and_initial_messages(
+        &mut stream,
+        handshake,
+        PeerHandshakeConfig {
+            info_hash: config.wire_info_hash,
+            local_peer_id: config.local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: Some(local_listen_port),
+            local_dht_port,
+            allow_pex: !file.metainfo.private,
+            enable_v2: true,
+            local_verified_pieces: Some(&file.verified_pieces),
+        },
+    )
+    .await?;
+    let (handshake, stats) =
+        download_v2_after_handshake(stream, state, remote_handshake, file, config).await?;
+    Ok((remote_address, handshake, stats))
+}
+
+pub async fn download_v2_from_peer(
+    connector: &OutboundPeerConnector,
+    remote: SocketAddr,
+    file: &mut V2FileManager,
+    config: V2PeerDownloadConfig,
+) -> Result<(Handshake, PeerSessionStats), Box<dyn Error>> {
+    let stream = connector.connect(remote, config.connection_timeout).await?;
+    download_v2_stream(stream, file, config).await
 }
 
 pub async fn download_piece<S>(
@@ -3037,8 +3270,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_manager::FileDownloadStatus;
-    use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use crate::file_manager::{FileDownloadStatus, V2FileItem, V2FileManager};
+    use crate::metainfo::{
+        Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo, MetainfoV2, MetainfoV2Content,
+        MetainfoV2File, calculate_v2_file_root,
+    };
     use crate::peer::pex::{PexContact, PexEventQueue, PexMessage};
     use crate::utp::{
         accept_via_listener, connect_stream_via_listener, registered_session_into_stream,
@@ -3601,6 +3837,7 @@ mod tests {
                 local_listen_port: Some(6881),
                 local_dht_port: None,
                 allow_pex: false,
+                enable_v2: false,
                 local_verified_pieces: Some(&[]),
             },
         );
@@ -3615,6 +3852,44 @@ mod tests {
         local.unwrap();
         assert_eq!(extended.extensions, local_extension_ids(false));
         assert_eq!(extended.metadata_size, Some(123));
+    }
+
+    #[tokio::test]
+    async fn v2_handshake_config_sets_bep52_capability_without_changing_wire_hash() {
+        let wire_info_hash = [0x52; 20];
+        let (mut local, mut peer) = tokio::io::duplex(256);
+        let local_exchange = exchange_handshake_and_initial_messages(
+            &mut local,
+            PeerHandshakeConfig {
+                info_hash: wire_info_hash,
+                local_peer_id: LOCAL_PEER_ID,
+                local_metadata_size: None,
+                local_listen_port: None,
+                local_dht_port: None,
+                allow_pex: true,
+                enable_v2: true,
+                local_verified_pieces: Some(&[]),
+            },
+            None,
+            false,
+            Duration::from_secs(1),
+        );
+        let remote = async {
+            let received = Handshake::read_from(&mut peer).await.unwrap();
+            assert_eq!(received.info_hash, wire_info_hash);
+            assert!(received.supports_v2());
+            Handshake {
+                reserved: [0; 8],
+                info_hash: wire_info_hash,
+                peer_id: REMOTE_PEER_ID,
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        };
+
+        let (result, ()) = tokio::join!(local_exchange, remote);
+        assert_eq!(result.unwrap().0.info_hash, wire_info_hash);
     }
 
     #[tokio::test]
@@ -6124,6 +6399,378 @@ mod tests {
         ));
         assert_eq!(session.take_completed_piece(), Some(b"hello".to_vec()));
         assert_eq!(session.take_completed_piece(), None);
+    }
+
+    #[tokio::test]
+    async fn peer_session_downloads_and_persists_a_v2_piece_through_claim_flow() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"hello v2";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x44; 32], temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+        let (client, mut mock_peer) = tokio::io::duplex(256);
+        let state = PeerState {
+            am_interested: true,
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+
+        assert_eq!(
+            session
+                .start_next_v2_claimed_piece(&file, &mut claims)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 128).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: piece.len() as u32,
+            }
+        );
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: piece.to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        assert_eq!(
+            session.persist_completed_v2_piece(&mut file).await.unwrap(),
+            Some(0)
+        );
+        claims.complete(0).unwrap();
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("file.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
+        assert_eq!(file.verified_pieces, vec![true]);
+        assert_eq!(file.left, 0);
+    }
+
+    #[tokio::test]
+    async fn v2_stream_download_completes_handshake_piece_and_have_flow() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"stream v2";
+        let full_hash = [0x52; 32];
+        let wire_hash = crate::metainfo::Metainfo::truncate_v2_info_hash(full_hash);
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["stream.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file = V2FileManager::new(
+            V2FileItem::new(metainfo, full_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let remote = async {
+            let received = Handshake::read_from(&mut peer).await.unwrap();
+            assert_eq!(received.info_hash, wire_hash);
+            assert!(received.supports_v2());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            response.enable_v2();
+            response.write_to(&mut peer).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: piece.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+        };
+        let local = download_v2_stream(
+            client,
+            &mut file,
+            V2PeerDownloadConfig {
+                wire_info_hash: wire_hash,
+                local_peer_id: LOCAL_PEER_ID,
+                expected_peer_id: None,
+                connection_timeout: Duration::from_secs(1),
+                handshake_timeout: Duration::from_secs(1),
+                message_timeout: Duration::from_secs(1),
+                max_message_length: 1024,
+            },
+        );
+
+        let (local, ()) = tokio::join!(local, remote);
+        let (_, stats) = local.unwrap();
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(file.left, 0);
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("stream.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_routed_inbound_peer_completes_real_tcp_download() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"inbound v2";
+        let full_hash = [0x57; 32];
+        let wire_hash = Metainfo::truncate_v2_info_hash(full_hash);
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["inbound.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file = V2FileManager::new(
+            V2FileItem::new(metainfo, full_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut handshake = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            handshake.enable_v2();
+            handshake.write_to(&mut stream).await.unwrap();
+            let response = Handshake::read_from(&mut stream).await.unwrap();
+            assert!(response.supports_v2());
+            assert_eq!(response.info_hash, wire_hash);
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+        });
+        let (mut stream, remote_address) = listener.accept().await.unwrap();
+        let handshake = Handshake::read_from(&mut stream).await.unwrap();
+        let routed = RoutedInboundPeer {
+            stream: PeerTransport::Tcp(stream),
+            remote_address,
+            handshake,
+        };
+
+        let (_, _, stats) = download_v2_from_routed_peer(
+            routed,
+            &mut file,
+            V2PeerDownloadConfig {
+                wire_info_hash: wire_hash,
+                local_peer_id: LOCAL_PEER_ID,
+                expected_peer_id: Some(REMOTE_PEER_ID),
+                connection_timeout: Duration::from_secs(1),
+                handshake_timeout: Duration::from_secs(1),
+                message_timeout: Duration::from_secs(1),
+                max_message_length: 1024,
+            },
+            address.port(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        remote.await.unwrap();
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(file.left, 0);
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("inbound.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_outbound_connector_completes_real_tcp_download() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"real tcp v2";
+        let full_hash = [0x62; 32];
+        let wire_hash = Metainfo::truncate_v2_info_hash(full_hash);
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["tcp.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file = V2FileManager::new(
+            V2FileItem::new(metainfo, full_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let received = Handshake::read_from(&mut stream).await.unwrap();
+            assert!(received.supports_v2());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            response.enable_v2();
+            response.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+        });
+
+        let (_, stats) = download_v2_from_peer(
+            &OutboundPeerConnector::tcp_only(),
+            address,
+            &mut file,
+            V2PeerDownloadConfig {
+                wire_info_hash: wire_hash,
+                local_peer_id: LOCAL_PEER_ID,
+                expected_peer_id: None,
+                connection_timeout: Duration::from_secs(1),
+                handshake_timeout: Duration::from_secs(1),
+                message_timeout: Duration::from_secs(1),
+                max_message_length: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        remote.await.unwrap();
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(file.left, 0);
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("tcp.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
     }
 
     #[test]

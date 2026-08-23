@@ -1,6 +1,8 @@
 use std::error::Error;
 
-use crate::metainfo::{MetainfoContent, MetainfoFile};
+use crate::metainfo::{
+    MetainfoContent, MetainfoFile, MetainfoV2, calculate_v2_file_root, calculate_v2_piece_hash,
+};
 use crate::peer::block::{
     PieceAssembler, create_piece_requests, piece_length_at, verify_piece_hash,
 };
@@ -10,10 +12,29 @@ use crate::peer::message::PeerMessage;
 pub struct PieceDownloadPlan {
     pub piece_index: u32,
     pub piece_length: u32,
-    pub expected_hash: [u8; 20],
+    pub expected_hash: ExpectedPieceHash,
     pub requests: Vec<PeerMessage>,
     pub assembler: PieceAssembler,
     received_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ExpectedPieceHash {
+    V1([u8; 20]),
+    V2FileRoot([u8; 32]),
+    V2PieceLayer { hash: [u8; 32], piece_length: u64 },
+}
+
+impl ExpectedPieceHash {
+    fn verify(self, piece: &[u8]) -> Result<bool, Box<dyn Error>> {
+        Ok(match self {
+            Self::V1(hash) => verify_piece_hash(piece, &hash),
+            Self::V2FileRoot(root) => calculate_v2_file_root(piece) == Some(root),
+            Self::V2PieceLayer { hash, piece_length } => {
+                calculate_v2_piece_hash(piece, piece_length)? == hash
+            }
+        })
+    }
 }
 
 impl PieceDownloadPlan {
@@ -28,10 +49,12 @@ impl PieceDownloadPlan {
                 .ok_or("torrent total length overflow")?,
         };
         let piece_length = piece_length_at(total_length, standard_piece_length, piece_index)?;
-        let expected_hash = *info
-            .pieces
-            .get(usize::try_from(piece_index)?)
-            .ok_or("piece index out of range")?;
+        let expected_hash = ExpectedPieceHash::V1(
+            *info
+                .pieces
+                .get(usize::try_from(piece_index)?)
+                .ok_or("piece index out of range")?,
+        );
         let requests = create_piece_requests(piece_index, piece_length)?;
         let mut assembler = PieceAssembler::new(piece_index, piece_length)?;
         if let MetainfoFile::Directory(directory) = &info.file_info {
@@ -71,6 +94,42 @@ impl PieceDownloadPlan {
         })
     }
 
+    pub fn from_v2_metainfo(
+        metainfo: &MetainfoV2,
+        piece_index: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        let location = metainfo
+            .piece_location(usize::try_from(piece_index)?)
+            .ok_or("piece index out of range")?;
+        let file = &metainfo.info.files[location.file_index];
+        let file_piece_index = location.offset / metainfo.info.piece_length;
+        let file_piece_count = file.length.div_ceil(metainfo.info.piece_length);
+        let root = file
+            .pieces_root
+            .expect("a non-empty v2 file always has a pieces root after parsing");
+        let expected_hash = if file_piece_count == 1 {
+            ExpectedPieceHash::V2FileRoot(root)
+        } else {
+            ExpectedPieceHash::V2PieceLayer {
+                hash: *metainfo
+                    .piece_layers
+                    .get(&root)
+                    .and_then(|hashes| hashes.get(file_piece_index as usize))
+                    .expect("a multi-piece v2 file always has a complete piece layer"),
+                piece_length: metainfo.info.piece_length,
+            }
+        };
+        let piece_length = u32::try_from(location.length)?;
+        Ok(Self {
+            piece_index,
+            piece_length,
+            expected_hash,
+            requests: create_piece_requests(piece_index, piece_length)?,
+            assembler: PieceAssembler::new(piece_index, piece_length)?,
+            received_bytes: 0,
+        })
+    }
+
     pub fn apply_piece_message(
         &mut self,
         message: &PeerMessage,
@@ -89,7 +148,7 @@ impl PieceDownloadPlan {
         let Some(piece) = self.assembler.assembled_piece() else {
             return Ok(None);
         };
-        if !verify_piece_hash(&piece, &self.expected_hash) {
+        if !self.expected_hash.verify(&piece)? {
             return Err("assembled piece hash does not match metainfo".into());
         }
         Ok(Some(piece))
@@ -119,6 +178,7 @@ mod tests {
     use super::*;
     use crate::metainfo::{
         MetainfoDirectoryFileInfo, MetainfoDirectoryInfo, MetainfoFileAttributes, MetainfoFileInfo,
+        MetainfoV2Content, MetainfoV2File,
     };
     use sha1::{Digest, Sha1};
 
@@ -135,7 +195,7 @@ mod tests {
 
         assert_eq!(plan.piece_index, 1);
         assert_eq!(plan.piece_length, 3);
-        assert_eq!(plan.expected_hash, [2; 20]);
+        assert_eq!(plan.expected_hash, ExpectedPieceHash::V1([2; 20]));
         assert_eq!(
             plan.requests,
             vec![PeerMessage::Request {
@@ -209,6 +269,40 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "assembled piece hash does not match metainfo"
+        );
+    }
+
+    #[test]
+    fn v2_piece_download_plan_reuses_block_assembly_with_sha256_verification() {
+        let piece = b"hello v2";
+        let root = calculate_v2_file_root(piece).unwrap();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: Some(root),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut plan = PieceDownloadPlan::from_v2_metainfo(&metainfo, 0).unwrap();
+
+        assert_eq!(plan.expected_hash, ExpectedPieceHash::V2FileRoot(root));
+        assert_eq!(
+            plan.apply_piece_message(&PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            })
+            .unwrap(),
+            Some(piece.to_vec())
         );
     }
 

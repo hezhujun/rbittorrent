@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,18 +16,26 @@ use crate::dht::runtime::{
     DhtRuntimeHandle, DhtRuntimeState, RoutingNodeSnapshot, RoutingNodeSnapshot6,
     spawn_dht_runtime, spawn_dht_runtime_with_ipv6_seeds,
 };
-use crate::file_manager::{FileDownloadStatus, FileItem, FileManager, RuntimeDataManager};
+use crate::file_manager::{
+    FileDownloadStatus, FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager,
+};
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::lsd::SharedLsdService;
 use crate::magnet::MagnetLink;
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
-use crate::metainfo::{Metainfo, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver};
-use crate::peer::session::PeerServiceResult;
+use crate::metainfo::{
+    Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, TokioMetainfoNodeResolver,
+    TorrentIdentity,
+};
+use crate::peer::session::{
+    PeerServiceResult, PeerSessionStats, V2PeerDownloadConfig, download_v2_from_peer,
+    download_v2_from_routed_peer,
+};
 use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
 use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::{PeerInfo, TrackerResponse};
-use crate::tracker::tracker_manager::{TokioTrackerSleeper, TrackerManager};
+use crate::tracker::tracker_manager::{TokioTrackerSleeper, TrackerHttpClient, TrackerManager};
 
 pub struct TorrentTaskInput {
     pub runtime_data_manager: Arc<RuntimeDataManager>,
@@ -83,6 +91,373 @@ struct DhtCandidateCollection {
 pub struct PreparedTorrent {
     pub input: TorrentTaskInput,
     pub listener_address: std::net::SocketAddr,
+}
+
+pub struct PreparedV2Torrent {
+    pub identity: TorrentIdentity,
+    pub file_manager: V2FileManager,
+    pub tracker_tiers: Vec<Vec<String>>,
+    pub verified_metadata: Vec<u8>,
+}
+
+pub struct V2TorrentRunResult {
+    pub identity: TorrentIdentity,
+    pub selected_tracker: String,
+    pub peer_stats: Vec<(PeerInfo, PeerSessionStats)>,
+    pub outbound_failures: Vec<OutboundPeerFailure>,
+    pub file_manager: V2FileManager,
+}
+
+impl PreparedV2Torrent {
+    pub fn tracker_request(
+        &self,
+        local_peer_id: [u8; 20],
+        port: u16,
+        event: Option<TrackerAnnouncementEvent>,
+    ) -> TrackerRequestParam {
+        TrackerRequestParam {
+            info_hash: self.identity.wire_info_hash(),
+            peer_id: local_peer_id,
+            ip: None,
+            port,
+            uploaded: self.file_manager.uploaded,
+            downloaded: self.file_manager.downloaded,
+            left: self.file_manager.left,
+            event,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
+    mut prepared: PreparedV2Torrent,
+    tracker: &TrackerManager<C>,
+    dht_runtime: Option<&DhtRuntimeHandle>,
+    mut routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
+    connector: &OutboundPeerConnector,
+    local_peer_id: [u8; 20],
+    listen_port: u16,
+    tracker_source_ips: &[std::net::IpAddr],
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_message_length: usize,
+) -> Result<V2TorrentRunResult, Box<dyn Error>> {
+    if listen_port == 0 {
+        return Err("v2 tracker announce port must be non-zero".into());
+    }
+    if prepared.tracker_tiers.is_empty() && dht_runtime.is_none() {
+        return Err("v2 torrent has neither tracker tiers nor DHT discovery".into());
+    }
+    let mut started_trackers = HashSet::new();
+    let request = prepared.tracker_request(
+        local_peer_id,
+        listen_port,
+        Some(TrackerAnnouncementEvent::Started),
+    );
+    let mut selected_tracker = None;
+    let mut peers = if prepared.tracker_tiers.is_empty() {
+        Vec::new()
+    } else {
+        let (selected, response) = if tracker_source_ips.is_empty() {
+            tracker
+                .request_tiers(&mut prepared.tracker_tiers, &request, &mut started_trackers)
+                .await?
+        } else {
+            tracker
+                .request_tiers_from_sources(
+                    &mut prepared.tracker_tiers,
+                    tracker_source_ips,
+                    &request,
+                    &mut started_trackers,
+                )
+                .await?
+        };
+        selected_tracker = Some(selected);
+        match response {
+            TrackerResponse::Success(success) => success.peers,
+            TrackerResponse::Failed(failure) => {
+                return Err(
+                    format!("v2 tracker rejected announce: {}", failure.fail_reason).into(),
+                );
+            }
+        }
+    };
+    if let Some(runtime) = dht_runtime {
+        peers.extend(
+            discover_v2_peers_with_dht(runtime, prepared.identity, listen_port)
+                .await
+                .map_err(std::io::Error::other)?,
+        );
+    }
+    let mut seen_peers = HashSet::new();
+    peers.retain(|peer| seen_peers.insert((peer.ip.clone(), peer.port)));
+    let mut peers = VecDeque::from(peers);
+    let mut peer_stats = Vec::new();
+    let mut outbound_failures = Vec::new();
+    while prepared.file_manager.left > 0 {
+        let Some(peer) = peers.pop_front() else {
+            let routed = if let Some(receiver) = routed_inbound.as_deref_mut() {
+                tokio::select! {
+                    routed = receiver.recv() => routed,
+                    () = tokio::time::sleep(Duration::from_secs(30)) => None,
+                }
+            } else {
+                None
+            };
+            let Some(routed) = routed else {
+                let refill_request = prepared.tracker_request(local_peer_id, listen_port, None);
+                let mut refill = Vec::new();
+                if !prepared.tracker_tiers.is_empty() {
+                    let response = if tracker_source_ips.is_empty() {
+                        tracker
+                            .request_tiers(
+                                &mut prepared.tracker_tiers,
+                                &refill_request,
+                                &mut started_trackers,
+                            )
+                            .await
+                    } else {
+                        tracker
+                            .request_tiers_from_sources(
+                                &mut prepared.tracker_tiers,
+                                tracker_source_ips,
+                                &refill_request,
+                                &mut started_trackers,
+                            )
+                            .await
+                    };
+                    match response {
+                        Ok((selected, TrackerResponse::Success(success))) => {
+                            selected_tracker = Some(selected);
+                            refill.extend(success.peers);
+                        }
+                        Ok((_, TrackerResponse::Failed(failure))) => tracing::warn!(
+                            error = %failure.fail_reason,
+                            "v2 tracker refill was rejected"
+                        ),
+                        Err(error) => tracing::warn!(error = %error, "v2 tracker refill failed"),
+                    }
+                }
+                if let Some(runtime) = dht_runtime {
+                    match discover_v2_peers_with_dht(runtime, prepared.identity, listen_port).await
+                    {
+                        Ok(discovered) => refill.extend(discovered),
+                        Err(error) => tracing::warn!(%error, "v2 DHT refill failed"),
+                    }
+                }
+                refill
+                    .retain(|candidate| seen_peers.insert((candidate.ip.clone(), candidate.port)));
+                peers.extend(refill);
+                if peers.is_empty() && routed_inbound.is_none() {
+                    break;
+                }
+                continue;
+            };
+            let peer = PeerInfo {
+                peer_id: Some(routed.handshake.peer_id),
+                ip: routed.remote_address.ip().to_string(),
+                port: routed.remote_address.port(),
+            };
+            match download_v2_from_routed_peer(
+                routed,
+                &mut prepared.file_manager,
+                V2PeerDownloadConfig {
+                    wire_info_hash: prepared.identity.wire_info_hash(),
+                    local_peer_id,
+                    expected_peer_id: peer.peer_id,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                    max_message_length,
+                },
+                listen_port,
+                dht_runtime.map(|runtime| runtime.local_address().port()),
+            )
+            .await
+            {
+                Ok((_, _, stats)) => peer_stats.push((peer, stats)),
+                Err(error) => outbound_failures.push(OutboundPeerFailure {
+                    peer,
+                    error: error.to_string(),
+                }),
+            }
+            continue;
+        };
+        let address = match peer.ip.parse::<std::net::IpAddr>() {
+            Ok(ip) if peer.port > 0 => std::net::SocketAddr::new(ip, peer.port),
+            Ok(_) => {
+                outbound_failures.push(OutboundPeerFailure {
+                    peer,
+                    error: "peer port must be non-zero".to_owned(),
+                });
+                continue;
+            }
+            Err(error) => {
+                outbound_failures.push(OutboundPeerFailure {
+                    peer,
+                    error: format!("invalid peer IP address: {error}"),
+                });
+                continue;
+            }
+        };
+        let config = V2PeerDownloadConfig {
+            wire_info_hash: prepared.identity.wire_info_hash(),
+            local_peer_id,
+            expected_peer_id: peer.peer_id,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+            max_message_length,
+        };
+        let routed = if let Some(receiver) = routed_inbound.as_deref_mut() {
+            let outbound =
+                download_v2_from_peer(connector, address, &mut prepared.file_manager, config);
+            tokio::pin!(outbound);
+            tokio::select! {
+                result = &mut outbound => {
+                    match result {
+                        Ok((_handshake, stats)) => peer_stats.push((peer.clone(), stats)),
+                        Err(error) => outbound_failures.push(OutboundPeerFailure {
+                            peer: peer.clone(),
+                            error: error.to_string(),
+                        }),
+                    }
+                    None
+                },
+                routed = receiver.recv() => routed,
+            }
+        } else {
+            match download_v2_from_peer(connector, address, &mut prepared.file_manager, config)
+                .await
+            {
+                Ok((_handshake, stats)) => peer_stats.push((peer.clone(), stats)),
+                Err(error) => outbound_failures.push(OutboundPeerFailure {
+                    peer: peer.clone(),
+                    error: error.to_string(),
+                }),
+            }
+            None
+        };
+        if let Some(routed) = routed {
+            peers.push_front(peer);
+            let inbound_peer = PeerInfo {
+                peer_id: Some(routed.handshake.peer_id),
+                ip: routed.remote_address.ip().to_string(),
+                port: routed.remote_address.port(),
+            };
+            match download_v2_from_routed_peer(
+                routed,
+                &mut prepared.file_manager,
+                V2PeerDownloadConfig {
+                    expected_peer_id: inbound_peer.peer_id,
+                    ..config
+                },
+                listen_port,
+                dht_runtime.map(|runtime| runtime.local_address().port()),
+            )
+            .await
+            {
+                Ok((_, _, stats)) => peer_stats.push((inbound_peer, stats)),
+                Err(error) => outbound_failures.push(OutboundPeerFailure {
+                    peer: inbound_peer,
+                    error: error.to_string(),
+                }),
+            }
+        }
+    }
+    if prepared.file_manager.left > 0 {
+        return Err(format!(
+            "v2 download stopped with {} bytes left after {} peer failures",
+            prepared.file_manager.left,
+            outbound_failures.len()
+        )
+        .into());
+    }
+    if !prepared.tracker_tiers.is_empty() {
+        let completed = prepared.tracker_request(
+            local_peer_id,
+            listen_port,
+            Some(TrackerAnnouncementEvent::Completed),
+        );
+        if tracker_source_ips.is_empty() {
+            tracker
+                .request_tiers(
+                    &mut prepared.tracker_tiers,
+                    &completed,
+                    &mut started_trackers,
+                )
+                .await?;
+        } else {
+            tracker
+                .request_tiers_from_sources(
+                    &mut prepared.tracker_tiers,
+                    tracker_source_ips,
+                    &completed,
+                    &mut started_trackers,
+                )
+                .await?;
+        }
+    }
+    Ok(V2TorrentRunResult {
+        identity: prepared.identity,
+        selected_tracker: selected_tracker.unwrap_or_else(|| "DHT".to_owned()),
+        peer_stats,
+        outbound_failures,
+        file_manager: prepared.file_manager,
+    })
+}
+
+pub async fn discover_v2_peers_with_dht(
+    runtime: &DhtRuntimeHandle,
+    identity: TorrentIdentity,
+    peer_port: u16,
+) -> Result<Vec<PeerInfo>, String> {
+    let result = runtime
+        .discover_and_announce(identity.wire_info_hash(), peer_port)
+        .await?;
+    if !result.announce.failures.is_empty() || !result.announce6.failures.is_empty() {
+        tracing::warn!(
+            ipv4_failures = result.announce.failures.len(),
+            ipv6_failures = result.announce6.failures.len(),
+            "some v2 DHT announce_peer requests failed"
+        );
+    }
+    Ok(MagnetDhtDiscovery::from_lookup(result.discovery).peer_candidates)
+}
+
+pub async fn prepare_v2_torrent_file(
+    torrent_path: impl AsRef<Path>,
+    download_directory: impl AsRef<Path>,
+) -> Result<PreparedV2Torrent, Box<dyn Error>> {
+    tokio::fs::create_dir_all(download_directory.as_ref()).await?;
+    let encoded = tokio::fs::read(torrent_path.as_ref()).await?;
+    let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
+    let verified_metadata = encoded[info_start..info_end].to_vec();
+    let MetainfoDocument::V2 {
+        metainfo,
+        info_hash,
+        ..
+    } = MetainfoDocument::parse(&encoded)?
+    else {
+        return Err("metainfo is not a BitTorrent v2 torrent".into());
+    };
+    let tracker_tiers = metainfo.tracker_tiers();
+    let mut file_manager = V2FileManager::new(V2FileItem::new(
+        metainfo,
+        info_hash,
+        download_directory.as_ref().to_path_buf(),
+    )?);
+    file_manager
+        .enable_persistence(download_directory.as_ref().join(".rbittorrent"))
+        .await?;
+    file_manager.resume_from_disk().await?;
+    Ok(PreparedV2Torrent {
+        identity: TorrentIdentity::V2(info_hash),
+        file_manager,
+        tracker_tiers,
+        verified_metadata,
+    })
 }
 
 pub struct DhtRuntimeConfig {
@@ -243,6 +618,13 @@ async fn spawn_configured_dht_runtime(
         );
     }
     Ok((handle, task))
+}
+
+pub async fn spawn_v2_dht_runtime(
+    runtime: DhtRuntimeConfig,
+    local_node_id: [u8; 20],
+) -> Result<(DhtRuntimeHandle, tokio::task::JoinHandle<DhtRuntimeState>), std::io::Error> {
+    spawn_configured_dht_runtime(runtime, local_node_id, Vec::new(), Vec::new()).await
 }
 
 async fn persist_dht_routing_snapshot(
@@ -1074,7 +1456,7 @@ fn create_file_item(
     file
 }
 
-fn create_peer_id() -> [u8; 20] {
+pub fn create_peer_id() -> [u8; 20] {
     let seed = format!(
         "{}-{}",
         std::process::id(),
@@ -1094,6 +1476,20 @@ fn create_peer_id() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metainfo::calculate_v2_file_root;
+    use std::collections::BTreeMap;
+
+    struct V2MockTrackerClient {
+        response: Vec<u8>,
+        urls: std::sync::Arc<std::sync::Mutex<Vec<url::Url>>>,
+    }
+
+    impl TrackerHttpClient for V2MockTrackerClient {
+        async fn get(&self, url: url::Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            self.urls.lock().unwrap().push(url);
+            Ok(self.response.clone())
+        }
+    }
 
     #[test]
     fn private_magnet_requires_successful_tracker_announce() {
@@ -1465,6 +1861,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_v2_torrent_file_keeps_full_identity_and_restores_verified_disk_piece() {
+        let directory = tempfile::tempdir().unwrap();
+        let torrent_path = directory.path().join("v2.torrent");
+        let download_path = directory.path().join("download");
+        tokio::fs::create_dir_all(&download_path).await.unwrap();
+        let data = b"hello v2";
+        tokio::fs::write(download_path.join("file.bin"), data)
+            .await
+            .unwrap();
+        let root = calculate_v2_file_root(data).unwrap();
+        let file_properties = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+            (b"pieces root".to_vec(), BencodeValue::String(root.to_vec())),
+        ]));
+        let encoded = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::String(b"http://tracker.example/announce".to_vec()),
+            ),
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"file tree".to_vec(),
+                        BencodeValue::Dict(BTreeMap::from([(
+                            b"file.bin".to_vec(),
+                            BencodeValue::Dict(BTreeMap::from([(Vec::new(), file_properties)])),
+                        )])),
+                    ),
+                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
+                    (b"name".to_vec(), BencodeValue::String(b"display".to_vec())),
+                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+                ])),
+            ),
+            (
+                b"piece layers".to_vec(),
+                BencodeValue::Dict(BTreeMap::new()),
+            ),
+        ]))
+        .encode();
+        tokio::fs::write(&torrent_path, &encoded).await.unwrap();
+
+        let prepared = prepare_v2_torrent_file(&torrent_path, &download_path)
+            .await
+            .unwrap();
+        let full_hash = Metainfo::calculate_v2_info_hash(&encoded).unwrap();
+        assert_eq!(prepared.identity, TorrentIdentity::V2(full_hash));
+        assert_eq!(prepared.file_manager.file().id, hex::encode(full_hash));
+        assert_eq!(prepared.file_manager.verified_pieces, vec![true]);
+        assert_eq!(prepared.file_manager.left, 0);
+        assert_eq!(
+            prepared.tracker_tiers,
+            vec![vec!["http://tracker.example/announce".to_owned()]]
+        );
+        assert_eq!(
+            prepared
+                .tracker_request([0x33; 20], 6881, Some(TrackerAnnouncementEvent::Started))
+                .info_hash,
+            Metainfo::truncate_v2_info_hash(full_hash)
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_runner_announces_downloads_from_tracker_peer_and_completes() {
+        use crate::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
+        use crate::peer::handshake::Handshake;
+        use crate::peer::message::PeerMessage;
+        use crate::tracker::tracker_manager::TrackerManager;
+        use tokio::net::TcpListener;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"tracker v2";
+        let full_hash = [0x72; 32];
+        let wire_hash = Metainfo::truncate_v2_info_hash(full_hash);
+        let metainfo = MetainfoV2 {
+            announce: "http://tracker.example/announce".to_owned(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["tracker.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let remote_peer_id = *b"-RB0001-V2TRACKRPEER";
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = Handshake::read_from(&mut stream).await.unwrap();
+            assert!(request.supports_v2());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: remote_peer_id,
+            };
+            response.enable_v2();
+            response.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Bitfield {
+                bytes: vec![0b1000_0000],
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+        });
+        let tracker_response = BencodeValue::Dict(BTreeMap::from([
+            (b"interval".to_vec(), BencodeValue::Integer(60)),
+            (
+                b"peers".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"ip".to_vec(),
+                        BencodeValue::String(peer_address.ip().to_string().into_bytes()),
+                    ),
+                    (
+                        b"peer id".to_vec(),
+                        BencodeValue::String(remote_peer_id.to_vec()),
+                    ),
+                    (
+                        b"port".to_vec(),
+                        BencodeValue::Integer(i64::from(peer_address.port())),
+                    ),
+                ]))]),
+            ),
+        ]))
+        .encode();
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tracker = TrackerManager::with_client(V2MockTrackerClient {
+            response: tracker_response,
+            urls: std::sync::Arc::clone(&urls),
+        });
+        let prepared = PreparedV2Torrent {
+            identity: TorrentIdentity::V2(full_hash),
+            file_manager: V2FileManager::new(
+                V2FileItem::new(metainfo, full_hash, temp_dir.path().to_path_buf()).unwrap(),
+            ),
+            tracker_tiers: vec![vec!["http://tracker.example/announce".to_owned()]],
+            verified_metadata: Vec::new(),
+        };
+
+        let result = run_prepared_v2_torrent(
+            prepared,
+            &tracker,
+            None,
+            None,
+            &OutboundPeerConnector::tcp_only(),
+            [0x33; 20],
+            6881,
+            &[],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1024,
+        )
+        .await
+        .unwrap();
+        remote.await.unwrap();
+        assert_eq!(result.file_manager.left, 0);
+        assert_eq!(result.peer_stats.len(), 1);
+        let recorded_urls = urls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(url::Url::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(recorded_urls.len(), 2);
+        assert!(recorded_urls[0].contains("event=started"));
+        assert!(recorded_urls[1].contains("event=completed"));
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("tracker.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
+    }
+
+    #[tokio::test]
     async fn private_torrent_does_not_register_dht_or_lsd_discovery() {
         let temp_dir = tempfile::tempdir().unwrap();
         let torrent_path = temp_dir.path().join("private.torrent");
@@ -1782,7 +2384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn torrent_nodes_discovery_announces_with_returned_token() {
+    async fn v2_dht_discovery_uses_truncated_hash_and_announces_with_returned_token() {
         let actor_socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1795,6 +2397,8 @@ mod tests {
         };
         let seed_node_id = [8; 20];
         let info_hash = [7; 20];
+        let mut full_info_hash = [9; 32];
+        full_info_hash[..20].copy_from_slice(&info_hash);
         let expected_peer: std::net::SocketAddrV4 = "192.0.2.50:6881".parse().unwrap();
         let seed = tokio::spawn(async move {
             let mut buffer = [0; 2048];
@@ -1823,45 +2427,84 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (length, source) = seed_socket.recv_from(&mut buffer).await.unwrap();
-            let KrpcMessage::AnnouncePeerQuery {
-                transaction_id,
-                info_hash: announced_info_hash,
-                port,
-                implied_port,
-                token,
-                ..
-            } = KrpcMessage::decode(&buffer[..length]).unwrap()
-            else {
-                panic!("torrent node discovery must announce after get_peers")
-            };
-            assert_eq!(announced_info_hash, info_hash);
-            assert_eq!(port, 51_413);
-            assert!(!implied_port);
-            assert_eq!(token, b"token");
-            seed_socket
-                .send_to(
-                    &KrpcMessage::announce_peer_response(transaction_id, seed_node_id)
-                        .encode()
-                        .unwrap(),
-                    source,
-                )
-                .await
-                .unwrap();
+            loop {
+                let (length, source) = seed_socket.recv_from(&mut buffer).await.unwrap();
+                match KrpcMessage::decode(&buffer[..length]).unwrap() {
+                    KrpcMessage::GetPeersQuery { transaction_id, .. } => {
+                        seed_socket
+                            .send_to(
+                                &KrpcMessage::GetPeersResponseValues {
+                                    transaction_id,
+                                    node_id: seed_node_id,
+                                    token: b"token".to_vec(),
+                                    values: vec![expected_peer],
+                                    values6: Vec::new(),
+                                }
+                                .encode()
+                                .unwrap(),
+                                source,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    KrpcMessage::AnnouncePeerQuery {
+                        transaction_id,
+                        info_hash: announced_info_hash,
+                        port,
+                        implied_port,
+                        token,
+                        ..
+                    } => {
+                        assert_eq!(announced_info_hash, info_hash);
+                        assert_eq!(port, 51_413);
+                        assert!(!implied_port);
+                        assert_eq!(token, b"token");
+                        seed_socket
+                            .send_to(
+                                &KrpcMessage::announce_peer_response(transaction_id, seed_node_id)
+                                    .encode()
+                                    .unwrap(),
+                                source,
+                            )
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    KrpcMessage::FindNodeQuery { transaction_id, .. } => {
+                        seed_socket
+                            .send_to(
+                                &KrpcMessage::FindNodeResponse {
+                                    transaction_id,
+                                    node_id: seed_node_id,
+                                    families: crate::dht::krpc::NodeWant::IPV4,
+                                    nodes: Vec::new(),
+                                    nodes6: Vec::new(),
+                                }
+                                .encode()
+                                .unwrap(),
+                                source,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    message => panic!("unexpected DHT message before announce: {message:?}"),
+                }
+            }
         });
-        let (handle, runtime) =
-            spawn_dht_runtime(actor_socket, [1; 20], Vec::new(), Duration::from_secs(1));
-
-        let peers = discover_and_announce_peers_from_verified_nodes(
-            &handle,
-            info_hash,
-            51_413,
-            &[CompactNode {
+        let (handle, runtime) = spawn_dht_runtime(
+            actor_socket,
+            [1; 20],
+            vec![CompactNode {
                 id: seed_node_id,
                 address: seed_address,
             }],
-        )
-        .await;
+            Duration::from_secs(1),
+        );
+
+        let peers =
+            discover_v2_peers_with_dht(&handle, TorrentIdentity::V2(full_info_hash), 51_413)
+                .await
+                .unwrap();
 
         assert_eq!(
             peers,
