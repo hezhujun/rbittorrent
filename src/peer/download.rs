@@ -22,7 +22,17 @@ pub struct PieceDownloadPlan {
 pub enum ExpectedPieceHash {
     V1([u8; 20]),
     V2FileRoot([u8; 32]),
-    V2PieceLayer { hash: [u8; 32], piece_length: u64 },
+    V2PieceLayer {
+        hash: [u8; 32],
+        piece_length: u64,
+    },
+    Hybrid {
+        v1: [u8; 20],
+        v2: [u8; 32],
+        v2_data_length: u64,
+        v2_standard_piece_length: u64,
+        v2_file_root: bool,
+    },
 }
 
 impl ExpectedPieceHash {
@@ -32,6 +42,23 @@ impl ExpectedPieceHash {
             Self::V2FileRoot(root) => calculate_v2_file_root(piece) == Some(root),
             Self::V2PieceLayer { hash, piece_length } => {
                 calculate_v2_piece_hash(piece, piece_length)? == hash
+            }
+            Self::Hybrid {
+                v1,
+                v2,
+                v2_data_length,
+                v2_standard_piece_length,
+                v2_file_root,
+            } => {
+                let v2_piece = piece
+                    .get(..usize::try_from(v2_data_length)?)
+                    .ok_or("hybrid v2 piece length exceeds wire piece length")?;
+                verify_piece_hash(piece, &v1)
+                    && if v2_file_root {
+                        calculate_v2_file_root(v2_piece) == Some(v2)
+                    } else {
+                        calculate_v2_piece_hash(v2_piece, v2_standard_piece_length)? == v2
+                    }
             }
         })
     }
@@ -128,6 +155,45 @@ impl PieceDownloadPlan {
             assembler: PieceAssembler::new(piece_index, piece_length)?,
             received_bytes: 0,
         })
+    }
+
+    pub fn from_hybrid_metainfo(
+        v1: &MetainfoContent,
+        v2: &MetainfoV2,
+        piece_index: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut plan = Self::from_metainfo(v1, piece_index)?;
+        let location = v2
+            .piece_location(usize::try_from(piece_index)?)
+            .ok_or("hybrid v2 piece index out of range")?;
+        let file = &v2.info.files[location.file_index];
+        let file_piece_index = location.offset / v2.info.piece_length;
+        let file_piece_count = file.length.div_ceil(v2.info.piece_length);
+        let root = file
+            .pieces_root
+            .expect("a non-empty v2 file always has a pieces root after parsing");
+        let (v2_hash, v2_file_root) = if file_piece_count == 1 {
+            (root, true)
+        } else {
+            (
+                *v2.piece_layers
+                    .get(&root)
+                    .and_then(|hashes| hashes.get(file_piece_index as usize))
+                    .expect("a multi-piece v2 file always has a complete piece layer"),
+                false,
+            )
+        };
+        let ExpectedPieceHash::V1(v1_hash) = plan.expected_hash else {
+            unreachable!("v1 download plans always carry a SHA-1 hash")
+        };
+        plan.expected_hash = ExpectedPieceHash::Hybrid {
+            v1: v1_hash,
+            v2: v2_hash,
+            v2_data_length: location.length,
+            v2_standard_piece_length: v2.info.piece_length,
+            v2_file_root,
+        };
+        Ok(plan)
     }
 
     pub fn apply_piece_message(
@@ -270,6 +336,38 @@ mod tests {
             result.unwrap_err().to_string(),
             "assembled piece hash does not match metainfo"
         );
+    }
+
+    #[test]
+    fn hybrid_hash_requires_v1_full_piece_and_v2_file_prefix_to_both_match() {
+        let mut wire_piece = vec![0_u8; 16 * 1024];
+        wire_piece[0] = b'a';
+        let expected_v1: [u8; 20] = Sha1::digest(&wire_piece).into();
+        let expected_v2 = calculate_v2_file_root(b"a").unwrap();
+        let expected = ExpectedPieceHash::Hybrid {
+            v1: expected_v1,
+            v2: expected_v2,
+            v2_data_length: 1,
+            v2_standard_piece_length: 16 * 1024,
+            v2_file_root: true,
+        };
+
+        assert!(expected.verify(&wire_piece).unwrap());
+
+        let mut wrong_padding = wire_piece.clone();
+        wrong_padding[1] = 1;
+        assert!(!expected.verify(&wrong_padding).unwrap());
+
+        let mut wrong_file_data = wire_piece;
+        wrong_file_data[0] = b'b';
+        let v1_only_matches = ExpectedPieceHash::Hybrid {
+            v1: Sha1::digest(&wrong_file_data).into(),
+            v2: expected_v2,
+            v2_data_length: 1,
+            v2_standard_piece_length: 16 * 1024,
+            v2_file_root: true,
+        };
+        assert!(!v1_only_matches.verify(&wrong_file_data).unwrap());
     }
 
     #[test]
