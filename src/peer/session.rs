@@ -479,6 +479,10 @@ impl SharedDownloadState {
         Ok(self)
     }
 
+    pub fn hybrid_v2_metainfo(&self) -> Option<&MetainfoV2> {
+        self.hybrid_v2_metainfo.as_deref()
+    }
+
     pub(crate) fn configure_service(
         &mut self,
         verified_metadata: Option<std::sync::Arc<[u8]>>,
@@ -1867,6 +1871,7 @@ pub async fn connect_peer_session_with_ports(
         local_listen_port,
         local_dht_port,
         true,
+        false,
         local_verified_pieces,
         max_message_length,
         connection_timeout,
@@ -1885,6 +1890,7 @@ pub(crate) async fn connect_peer_session_with_policy(
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     connection_timeout: Duration,
@@ -1904,6 +1910,7 @@ pub(crate) async fn connect_peer_session_with_policy(
         local_listen_port,
         local_dht_port,
         allow_pex,
+        enable_v2,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -1923,6 +1930,7 @@ pub async fn establish_outbound_peer_session_with_policy<S>(
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -1943,7 +1951,7 @@ where
             local_listen_port,
             local_dht_port,
             allow_pex,
-            enable_v2: false,
+            enable_v2,
             local_verified_pieces: Some(local_verified_pieces),
         },
         expected_peer_id,
@@ -2170,6 +2178,7 @@ pub async fn accept_peer_session(
         None,
         None,
         true,
+        false,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -2187,6 +2196,7 @@ async fn accept_peer_session_with_listen_port<S>(
     local_listen_port: Option<u16>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -2204,7 +2214,7 @@ where
             local_listen_port,
             local_dht_port,
             allow_pex,
-            enable_v2: false,
+            enable_v2,
             local_verified_pieces: Some(local_verified_pieces),
         },
         handshake_timeout,
@@ -2227,6 +2237,7 @@ async fn accept_routed_peer_session(
     local_listen_port: u16,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     message_timeout: Duration,
@@ -2247,7 +2258,7 @@ async fn accept_routed_peer_session(
             local_listen_port: Some(local_listen_port),
             local_dht_port,
             allow_pex,
-            enable_v2: false,
+            enable_v2,
             local_verified_pieces: Some(local_verified_pieces),
         },
     )
@@ -2268,6 +2279,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
     local_listen_port: u16,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     message_timeout: Duration,
@@ -2326,6 +2338,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
             local_listen_port,
             local_dht_port,
             allow_pex,
+            enable_v2,
             local_verified_pieces,
             max_message_length,
             message_timeout,
@@ -2371,6 +2384,7 @@ pub async fn accept_next_peer_session(
         Some(listener.local_addr()?.port()),
         None,
         true,
+        false,
         local_verified_pieces,
         max_message_length,
         handshake_timeout,
@@ -2391,6 +2405,7 @@ pub async fn accept_peer_sessions_until_shutdown(
     local_metadata_size: Option<u64>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     local_verified_pieces: &[bool],
     max_message_length: usize,
     handshake_timeout: Duration,
@@ -2448,6 +2463,7 @@ pub async fn accept_peer_sessions_until_shutdown(
                     Some(local_listen_port),
                     local_dht_port,
                     allow_pex,
+                    enable_v2,
                     local_verified_pieces,
                     max_message_length,
                     handshake_timeout,
@@ -2811,7 +2827,7 @@ pub async fn run_peer_service_with_shared_state(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces, allow_pex) = {
+    let (local_metadata_size, local_verified_pieces, allow_pex, enable_v2) = {
         let state = shared.lock().await;
         (
             state
@@ -2821,6 +2837,7 @@ pub async fn run_peer_service_with_shared_state(
                 .transpose()?,
             state.file_manager.verified_pieces.clone(),
             !state.file_manager.file().metainfo.private,
+            state.hybrid_v2_metainfo.is_some(),
         )
     };
     let accept_tracker_generation = tracker_generation.clone();
@@ -2832,6 +2849,7 @@ pub async fn run_peer_service_with_shared_state(
             local_metadata_size,
             local_dht_port,
             allow_pex,
+            enable_v2,
             &local_verified_pieces,
             max_message_length,
             handshake_timeout,
@@ -2889,7 +2907,7 @@ pub async fn run_peer_service_with_routed_inbound(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces, allow_pex) = {
+    let (local_metadata_size, local_verified_pieces, allow_pex, enable_v2) = {
         let state = shared.lock().await;
         (
             state
@@ -2899,6 +2917,7 @@ pub async fn run_peer_service_with_routed_inbound(
                 .transpose()?,
             state.file_manager.verified_pieces.clone(),
             !state.file_manager.file().metainfo.private,
+            state.hybrid_v2_metainfo.is_some(),
         )
     };
     let accept_tracker_generation = tracker_generation.clone();
@@ -2911,6 +2930,7 @@ pub async fn run_peer_service_with_routed_inbound(
             local_listen_port,
             local_dht_port,
             allow_pex,
+            enable_v2,
             &local_verified_pieces,
             max_message_length,
             message_timeout,
@@ -3649,6 +3669,7 @@ mod tests {
             server_address.port(),
             None,
             true,
+            false,
             &[],
             1024,
             Duration::from_secs(1),
@@ -3740,6 +3761,7 @@ mod tests {
             listener.local_addr().unwrap().port(),
             None,
             true,
+            false,
             &[],
             1024,
             Duration::from_secs(1),
@@ -3812,6 +3834,7 @@ mod tests {
                 None,
                 address.port(),
                 None,
+                false,
                 false,
                 &[],
                 1024,
@@ -4044,6 +4067,7 @@ mod tests {
                 Some(address.port()),
                 None,
                 true,
+                false,
                 &[],
                 128,
                 Duration::from_secs(1),
@@ -4160,7 +4184,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_listener_sends_configured_dht_port_to_capable_peer() {
+    async fn inbound_listener_sends_dht_port_and_hybrid_v2_capability() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -4172,6 +4196,7 @@ mod tests {
                 LOCAL_PEER_ID,
                 None,
                 Some(49_001),
+                true,
                 true,
                 &[],
                 64,
@@ -4197,6 +4222,7 @@ mod tests {
 
         let local_handshake = Handshake::read_from(&mut peer).await.unwrap();
         assert!(local_handshake.supports_dht());
+        assert!(local_handshake.supports_v2());
         assert_eq!(
             PeerMessage::read_from(&mut peer, 64).await.unwrap(),
             PeerMessage::Port { port: 49_001 }
@@ -4223,6 +4249,7 @@ mod tests {
                 None,
                 None,
                 true,
+                false,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -4274,6 +4301,7 @@ mod tests {
                 None,
                 None,
                 true,
+                false,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -4399,6 +4427,7 @@ mod tests {
                 None,
                 None,
                 true,
+                false,
                 &[],
                 64,
                 Duration::from_secs(1),
@@ -4484,6 +4513,7 @@ mod tests {
             Some(12_345),
             Some(6_881),
             Some(49_001),
+            false,
             false,
             &[true, false, true],
             512,
@@ -4574,6 +4604,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             &[],
             64,
             Duration::from_secs(1),

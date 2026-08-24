@@ -287,6 +287,7 @@ async fn connect_tracker_peers(
     local_listen_port: u16,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     private_tracker_scope: Option<tokio::sync::watch::Receiver<PrivateTrackerScope>>,
     local_verified_pieces: Vec<bool>,
     max_message_length: usize,
@@ -334,6 +335,7 @@ async fn connect_tracker_peers(
             local_listen_port,
             local_dht_port,
             allow_pex,
+            enable_v2,
             private_tracker_scope.clone(),
             std::sync::Arc::clone(&verified),
             max_message_length,
@@ -385,6 +387,7 @@ async fn connect_tracker_peers(
                 local_listen_port,
                 local_dht_port,
                 allow_pex,
+                enable_v2,
                 private_tracker_scope.clone(),
                 std::sync::Arc::clone(&verified),
                 max_message_length,
@@ -411,6 +414,7 @@ async fn connect_peer_batches(
     local_metadata_size: Option<u64>,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     private_tracker_scope: Option<tokio::sync::watch::Receiver<PrivateTrackerScope>>,
     verified_pieces: VerifiedPiecesSource,
     max_message_length: usize,
@@ -463,6 +467,7 @@ async fn connect_peer_batches(
             local_listener.port(),
             local_dht_port,
             allow_pex,
+            enable_v2,
             private_tracker_scope.clone(),
             local_verified_pieces.clone(),
             max_message_length,
@@ -587,6 +592,7 @@ fn spawn_outbound_connect(
     local_listen_port: u16,
     local_dht_port: Option<u16>,
     allow_pex: bool,
+    enable_v2: bool,
     private_tracker_scope: Option<tokio::sync::watch::Receiver<PrivateTrackerScope>>,
     verified: std::sync::Arc<Vec<bool>>,
     max_message_length: usize,
@@ -641,6 +647,7 @@ fn spawn_outbound_connect(
                     Some(local_listen_port),
                     local_dht_port,
                     allow_pex,
+                    enable_v2,
                     &verified,
                     max_message_length,
                     handshake_timeout,
@@ -777,6 +784,7 @@ where
         ))
     });
     let allow_pex = !file.metainfo.private;
+    let enable_v2 = shared_state.lock().await.hybrid_v2_metainfo().is_some();
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -788,6 +796,7 @@ where
         local_metadata_size,
         local_dht_port,
         allow_pex,
+        enable_v2,
         private_tracker_scope,
         VerifiedPiecesSource::Shared(std::sync::Arc::clone(&shared_state)),
         max_message_length,
@@ -1007,6 +1016,7 @@ pub async fn run_static_peer_lifecycle(
         .collect();
     let connecting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_pex = !file.metainfo.private;
+    let enable_v2 = shared_state.lock().await.hybrid_v2_metainfo().is_some();
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -1018,6 +1028,7 @@ pub async fn run_static_peer_lifecycle(
         local_metadata_size,
         local_dht_port,
         allow_pex,
+        enable_v2,
         None,
         VerifiedPiecesSource::Shared(std::sync::Arc::clone(&shared_state)),
         max_message_length,
@@ -1780,6 +1791,7 @@ mod tests {
             6881,
             None,
             true,
+            false,
             None,
             Vec::new(),
             64,
@@ -1804,7 +1816,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_connector_forwards_configured_dht_port() {
+    async fn outbound_connector_forwards_dht_port_and_hybrid_v2_capability() {
         let info_hash = [1; 20];
         let local_peer_id = [2; 20];
         let remote_peer_id = [3; 20];
@@ -1815,6 +1827,7 @@ mod tests {
             let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
             assert_eq!(local_handshake.info_hash, info_hash);
             assert!(local_handshake.supports_dht());
+            assert!(local_handshake.supports_v2());
 
             let mut remote_handshake = Handshake {
                 reserved: [0; 8],
@@ -1852,6 +1865,7 @@ mod tests {
             None,
             6881,
             Some(49_001),
+            true,
             true,
             None,
             Vec::new(),
@@ -1907,6 +1921,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             None,
             VerifiedPiecesSource::Snapshot(Vec::new()),
             64,
@@ -1967,6 +1982,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             None,
             VerifiedPiecesSource::Snapshot(Vec::new()),
             64,

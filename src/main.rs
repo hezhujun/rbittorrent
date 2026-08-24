@@ -237,7 +237,8 @@ async fn local_torrent_version(
     let encoded = tokio::fs::read(source).await?;
     Ok(Some(match MetainfoDocument::parse(&encoded)? {
         MetainfoDocument::V1 { .. } => MetainfoVersion::V1,
-        MetainfoDocument::V2 { .. } | MetainfoDocument::Hybrid { .. } => MetainfoVersion::V2,
+        MetainfoDocument::V2 { .. } => MetainfoVersion::V2,
+        MetainfoDocument::Hybrid { .. } => MetainfoVersion::V1,
     }))
 }
 

@@ -11,7 +11,6 @@ use sha2::Digest as Sha256Digest;
 use tokio::net::UdpSocket;
 
 use crate::bencode::BencodeValue;
-use crate::bittorrent_value::BittorrentValue;
 use crate::dht::bootstrap::{DhtBootstrapHost, TokioDhtBootstrapResolver, bootstrap_ipv4};
 use crate::dht::compact::{CompactNode, CompactNode6};
 use crate::dht::runtime::{
@@ -1118,6 +1117,8 @@ async fn prepare_torrent_with_discovery(
         bootstrap_response,
         mut static_peers,
         selected_pieces,
+        hybrid_v2_metainfo,
+        hybrid_v2_info_hash,
     ) = if source.starts_with("magnet:") {
         let magnet = MagnetLink::parse(&source)?;
         let dht_discovery = match dht_runtime.take() {
@@ -1225,14 +1226,35 @@ async fn prepare_torrent_with_discovery(
             response,
             static_peers,
             selected_pieces,
+            None,
+            None,
         )
     } else {
         let torrent_path = PathBuf::from(&source);
         let encoded = tokio::fs::read(&torrent_path).await?;
-        let info_hash = Metainfo::calculate_info_hash(&encoded)?;
         let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
         let verified_metadata = encoded[info_start..info_end].to_vec();
-        let metainfo = Metainfo::try_from(BittorrentValue::from(BencodeValue::decode(&encoded)?))?;
+        let (metainfo, info_hash, hybrid_v2_metainfo, hybrid_v2_info_hash) =
+            match MetainfoDocument::parse(&encoded)? {
+                MetainfoDocument::V1 {
+                    metainfo,
+                    info_hash,
+                } => (metainfo, info_hash, None, None),
+                MetainfoDocument::Hybrid {
+                    metainfo_v1,
+                    metainfo_v2,
+                    v1_info_hash,
+                    v2_info_hash,
+                } => (
+                    metainfo_v1,
+                    v1_info_hash,
+                    Some(metainfo_v2),
+                    Some(v2_info_hash),
+                ),
+                MetainfoDocument::V2 { .. } => {
+                    return Err("pure v2 torrent must use the v2 prepare path".into());
+                }
+            };
         let tracker_tiers = metainfo.tracker_tiers();
         let selected_pieces = vec![true; metainfo.info.pieces.len()];
         (
@@ -1246,6 +1268,8 @@ async fn prepare_torrent_with_discovery(
             None,
             Vec::new(),
             selected_pieces,
+            hybrid_v2_metainfo,
+            hybrid_v2_info_hash,
         )
     };
 
@@ -1284,22 +1308,31 @@ async fn prepare_torrent_with_discovery(
         );
     }
 
-    let file = create_file_item(
+    let mut file = create_file_item(
         torrent_path.as_deref(),
         &download_directory,
         metainfo,
         info_hash,
         selected_pieces,
     );
+    if let Some(v2_info_hash) = hybrid_v2_info_hash {
+        file.id = TorrentIdentity::Hybrid {
+            v1: info_hash,
+            v2: v2_info_hash,
+        }
+        .persistent_id();
+    }
     let file_id = file.id.clone();
     runtime_data_manager.add_file(file).await?;
     let file = runtime_data_manager
         .files
         .remove(&file_id)
         .ok_or("runtime data manager did not retain the download task")?;
-    let shared_state = Arc::new(tokio::sync::Mutex::new(
-        SharedDownloadState::from_file_manager(FileManager::new(file)),
-    ));
+    let mut shared_state = SharedDownloadState::from_file_manager(FileManager::new(file));
+    if let Some(metainfo_v2) = hybrid_v2_metainfo {
+        shared_state = shared_state.with_hybrid_v2_metainfo(metainfo_v2)?;
+    }
+    let shared_state = Arc::new(tokio::sync::Mutex::new(shared_state));
     let runtime_data_manager = Arc::new(runtime_data_manager);
     let routed_inbound = listener.register(info_hash, 20).await?;
     let lsd_peers = match decentralized_discovery {
@@ -1720,7 +1753,9 @@ pub fn create_peer_id() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bittorrent_value::BittorrentValue;
     use crate::metainfo::calculate_v2_file_root;
+    use crate::peer::message::PeerMessage;
     use std::collections::BTreeMap;
 
     struct V2MockTrackerClient {
@@ -2165,6 +2200,181 @@ mod tests {
                 .info_hash,
             Metainfo::truncate_v2_info_hash(full_hash)
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_hybrid_torrent_uses_v1_swarm_and_keeps_v2_validation_view() {
+        let directory = tempfile::tempdir().unwrap();
+        let torrent_path = directory.path().join("hybrid.torrent");
+        let download_path = directory.path().join("download");
+        let data = b"hello";
+        let v1_piece: [u8; 20] = Sha1::digest(data).into();
+        let v2_root = calculate_v2_file_root(data).unwrap();
+        let file_properties = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+            (
+                b"pieces root".to_vec(),
+                BencodeValue::String(v2_root.to_vec()),
+            ),
+        ]));
+        let encoded = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::String(b"http://tracker.example/announce".to_vec()),
+            ),
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"file tree".to_vec(),
+                        BencodeValue::Dict(BTreeMap::from([(
+                            b"file.bin".to_vec(),
+                            BencodeValue::Dict(BTreeMap::from([(Vec::new(), file_properties)])),
+                        )])),
+                    ),
+                    (
+                        b"files".to_vec(),
+                        BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
+                            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+                            (
+                                b"path".to_vec(),
+                                BencodeValue::List(vec![BencodeValue::String(
+                                    b"file.bin".to_vec(),
+                                )]),
+                            ),
+                        ]))]),
+                    ),
+                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
+                    (b"name".to_vec(), BencodeValue::String(b"bundle".to_vec())),
+                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+                    (b"pieces".to_vec(), BencodeValue::String(v1_piece.to_vec())),
+                ])),
+            ),
+            (
+                b"piece layers".to_vec(),
+                BencodeValue::Dict(BTreeMap::new()),
+            ),
+        ]))
+        .encode();
+        tokio::fs::write(&torrent_path, &encoded).await.unwrap();
+
+        let mut prepared = prepare_torrent(
+            torrent_path.to_string_lossy().into_owned(),
+            download_path.clone(),
+        )
+        .await
+        .unwrap();
+        let expected_v1 = Metainfo::calculate_info_hash(&encoded).unwrap();
+        let expected_v2 = Metainfo::calculate_v2_info_hash(&encoded).unwrap();
+
+        assert_eq!(prepared.input.info_hash, expected_v1);
+        let shared = prepared.input.shared_state.lock().await;
+        assert_eq!(
+            shared.file_manager.file().id,
+            TorrentIdentity::Hybrid {
+                v1: expected_v1,
+                v2: expected_v2,
+            }
+            .persistent_id()
+        );
+        assert_eq!(
+            shared
+                .hybrid_v2_metainfo()
+                .map(|metainfo| metainfo.info.files[0].pieces_root),
+            Some(Some(v2_root))
+        );
+        assert_eq!(
+            TorrentIdentity::Hybrid {
+                v1: expected_v1,
+                v2: expected_v2,
+            }
+            .wire_info_hash(),
+            prepared.input.info_hash
+        );
+        drop(shared);
+
+        let peer_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let peer_address = peer_listener.local_addr().unwrap();
+        let remote_peer_id = *b"-RB0001-HYBRID-PEER1";
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = peer_listener.accept().await.unwrap();
+            let request = crate::peer::handshake::Handshake::read_from(&mut stream)
+                .await
+                .unwrap();
+            assert_eq!(request.info_hash, expected_v1);
+            assert!(request.supports_v2());
+            let mut response = crate::peer::handshake::Handshake {
+                reserved: [0; 8],
+                info_hash: expected_v1,
+                peer_id: remote_peer_id,
+            };
+            response.enable_v2();
+            response.write_to(&mut stream).await.unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: data.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: data.to_vec(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        prepared.input.static_peers = vec![PeerInfo {
+            peer_id: Some(remote_peer_id),
+            ip: peer_address.ip().to_string(),
+            port: peer_address.port(),
+        }];
+        prepared.input.outbound_connector = OutboundPeerConnector::tcp_only();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let stop = shutdown.clone();
+        let shared = Arc::clone(&prepared.input.shared_state);
+        let monitor = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if shared.lock().await.file_manager.left == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(run_prepared_torrent(prepared, shutdown), monitor);
+        let result = result.unwrap();
+
+        remote.await.unwrap();
+        assert_eq!(
+            tokio::fs::read(download_path.join("bundle/file.bin"))
+                .await
+                .unwrap(),
+            data
+        );
+        assert_eq!(result.peer_service.shared.lock().await.file_manager.left, 0);
     }
 
     #[tokio::test]
