@@ -935,5 +935,6 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 增加 hybrid piece 双哈希模型：先对包含 BEP 47 padding 的完整 wire piece 做 v1 SHA-1，再只取真实文件数据前缀做 v2 file-root 或 piece-layer SHA-256；测试分别证明 padding 被篡改时 v1 拒绝、文件数据在重新匹配 v1 后仍会被 v2 拒绝，任一失败都不会返回可写入 piece。
 - [x] 将 hybrid 双哈希 plan 接入共享 peer session 核心：`SharedDownloadState` 以已校验 piece 数量的可选 v2 metainfo 显式区分纯 v1/hybrid，claim 调度在 hybrid 下构造双哈希 plan；mock peer 的真实 `Unchoke → Request → Piece → Have → 写盘` 路径已验证，纯 v1 调用保持原入口。
 - [x] 完成本地 hybrid `.torrent` 生产下载：CLI 将 hybrid 路由到 v1 swarm lifecycle，tracker/DHT/inbound 使用 v1 SHA-1 topic，outbound/inbound 握手声明 BEP 52 reserved 位，共享状态保留 v2 校验视图，任务 sidecar ID 使用 `v1-v2` 双哈希。真实 TCP peer 端到端验证 `v1 handshake + v2 capability → Request/Piece → SHA-1/SHA-256 → 写盘/left=0`。
-- [ ] 接入 hybrid magnet 的双 topic metadata/hash-tree bootstrap，并完成公网/真实 peer 与分支最终回归。
-- [ ] 补充 `urn:btmh` ignored 公网/真实 peer 实战并完成 BEP 52 分支最终收尾。
+- [x] 接入 hybrid magnet 双 topic bootstrap：tracker/DHT/BEP 9 metadata 使用 v1 topic，raw `info` 同时校验 SHA-1 与 btmh SHA-256；多-piece 文件再以 v1 swarm handshake + v2 reserved 位请求并验证在线 hash tree。单-piece hybrid magnet 已通过“真实 TCP metadata 连接 + 第二条真实 TCP data 连接”端到端下载，多-piece helper 也验证了 `hash request/hashes`。
+- [x] 增加环境变量驱动的 ignored 公网 BEP 52 实战入口：显式要求 v2/hybrid magnet、目标相对路径和预期 SHA-256，最多等待 10 分钟并只在最终文件摘要一致时通过；仓库不写死不稳定或版权不明确的公共资源。
+- [x] 完成 BEP 52 分支最终严格回归：933 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 985 个默认测试；4 个 ignored 实战分别覆盖 BEP 29 公网 peer、WebTorrent/`utp-native`、公网 DHT bootstrap 和环境变量驱动的 BEP 52 公网 magnet。严格 Clippy、格式与 diff 检查通过，纯 v2 与 hybrid 接入到此闭环。

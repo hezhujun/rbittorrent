@@ -22,14 +22,15 @@ use crate::file_manager::{
 };
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::lsd::SharedLsdService;
-use crate::magnet::{MagnetLink, V2MagnetLink};
+use crate::magnet::{MagnetDocument, V2MagnetLink};
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
 use crate::metainfo::{
     Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, MetainfoV2,
-    TokioMetainfoNodeResolver, TorrentIdentity,
+    TokioMetainfoNodeResolver, TorrentIdentity, validate_hybrid_file_alignment,
 };
 use crate::peer::session::{
-    PeerServiceResult, PeerSessionStats, V2PeerDownloadConfig, download_v2_from_peer,
+    PeerServiceResult, PeerSessionStats, V2PeerDownloadConfig,
+    download_hybrid_piece_layers_from_candidates, download_v2_from_peer,
     download_v2_from_routed_peer, download_v2_metadata_and_piece_layers_from_peer,
 };
 use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
@@ -1120,7 +1121,13 @@ async fn prepare_torrent_with_discovery(
         hybrid_v2_metainfo,
         hybrid_v2_info_hash,
     ) = if source.starts_with("magnet:") {
-        let magnet = MagnetLink::parse(&source)?;
+        let (magnet, hybrid_v2_topic) = match MagnetDocument::parse(&source)? {
+            MagnetDocument::V1(magnet) => (magnet, None),
+            MagnetDocument::Hybrid { v1, v2 } => (v1, Some(v2)),
+            MagnetDocument::V2(_) => {
+                return Err("pure v2 magnet must use the v2 prepare path".into());
+            }
+        };
         let dht_discovery = match dht_runtime.take() {
             Some(DhtDiscoverySource::Direct(runtime)) => {
                 let persisted_seeds = runtime_data_manager.load_dht_routing_snapshot().await?;
@@ -1193,6 +1200,47 @@ async fn prepare_torrent_with_discovery(
             Duration::from_secs(60),
         )
         .await?;
+        let hybrid_v2 = if let Some(v2_topic) = hybrid_v2_topic {
+            let actual_v2_hash: [u8; 32] = sha2::Sha256::digest(&bootstrap.raw_info).into();
+            if actual_v2_hash != v2_topic.info_hash {
+                return Err("hybrid metadata does not match the btmh info hash".into());
+            }
+            let skeleton = MetainfoV2::skeleton_from_raw_info(&bootstrap.raw_info)?;
+            let needs_piece_layers = skeleton
+                .info
+                .files
+                .iter()
+                .any(|file| file.length > skeleton.info.piece_length);
+            let piece_layers = if needs_piece_layers {
+                download_hybrid_piece_layers_from_candidates(
+                    &bootstrap.peer_candidates,
+                    magnet.info_hash,
+                    local_peer_id,
+                    &skeleton,
+                    1024 * 1024,
+                    Duration::from_secs(15),
+                    Duration::from_secs(10),
+                    Duration::from_secs(60),
+                )
+                .await?
+            } else {
+                BTreeMap::new()
+            };
+            let announce = magnet.trackers.first().cloned().unwrap_or_default();
+            let announce_list = (!magnet.trackers.is_empty()).then(|| {
+                magnet
+                    .trackers
+                    .iter()
+                    .cloned()
+                    .map(|tracker| vec![tracker])
+                    .collect()
+            });
+            let metainfo_v2 = skeleton.complete(announce, announce_list, piece_layers)?;
+            validate_hybrid_file_alignment(&bootstrap.metainfo, &metainfo_v2)?;
+            Some((metainfo_v2, v2_topic.info_hash))
+        } else {
+            None
+        };
         validate_private_magnet_tracker(
             bootstrap.metainfo.private,
             bootstrap.tracker_announce.is_some(),
@@ -1215,6 +1263,10 @@ async fn prepare_torrent_with_discovery(
                     bootstrap.peer_candidates,
                 ),
             };
+        let (hybrid_v2_metainfo, hybrid_v2_info_hash) = match hybrid_v2 {
+            Some((metainfo, info_hash)) => (Some(metainfo), Some(info_hash)),
+            None => (None, None),
+        };
         (
             bootstrap.metainfo,
             magnet.info_hash,
@@ -1226,8 +1278,8 @@ async fn prepare_torrent_with_discovery(
             response,
             static_peers,
             selected_pieces,
-            None,
-            None,
+            hybrid_v2_metainfo,
+            hybrid_v2_info_hash,
         )
     } else {
         let torrent_path = PathBuf::from(&source);
@@ -1758,6 +1810,57 @@ mod tests {
     use crate::peer::message::PeerMessage;
     use std::collections::BTreeMap;
 
+    fn single_piece_hybrid_metainfo(data: &[u8]) -> Vec<u8> {
+        let v1_piece: [u8; 20] = Sha1::digest(data).into();
+        let v2_root = calculate_v2_file_root(data).unwrap();
+        let file_properties = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+            (
+                b"pieces root".to_vec(),
+                BencodeValue::String(v2_root.to_vec()),
+            ),
+        ]));
+        BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::String(b"http://tracker.example/announce".to_vec()),
+            ),
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (
+                        b"file tree".to_vec(),
+                        BencodeValue::Dict(BTreeMap::from([(
+                            b"file.bin".to_vec(),
+                            BencodeValue::Dict(BTreeMap::from([(Vec::new(), file_properties)])),
+                        )])),
+                    ),
+                    (
+                        b"files".to_vec(),
+                        BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
+                            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
+                            (
+                                b"path".to_vec(),
+                                BencodeValue::List(vec![BencodeValue::String(
+                                    b"file.bin".to_vec(),
+                                )]),
+                            ),
+                        ]))]),
+                    ),
+                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
+                    (b"name".to_vec(), BencodeValue::String(b"bundle".to_vec())),
+                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
+                    (b"pieces".to_vec(), BencodeValue::String(v1_piece.to_vec())),
+                ])),
+            ),
+            (
+                b"piece layers".to_vec(),
+                BencodeValue::Dict(BTreeMap::new()),
+            ),
+        ]))
+        .encode()
+    }
+
     struct V2MockTrackerClient {
         response: Vec<u8>,
         urls: std::sync::Arc<std::sync::Mutex<Vec<url::Url>>>,
@@ -2208,54 +2311,8 @@ mod tests {
         let torrent_path = directory.path().join("hybrid.torrent");
         let download_path = directory.path().join("download");
         let data = b"hello";
-        let v1_piece: [u8; 20] = Sha1::digest(data).into();
         let v2_root = calculate_v2_file_root(data).unwrap();
-        let file_properties = BencodeValue::Dict(BTreeMap::from([
-            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
-            (
-                b"pieces root".to_vec(),
-                BencodeValue::String(v2_root.to_vec()),
-            ),
-        ]));
-        let encoded = BencodeValue::Dict(BTreeMap::from([
-            (
-                b"announce".to_vec(),
-                BencodeValue::String(b"http://tracker.example/announce".to_vec()),
-            ),
-            (
-                b"info".to_vec(),
-                BencodeValue::Dict(BTreeMap::from([
-                    (
-                        b"file tree".to_vec(),
-                        BencodeValue::Dict(BTreeMap::from([(
-                            b"file.bin".to_vec(),
-                            BencodeValue::Dict(BTreeMap::from([(Vec::new(), file_properties)])),
-                        )])),
-                    ),
-                    (
-                        b"files".to_vec(),
-                        BencodeValue::List(vec![BencodeValue::Dict(BTreeMap::from([
-                            (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
-                            (
-                                b"path".to_vec(),
-                                BencodeValue::List(vec![BencodeValue::String(
-                                    b"file.bin".to_vec(),
-                                )]),
-                            ),
-                        ]))]),
-                    ),
-                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
-                    (b"name".to_vec(), BencodeValue::String(b"bundle".to_vec())),
-                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
-                    (b"pieces".to_vec(), BencodeValue::String(v1_piece.to_vec())),
-                ])),
-            ),
-            (
-                b"piece layers".to_vec(),
-                BencodeValue::Dict(BTreeMap::new()),
-            ),
-        ]))
-        .encode();
+        let encoded = single_piece_hybrid_metainfo(data);
         tokio::fs::write(&torrent_path, &encoded).await.unwrap();
 
         let mut prepared = prepare_torrent(
@@ -2375,6 +2432,168 @@ mod tests {
             data
         );
         assert_eq!(result.peer_service.shared.lock().await.file_manager.left, 0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_magnet_bootstraps_both_topics_and_downloads_from_v1_swarm() {
+        use crate::peer::extension::ExtendedHandshake;
+        use crate::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
+
+        let directory = tempfile::tempdir().unwrap();
+        let download_path = directory.path().join("download");
+        let data = b"hybrid magnet";
+        let encoded = single_piece_hybrid_metainfo(data);
+        let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info").unwrap();
+        let raw_info = encoded[info_start..info_end].to_vec();
+        let v1_info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+        let v2_info_hash: [u8; 32] = sha2::Sha256::digest(&raw_info).into();
+        let peer_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let peer_address = peer_listener.local_addr().unwrap();
+        let remote_peer_id = *b"-RB0001-HYBRID-MAG01";
+        let peer_metadata = raw_info.clone();
+        let remote = tokio::spawn(async move {
+            let (mut metadata_stream, _) = peer_listener.accept().await.unwrap();
+            let metadata_handshake =
+                crate::peer::handshake::Handshake::read_from(&mut metadata_stream)
+                    .await
+                    .unwrap();
+            assert_eq!(metadata_handshake.info_hash, v1_info_hash);
+            let mut response = crate::peer::handshake::Handshake {
+                reserved: [0; 8],
+                info_hash: v1_info_hash,
+                peer_id: remote_peer_id,
+            };
+            response.enable_extension_protocol();
+            response.enable_v2();
+            response.write_to(&mut metadata_stream).await.unwrap();
+            let _local_extended = PeerMessage::read_from(&mut metadata_stream, 4096)
+                .await
+                .unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(peer_metadata.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut metadata_stream, 4096)
+                    .await
+                    .unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: peer_metadata.len() as u64,
+                block: peer_metadata,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut metadata_stream)
+            .await
+            .unwrap();
+
+            let (mut data_stream, _) = peer_listener.accept().await.unwrap();
+            let data_handshake = crate::peer::handshake::Handshake::read_from(&mut data_stream)
+                .await
+                .unwrap();
+            assert_eq!(data_handshake.info_hash, v1_info_hash);
+            assert!(data_handshake.supports_v2());
+            let mut response = crate::peer::handshake::Handshake {
+                reserved: [0; 8],
+                info_hash: v1_info_hash,
+                peer_id: remote_peer_id,
+            };
+            response.enable_v2();
+            response.write_to(&mut data_stream).await.unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut data_stream)
+                .await
+                .unwrap();
+            PeerMessage::Unchoke
+                .write_to(&mut data_stream)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut data_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Interested
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut data_stream, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: data.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: data.to_vec(),
+            }
+            .write_to(&mut data_stream)
+            .await
+            .unwrap();
+        });
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&xt=urn:btmh:1220{}&x.pe={peer_address}",
+            hex::encode(v1_info_hash),
+            hex::encode(v2_info_hash)
+        );
+
+        let mut prepared = prepare_torrent(magnet, download_path.clone())
+            .await
+            .unwrap();
+        assert_eq!(prepared.input.info_hash, v1_info_hash);
+        assert_eq!(
+            prepared
+                .input
+                .shared_state
+                .lock()
+                .await
+                .file_manager
+                .file()
+                .id,
+            TorrentIdentity::Hybrid {
+                v1: v1_info_hash,
+                v2: v2_info_hash,
+            }
+            .persistent_id()
+        );
+        prepared.input.outbound_connector = OutboundPeerConnector::tcp_only();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let stop = shutdown.clone();
+        let shared = Arc::clone(&prepared.input.shared_state);
+        let monitor = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if shared.lock().await.file_manager.left == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(run_prepared_torrent(prepared, shutdown), monitor);
+
+        result.unwrap();
+        remote.await.unwrap();
+        assert_eq!(
+            tokio::fs::read(download_path.join("bundle/file.bin"))
+                .await
+                .unwrap(),
+            data
+        );
     }
 
     #[tokio::test]

@@ -2092,6 +2092,78 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_piece_layers_from_peer(
+    peer: &PeerInfo,
+    v1_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    skeleton: &MetainfoV2Skeleton,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
+    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        PeerHandshakeConfig {
+            info_hash: v1_info_hash,
+            local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: None,
+            local_dht_port: None,
+            allow_pex: true,
+            enable_v2: true,
+            local_verified_pieces: None,
+        },
+        peer.peer_id,
+        false,
+        handshake_timeout,
+    )
+    .await?;
+    if !remote_handshake.supports_v2() {
+        return Err("hybrid peer does not advertise BitTorrent v2 support".into());
+    }
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.download_v2_piece_layers(skeleton).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_piece_layers_from_candidates(
+    peers: &[PeerInfo],
+    v1_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    skeleton: &MetainfoV2Skeleton,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
+    let mut failures = Vec::new();
+    for peer in peers {
+        match download_hybrid_piece_layers_from_peer(
+            peer,
+            v1_info_hash,
+            local_peer_id,
+            skeleton,
+            max_message_length,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await
+        {
+            Ok(layers) => return Ok(layers),
+            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+        }
+    }
+    Err(format!(
+        "all hybrid piece-layer peers failed: {}",
+        failures.join("; ")
+    )
+    .into())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn download_metadata_from_candidates(
     peers: &[PeerInfo],
     info_hash: [u8; 20],
@@ -5598,6 +5670,80 @@ mod tests {
         let layers = session.download_v2_piece_layers(&skeleton).await.unwrap();
 
         peer_task.await.unwrap();
+        assert_eq!(layers.get(&pieces_root), Some(&piece_hashes));
+    }
+
+    #[tokio::test]
+    async fn hybrid_piece_layer_connection_uses_v1_swarm_hash_and_v2_capability() {
+        let piece_length = 16 * 1024_u64;
+        let piece_hashes = (0_u8..2)
+            .map(|byte| calculate_v2_piece_hash(&vec![byte; piece_length as usize], piece_length))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let file_length = piece_length * 2;
+        let pieces_root =
+            calculate_v2_root_from_piece_layer(&piece_hashes, file_length, piece_length).unwrap();
+        let skeleton = MetainfoV2Skeleton {
+            private: false,
+            info: MetainfoV2Content {
+                name: "hybrid".to_owned(),
+                piece_length,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: file_length,
+                    pieces_root: Some(pieces_root),
+                }],
+            },
+        };
+        let v1_info_hash = [0x41; 20];
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected_hashes = piece_hashes.clone();
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(request.info_hash, v1_info_hash);
+            assert!(request.supports_v2());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: v1_info_hash,
+                peer_id: REMOTE_PEER_ID,
+            };
+            response.enable_v2();
+            response.write_to(&mut stream).await.unwrap();
+            let PeerMessage::HashRequest(request) =
+                PeerMessage::read_from(&mut stream, 1024).await.unwrap()
+            else {
+                panic!("expected hybrid hash request")
+            };
+            PeerMessage::Hashes {
+                request,
+                hashes: expected_hashes,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        let peer = PeerInfo {
+            peer_id: Some(REMOTE_PEER_ID),
+            ip: address.ip().to_string(),
+            port: address.port(),
+        };
+
+        let layers = download_hybrid_piece_layers_from_peer(
+            &peer,
+            v1_info_hash,
+            LOCAL_PEER_ID,
+            &skeleton,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        remote.await.unwrap();
         assert_eq!(layers.get(&pieces_root), Some(&piece_hashes));
     }
 

@@ -553,7 +553,7 @@ fn parse_hybrid_v1_view(decoded: BencodeValue) -> Result<Metainfo, Box<dyn std::
     Metainfo::try_from(metainfo)
 }
 
-fn validate_hybrid_file_alignment(
+pub(crate) fn validate_hybrid_file_alignment(
     metainfo_v1: &Metainfo,
     metainfo_v2: &MetainfoV2,
 ) -> Result<(), Box<dyn std::error::Error>> {
