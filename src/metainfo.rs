@@ -443,6 +443,16 @@ pub struct MetainfoV2Skeleton {
     pub info: MetainfoV2Content,
 }
 
+impl MetainfoV2Skeleton {
+    pub fn piece_count(&self) -> usize {
+        self.info
+            .files
+            .iter()
+            .map(|file| file.length.div_ceil(self.info.piece_length) as usize)
+            .sum()
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum MetainfoDocument {
     V1 {

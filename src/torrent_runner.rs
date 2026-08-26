@@ -1192,6 +1192,7 @@ async fn prepare_torrent_with_discovery(
             &tracker,
             &runtime_data_manager,
             dht_discovery.as_ref(),
+            hybrid_v2_topic.as_ref().map(V2MagnetLink::wire_info_hash),
             local_peer_id,
             listener_address.port(),
             1024 * 1024,
@@ -1214,7 +1215,7 @@ async fn prepare_torrent_with_discovery(
             let piece_layers = if needs_piece_layers {
                 download_hybrid_piece_layers_from_candidates(
                     &bootstrap.peer_candidates,
-                    magnet.info_hash,
+                    v2_topic.wire_info_hash(),
                     local_peer_id,
                     &skeleton,
                     1024 * 1024,
@@ -1383,6 +1384,10 @@ async fn prepare_torrent_with_discovery(
     let mut shared_state = SharedDownloadState::from_file_manager(FileManager::new(file));
     if let Some(metainfo_v2) = hybrid_v2_metainfo {
         shared_state = shared_state.with_hybrid_v2_metainfo(metainfo_v2)?;
+    }
+    if let Some(v2_info_hash) = hybrid_v2_info_hash {
+        shared_state = shared_state
+            .with_hybrid_v2_wire_info_hash(Metainfo::truncate_v2_info_hash(v2_info_hash));
     }
     let shared_state = Arc::new(tokio::sync::Mutex::new(shared_state));
     let runtime_data_manager = Arc::new(runtime_data_manager);
@@ -2435,7 +2440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_magnet_bootstraps_both_topics_and_downloads_from_v1_swarm() {
+    async fn hybrid_magnet_upgrades_v1_swarm_connections_to_v2_wire_hash() {
         use crate::peer::extension::ExtendedHandshake;
         use crate::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
 
@@ -2447,6 +2452,7 @@ mod tests {
         let raw_info = encoded[info_start..info_end].to_vec();
         let v1_info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
         let v2_info_hash: [u8; 32] = sha2::Sha256::digest(&raw_info).into();
+        let v2_wire_info_hash = Metainfo::truncate_v2_info_hash(v2_info_hash);
         let peer_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -2462,7 +2468,7 @@ mod tests {
             assert_eq!(metadata_handshake.info_hash, v1_info_hash);
             let mut response = crate::peer::handshake::Handshake {
                 reserved: [0; 8],
-                info_hash: v1_info_hash,
+                info_hash: v2_wire_info_hash,
                 peer_id: remote_peer_id,
             };
             response.enable_extension_protocol();
@@ -2504,7 +2510,7 @@ mod tests {
             assert!(data_handshake.supports_v2());
             let mut response = crate::peer::handshake::Handshake {
                 reserved: [0; 8],
-                info_hash: v1_info_hash,
+                info_hash: v2_wire_info_hash,
                 peer_id: remote_peer_id,
             };
             response.enable_v2();

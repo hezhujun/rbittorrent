@@ -282,6 +282,7 @@ async fn connect_tracker_peers(
     connector: OutboundPeerConnector,
     peers: Vec<PeerInfo>,
     info_hash: [u8; 20],
+    upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
@@ -330,6 +331,7 @@ async fn connect_tracker_peers(
             peer,
             address,
             info_hash,
+            upgraded_info_hash,
             local_peer_id,
             local_metadata_size,
             local_listen_port,
@@ -382,6 +384,7 @@ async fn connect_tracker_peers(
                 peer,
                 address,
                 info_hash,
+                upgraded_info_hash,
                 local_peer_id,
                 local_metadata_size,
                 local_listen_port,
@@ -410,6 +413,7 @@ async fn connect_peer_batches(
     mut peer_batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
     local_listener: std::net::SocketAddr,
     info_hash: [u8; 20],
+    upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_dht_port: Option<u16>,
@@ -462,6 +466,7 @@ async fn connect_peer_batches(
             connector.clone(),
             peers,
             info_hash,
+            upgraded_info_hash,
             local_peer_id,
             local_metadata_size,
             local_listener.port(),
@@ -587,6 +592,7 @@ fn spawn_outbound_connect(
     peer: PeerInfo,
     address: std::net::SocketAddr,
     info_hash: [u8; 20],
+    upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: u16,
@@ -638,10 +644,11 @@ fn spawn_outbound_connect(
                     .connect(address, connection_timeout)
                     .await
                     .map_err(|error| error.to_string())?;
-                crate::peer::session::establish_outbound_peer_session_with_policy(
+                crate::peer::session::establish_outbound_peer_session_with_hash_upgrade_policy(
                     stream,
                     peer.peer_id,
                     info_hash,
+                    upgraded_info_hash,
                     local_peer_id,
                     local_metadata_size,
                     Some(local_listen_port),
@@ -784,7 +791,13 @@ where
         ))
     });
     let allow_pex = !file.metainfo.private;
-    let enable_v2 = shared_state.lock().await.hybrid_v2_metainfo().is_some();
+    let (enable_v2, upgraded_info_hash) = {
+        let shared = shared_state.lock().await;
+        (
+            shared.hybrid_v2_metainfo().is_some(),
+            shared.hybrid_v2_wire_info_hash(),
+        )
+    };
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -792,6 +805,7 @@ where
         peer_batch_receiver,
         listener.local_addr()?,
         info_hash,
+        upgraded_info_hash,
         local_peer_id,
         local_metadata_size,
         local_dht_port,
@@ -1016,7 +1030,13 @@ pub async fn run_static_peer_lifecycle(
         .collect();
     let connecting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_pex = !file.metainfo.private;
-    let enable_v2 = shared_state.lock().await.hybrid_v2_metainfo().is_some();
+    let (enable_v2, upgraded_info_hash) = {
+        let shared = shared_state.lock().await;
+        (
+            shared.hybrid_v2_metainfo().is_some(),
+            shared.hybrid_v2_wire_info_hash(),
+        )
+    };
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -1024,6 +1044,7 @@ pub async fn run_static_peer_lifecycle(
         peer_batch_receiver,
         listener.local_addr()?,
         info_hash,
+        upgraded_info_hash,
         local_peer_id,
         local_metadata_size,
         local_dht_port,
@@ -1786,6 +1807,7 @@ mod tests {
             OutboundPeerConnector::tcp_only(),
             Vec::new(),
             [1; 20],
+            None,
             [2; 20],
             None,
             6881,
@@ -1818,6 +1840,7 @@ mod tests {
     #[tokio::test]
     async fn outbound_connector_forwards_dht_port_and_hybrid_v2_capability() {
         let info_hash = [1; 20];
+        let upgraded_info_hash = [4; 20];
         let local_peer_id = [2; 20];
         let remote_peer_id = [3; 20];
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1831,7 +1854,7 @@ mod tests {
 
             let mut remote_handshake = Handshake {
                 reserved: [0; 8],
-                info_hash,
+                info_hash: upgraded_info_hash,
                 peer_id: remote_peer_id,
             };
             remote_handshake.enable_dht();
@@ -1861,6 +1884,7 @@ mod tests {
                 port: peer_address.port(),
             }],
             info_hash,
+            Some(upgraded_info_hash),
             local_peer_id,
             None,
             6881,
@@ -1883,6 +1907,7 @@ mod tests {
 
         assert!(failures.is_empty());
         let (_, remote_handshake, session) = receiver.recv().await.unwrap();
+        assert_eq!(remote_handshake.info_hash, upgraded_info_hash);
         assert!(remote_handshake.supports_dht());
         assert!(matches!(session.into_inner(), PeerTransport::Tcp(_)));
         mock_peer.await.unwrap();
@@ -1917,6 +1942,7 @@ mod tests {
             batch_receiver,
             "0.0.0.0:0".parse().unwrap(),
             [1; 20],
+            None,
             [2; 20],
             None,
             None,
@@ -1978,6 +2004,7 @@ mod tests {
             batch_receiver,
             "0.0.0.0:0".parse().unwrap(),
             [1; 20],
+            None,
             [2; 20],
             None,
             None,

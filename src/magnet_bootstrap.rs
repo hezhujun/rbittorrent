@@ -6,7 +6,9 @@ use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{CachedPeer, PeerSource, RuntimeDataManager};
 use crate::magnet::{MagnetLink, MagnetTrackerAnnounce};
 use crate::metainfo::Metainfo;
-use crate::peer::session::download_metadata_from_candidates;
+use crate::peer::session::{
+    download_hybrid_metadata_from_candidates, download_metadata_from_candidates,
+};
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
 
@@ -81,6 +83,7 @@ pub async fn bootstrap_magnet<C: TrackerHttpClient>(
         tracker_manager,
         file_manager,
         None,
+        None,
         local_peer_id,
         listener_port,
         max_message_length,
@@ -97,6 +100,7 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     file_manager: &RuntimeDataManager,
     dht_discovery: Option<&MagnetDhtDiscovery>,
+    hybrid_v2_wire_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     listener_port: u16,
     max_message_length: usize,
@@ -204,16 +208,33 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
             raw_info
         }
         None => {
-            let raw_info = download_metadata_from_candidates(
-                &peer_candidates,
-                magnet.info_hash,
-                local_peer_id,
-                max_message_length,
-                connection_timeout,
-                handshake_timeout,
-                message_timeout,
-            )
-            .await?;
+            let raw_info = match hybrid_v2_wire_info_hash {
+                Some(v2_wire_info_hash) => {
+                    download_hybrid_metadata_from_candidates(
+                        &peer_candidates,
+                        magnet.info_hash,
+                        v2_wire_info_hash,
+                        local_peer_id,
+                        max_message_length,
+                        connection_timeout,
+                        handshake_timeout,
+                        message_timeout,
+                    )
+                    .await?
+                }
+                None => {
+                    download_metadata_from_candidates(
+                        &peer_candidates,
+                        magnet.info_hash,
+                        local_peer_id,
+                        max_message_length,
+                        connection_timeout,
+                        handshake_timeout,
+                        message_timeout,
+                    )
+                    .await?
+                }
+            };
             file_manager
                 .save_metadata(magnet.info_hash, &raw_info)
                 .await?;
@@ -547,6 +568,7 @@ mod tests {
             &TrackerManager::with_client(UnusedTrackerClient),
             &file_manager,
             Some(&dht_discovery),
+            None,
             [3; 20],
             6881,
             512,

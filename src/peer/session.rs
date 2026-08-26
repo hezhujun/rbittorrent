@@ -321,6 +321,7 @@ pub struct SharedDownloadState {
     pub file_manager: FileManager,
     pub claims: PieceClaims,
     hybrid_v2_metainfo: Option<std::sync::Arc<MetainfoV2>>,
+    hybrid_v2_wire_info_hash: Option<[u8; 20]>,
     verified_metadata: Option<std::sync::Arc<[u8]>>,
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
@@ -465,6 +466,7 @@ impl SharedDownloadState {
             file_manager,
             claims,
             hybrid_v2_metainfo: None,
+            hybrid_v2_wire_info_hash: None,
             verified_metadata: None,
             runtime_data_manager: None,
             transfer_stats: None,
@@ -481,6 +483,15 @@ impl SharedDownloadState {
 
     pub fn hybrid_v2_metainfo(&self) -> Option<&MetainfoV2> {
         self.hybrid_v2_metainfo.as_deref()
+    }
+
+    pub fn with_hybrid_v2_wire_info_hash(mut self, info_hash: [u8; 20]) -> Self {
+        self.hybrid_v2_wire_info_hash = Some(info_hash);
+        self
+    }
+
+    pub fn hybrid_v2_wire_info_hash(&self) -> Option<[u8; 20]> {
+        self.hybrid_v2_wire_info_hash
     }
 
     pub(crate) fn configure_service(
@@ -526,6 +537,7 @@ impl SharedDownloadState {
             file_manager: FileManager::new(file),
             claims,
             hybrid_v2_metainfo: None,
+            hybrid_v2_wire_info_hash: None,
             verified_metadata,
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
@@ -812,7 +824,7 @@ where
                 .ok_or("multi-piece v2 file has no pieces root")?;
             let padded_count = piece_count.next_power_of_two();
             let request_length = padded_count.min(512);
-            let proof_layers = padded_count.ilog2();
+            let proof_layers = padded_count.ilog2() - request_length.ilog2();
             let mut layer = Vec::with_capacity(piece_count);
             for index in (0..padded_count).step_by(request_length) {
                 let request = PeerHashRequest {
@@ -1636,6 +1648,7 @@ where
                     file_manager,
                     claims,
                     hybrid_v2_metainfo,
+                    hybrid_v2_wire_info_hash: _,
                     verified_metadata: _,
                     runtime_data_manager,
                     transfer_stats,
@@ -1922,9 +1935,48 @@ pub(crate) async fn connect_peer_session_with_policy(
 /// Completes the outbound BitTorrent handshake over an already-connected transport.
 #[allow(clippy::too_many_arguments)]
 pub async fn establish_outbound_peer_session_with_policy<S>(
+    stream: S,
+    expected_peer_id: Option<[u8; 20]>,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
+    local_dht_port: Option<u16>,
+    allow_pex: bool,
+    enable_v2: bool,
+    local_verified_pieces: &[bool],
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<(Handshake, PeerSession<S>), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    establish_outbound_peer_session_with_hash_upgrade_policy(
+        stream,
+        expected_peer_id,
+        info_hash,
+        None,
+        local_peer_id,
+        local_metadata_size,
+        local_listen_port,
+        local_dht_port,
+        allow_pex,
+        enable_v2,
+        local_verified_pieces,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn establish_outbound_peer_session_with_hash_upgrade_policy<S>(
     mut stream: S,
     expected_peer_id: Option<[u8; 20]>,
     info_hash: [u8; 20],
+    upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
@@ -1946,6 +1998,7 @@ where
         &mut stream,
         PeerHandshakeConfig {
             info_hash,
+            upgraded_info_hash,
             local_peer_id,
             local_metadata_size,
             local_listen_port,
@@ -1983,6 +2036,7 @@ pub async fn download_metadata_from_peer(
         &mut stream,
         PeerHandshakeConfig {
             info_hash,
+            upgraded_info_hash: None,
             local_peer_id,
             local_metadata_size: None,
             local_listen_port: None,
@@ -2008,6 +2062,49 @@ pub async fn download_metadata_from_peer(
         session.receive_next().await?;
     }
     session.download_metadata(info_hash).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_metadata_from_peer(
+    peer: &PeerInfo,
+    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+        &mut stream,
+        PeerHandshakeConfig {
+            info_hash: v1_info_hash,
+            upgraded_info_hash: Some(v2_wire_info_hash),
+            local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: None,
+            local_dht_port: None,
+            allow_pex: true,
+            enable_v2: true,
+            local_verified_pieces: None,
+        },
+        peer.peer_id,
+        false,
+        handshake_timeout,
+    )
+    .await?;
+    if !remote_handshake.supports_extension_protocol() {
+        return Err("peer does not support the extension protocol".into());
+    }
+    let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.defer_piece_availability = true;
+    while session.remote_extension_id(b"ut_metadata").is_none()
+        || session.remote_metadata_size().is_none()
+    {
+        session.receive_next().await?;
+    }
+    session.download_metadata(v1_info_hash).await
 }
 
 pub async fn download_v2_metadata_from_peer(
@@ -2055,6 +2152,7 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
         &mut stream,
         PeerHandshakeConfig {
             info_hash: wire_info_hash,
+            upgraded_info_hash: None,
             local_peer_id,
             local_metadata_size: None,
             local_listen_port: None,
@@ -2083,6 +2181,7 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
     }
     let raw_info = session.download_v2_metadata(full_info_hash).await?;
     let skeleton = MetainfoV2::skeleton_from_raw_info(&raw_info)?;
+    session.configure_piece_availability(skeleton.piece_count())?;
     let piece_layers = session.download_v2_piece_layers(&skeleton).await?;
     Ok(V2MetadataDownload {
         raw_info,
@@ -2094,7 +2193,7 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
 #[allow(clippy::too_many_arguments)]
 pub async fn download_hybrid_piece_layers_from_peer(
     peer: &PeerInfo,
-    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     skeleton: &MetainfoV2Skeleton,
     max_message_length: usize,
@@ -2103,10 +2202,11 @@ pub async fn download_hybrid_piece_layers_from_peer(
     message_timeout: Duration,
 ) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
     let mut stream = connect_to_peer(peer, connection_timeout).await?;
-    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
+    let (_remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
-            info_hash: v1_info_hash,
+            info_hash: v2_wire_info_hash,
+            upgraded_info_hash: None,
             local_peer_id,
             local_metadata_size: None,
             local_listen_port: None,
@@ -2120,17 +2220,15 @@ pub async fn download_hybrid_piece_layers_from_peer(
         handshake_timeout,
     )
     .await?;
-    if !remote_handshake.supports_v2() {
-        return Err("hybrid peer does not advertise BitTorrent v2 support".into());
-    }
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.configure_piece_availability(skeleton.piece_count())?;
     session.download_v2_piece_layers(skeleton).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn download_hybrid_piece_layers_from_candidates(
     peers: &[PeerInfo],
-    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     skeleton: &MetainfoV2Skeleton,
     max_message_length: usize,
@@ -2142,7 +2240,7 @@ pub async fn download_hybrid_piece_layers_from_candidates(
     for peer in peers {
         match download_hybrid_piece_layers_from_peer(
             peer,
-            v1_info_hash,
+            v2_wire_info_hash,
             local_peer_id,
             skeleton,
             max_message_length,
@@ -2181,6 +2279,41 @@ pub async fn download_metadata_from_candidates(
         match download_metadata_from_peer(
             peer,
             info_hash,
+            local_peer_id,
+            max_message_length,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await
+        {
+            Ok(metadata) => return Ok(metadata),
+            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+        }
+    }
+    Err(format!("all metadata peers failed: {}", failures.join("; ")).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_metadata_from_candidates(
+    peers: &[PeerInfo],
+    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if peers.is_empty() {
+        return Err("no metadata peer candidates".into());
+    }
+    let mut failures = Vec::new();
+    for peer in peers {
+        match download_hybrid_metadata_from_peer(
+            peer,
+            v1_info_hash,
+            v2_wire_info_hash,
             local_peer_id,
             max_message_length,
             connection_timeout,
@@ -2281,6 +2414,7 @@ where
         &mut stream,
         PeerHandshakeConfig {
             info_hash,
+            upgraded_info_hash: None,
             local_peer_id,
             local_metadata_size,
             local_listen_port,
@@ -2325,6 +2459,7 @@ async fn accept_routed_peer_session(
         handshake,
         PeerHandshakeConfig {
             info_hash,
+            upgraded_info_hash: None,
             local_peer_id,
             local_metadata_size,
             local_listen_port: Some(local_listen_port),
@@ -3096,6 +3231,7 @@ where
         stream,
         PeerHandshakeConfig {
             info_hash,
+            upgraded_info_hash: None,
             local_peer_id: peer_id,
             local_metadata_size: None,
             local_listen_port: None,
@@ -3136,6 +3272,7 @@ fn local_extension_ids(allow_pex: bool) -> BTreeMap<Vec<u8>, u8> {
 
 struct PeerHandshakeConfig<'a> {
     info_hash: [u8; 20],
+    upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
     local_listen_port: Option<u16>,
@@ -3157,6 +3294,7 @@ where
 {
     let PeerHandshakeConfig {
         info_hash,
+        upgraded_info_hash,
         local_peer_id: peer_id,
         local_metadata_size,
         local_listen_port,
@@ -3183,7 +3321,9 @@ where
     local_handshake.write_to(stream).await?;
 
     let remote_handshake = read_handshake_with_timeout(stream, handshake_timeout).await?;
-    if remote_handshake.info_hash != info_hash {
+    if remote_handshake.info_hash != info_hash
+        && Some(remote_handshake.info_hash) != upgraded_info_hash
+    {
         return Err("peer handshake info hash does not match torrent".into());
     }
     if remote_handshake.peer_id == peer_id {
@@ -3243,6 +3383,7 @@ where
 {
     let PeerHandshakeConfig {
         info_hash,
+        upgraded_info_hash: _,
         local_peer_id: peer_id,
         local_metadata_size,
         local_listen_port,
@@ -3321,6 +3462,7 @@ where
         &mut stream,
         PeerHandshakeConfig {
             info_hash: config.wire_info_hash,
+            upgraded_info_hash: None,
             local_peer_id: config.local_peer_id,
             local_metadata_size: None,
             local_listen_port: None,
@@ -3424,6 +3566,7 @@ pub async fn download_v2_from_routed_peer(
         handshake,
         PeerHandshakeConfig {
             info_hash: config.wire_info_hash,
+            upgraded_info_hash: None,
             local_peer_id: config.local_peer_id,
             local_metadata_size: None,
             local_listen_port: Some(local_listen_port),
@@ -4195,6 +4338,7 @@ mod tests {
             remote_handshake,
             PeerHandshakeConfig {
                 info_hash: INFO_HASH,
+                upgraded_info_hash: None,
                 local_peer_id: LOCAL_PEER_ID,
                 local_metadata_size: Some(123),
                 local_listen_port: Some(6881),
@@ -4225,6 +4369,7 @@ mod tests {
             &mut local,
             PeerHandshakeConfig {
                 info_hash: wire_info_hash,
+                upgraded_info_hash: None,
                 local_peer_id: LOCAL_PEER_ID,
                 local_metadata_size: None,
                 local_listen_port: None,
@@ -5657,7 +5802,7 @@ mod tests {
             assert_eq!(request.base_layer, 0);
             assert_eq!(request.index, 0);
             assert_eq!(request.length, 4);
-            assert_eq!(request.proof_layers, 2);
+            assert_eq!(request.proof_layers, 0);
             PeerMessage::Hashes {
                 request,
                 hashes: expected_hashes,
@@ -5674,7 +5819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_piece_layer_connection_uses_v1_swarm_hash_and_v2_capability() {
+    async fn hybrid_piece_layer_connection_uses_v2_wire_hash_and_capability() {
         let piece_length = 16 * 1024_u64;
         let piece_hashes = (0_u8..2)
             .map(|byte| calculate_v2_piece_hash(&vec![byte; piece_length as usize], piece_length))
@@ -5695,22 +5840,26 @@ mod tests {
                 }],
             },
         };
-        let v1_info_hash = [0x41; 20];
+        let v2_wire_info_hash = [0x52; 20];
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let expected_hashes = piece_hashes.clone();
         let remote = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = Handshake::read_from(&mut stream).await.unwrap();
-            assert_eq!(request.info_hash, v1_info_hash);
+            assert_eq!(request.info_hash, v2_wire_info_hash);
             assert!(request.supports_v2());
             let mut response = Handshake {
                 reserved: [0; 8],
-                info_hash: v1_info_hash,
+                info_hash: v2_wire_info_hash,
                 peer_id: REMOTE_PEER_ID,
             };
             response.enable_v2();
             response.write_to(&mut stream).await.unwrap();
+            PeerMessage::Bitfield { bytes: vec![0xc0] }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
             let PeerMessage::HashRequest(request) =
                 PeerMessage::read_from(&mut stream, 1024).await.unwrap()
             else {
@@ -5732,7 +5881,7 @@ mod tests {
 
         let layers = download_hybrid_piece_layers_from_peer(
             &peer,
-            v1_info_hash,
+            v2_wire_info_hash,
             LOCAL_PEER_ID,
             &skeleton,
             1024,
@@ -8308,6 +8457,7 @@ mod tests {
             claims: PieceClaims::new(&file.finished_pieces),
             file_manager: FileManager::new(file),
             hybrid_v2_metainfo: None,
+            hybrid_v2_wire_info_hash: None,
             verified_metadata: None,
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,

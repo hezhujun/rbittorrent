@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 #[tokio::test]
-#[ignore = "requires BEP52_REAL_MAGNET, BEP52_REAL_FILE and BEP52_REAL_SHA256"]
+#[ignore = "requires BEP52_REAL_MAGNET, BEP52_REAL_FILE and BEP52_REAL_SHA256; BEP52_REAL_NO_DHT is optional"]
 async fn downloads_and_verifies_a_public_v2_or_hybrid_magnet() {
     let magnet = std::env::var("BEP52_REAL_MAGNET").expect("BEP52_REAL_MAGNET must be set");
     assert!(matches!(
@@ -23,9 +23,12 @@ async fn downloads_and_verifies_a_public_v2_or_hybrid_magnet() {
     assert_eq!(expected_sha256.len(), 32);
     let output = tempfile::tempdir().unwrap();
     let expected_file = output.path().join(relative_file);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
-        .arg(&magnet)
-        .arg(output.path())
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rbittorrent"));
+    command.arg(&magnet).arg(output.path());
+    if std::env::var_os("BEP52_REAL_NO_DHT").is_some() {
+        command.arg("--no-dht-bootstrap");
+    }
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
