@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,10 +6,6 @@ use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
 use rbittorrent::magnet::MagnetDocument;
 use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
-use rbittorrent::nat::{
-    NatPmpMappingLease, PcpMappingLease, UpnpMappingLease, open_bittorrent_nat_pmp_mapping,
-    open_bittorrent_pcp_mapping, open_bittorrent_upnp_mapping,
-};
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
@@ -22,22 +17,17 @@ use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::net::UdpSocket;
 
 mod cli;
+mod port_mapping;
 
 use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
+use port_mapping::{PortMappingOptions, open_if_enabled, run_with_mapping};
 
 struct CliPeerNetworkOptions<'a> {
     tracker_source_ips: &'a [std::net::IpAddr],
-    port_mapping: CliPortMappingOptions,
+    port_mapping: PortMappingOptions,
     mse_enabled: bool,
-}
-
-#[derive(Clone, Copy)]
-struct CliPortMappingOptions {
-    upnp_enabled: bool,
-    nat_pmp_enabled: bool,
-    pcp_enabled: bool,
 }
 
 #[tokio::main]
@@ -61,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         arguments.dht_seeds6,
         dht_bootstrap_hosts,
         tracker_source_ips,
-        CliPortMappingOptions {
+        PortMappingOptions {
             upnp_enabled: arguments.upnp_enabled,
             nat_pmp_enabled: arguments.nat_pmp_enabled,
             pcp_enabled: arguments.pcp_enabled,
@@ -82,7 +72,7 @@ async fn run(
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
     tracker_source_ips: Vec<std::net::IpAddr>,
-    port_mapping: CliPortMappingOptions,
+    port_mapping: PortMappingOptions,
     mse_enabled: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("source: {source}");
@@ -145,9 +135,8 @@ async fn run(
         .await?
     };
     prepared.input.outbound_connector = prepared.input.outbound_connector.with_mse(mse_enabled);
-    let mapping =
-        open_port_mapping_if_enabled(port_mapping, prepared.listener_address.port()).await;
-    let result = run_with_port_mapping(mapping, run_prepared_torrent(prepared, shutdown)).await;
+    let mapping = open_if_enabled(port_mapping, prepared.listener_address.port()).await;
+    let result = run_with_mapping(mapping, run_prepared_torrent(prepared, shutdown)).await;
     let result = result?;
     println!("info hash: {}", hex::encode(result.info_hash));
     println!("peer listener: {}", result.listener_address);
@@ -215,7 +204,7 @@ async fn run_v2_cli(
     )
     .await?;
     let listener_address = listener.local_addr()?;
-    let mapping = open_port_mapping_if_enabled(network.port_mapping, listener_address.port()).await;
+    let mapping = open_if_enabled(network.port_mapping, listener_address.port()).await;
     let utp = SharedUtpService::bind_with_inbound_router(
         listener_address,
         listener.router(),
@@ -290,7 +279,7 @@ async fn run_v2_cli(
             }
         }
     };
-    let result = run_with_port_mapping(mapping, download).await;
+    let result = run_with_mapping(mapping, download).await;
     listener.unregister(&wire_info_hash).await;
     drop(dht_handle);
     if let Some(task) = dht_task {
@@ -319,104 +308,6 @@ async fn run_v2_cli(
         );
     }
     Ok(())
-}
-
-enum CliPortMapping {
-    Pcp(PcpMappingLease),
-    NatPmp(NatPmpMappingLease),
-    Upnp(UpnpMappingLease),
-}
-
-async fn open_port_mapping_if_enabled(
-    options: CliPortMappingOptions,
-    port: u16,
-) -> Option<CliPortMapping> {
-    if options.pcp_enabled {
-        match open_bittorrent_pcp_mapping(port).await {
-            Ok(lease) => {
-                println!(
-                    "PCP mapped TCP/UDP {}:{}",
-                    lease.external_address(),
-                    lease.external_port()
-                );
-                return Some(CliPortMapping::Pcp(lease));
-            }
-            Err(error) => eprintln!("PCP mapping unavailable: {error}"),
-        }
-    }
-    if options.nat_pmp_enabled {
-        match open_bittorrent_nat_pmp_mapping(port).await {
-            Ok(lease) => {
-                println!(
-                    "NAT-PMP mapped TCP/UDP {}:{}",
-                    lease.external_address,
-                    lease.external_port()
-                );
-                return Some(CliPortMapping::NatPmp(lease));
-            }
-            Err(error) => eprintln!("NAT-PMP mapping unavailable: {error}"),
-        }
-    }
-    if options.upnp_enabled {
-        match open_bittorrent_upnp_mapping(port, Duration::from_secs(4)).await {
-            Ok((external_ip, lease)) => {
-                println!("UPnP mapped TCP/UDP {external_ip}:{port}");
-                return Some(CliPortMapping::Upnp(lease));
-            }
-            Err(error) => eprintln!("UPnP mapping unavailable: {error}"),
-        }
-    }
-    None
-}
-
-async fn run_with_port_mapping<F, T>(mapping: Option<CliPortMapping>, future: F) -> T
-where
-    F: Future<Output = T>,
-{
-    match mapping {
-        Some(CliPortMapping::Pcp(mut lease)) => {
-            tokio::pin!(future);
-            let result = loop {
-                tokio::select! {
-                    result = &mut future => break result,
-                    () = tokio::time::sleep(lease.renewal_interval()) => {
-                        if let Err(error) = lease.renew().await {
-                            tracing::warn!(%error, "failed to renew PCP port mappings");
-                        }
-                    }
-                }
-            };
-            if let Err(error) = lease.close().await {
-                tracing::warn!(%error, "failed to delete PCP port mappings");
-            }
-            result
-        }
-        Some(CliPortMapping::NatPmp(mut lease)) => {
-            tokio::pin!(future);
-            let result = loop {
-                tokio::select! {
-                    result = &mut future => break result,
-                    () = tokio::time::sleep(lease.renewal_interval()) => {
-                        if let Err(error) = lease.renew().await {
-                            tracing::warn!(%error, "failed to renew NAT-PMP port mappings");
-                        }
-                    }
-                }
-            };
-            if let Err(error) = lease.close().await {
-                tracing::warn!(%error, "failed to delete NAT-PMP port mappings");
-            }
-            result
-        }
-        Some(CliPortMapping::Upnp(lease)) => {
-            let result = future.await;
-            if let Err(error) = lease.close().await {
-                tracing::warn!(%error, "failed to delete UPnP port mappings");
-            }
-            result
-        }
-        None => future.await,
-    }
 }
 
 #[cfg(test)]
