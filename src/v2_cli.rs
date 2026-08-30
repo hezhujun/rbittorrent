@@ -14,13 +14,8 @@ use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
-use crate::port_mapping::{PortMappingOptions, open_if_enabled, run_with_mapping};
-
-pub(crate) struct V2PeerNetworkOptions<'a> {
-    pub(crate) tracker_source_ips: &'a [std::net::IpAddr],
-    pub(crate) port_mapping: PortMappingOptions,
-    pub(crate) mse_enabled: bool,
-}
+use crate::peer_network::PeerNetworkOptions;
+use crate::port_mapping::{open_if_enabled, run_with_mapping};
 
 pub(crate) async fn run_v2_cli(
     source: &str,
@@ -28,7 +23,7 @@ pub(crate) async fn run_v2_cli(
     download_directory: &Path,
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
-    network: V2PeerNetworkOptions<'_>,
+    network: PeerNetworkOptions,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = SharedPeerListener::bind(
@@ -76,7 +71,7 @@ pub(crate) async fn run_v2_cli(
                 dht_handle.as_ref(),
                 local_peer_id,
                 listener_address.port(),
-                network.tracker_source_ips,
+                &network.tracker_source_ips,
                 Duration::from_secs(15),
                 Duration::from_secs(10),
                 Duration::from_secs(60),
@@ -98,7 +93,7 @@ pub(crate) async fn run_v2_cli(
             &connector,
             local_peer_id,
             listener_address.port(),
-            network.tracker_source_ips,
+            &network.tracker_source_ips,
             Duration::from_secs(15),
             Duration::from_secs(10),
             Duration::from_secs(60),

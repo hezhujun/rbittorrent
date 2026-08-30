@@ -5,6 +5,7 @@ use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
 
 mod cli;
+mod peer_network;
 mod port_mapping;
 mod source;
 mod v1_cli;
@@ -13,10 +14,11 @@ mod v2_cli;
 use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
+use peer_network::PeerNetworkOptions;
 use port_mapping::PortMappingOptions;
 use source::{CliSource, classify};
-use v1_cli::{V1PeerNetworkOptions, run_v1_cli};
-use v2_cli::{V2PeerNetworkOptions, run_v2_cli};
+use v1_cli::run_v1_cli;
+use v2_cli::run_v2_cli;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,8 +90,8 @@ async fn run(
             &download_directory,
             dht_seeds6,
             dht_bootstrap_hosts,
-            V2PeerNetworkOptions {
-                tracker_source_ips: &tracker_source_ips,
+            PeerNetworkOptions {
+                tracker_source_ips,
                 port_mapping,
                 mse_enabled,
             },
@@ -102,7 +104,7 @@ async fn run(
         download_directory,
         dht_seeds6,
         dht_bootstrap_hosts,
-        V1PeerNetworkOptions {
+        PeerNetworkOptions {
             tracker_source_ips,
             port_mapping,
             mse_enabled,

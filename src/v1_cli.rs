@@ -9,20 +9,15 @@ use rbittorrent::torrent_runner::{
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
-use crate::port_mapping::{PortMappingOptions, open_if_enabled, run_with_mapping};
-
-pub(crate) struct V1PeerNetworkOptions {
-    pub(crate) tracker_source_ips: Vec<std::net::IpAddr>,
-    pub(crate) port_mapping: PortMappingOptions,
-    pub(crate) mse_enabled: bool,
-}
+use crate::peer_network::PeerNetworkOptions;
+use crate::port_mapping::{open_if_enabled, run_with_mapping};
 
 pub(crate) async fn run_v1_cli(
     source: String,
     download_directory: PathBuf,
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
-    network: V1PeerNetworkOptions,
+    network: PeerNetworkOptions,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut prepared = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
