@@ -968,3 +968,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 增加环境变量驱动的 ignored 公网 BEP 52 实战入口：显式要求 v2/hybrid magnet、目标相对路径和预期 SHA-256，最多等待 10 分钟并只在最终文件摘要一致时通过；仓库不写死不稳定或版权不明确的公共资源。
 - [x] 使用 libtorrent 2.1.1 独立生成并做种 98,377 字节 hybrid fixture，rbittorrent 从双 topic magnet 经真实 TCP 完成 BEP 9 metadata、v1→v2 handshake upgrade、7-piece hash layer、双哈希校验和落盘，约 6 秒完成且 SHA-256 为 `aeb742409b0cd311b587744d4a3e44431840cb98fa749eb363233ca9088d28ac`。实战修复了升级 hash 校验、hash-layer session 接收早期 bitfield，以及 `proof_layers` 应为 Merkle 总层数减请求块层数三项互操作问题；可用 `tools/bep52-libtorrent-seed.py` 重复验证。
 - [x] 完成 BEP 52 分支最终严格回归：933 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 985 个默认测试；4 个 ignored 实战分别覆盖 BEP 29 公网 peer、WebTorrent/`utp-native`、公网 DHT bootstrap 和环境变量驱动的 BEP 52 公网 magnet。严格 Clippy、格式与 diff 检查通过，纯 v2 与 hybrid 接入到此闭环。
+
+## 第三阶段：集中重构与性能优化
+
+协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
+
+- [x] 将纯命令行参数模型与解析 helper 从 `src/main.rs` 提取到私有 `src/cli.rs`，入口文件由 824 行降至 727 行；字段和 helper 仅使用 `pub(crate)` 服务同一 binary crate，未扩大 library API。既有 12 个 CLI 测试原样通过，严格 binary/test Clippy、格式和 diff 检查通过。下一步继续拆分 `main` 的 NAT 映射编排，或先为热点路径建立基准后再选择性能改动。
