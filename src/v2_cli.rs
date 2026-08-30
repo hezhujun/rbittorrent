@@ -1,19 +1,17 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rbittorrent::dht::bootstrap::DhtBootstrapHost;
-use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::magnet::V2MagnetLink;
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
-    DhtRuntimeConfig, create_peer_id, prepare_v2_magnet, prepare_v2_torrent_file,
-    run_prepared_v2_torrent, spawn_v2_dht_runtime,
+    create_peer_id, prepare_v2_magnet, prepare_v2_torrent_file, run_prepared_v2_torrent,
+    spawn_v2_dht_runtime,
 };
 use rbittorrent::tracker::tracker_manager::TrackerManager;
-use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
+use crate::dht_options::DhtOptions;
 use crate::peer_network::PeerNetworkOptions;
 use crate::port_mapping::{open_if_enabled, run_with_mapping};
 
@@ -21,8 +19,7 @@ pub(crate) async fn run_v2_cli(
     source: &str,
     magnet: Option<&V2MagnetLink>,
     download_directory: &Path,
-    dht_seeds6: Vec<CompactNode6>,
-    dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
+    dht: DhtOptions,
     network: PeerNetworkOptions,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -45,22 +42,11 @@ pub(crate) async fn run_v2_cli(
         OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024).with_mse(network.mse_enabled);
     let tracker = TrackerManager::new();
     let local_peer_id = create_peer_id();
-    let (dht_handle, dht_task) = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
-        (None, None)
-    } else {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        let (handle, task) = spawn_v2_dht_runtime(
-            DhtRuntimeConfig {
-                socket,
-                seeds: Vec::new(),
-                seeds6: dht_seeds6,
-                bootstrap_hosts: dht_bootstrap_hosts,
-                query_timeout: Duration::from_secs(5),
-            },
-            local_peer_id,
-        )
-        .await?;
+    let (dht_handle, dht_task) = if let Some(config) = dht.into_runtime_config().await? {
+        let (handle, task) = spawn_v2_dht_runtime(config, local_peer_id).await?;
         (Some(handle), Some(task))
+    } else {
+        (None, None)
     };
     let prepared = match magnet {
         Some(magnet) => {

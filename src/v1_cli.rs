@@ -1,48 +1,27 @@
-use std::path::PathBuf;
-use std::time::Duration;
-
-use rbittorrent::dht::bootstrap::DhtBootstrapHost;
-use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::torrent_runner::{
-    DhtRuntimeConfig, prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
+    prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
 };
-use tokio::net::UdpSocket;
+use std::path::PathBuf;
 use tokio::sync::watch;
 
+use crate::dht_options::DhtOptions;
 use crate::peer_network::PeerNetworkOptions;
 use crate::port_mapping::{open_if_enabled, run_with_mapping};
 
 pub(crate) async fn run_v1_cli(
     source: String,
     download_directory: PathBuf,
-    dht_seeds6: Vec<CompactNode6>,
-    dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
+    dht: DhtOptions,
     network: PeerNetworkOptions,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut prepared = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
-        rbittorrent::torrent_runner::prepare_torrent_with_tracker_sources(
-            source,
-            download_directory,
-            network.tracker_source_ips,
-        )
-        .await?
-    } else {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        prepare_torrent_with_dht_and_tracker_sources(
-            source,
-            download_directory,
-            Some(DhtRuntimeConfig {
-                socket,
-                seeds: Vec::new(),
-                seeds6: dht_seeds6,
-                bootstrap_hosts: dht_bootstrap_hosts,
-                query_timeout: Duration::from_secs(5),
-            }),
-            network.tracker_source_ips,
-        )
-        .await?
-    };
+    let mut prepared = prepare_torrent_with_dht_and_tracker_sources(
+        source,
+        download_directory,
+        dht.into_runtime_config().await?,
+        network.tracker_source_ips,
+    )
+    .await?;
     prepared.input.outbound_connector = prepared
         .input
         .outbound_connector

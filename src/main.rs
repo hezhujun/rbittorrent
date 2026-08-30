@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
-use rbittorrent::dht::compact::CompactNode6;
+use rbittorrent::dht::bootstrap::default_dht_bootstrap_hosts;
 use rbittorrent::logging;
 
 mod cli;
+mod dht_options;
 mod peer_network;
 mod port_mapping;
 mod source;
@@ -14,6 +14,7 @@ mod v2_cli;
 use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
+use dht_options::DhtOptions;
 use peer_network::PeerNetworkOptions;
 use port_mapping::PortMappingOptions;
 use source::{CliSource, classify};
@@ -38,8 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = run(
         source,
         download_directory,
-        arguments.dht_seeds6,
-        dht_bootstrap_hosts,
+        DhtOptions {
+            seeds6: arguments.dht_seeds6,
+            bootstrap_hosts: dht_bootstrap_hosts,
+        },
         tracker_source_ips,
         PortMappingOptions {
             upnp_enabled: arguments.upnp_enabled,
@@ -59,8 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(
     source: String,
     download_directory: PathBuf,
-    dht_seeds6: Vec<CompactNode6>,
-    dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
+    dht: DhtOptions,
     tracker_source_ips: Vec<std::net::IpAddr>,
     port_mapping: PortMappingOptions,
     mse_enabled: bool,
@@ -88,8 +90,7 @@ async fn run(
             &source,
             v2_magnet,
             &download_directory,
-            dht_seeds6,
-            dht_bootstrap_hosts,
+            dht,
             PeerNetworkOptions {
                 tracker_source_ips,
                 port_mapping,
@@ -102,8 +103,7 @@ async fn run(
     run_v1_cli(
         source,
         download_directory,
-        dht_seeds6,
-        dht_bootstrap_hosts,
+        dht,
         PeerNetworkOptions {
             tracker_source_ips,
             port_mapping,
@@ -117,6 +117,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 
     #[test]
     fn command_requires_source_and_download_directory() {
