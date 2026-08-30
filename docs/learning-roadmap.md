@@ -975,3 +975,4 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 
 - [x] 将纯命令行参数模型与解析 helper 从 `src/main.rs` 提取到私有 `src/cli.rs`，入口文件由 824 行降至 727 行；字段和 helper 仅使用 `pub(crate)` 服务同一 binary crate，未扩大 library API。既有 12 个 CLI 测试原样通过，严格 binary/test Clippy、格式和 diff 检查通过。下一步继续拆分 `main` 的 NAT 映射编排，或先为热点路径建立基准后再选择性能改动。
 - [x] 将 CLI 的 PCP→NAT-PMP→UPnP 建立回退、PCP/NAT-PMP 定时续租及三种 lease 关闭清理提取到私有 `src/port_mapping.rs`，`main.rs` 由 727 行降至 618 行；下载 future 仍由 wrapper 独占，完成或错误后才关闭映射，未改变 Ctrl-C 传播和失败只警告的语义。新增禁用映射与无映射 future 两个边界测试，14 个 binary 测试、26 个 NAT 默认测试通过，3 个真实网关探针保持 ignored；严格 Clippy、格式和 diff 检查通过。下一步先为可疑热点建立基准，避免无数据支撑的性能改写。
+- [x] 建立首个 Criterion release 基准 `benches/mse_write.rs`，分别测量 1 KiB、16 KiB、64 KiB 的纯 `Rc4State::apply` 与当前 MSE 完整写成功路径等价成本；依赖仅存在于 dev/bench，关闭 plotters/rayon 默认特性。首次 50-sample 基线中，16 KiB 单次 RC4 中位约 16.878 µs / 925.76 MiB/s，完整写路径约 34.292 µs / 455.64 MiB/s，耗时约 2.03 倍；1 KiB 同样约 2.07 倍，证明写适配层的双次 RC4 推进和临时分配值得优化。下一步在保持 Pending、错误与 partial write cipher 状态正确的前提下复用加密缓冲，并用同一基准报告前后差异。
