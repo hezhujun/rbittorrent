@@ -1,8 +1,4 @@
-use std::path::PathBuf;
-
-use rbittorrent::dht::bootstrap::default_dht_bootstrap_hosts;
-use rbittorrent::logging;
-
+mod app;
 mod cli;
 mod dht_options;
 mod peer_network;
@@ -14,108 +10,17 @@ mod v2_cli;
 use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
-use dht_options::DhtOptions;
-use peer_network::PeerNetworkOptions;
-use port_mapping::PortMappingOptions;
-use source::{CliSource, classify};
-use v1_cli::run_v1_cli;
-use v2_cli::run_v2_cli;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = parse_arguments(std::env::args().skip(1))?;
-    let source = arguments.source;
-    let download_directory = arguments.download_directory;
-    let tracker_source_ips = arguments.tracker_source_ips;
-    let dht_bootstrap_hosts = if !arguments.dht_bootstrap_enabled {
-        Vec::new()
-    } else if arguments.dht_bootstrap_hosts.is_empty() {
-        default_dht_bootstrap_hosts()
-    } else {
-        arguments.dht_bootstrap_hosts
-    };
-    tokio::fs::create_dir_all(&download_directory).await?;
-    let _log_guard = logging::init(&download_directory)?;
-    if let Err(error) = run(
-        source,
-        download_directory,
-        DhtOptions {
-            seeds6: arguments.dht_seeds6,
-            bootstrap_hosts: dht_bootstrap_hosts,
-        },
-        tracker_source_ips,
-        PortMappingOptions {
-            upnp_enabled: arguments.upnp_enabled,
-            nat_pmp_enabled: arguments.nat_pmp_enabled,
-            pcp_enabled: arguments.pcp_enabled,
-        },
-        arguments.mse_enabled,
-    )
-    .await
-    {
-        tracing::error!(%error, "download stopped with fatal error");
-        return Err(error);
-    }
-    Ok(())
-}
-
-async fn run(
-    source: String,
-    download_directory: PathBuf,
-    dht: DhtOptions,
-    tracker_source_ips: Vec<std::net::IpAddr>,
-    port_mapping: PortMappingOptions,
-    mse_enabled: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("source: {source}");
-    println!("download directory: {}", download_directory.display());
-
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let ctrl_c_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctrl_c_shutdown.send(true);
-        }
-    });
-
-    println!("download started; press Ctrl-C to stop");
-    let source_kind = classify(&source).await?;
-    if let CliSource::V2Torrent | CliSource::V2Magnet(_) = &source_kind {
-        let v2_magnet = match &source_kind {
-            CliSource::V2Magnet(magnet) => Some(magnet),
-            CliSource::V2Torrent => None,
-            CliSource::V1Compatible => unreachable!(),
-        };
-        return run_v2_cli(
-            &source,
-            v2_magnet,
-            &download_directory,
-            dht,
-            PeerNetworkOptions {
-                tracker_source_ips,
-                port_mapping,
-                mse_enabled,
-            },
-            shutdown,
-        )
-        .await;
-    }
-    run_v1_cli(
-        source,
-        download_directory,
-        dht,
-        PeerNetworkOptions {
-            tracker_source_ips,
-            port_mapping,
-            mse_enabled,
-        },
-        shutdown,
-    )
-    .await
+    app::run(arguments).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 

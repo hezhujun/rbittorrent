@@ -1,0 +1,111 @@
+use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
+use rbittorrent::logging;
+
+use crate::cli::CliArguments;
+use crate::dht_options::DhtOptions;
+use crate::peer_network::PeerNetworkOptions;
+use crate::port_mapping::PortMappingOptions;
+use crate::source::{CliSource, classify};
+use crate::v1_cli::run_v1_cli;
+use crate::v2_cli::run_v2_cli;
+
+pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::fs::create_dir_all(&arguments.download_directory).await?;
+    let _log_guard = logging::init(&arguments.download_directory)?;
+    let result = run_download(
+        arguments.source,
+        arguments.download_directory,
+        DhtOptions {
+            seeds6: arguments.dht_seeds6,
+            bootstrap_hosts: resolve_bootstrap_hosts(
+                arguments.dht_bootstrap_enabled,
+                arguments.dht_bootstrap_hosts,
+            ),
+        },
+        PeerNetworkOptions {
+            tracker_source_ips: arguments.tracker_source_ips,
+            port_mapping: PortMappingOptions {
+                upnp_enabled: arguments.upnp_enabled,
+                nat_pmp_enabled: arguments.nat_pmp_enabled,
+                pcp_enabled: arguments.pcp_enabled,
+            },
+            mse_enabled: arguments.mse_enabled,
+        },
+    )
+    .await;
+    if let Err(error) = &result {
+        tracing::error!(%error, "download stopped with fatal error");
+    }
+    result
+}
+
+fn resolve_bootstrap_hosts(
+    enabled: bool,
+    explicit: Vec<DhtBootstrapHost>,
+) -> Vec<DhtBootstrapHost> {
+    if !enabled {
+        Vec::new()
+    } else if explicit.is_empty() {
+        default_dht_bootstrap_hosts()
+    } else {
+        explicit
+    }
+}
+
+async fn run_download(
+    source: String,
+    download_directory: std::path::PathBuf,
+    dht: DhtOptions,
+    network: PeerNetworkOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("source: {source}");
+    println!("download directory: {}", download_directory.display());
+
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let ctrl_c_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = ctrl_c_shutdown.send(true);
+        }
+    });
+
+    println!("download started; press Ctrl-C to stop");
+    let source_kind = classify(&source).await?;
+    if let CliSource::V2Torrent | CliSource::V2Magnet(_) = &source_kind {
+        let v2_magnet = match &source_kind {
+            CliSource::V2Magnet(magnet) => Some(magnet),
+            CliSource::V2Torrent => None,
+            CliSource::V1Compatible => unreachable!(),
+        };
+        return run_v2_cli(
+            &source,
+            v2_magnet,
+            &download_directory,
+            dht,
+            network,
+            shutdown,
+        )
+        .await;
+    }
+    run_v1_cli(source, download_directory, dht, network, shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_resolution_preserves_disable_default_and_explicit_semantics() {
+        let explicit = DhtBootstrapHost::new("router.example", 6881).unwrap();
+
+        assert!(resolve_bootstrap_hosts(false, Vec::new()).is_empty());
+        assert_eq!(
+            resolve_bootstrap_hosts(true, vec![explicit.clone()]),
+            vec![explicit]
+        );
+        assert_eq!(
+            resolve_bootstrap_hosts(true, Vec::new()),
+            default_dht_bootstrap_hosts()
+        );
+    }
+}
