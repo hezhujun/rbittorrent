@@ -17,6 +17,15 @@ fn current_full_write_cost(state: &mut Rc4State, input: &[u8]) {
     black_box(consumed);
 }
 
+fn reusable_full_write_cost(state: &mut Rc4State, input: &[u8], encrypted: &mut Vec<u8>) {
+    encrypted.clear();
+    encrypted.extend_from_slice(input);
+    let mut trial = state.clone();
+    trial.apply(encrypted);
+    black_box(&encrypted);
+    *state = trial;
+}
+
 fn benchmark_mse_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("mse_write");
     for length in BUFFER_LENGTHS {
@@ -40,6 +49,22 @@ fn benchmark_mse_write(c: &mut Criterion) {
                 let mut state = Rc4State::new_mse(&KEY);
                 let input = vec![0x5a; length];
                 b.iter(|| current_full_write_cost(&mut state, black_box(&input)));
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("reusable_full_write", length),
+            &length,
+            |b, &length| {
+                let mut state = Rc4State::new_mse(&KEY);
+                let input = vec![0x5a; length];
+                let mut encrypted = Vec::with_capacity(length);
+                b.iter(|| {
+                    reusable_full_write_cost(
+                        &mut state,
+                        black_box(&input),
+                        black_box(&mut encrypted),
+                    );
+                });
             },
         );
     }

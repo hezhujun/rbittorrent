@@ -155,14 +155,24 @@ impl Rc4State {
 
     pub fn apply(&mut self, bytes: &mut [u8]) {
         for byte in bytes {
-            self.i = self.i.wrapping_add(1);
-            self.j = self.j.wrapping_add(self.permutation[usize::from(self.i)]);
-            self.permutation
-                .swap(usize::from(self.i), usize::from(self.j));
-            let index = self.permutation[usize::from(self.i)]
-                .wrapping_add(self.permutation[usize::from(self.j)]);
-            *byte ^= self.permutation[usize::from(index)];
+            *byte ^= self.next_byte();
         }
+    }
+
+    fn advance(&mut self, length: usize) {
+        for _ in 0..length {
+            self.next_byte();
+        }
+    }
+
+    fn next_byte(&mut self) -> u8 {
+        self.i = self.i.wrapping_add(1);
+        self.j = self.j.wrapping_add(self.permutation[usize::from(self.i)]);
+        self.permutation
+            .swap(usize::from(self.i), usize::from(self.j));
+        let index = self.permutation[usize::from(self.i)]
+            .wrapping_add(self.permutation[usize::from(self.j)]);
+        self.permutation[usize::from(index)]
     }
 }
 
@@ -211,6 +221,7 @@ pub struct MseEncryptedStream<S> {
     inner: S,
     incoming: Rc4State,
     outgoing: Rc4State,
+    write_buffer: Vec<u8>,
 }
 
 impl<S> MseEncryptedStream<S> {
@@ -220,6 +231,7 @@ impl<S> MseEncryptedStream<S> {
             inner,
             incoming,
             outgoing,
+            write_buffer: Vec::new(),
         }
     }
 
@@ -262,13 +274,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MseEncryptedStream<S> {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut encrypted = buffer.to_vec();
-        let mut trial = self.outgoing.clone();
-        trial.apply(&mut encrypted);
-        match Pin::new(&mut self.inner).poll_write(context, &encrypted) {
+        let this = self.as_mut().get_mut();
+        this.write_buffer.clear();
+        this.write_buffer.extend_from_slice(buffer);
+        let mut trial = this.outgoing.clone();
+        trial.apply(&mut this.write_buffer);
+        match Pin::new(&mut this.inner).poll_write(context, &this.write_buffer) {
             Poll::Ready(Ok(written)) => {
-                let mut consumed = vec![0; written];
-                self.outgoing.apply(&mut consumed);
+                if written == buffer.len() {
+                    this.outgoing = trial;
+                } else {
+                    this.outgoing.advance(written);
+                }
                 Poll::Ready(Ok(written))
             }
             other => other,
@@ -653,7 +670,63 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
+
+    enum WriteStep {
+        Pending,
+        Limit(usize),
+        Error,
+    }
+
+    #[derive(Default)]
+    struct ScriptedWriter {
+        steps: VecDeque<WriteStep>,
+        written: Vec<u8>,
+    }
+
+    impl ScriptedWriter {
+        fn new(steps: impl IntoIterator<Item = WriteStep>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.steps.pop_front() {
+                Some(WriteStep::Pending) => {
+                    context.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(WriteStep::Error) => Poll::Ready(Err(io::Error::other("scripted error"))),
+                Some(WriteStep::Limit(limit)) => {
+                    let written = limit.min(buffer.len());
+                    self.written.extend_from_slice(&buffer[..written]);
+                    Poll::Ready(Ok(written))
+                }
+                None => {
+                    self.written.extend_from_slice(buffer);
+                    Poll::Ready(Ok(buffer.len()))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     fn private_key(value: u8) -> [u8; MSE_DH_PRIVATE_KEY_LENGTH] {
         let mut key = [0; MSE_DH_PRIVATE_KEY_LENGTH];
@@ -779,6 +852,44 @@ mod tests {
     fn rc4_rejects_empty_and_oversized_keys() {
         assert!(Rc4State::new(&[]).is_err());
         assert!(Rc4State::new(&[0; 257]).is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_stream_reuses_buffer_across_pending_and_partial_writes() {
+        let shared_secret = [0x31; MSE_DH_PUBLIC_KEY_LENGTH];
+        let skey = [0x32; 20];
+        let writer = ScriptedWriter::new([WriteStep::Pending, WriteStep::Limit(3)]);
+        let ciphers = MseRc4Pair::new(MseRole::Initiator, &shared_secret, &skey);
+        let mut stream = MseEncryptedStream::new(writer, ciphers);
+
+        stream.write_all(b"first payload").await.unwrap();
+        let capacity = stream.write_buffer.capacity();
+        stream.write_all(b"next").await.unwrap();
+        assert_eq!(stream.write_buffer.capacity(), capacity);
+
+        let writer = stream.into_inner();
+        let mut decoded = writer.written;
+        let mut peer = MseRc4Pair::new(MseRole::Responder, &shared_secret, &skey);
+        peer.apply_incoming(&mut decoded);
+        assert_eq!(decoded, b"first payloadnext");
+    }
+
+    #[tokio::test]
+    async fn encrypted_stream_error_does_not_advance_outgoing_cipher() {
+        let shared_secret = [0x41; MSE_DH_PUBLIC_KEY_LENGTH];
+        let skey = [0x42; 20];
+        let writer = ScriptedWriter::new([WriteStep::Error]);
+        let ciphers = MseRc4Pair::new(MseRole::Initiator, &shared_secret, &skey);
+        let mut stream = MseEncryptedStream::new(writer, ciphers);
+
+        assert!(stream.write(b"payload").await.is_err());
+        stream.write_all(b"payload").await.unwrap();
+
+        let writer = stream.into_inner();
+        let mut decoded = writer.written;
+        let mut peer = MseRc4Pair::new(MseRole::Responder, &shared_secret, &skey);
+        peer.apply_incoming(&mut decoded);
+        assert_eq!(decoded, b"payload");
     }
 
     #[test]
