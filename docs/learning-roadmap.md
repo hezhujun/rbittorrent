@@ -903,6 +903,35 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 3. NAT-PMP、PCP、UPnP IGD 自动 TCP/UDP 端口映射。
 4. MSE/PE peer 协议加密。
 
+### NAT 穿透
+
+- [x] 实现 UPnP IGD 的 SSDP 协议原语：编码发往 `239.255.255.250:1900` 的合法 `M-SEARCH`，限制 `MX` 为 1..=5 秒；解析大小写不敏感的 200 响应，校验必需的绝对 HTTP(S) `LOCATION`，并将 ST/USN 保持为原始字节。离线测试覆盖精确 wire 格式、非法 MX、大小写、非 UTF-8 USN、缺少 LOCATION、错误状态与可忽略响应 body。
+- [x] 实现可注入 UDP socket 的 SSDP 设备发现：同一 M-SEARCH 发送两次、统一 deadline 收集响应、忽略畸形报文并按 LOCATION 去重；生产 socket 显式设置 IPv4 组播出口和 TTL=2。真实 loopback UDP 测试覆盖重发、畸形响应与重复响应。
+- [x] 解析 UPnP 设备描述并按 `WANIPConnection:2`、`WANIPConnection:1`、`WANPPPConnection:1` 顺序选择服务；支持 URLBase 与相对 controlURL，拒绝超过 1 MiB、非法 XML、非法 URL和缺少受支持服务的描述。
+- [x] 实现 SOAP `GetExternalIPAddress`、`AddPortMapping` 与 `DeletePortMapping`；TCP/UDP 使用相同监听端口，映射描述做 XML escape，HTTP/SOAP 请求有连接和总超时，SOAP fault 保留 errorDescription。双协议 lease 支持续期和显式关闭；UDP 添加失败会回滚 TCP，删除一项失败仍继续删除另一项。
+- [x] CLI 增加显式 `--upnp`：在共享 TCP/uTP 监听端口建立永久 TCP/UDP 映射，正常完成、错误及 Ctrl-C 均尝试删除；发现或映射失败只警告并继续下载。真实 loopback HTTP+SOAP 实战覆盖描述下载、公网 IP、添加、续期和删除共 8 次请求；本机 `192.0.2.1` 路由器在显式 `en0/192.0.2.2` 组播出口下未返回 SSDP 响应，因此未产生真实路由器映射，ignored 探针保留供开启 UPnP 后复测。下一步实现 NAT-PMP。
+- [x] 完成 UPnP IGD 收尾回归：946 个 lib、9 个 CLI 与 44 个默认集成测试串行全部通过，共 999 个默认测试；5 个 ignored 实战覆盖真实路由器 UPnP、公网 BEP 29 peer、WebTorrent/`utp-native`、公网 DHT bootstrap 与公网 BEP 52 magnet。严格 `cargo clippy --all-targets -- -D warnings`、格式和 diff 检查通过。
+- [x] 实现 RFC 6886 NAT-PMP codec：公网地址请求固定 2 字节，TCP/UDP 映射请求固定 12 字节，响应分别为 12/16 字节；严格校验 version、response opcode、network byte order、internal port、result code，以及删除成功必须返回 external port/lifetime 均为零。正常和错误 wire fixture 均有测试。
+- [x] 实现 NAT-PMP UDP client 与默认网关发现：macOS 解析 `route -n get default`，Linux 解析 `/proc/net/route`；连接网关 UDP 5351 后按 request opcode/internal port 过滤无 transaction ID 的响应。协议 client 支持 RFC 的 250ms 起始、最多 9 次指数退避；CLI 初始探针限制为 4 次，避免不支持的网关阻塞过久。
+- [x] 实现 NAT-PMP TCP/UDP 双映射生命周期：查询公网 IPv4，先申请 TCP，再用实际 TCP external port 请求 UDP；两者端口不同或 UDP 失败时删除已创建映射。采用 RFC 推荐 7200 秒租期，按网关实际授予租期的一半自动续租；下载完成、错误和 Ctrl-C 均删除两条映射，一条删除失败不阻止另一条。
+- [x] CLI 增加显式 `--nat-pmp`，可与 `--upnp` 同时启用形成 NAT-PMP→UPnP 回退链；两者均失败时只警告并继续下载。真实 loopback UDP 实战覆盖首包丢失重试、公网地址、添加、续租、删除和 result code；本机默认网关 `192.0.2.1:5351` 返回 `Connection refused`，未创建真实映射，ignored 探针保留供网关启用后复测。下一步实现 PCP。
+- [x] 完成 NAT-PMP 收尾回归：954 个 lib、10 个 CLI 与 44 个默认集成测试串行全部通过，共 1008 个默认测试；6 个 ignored 实战包含真实 UPnP/NAT-PMP 路由器探针。严格 `cargo clippy --all-targets -- -D warnings`、格式和 diff 检查通过。
+- [x] 实现 RFC 6887 PCP MAP codec：version 2、MAP opcode 1、24 字节公共头与 36 字节 MAP payload，共 60 字节；IPv4 使用 IPv4-mapped IPv6 地址，初始建议公网地址和删除 endpoint 使用全零。严格校验响应长度、R/opcode、nonce、protocol、internal port 与 result code，并按 RFC 忽略 reserved 字段；正常、错误与畸形 wire fixture 均有测试。
+- [x] 实现 PCP UDP client 与 TCP/UDP 双映射生命周期：向默认网关 UDP 5351 发送请求，采用 RFC 建议的 3 秒初始退避、±10% 抖动和 1024 秒上限，CLI 探针缩短为 500ms 起始、3 次尝试；每条映射生成不可预测的 96-bit nonce，重传、续租与删除始终复用，续租落在实际租期的 1/2..=5/8。UDP 失败或 TCP/UDP endpoint 不一致时回滚，删除一条失败不阻止另一条。
+- [x] CLI 增加显式 `--pcp`，可与 `--nat-pmp`、`--upnp` 组成 PCP→NAT-PMP→UPnP 回退链；均失败时只警告并继续下载。由于当前 tracker/DHT 仍宣告本地 listener port，PCP 若分配不同 external port 会立即删除并回退，避免发布不可达端口。loopback UDP 实战覆盖首包丢失、添加、续租、删除和错误 result；本机默认网关 `192.0.2.1:5351` 返回 `Connection refused`，未创建真实映射，ignored 探针保留供网关启用后复测。
+- [x] 完成 PCP 收尾回归：959 个 lib、11 个 CLI 与 44 个默认集成测试串行全部通过，共 1014 个默认测试；7 个 ignored 实战包含真实 UPnP/NAT-PMP/PCP 路由器探针。严格 `cargo clippy --all-targets -- -D warnings`、格式和 diff 检查通过。NAT 穿透阶段完成，下一步实现 peer 协议加密。
+
+### Peer 协议加密（MSE/PE）
+
+- [x] 实现 MSE 密钥交换与派生原语：固定 768-bit DH group、160-bit 随机私钥、96 字节大端补零公钥/共享密钥，拒绝私钥零值和远端 `0`、`1`、`p-1` 等退化公钥；实现 `SHA1("req1" || S)`、`SHA1("req2" || SKEY) XOR SHA1("req3" || S)` 及方向性 `keyA`/`keyB` 派生。独立固定向量验证双方共享密钥和四个 SHA-1 结果。下一步实现 RC4 状态并丢弃前 1024 字节密钥流。
+- [x] 实现 MSE RC4 字节流状态：KSA/PRGA 支持跨任意分段 buffer 连续原地变换，拒绝空 key 和超过 256 字节的 key；MSE 初始化固定丢弃前 1024 字节密钥流，并按 initiator `out=keyA/in=keyB`、responder 反向配对。RFC 6229 offset 0/1024、分段一致性、双向往返和 drop-1024 对照测试通过。下一步实现 `crypto_provide`/`crypto_select`、VC、Pad 与 IA 的握手 payload codec。
+- [x] 实现 MSE 加密协商 payload codec：initiator 严格编码/解析 `VC || crypto_provide || len(PadC) || PadC || len(IA) || IA`，responder 处理 `VC || crypto_select || len(PadD) || PadD`；支持 plaintext/RC4 offer bitmask，但 select 必须恰好选择一种已知模式。长度使用大端 u16，PadC/PadD 上限 512 字节，项目内 IA 上限为标准 peer handshake 的 68 字节；错误 VC、未知 bit、组合 select、截断和声明长度不符均有测试。下一步实现带上限的 PadA/PadB、req1/VC 流同步扫描器。
+- [x] 完成 MSE initiator/responder 异步握手：双方发送 96 字节 DH 公钥与 0..=512 字节随机 PadA/PadB，responder 在有界窗口扫描 `req1` 并以 obfuscated SKEY 从已注册 raw info hash 中匹配 torrent，initiator 扫描加密 VC 跳过 PadB；PadC/PadD、RC4-only 协商、空 IA 与所有同步上限均在真实双工分片流测试中验证。未知 torrent、退化公钥、过长 padding、错误 VC 和非空 IA 均拒绝。
+- [x] 实现 `MseEncryptedStream<S>`：在 `AsyncRead/AsyncWrite` 边界持续解密/加密 peer wire 字节；partial write 只推进实际写入长度的 RC4 状态，Pending/错误不消耗密钥流。`PeerTransport` 增加 boxed `MseTcp` 变体并复用既有 handshake、`PeerSession`、piece lifecycle；出站 `connect_for_torrent` 优先尝试 TCP MSE，失败后重新建连并按既有 uTP/TCP 策略回退明文，避免在已污染字节流上降级。
+- [x] 将 MSE 接入共享入站 listener 和 CLI：`--mse` 同时启用 v1/v2 出站加密尝试，入站 listener 无需开关即可接受明文或 MSE，并按 MSE SKEY 匹配的 raw 20-byte wire info hash 路由 torrent。明文探测会 `peek` 并校验完整 68 字节 handshake，不会因 DH 公钥首字节偶然为 19 而误判；MSE 内层 handshake 的 info hash 必须再次与 SKEY 一致。uTP 保持原路径，MSE 仅包装 TCP 字节流。
+- [x] 完成真实 TCP 与外部实现互操作：本地 socket 上完成 MSE 双向加密、标准 BitTorrent handshake 和共享 `PeerSession` 的 `Unchoke` 消息；WebTorrent `bittorrent-protocol` 4.1.21 作为独立 initiator 连跑 3 次通过。为兼容其非标准 `crypto_provide = 00 00 01 02`，仅对白名单值归一化为 plaintext+RC4，其他未知位继续拒绝；Node 探针局部补齐旧包依赖的 Buffer 语义，不修改第三方源码。生产协商始终选择 RC4，不提供 MSE 握手后的 plaintext 模式；`--mse` 是“优先加密、失败回退”，不是“强制加密”。下一步完成全量回归与阶段收尾。
+- [x] 完成 peer 协议加密收尾回归：977 个 lib、12 个 CLI 与 45 个默认集成测试串行全部通过，共 1034 个默认测试；8 个 ignored 外部实战包含 WebTorrent MSE/uTP、公网 tracker/DHT/BEP 52 与真实 NAT 网关探针。WebTorrent MSE ignored 实战另行连续 3 次通过；严格 `cargo clippy --all-targets -- -D warnings`、格式和 diff 检查通过。第二阶段的公网 DHT bootstrap、BEP 52 v2/hybrid、NAT 穿透与 MSE/PE 均已完成，下一阶段进入集中模块重构与性能优化。
+
 ### 公网 DHT bootstrap
 
 - [x] 在现有 DHT actor 上增加未知 node ID 的 IPv4 bootstrap endpoint 入口：向 endpoint 发送以本机 node ID 为 target 的 `find_node`，仅接受来源地址和 transaction ID 匹配的合法响应；响应者记录为 Good，响应携带的 `nodes` 只作为后续待验证候选。KRPC error 不创建 seed，正常和错误路径均由本地 UDP 测试覆盖。

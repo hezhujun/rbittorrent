@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,12 +7,16 @@ use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
 use rbittorrent::magnet::MagnetDocument;
 use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
+use rbittorrent::nat::{
+    NatPmpMappingLease, PcpMappingLease, UpnpMappingLease, open_bittorrent_nat_pmp_mapping,
+    open_bittorrent_pcp_mapping, open_bittorrent_upnp_mapping,
+};
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
     DhtRuntimeConfig, create_peer_id, prepare_torrent_with_dht_and_tracker_sources,
     prepare_v2_magnet, prepare_v2_torrent_file, run_prepared_torrent, run_prepared_v2_torrent,
-    run_torrent_with_tracker_sources, spawn_v2_dht_runtime,
+    spawn_v2_dht_runtime,
 };
 use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::net::UdpSocket;
@@ -24,9 +29,26 @@ struct CliArguments {
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
     dht_bootstrap_enabled: bool,
     tracker_source_ips: Vec<std::net::IpAddr>,
+    upnp_enabled: bool,
+    nat_pmp_enabled: bool,
+    pcp_enabled: bool,
+    mse_enabled: bool,
 }
 
-const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]...";
+struct CliPeerNetworkOptions<'a> {
+    tracker_source_ips: &'a [std::net::IpAddr],
+    port_mapping: CliPortMappingOptions,
+    mse_enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CliPortMappingOptions {
+    upnp_enabled: bool,
+    nat_pmp_enabled: bool,
+    pcp_enabled: bool,
+}
+
+const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--pcp] [--nat-pmp] [--upnp]";
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<CliArguments, String> {
     let source = arguments.next().ok_or(USAGE)?;
@@ -35,9 +57,17 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<CliArg
     let mut dht_bootstrap_hosts = Vec::new();
     let mut dht_bootstrap_enabled = true;
     let mut tracker_source_ips = Vec::new();
+    let mut upnp_enabled = false;
+    let mut nat_pmp_enabled = false;
+    let mut pcp_enabled = false;
+    let mut mse_enabled = false;
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
             "--no-dht-bootstrap" => dht_bootstrap_enabled = false,
+            "--upnp" => upnp_enabled = true,
+            "--nat-pmp" => nat_pmp_enabled = true,
+            "--pcp" => pcp_enabled = true,
+            "--mse" => mse_enabled = true,
             "--dht-bootstrap" => {
                 dht_bootstrap_hosts.push(parse_dht_bootstrap_host(&arguments.next().ok_or(USAGE)?)?)
             }
@@ -58,6 +88,10 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<CliArg
         dht_bootstrap_hosts,
         dht_bootstrap_enabled,
         tracker_source_ips,
+        upnp_enabled,
+        nat_pmp_enabled,
+        pcp_enabled,
+        mse_enabled,
     })
 }
 
@@ -124,6 +158,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         arguments.dht_seeds6,
         dht_bootstrap_hosts,
         tracker_source_ips,
+        CliPortMappingOptions {
+            upnp_enabled: arguments.upnp_enabled,
+            nat_pmp_enabled: arguments.nat_pmp_enabled,
+            pcp_enabled: arguments.pcp_enabled,
+        },
+        arguments.mse_enabled,
     )
     .await
     {
@@ -139,6 +179,8 @@ async fn run(
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
     tracker_source_ips: Vec<std::net::IpAddr>,
+    port_mapping: CliPortMappingOptions,
+    mse_enabled: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("source: {source}");
     println!("download directory: {}", download_directory.display());
@@ -167,17 +209,25 @@ async fn run(
             &download_directory,
             dht_seeds6,
             dht_bootstrap_hosts,
-            &tracker_source_ips,
+            CliPeerNetworkOptions {
+                tracker_source_ips: &tracker_source_ips,
+                port_mapping,
+                mse_enabled,
+            },
             shutdown,
         )
         .await;
     }
-    let result = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
-        run_torrent_with_tracker_sources(source, download_directory, tracker_source_ips, shutdown)
-            .await?
+    let mut prepared = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
+        rbittorrent::torrent_runner::prepare_torrent_with_tracker_sources(
+            source,
+            download_directory,
+            tracker_source_ips,
+        )
+        .await?
     } else {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        let prepared = prepare_torrent_with_dht_and_tracker_sources(
+        prepare_torrent_with_dht_and_tracker_sources(
             source,
             download_directory,
             Some(DhtRuntimeConfig {
@@ -189,9 +239,13 @@ async fn run(
             }),
             tracker_source_ips,
         )
-        .await?;
-        run_prepared_torrent(prepared, shutdown).await?
+        .await?
     };
+    prepared.input.outbound_connector = prepared.input.outbound_connector.with_mse(mse_enabled);
+    let mapping =
+        open_port_mapping_if_enabled(port_mapping, prepared.listener_address.port()).await;
+    let result = run_with_port_mapping(mapping, run_prepared_torrent(prepared, shutdown)).await;
+    let result = result?;
     println!("info hash: {}", hex::encode(result.info_hash));
     println!("peer listener: {}", result.listener_address);
     let peer_service = result.peer_service;
@@ -248,7 +302,7 @@ async fn run_v2_cli(
     download_directory: &std::path::Path,
     dht_seeds6: Vec<CompactNode6>,
     dht_bootstrap_hosts: Vec<DhtBootstrapHost>,
-    tracker_source_ips: &[std::net::IpAddr],
+    network: CliPeerNetworkOptions<'_>,
     shutdown: tokio::sync::watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = SharedPeerListener::bind(
@@ -258,6 +312,7 @@ async fn run_v2_cli(
     )
     .await?;
     let listener_address = listener.local_addr()?;
+    let mapping = open_port_mapping_if_enabled(network.port_mapping, listener_address.port()).await;
     let utp = SharedUtpService::bind_with_inbound_router(
         listener_address,
         listener.router(),
@@ -265,7 +320,8 @@ async fn run_v2_cli(
         1024 * 1024,
     )
     .await?;
-    let connector = OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024);
+    let connector =
+        OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024).with_mse(network.mse_enabled);
     let tracker = TrackerManager::new();
     let local_peer_id = create_peer_id();
     let (dht_handle, dht_task) = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
@@ -294,7 +350,7 @@ async fn run_v2_cli(
                 dht_handle.as_ref(),
                 local_peer_id,
                 listener_address.port(),
-                tracker_source_ips,
+                network.tracker_source_ips,
                 Duration::from_secs(15),
                 Duration::from_secs(10),
                 Duration::from_secs(60),
@@ -307,7 +363,7 @@ async fn run_v2_cli(
     let wire_info_hash = prepared.identity.wire_info_hash();
     let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let mut shutdown_receiver = shutdown.subscribe();
-    let result = {
+    let download = async {
         let download = run_prepared_v2_torrent(
             prepared,
             &tracker,
@@ -316,7 +372,7 @@ async fn run_v2_cli(
             &connector,
             local_peer_id,
             listener_address.port(),
-            tracker_source_ips,
+            network.tracker_source_ips,
             Duration::from_secs(15),
             Duration::from_secs(10),
             Duration::from_secs(60),
@@ -324,18 +380,20 @@ async fn run_v2_cli(
         );
         tokio::pin!(download);
         tokio::select! {
-            result = &mut download => result?,
+            result = &mut download => result,
             changed = shutdown_receiver.changed() => {
                 let _ = changed;
-                return Err("v2 download interrupted".into());
+                Err("v2 download interrupted".into())
             }
         }
     };
+    let result = run_with_port_mapping(mapping, download).await;
     listener.unregister(&wire_info_hash).await;
     drop(dht_handle);
     if let Some(task) = dht_task {
         task.await?;
     }
+    let result = result?;
     println!("info hash: {}", result.identity.persistent_id());
     println!("peer listener: {listener_address}");
     println!("selected tracker: {}", result.selected_tracker);
@@ -358,6 +416,104 @@ async fn run_v2_cli(
         );
     }
     Ok(())
+}
+
+enum CliPortMapping {
+    Pcp(PcpMappingLease),
+    NatPmp(NatPmpMappingLease),
+    Upnp(UpnpMappingLease),
+}
+
+async fn open_port_mapping_if_enabled(
+    options: CliPortMappingOptions,
+    port: u16,
+) -> Option<CliPortMapping> {
+    if options.pcp_enabled {
+        match open_bittorrent_pcp_mapping(port).await {
+            Ok(lease) => {
+                println!(
+                    "PCP mapped TCP/UDP {}:{}",
+                    lease.external_address(),
+                    lease.external_port()
+                );
+                return Some(CliPortMapping::Pcp(lease));
+            }
+            Err(error) => eprintln!("PCP mapping unavailable: {error}"),
+        }
+    }
+    if options.nat_pmp_enabled {
+        match open_bittorrent_nat_pmp_mapping(port).await {
+            Ok(lease) => {
+                println!(
+                    "NAT-PMP mapped TCP/UDP {}:{}",
+                    lease.external_address,
+                    lease.external_port()
+                );
+                return Some(CliPortMapping::NatPmp(lease));
+            }
+            Err(error) => eprintln!("NAT-PMP mapping unavailable: {error}"),
+        }
+    }
+    if options.upnp_enabled {
+        match open_bittorrent_upnp_mapping(port, Duration::from_secs(4)).await {
+            Ok((external_ip, lease)) => {
+                println!("UPnP mapped TCP/UDP {external_ip}:{port}");
+                return Some(CliPortMapping::Upnp(lease));
+            }
+            Err(error) => eprintln!("UPnP mapping unavailable: {error}"),
+        }
+    }
+    None
+}
+
+async fn run_with_port_mapping<F, T>(mapping: Option<CliPortMapping>, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    match mapping {
+        Some(CliPortMapping::Pcp(mut lease)) => {
+            tokio::pin!(future);
+            let result = loop {
+                tokio::select! {
+                    result = &mut future => break result,
+                    () = tokio::time::sleep(lease.renewal_interval()) => {
+                        if let Err(error) = lease.renew().await {
+                            tracing::warn!(%error, "failed to renew PCP port mappings");
+                        }
+                    }
+                }
+            };
+            if let Err(error) = lease.close().await {
+                tracing::warn!(%error, "failed to delete PCP port mappings");
+            }
+            result
+        }
+        Some(CliPortMapping::NatPmp(mut lease)) => {
+            tokio::pin!(future);
+            let result = loop {
+                tokio::select! {
+                    result = &mut future => break result,
+                    () = tokio::time::sleep(lease.renewal_interval()) => {
+                        if let Err(error) = lease.renew().await {
+                            tracing::warn!(%error, "failed to renew NAT-PMP port mappings");
+                        }
+                    }
+                }
+            };
+            if let Err(error) = lease.close().await {
+                tracing::warn!(%error, "failed to delete NAT-PMP port mappings");
+            }
+            result
+        }
+        Some(CliPortMapping::Upnp(lease)) => {
+            let result = future.await;
+            if let Err(error) = lease.close().await {
+                tracing::warn!(%error, "failed to delete UPnP port mappings");
+            }
+            result
+        }
+        None => future.await,
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +596,10 @@ mod tests {
                 dht_bootstrap_hosts: Vec::new(),
                 dht_bootstrap_enabled: true,
                 tracker_source_ips: Vec::new(),
+                upnp_enabled: false,
+                nat_pmp_enabled: false,
+                pcp_enabled: false,
+                mse_enabled: false,
             }
         );
         assert_eq!(
@@ -456,8 +616,65 @@ mod tests {
                 dht_bootstrap_hosts: Vec::new(),
                 dht_bootstrap_enabled: true,
                 tracker_source_ips: Vec::new(),
+                upnp_enabled: false,
+                nat_pmp_enabled: false,
+                pcp_enabled: false,
+                mse_enabled: false,
             }
         );
+    }
+
+    #[test]
+    fn command_enables_upnp_only_when_requested() {
+        let parsed = parse_arguments(
+            ["test.torrent", "downloads", "--upnp"]
+                .map(str::to_string)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(parsed.upnp_enabled);
+        assert!(!parsed.nat_pmp_enabled);
+        assert!(!parsed.pcp_enabled);
+        assert!(!parsed.mse_enabled);
+    }
+
+    #[test]
+    fn command_enables_nat_pmp_and_upnp_fallback_together() {
+        let parsed = parse_arguments(
+            ["test.torrent", "downloads", "--nat-pmp", "--upnp"]
+                .map(str::to_string)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(parsed.nat_pmp_enabled);
+        assert!(parsed.upnp_enabled);
+    }
+
+    #[test]
+    fn command_enables_pcp_nat_pmp_and_upnp_fallback_together() {
+        let parsed = parse_arguments(
+            ["test.torrent", "downloads", "--pcp", "--nat-pmp", "--upnp"]
+                .map(str::to_string)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(parsed.pcp_enabled);
+        assert!(parsed.nat_pmp_enabled);
+        assert!(parsed.upnp_enabled);
+    }
+
+    #[test]
+    fn command_enables_mse_only_when_requested() {
+        let parsed = parse_arguments(
+            ["test.torrent", "downloads", "--mse"]
+                .map(str::to_string)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(parsed.mse_enabled);
+        assert!(!parsed.pcp_enabled);
+        assert!(!parsed.nat_pmp_enabled);
+        assert!(!parsed.upnp_enabled);
     }
 
     #[test]

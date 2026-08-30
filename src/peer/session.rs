@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
+use crate::encryption::accept_mse;
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager};
 use crate::metainfo::{
     Metainfo, MetainfoV2, MetainfoV2Skeleton, V2_LEAF_BLOCK_LENGTH,
@@ -17,7 +18,7 @@ use crate::metainfo::{
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
-use crate::peer::handshake::Handshake;
+use crate::peer::handshake::{HANDSHAKE_LENGTH, Handshake};
 use crate::peer::message::{PeerHashRequest, PeerMessage, PeerMessageReadError};
 use crate::peer::metadata::{
     MetadataCollector, MetadataInfoHash, MetadataMessage, MetadataRequestPlan,
@@ -84,6 +85,10 @@ impl InboundPeerRouter {
             .await
             .map_err(|_| "inbound peer route receiver is closed".to_string())
     }
+
+    pub async fn registered_info_hashes(&self) -> Vec<[u8; 20]> {
+        self.routes.read().await.keys().copied().collect()
+    }
 }
 
 pub async fn route_inbound_peer_by_handshake<S>(
@@ -105,6 +110,55 @@ where
         })
         .await
         .map_err(Into::into)
+}
+
+async fn route_inbound_tcp_peer(
+    stream: TcpStream,
+    remote_address: SocketAddr,
+    router: &InboundPeerRouter,
+    handshake_timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let plaintext = tokio::time::timeout(handshake_timeout, detect_plaintext_handshake(&stream))
+        .await
+        .map_err(|_| "inbound peer protocol detection timed out")??;
+    if plaintext {
+        return route_inbound_peer_by_handshake(stream, remote_address, router, handshake_timeout)
+            .await;
+    }
+    let info_hashes = router.registered_info_hashes().await;
+    let (matched_info_hash, mut stream) =
+        tokio::time::timeout(handshake_timeout, accept_mse(stream, &info_hashes))
+            .await
+            .map_err(|_| "inbound MSE handshake timed out")??;
+    let handshake = read_handshake_with_timeout(&mut stream, handshake_timeout).await?;
+    if handshake.info_hash != matched_info_hash {
+        return Err("MSE SKEY does not match the encrypted BitTorrent handshake".into());
+    }
+    router
+        .route(RoutedInboundPeer {
+            stream: PeerTransport::MseTcp(Box::new(stream)),
+            remote_address,
+            handshake,
+        })
+        .await
+        .map_err(Into::into)
+}
+
+async fn detect_plaintext_handshake(stream: &TcpStream) -> Result<bool, Box<dyn Error>> {
+    let mut encoded = [0; HANDSHAKE_LENGTH];
+    loop {
+        let length = stream.peek(&mut encoded).await?;
+        if length == 0 {
+            return Err("inbound peer closed before protocol detection".into());
+        }
+        if encoded[0] != crate::peer::handshake::PROTOCOL_NAME.len() as u8 {
+            return Ok(false);
+        }
+        if length == HANDSHAKE_LENGTH {
+            return Ok(Handshake::decode(&encoded).is_ok());
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 struct SharedPeerListenerInner {
@@ -206,8 +260,7 @@ async fn run_shared_peer_listener(
         let router = router.clone();
         tokio::spawn(async move {
             if let Err(error) =
-                route_inbound_peer_by_handshake(stream, remote_address, &router, handshake_timeout)
-                    .await
+                route_inbound_tcp_peer(stream, remote_address, &router, handshake_timeout).await
             {
                 tracing::warn!(peer = %remote_address, %error, "shared inbound peer routing failed");
             }
@@ -3588,7 +3641,9 @@ pub async fn download_v2_from_peer(
     file: &mut V2FileManager,
     config: V2PeerDownloadConfig,
 ) -> Result<(Handshake, PeerSessionStats), Box<dyn Error>> {
-    let stream = connector.connect(remote, config.connection_timeout).await?;
+    let stream = connector
+        .connect_for_torrent(remote, config.connection_timeout, config.wire_info_hash)
+        .await?;
     download_v2_stream(stream, file, config).await
 }
 
@@ -3792,6 +3847,46 @@ mod tests {
     const INFO_HASH: [u8; 20] = [0x11; 20];
     const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
     const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+    #[tokio::test]
+    async fn protocol_detection_accepts_a_complete_plaintext_handshake() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(
+                    &Handshake {
+                        reserved: [0; 8],
+                        info_hash: INFO_HASH,
+                        peer_id: LOCAL_PEER_ID,
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+
+        assert!(detect_plaintext_handshake(&stream).await.unwrap());
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protocol_detection_does_not_trust_only_the_first_length_byte() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut encrypted_prefix = [0x44; HANDSHAKE_LENGTH];
+            encrypted_prefix[0] = crate::peer::handshake::PROTOCOL_NAME.len() as u8;
+            stream.write_all(&encrypted_prefix).await.unwrap();
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+
+        assert!(!detect_plaintext_handshake(&stream).await.unwrap());
+        client.await.unwrap();
+    }
 
     #[tokio::test]
     async fn inbound_peer_router_dispatches_by_raw_info_hash() {
@@ -4024,6 +4119,45 @@ mod tests {
 
         assert_eq!(first.recv().await.unwrap().handshake.info_hash, [1; 20]);
         assert_eq!(second.recv().await.unwrap().handshake.info_hash, [2; 20]);
+    }
+
+    #[tokio::test]
+    async fn shared_peer_listener_detects_mse_and_routes_encrypted_handshake() {
+        let listener = SharedPeerListener::bind(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[0],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let info_hash = [0x51; 20];
+        let peer_id = [0x52; 20];
+        let mut routed = listener.register(info_hash, 1).await.unwrap();
+
+        let client = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut stream = crate::encryption::initiate_mse(stream, info_hash)
+                .await
+                .unwrap();
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+
+        let routed = tokio::time::timeout(Duration::from_secs(2), routed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routed.handshake.info_hash, info_hash);
+        assert_eq!(routed.handshake.peer_id, peer_id);
+        assert!(matches!(routed.stream, PeerTransport::MseTcp(_)));
+        client.await.unwrap();
     }
 
     #[tokio::test]

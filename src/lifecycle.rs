@@ -641,7 +641,7 @@ fn spawn_outbound_connect(
                     return Err("peer id matches local peer id".to_string());
                 }
                 let stream = connector
-                    .connect(address, connection_timeout)
+                    .connect_for_torrent(address, connection_timeout, info_hash)
                     .await
                     .map_err(|error| error.to_string())?;
                 crate::peer::session::establish_outbound_peer_session_with_hash_upgrade_policy(

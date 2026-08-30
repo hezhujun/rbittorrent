@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
+use crate::encryption::{MseEncryptedStream, initiate_mse};
 use crate::peer::session::{InboundPeerRouter, route_inbound_peer_by_handshake};
 use crate::utp::{
     UtpError, UtpListenerHandle, UtpStream, accept_incoming_syn_via_listener,
@@ -132,6 +133,7 @@ pub struct OutboundPeerConnector {
     policy: OutboundTransportPolicy,
     utp: Option<SharedUtpService>,
     utp_receive_window: u32,
+    mse_enabled: bool,
 }
 
 impl OutboundPeerConnector {
@@ -140,6 +142,7 @@ impl OutboundPeerConnector {
             policy: OutboundTransportPolicy::TcpOnly,
             utp: None,
             utp_receive_window: 0,
+            mse_enabled: false,
         }
     }
 
@@ -148,6 +151,7 @@ impl OutboundPeerConnector {
             policy: OutboundTransportPolicy::UtpOnly,
             utp: Some(utp),
             utp_receive_window: receive_window,
+            mse_enabled: false,
         }
     }
 
@@ -156,7 +160,17 @@ impl OutboundPeerConnector {
             policy: OutboundTransportPolicy::UtpThenTcp,
             utp: Some(utp),
             utp_receive_window: receive_window,
+            mse_enabled: false,
         }
+    }
+
+    pub fn with_mse(mut self, enabled: bool) -> Self {
+        self.mse_enabled = enabled;
+        self
+    }
+
+    pub fn mse_enabled(&self) -> bool {
+        self.mse_enabled
     }
 
     pub fn policy(&self) -> OutboundTransportPolicy {
@@ -192,6 +206,35 @@ impl OutboundPeerConnector {
         }
     }
 
+    pub async fn connect_for_torrent(
+        &self,
+        remote: SocketAddr,
+        timeout: Duration,
+        info_hash: [u8; 20],
+    ) -> std::io::Result<PeerTransport> {
+        if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
+            return self.connect(remote, timeout).await;
+        }
+        let encrypted: std::io::Result<PeerTransport> = async {
+            let stream = connect_tcp_stream(remote, timeout).await?;
+            let stream = tokio::time::timeout(timeout, initiate_mse(stream, info_hash))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "MSE handshake timed out")
+                })??;
+            Ok(PeerTransport::MseTcp(Box::new(stream)))
+        }
+        .await;
+        match encrypted {
+            Ok(stream) => Ok(stream),
+            Err(mse_error) => self.connect(remote, timeout).await.map_err(|fallback_error| {
+                std::io::Error::other(format!(
+                    "MSE TCP connect failed: {mse_error}; plaintext fallback failed: {fallback_error}"
+                ))
+            }),
+        }
+    }
+
     async fn connect_utp(
         &self,
         remote: SocketAddr,
@@ -213,18 +256,24 @@ impl OutboundPeerConnector {
 }
 
 async fn connect_tcp(remote: SocketAddr, timeout: Duration) -> std::io::Result<PeerTransport> {
-    let stream = tokio::time::timeout(timeout, TcpStream::connect(remote))
+    Ok(PeerTransport::Tcp(
+        connect_tcp_stream(remote, timeout).await?,
+    ))
+}
+
+async fn connect_tcp_stream(remote: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(timeout, TcpStream::connect(remote))
         .await
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "peer connection timed out")
-        })??;
-    Ok(PeerTransport::Tcp(stream))
+        })?
 }
 
 /// A connected byte stream that can carry the BitTorrent peer wire protocol.
 #[derive(Debug)]
 pub enum PeerTransport {
     Tcp(TcpStream),
+    MseTcp(Box<MseEncryptedStream<TcpStream>>),
     Utp(UtpStream),
 }
 
@@ -248,6 +297,7 @@ impl AsyncRead for PeerTransport {
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_read(context, buffer),
+            Self::MseTcp(stream) => Pin::new(stream).poll_read(context, buffer),
             Self::Utp(stream) => Pin::new(stream).poll_read(context, buffer),
         }
     }
@@ -261,6 +311,7 @@ impl AsyncWrite for PeerTransport {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_write(context, buffer),
+            Self::MseTcp(stream) => Pin::new(stream).poll_write(context, buffer),
             Self::Utp(stream) => Pin::new(stream).poll_write(context, buffer),
         }
     }
@@ -268,6 +319,7 @@ impl AsyncWrite for PeerTransport {
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_flush(context),
+            Self::MseTcp(stream) => Pin::new(stream).poll_flush(context),
             Self::Utp(stream) => Pin::new(stream).poll_flush(context),
         }
     }
@@ -275,6 +327,7 @@ impl AsyncWrite for PeerTransport {
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::MseTcp(stream) => Pin::new(stream).poll_shutdown(context),
             Self::Utp(stream) => Pin::new(stream).poll_shutdown(context),
         }
     }
@@ -286,6 +339,13 @@ impl AsyncWrite for PeerTransport {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(context, buffers),
+            Self::MseTcp(stream) => {
+                if let Some(first) = buffers.iter().find(|buffer| !buffer.is_empty()) {
+                    Pin::new(stream).poll_write(context, first)
+                } else {
+                    Poll::Ready(Ok(0))
+                }
+            }
             Self::Utp(stream) => Pin::new(stream).poll_write_vectored(context, buffers),
         }
     }
@@ -293,7 +353,70 @@ impl AsyncWrite for PeerTransport {
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Tcp(stream) => stream.is_write_vectored(),
+            Self::MseTcp(_) => false,
             Self::Utp(stream) => stream.is_write_vectored(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn mse_connector_wraps_real_tcp_stream_bidirectionally() {
+        let info_hash = [0x41; 20];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut stream) = crate::encryption::accept_mse(stream, &[info_hash])
+                .await
+                .unwrap();
+            let mut request = [0; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"hello");
+            stream.write_all(b"world").await.unwrap();
+        });
+
+        let connector = OutboundPeerConnector::tcp_only().with_mse(true);
+        let mut stream = connector
+            .connect_for_torrent(address, Duration::from_secs(2), info_hash)
+            .await
+            .unwrap();
+        assert!(matches!(stream, PeerTransport::MseTcp(_)));
+        stream.write_all(b"hello").await.unwrap();
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"world");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mse_connector_reconnects_plaintext_after_encrypted_rejection() {
+        let info_hash = [0x42; 20];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut rejected, _) = listener.accept().await.unwrap();
+            let mut first = [0; 1];
+            rejected.read_exact(&mut first).await.unwrap();
+            drop(rejected);
+            let (mut plaintext, _) = listener.accept().await.unwrap();
+            let mut request = [0; 5];
+            plaintext.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"plain");
+        });
+
+        let connector = OutboundPeerConnector::tcp_only().with_mse(true);
+        let mut stream = connector
+            .connect_for_torrent(address, Duration::from_secs(2), info_hash)
+            .await
+            .unwrap();
+        assert!(matches!(stream, PeerTransport::Tcp(_)));
+        stream.write_all(b"plain").await.unwrap();
+        server.await.unwrap();
     }
 }

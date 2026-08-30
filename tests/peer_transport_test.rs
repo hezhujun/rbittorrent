@@ -1,6 +1,8 @@
 use std::time::Duration;
 use std::{net::Ipv4Addr, net::Ipv6Addr, sync::Arc};
+use std::{path::PathBuf, process::Stdio};
 
+use rbittorrent::peer::handshake::Handshake;
 use rbittorrent::peer::message::PeerMessage;
 use rbittorrent::peer::session::PeerSession;
 use rbittorrent::peer::state::PeerState;
@@ -38,6 +40,104 @@ async fn tcp_peer_transport_runs_the_shared_peer_session() {
 
     assert_eq!(session.receive_next().await.unwrap(), PeerMessage::Unchoke);
     peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn mse_tcp_runs_bittorrent_handshake_and_shared_peer_session() {
+    let info_hash = [0x61; 20];
+    let local_peer_id = [0x62; 20];
+    let remote_peer_id = [0x63; 20];
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut stream) = rbittorrent::encryption::accept_mse(stream, &[info_hash])
+            .await
+            .unwrap();
+        let handshake = Handshake::read_from(&mut stream).await.unwrap();
+        assert_eq!(handshake.info_hash, info_hash);
+        assert_eq!(handshake.peer_id, local_peer_id);
+        Handshake {
+            reserved: [0; 8],
+            info_hash,
+            peer_id: remote_peer_id,
+        }
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        PeerMessage::Unchoke.write_to(&mut stream).await.unwrap();
+    });
+
+    let connector = OutboundPeerConnector::tcp_only().with_mse(true);
+    let mut transport = connector
+        .connect_for_torrent(address, Duration::from_secs(2), info_hash)
+        .await
+        .unwrap();
+    assert!(matches!(transport, PeerTransport::MseTcp(_)));
+    Handshake {
+        reserved: [0; 8],
+        info_hash,
+        peer_id: local_peer_id,
+    }
+    .write_to(&mut transport)
+    .await
+    .unwrap();
+    let response = Handshake::read_from(&mut transport).await.unwrap();
+    assert_eq!(response.peer_id, remote_peer_id);
+    let mut session = PeerSession::new(transport, PeerState::default(), 64, Duration::from_secs(1));
+    assert_eq!(session.receive_next().await.unwrap(), PeerMessage::Unchoke);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the local WebTorrent bittorrent-protocol dependency"]
+async fn mse_interoperates_with_webtorrent_bittorrent_protocol() {
+    let info_hash = [0x64; 20];
+    let local_peer_id = *b"-RB0001-MSE-INTEROP1";
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/mse-lab/webtorrent-initiator.mjs");
+    let child = tokio::process::Command::new("node")
+        .arg(script)
+        .arg(address.ip().to_string())
+        .arg(address.port().to_string())
+        .arg(hex::encode(info_hash))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start WebTorrent MSE initiator");
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let (matched, mut stream) = rbittorrent::encryption::accept_mse(stream, &[info_hash])
+        .await
+        .unwrap();
+    assert_eq!(matched, info_hash);
+    let handshake = Handshake::read_from(&mut stream).await.unwrap();
+    assert_eq!(handshake.info_hash, info_hash);
+    Handshake {
+        reserved: [0; 8],
+        info_hash,
+        peer_id: local_peer_id,
+    }
+    .write_to(&mut stream)
+    .await
+    .unwrap();
+    assert_eq!(
+        PeerMessage::read_from(&mut stream, 64).await.unwrap(),
+        PeerMessage::Unchoke
+    );
+    drop(stream);
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("WebTorrent MSE probe timed out")
+        .expect("wait for WebTorrent MSE probe");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "mse-webtorrent-interop-ok"
+    );
 }
 
 #[tokio::test]
