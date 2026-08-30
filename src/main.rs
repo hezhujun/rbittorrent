@@ -3,11 +3,10 @@ use std::path::PathBuf;
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
-use rbittorrent::magnet::MagnetDocument;
-use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
 
 mod cli;
 mod port_mapping;
+mod source;
 mod v1_cli;
 mod v2_cli;
 
@@ -15,6 +14,7 @@ use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
 use port_mapping::PortMappingOptions;
+use source::{CliSource, classify};
 use v1_cli::{V1PeerNetworkOptions, run_v1_cli};
 use v2_cli::{V2PeerNetworkOptions, run_v2_cli};
 
@@ -75,18 +75,16 @@ async fn run(
     });
 
     println!("download started; press Ctrl-C to stop");
-    let v2_magnet = if source.starts_with("magnet:") {
-        match MagnetDocument::parse(&source)? {
-            MagnetDocument::V2(magnet) => Some(magnet),
-            MagnetDocument::V1(_) | MagnetDocument::Hybrid { .. } => None,
-        }
-    } else {
-        None
-    };
-    if v2_magnet.is_some() || local_torrent_version(&source).await? == Some(MetainfoVersion::V2) {
+    let source_kind = classify(&source).await?;
+    if let CliSource::V2Torrent | CliSource::V2Magnet(_) = &source_kind {
+        let v2_magnet = match &source_kind {
+            CliSource::V2Magnet(magnet) => Some(magnet),
+            CliSource::V2Torrent => None,
+            CliSource::V1Compatible => unreachable!(),
+        };
         return run_v2_cli(
             &source,
-            v2_magnet.as_ref(),
+            v2_magnet,
             &download_directory,
             dht_seeds6,
             dht_bootstrap_hosts,
@@ -114,74 +112,9 @@ async fn run(
     .await
 }
 
-async fn local_torrent_version(
-    source: &str,
-) -> Result<Option<MetainfoVersion>, Box<dyn std::error::Error>> {
-    if source.starts_with("magnet:") {
-        return Ok(None);
-    }
-    let encoded = tokio::fs::read(source).await?;
-    Ok(Some(match MetainfoDocument::parse(&encoded)? {
-        MetainfoDocument::V1 { .. } => MetainfoVersion::V1,
-        MetainfoDocument::V2 { .. } => MetainfoVersion::V2,
-        MetainfoDocument::Hybrid { .. } => MetainfoVersion::V1,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbittorrent::bencode::BencodeValue;
-    use rbittorrent::metainfo::calculate_v2_file_root;
-    use std::collections::BTreeMap;
-
-    #[tokio::test]
-    async fn local_torrent_version_routes_v2_without_treating_magnet_as_a_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("v2.torrent");
-        let data = b"x";
-        let root = calculate_v2_file_root(data).unwrap();
-        let encoded = BencodeValue::Dict(BTreeMap::from([
-            (
-                b"info".to_vec(),
-                BencodeValue::Dict(BTreeMap::from([
-                    (
-                        b"file tree".to_vec(),
-                        BencodeValue::Dict(BTreeMap::from([(
-                            b"x".to_vec(),
-                            BencodeValue::Dict(BTreeMap::from([(
-                                Vec::new(),
-                                BencodeValue::Dict(BTreeMap::from([
-                                    (b"length".to_vec(), BencodeValue::Integer(1)),
-                                    (b"pieces root".to_vec(), BencodeValue::String(root.to_vec())),
-                                ])),
-                            )])),
-                        )])),
-                    ),
-                    (b"meta version".to_vec(), BencodeValue::Integer(2)),
-                    (b"name".to_vec(), BencodeValue::String(b"x".to_vec())),
-                    (b"piece length".to_vec(), BencodeValue::Integer(16 * 1024)),
-                ])),
-            ),
-            (
-                b"piece layers".to_vec(),
-                BencodeValue::Dict(BTreeMap::new()),
-            ),
-        ]))
-        .encode();
-        tokio::fs::write(&path, encoded).await.unwrap();
-
-        assert_eq!(
-            local_torrent_version(path.to_str().unwrap()).await.unwrap(),
-            Some(MetainfoVersion::V2)
-        );
-        assert_eq!(
-            local_torrent_version("magnet:?xt=urn:btih:hash")
-                .await
-                .unwrap(),
-            None
-        );
-    }
 
     #[test]
     fn command_requires_source_and_download_directory() {
