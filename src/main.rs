@@ -1,24 +1,21 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::dht::compact::CompactNode6;
 use rbittorrent::logging;
 use rbittorrent::magnet::MagnetDocument;
 use rbittorrent::metainfo::{MetainfoDocument, MetainfoVersion};
-use rbittorrent::torrent_runner::{
-    DhtRuntimeConfig, prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
-};
-use tokio::net::UdpSocket;
 
 mod cli;
 mod port_mapping;
+mod v1_cli;
 mod v2_cli;
 
 use cli::parse_arguments;
 #[cfg(test)]
 use cli::{CliArguments, parse_dht_bootstrap_host, parse_dht_seed6, parse_tracker_source};
-use port_mapping::{PortMappingOptions, open_if_enabled, run_with_mapping};
+use port_mapping::PortMappingOptions;
+use v1_cli::{V1PeerNetworkOptions, run_v1_cli};
 use v2_cli::{V2PeerNetworkOptions, run_v2_cli};
 
 #[tokio::main]
@@ -102,67 +99,19 @@ async fn run(
         )
         .await;
     }
-    let mut prepared = if dht_seeds6.is_empty() && dht_bootstrap_hosts.is_empty() {
-        rbittorrent::torrent_runner::prepare_torrent_with_tracker_sources(
-            source,
-            download_directory,
+    run_v1_cli(
+        source,
+        download_directory,
+        dht_seeds6,
+        dht_bootstrap_hosts,
+        V1PeerNetworkOptions {
             tracker_source_ips,
-        )
-        .await?
-    } else {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        prepare_torrent_with_dht_and_tracker_sources(
-            source,
-            download_directory,
-            Some(DhtRuntimeConfig {
-                socket,
-                seeds: Vec::new(),
-                seeds6: dht_seeds6,
-                bootstrap_hosts: dht_bootstrap_hosts,
-                query_timeout: Duration::from_secs(5),
-            }),
-            tracker_source_ips,
-        )
-        .await?
-    };
-    prepared.input.outbound_connector = prepared.input.outbound_connector.with_mse(mse_enabled);
-    let mapping = open_if_enabled(port_mapping, prepared.listener_address.port()).await;
-    let result = run_with_mapping(mapping, run_prepared_torrent(prepared, shutdown)).await;
-    let result = result?;
-    println!("info hash: {}", hex::encode(result.info_hash));
-    println!("peer listener: {}", result.listener_address);
-    let peer_service = result.peer_service;
-    let outbound_failures = result.outbound_failures;
-
-    let file = &peer_service.shared.lock().await.file_manager;
-    println!(
-        "stopped: downloaded {}/{} bytes, verified {}/{} pieces",
-        file.downloaded,
-        file.total_size,
-        file.verified_pieces
-            .iter()
-            .filter(|verified| **verified)
-            .count(),
-        file.verified_pieces.len()
-    );
-    tracing::info!(
-        downloaded = file.downloaded,
-        total_size = file.total_size,
-        verified_pieces = file
-            .verified_pieces
-            .iter()
-            .filter(|verified| **verified)
-            .count(),
-        total_pieces = file.verified_pieces.len(),
-        "download stopped"
-    );
-    for failure in outbound_failures {
-        eprintln!(
-            "peer {}:{} failed: {}",
-            failure.peer.ip, failure.peer.port, failure.error
-        );
-    }
-    Ok(())
+            port_mapping,
+            mse_enabled,
+        },
+        shutdown,
+    )
+    .await
 }
 
 async fn local_torrent_version(
