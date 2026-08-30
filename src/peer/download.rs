@@ -211,7 +211,7 @@ impl PieceDownloadPlan {
                 .checked_add(u64::try_from(block.len())?)
                 .ok_or("received byte count overflow")?;
         }
-        let Some(piece) = self.assembler.assembled_piece() else {
+        let Some(piece) = self.assembler.take_assembled_piece() else {
             return Ok(None);
         };
         if !self.expected_hash.verify(&piece)? {

@@ -35,12 +35,13 @@ pub struct BlockRequest {
 #[derive(Debug)]
 struct BlockSlot {
     request: BlockRequest,
-    data: Option<Vec<u8>>,
+    received: bool,
 }
 
 #[derive(Debug)]
 pub struct PieceAssembler {
     piece_index: u32,
+    piece: Option<Vec<u8>>,
     blocks: Vec<BlockSlot>,
 }
 
@@ -50,11 +51,12 @@ impl PieceAssembler {
             .into_iter()
             .map(|request| BlockSlot {
                 request,
-                data: None,
+                received: false,
             })
             .collect();
         Ok(Self {
             piece_index,
+            piece: Some(vec![0; usize::try_from(piece_length)?]),
             blocks,
         })
     }
@@ -80,27 +82,39 @@ impl PieceAssembler {
         if block.len() != usize::try_from(slot.request.length)? {
             return Err("piece block length does not match request".into());
         }
-        if slot.data.is_some() {
+        if slot.received {
             return Ok(());
         }
 
-        slot.data = Some(block.clone());
+        let begin = usize::try_from(slot.request.begin)?;
+        let end = begin + block.len();
+        self.piece
+            .as_mut()
+            .ok_or("assembled piece has already been taken")?[begin..end]
+            .copy_from_slice(block);
+        slot.received = true;
         Ok(())
     }
 
     pub fn assembled_piece(&self) -> Option<Vec<u8>> {
-        let mut piece = Vec::new();
-        for slot in &self.blocks {
-            piece.extend_from_slice(slot.data.as_ref()?);
+        if self.blocks.iter().any(|slot| !slot.received) {
+            return None;
         }
-        Some(piece)
+        self.piece.clone()
+    }
+
+    pub fn take_assembled_piece(&mut self) -> Option<Vec<u8>> {
+        if self.blocks.iter().any(|slot| !slot.received) {
+            return None;
+        }
+        self.piece.take()
     }
 
     pub fn is_block_missing(&self, begin: u32) -> bool {
         self.blocks
             .iter()
             .find(|slot| slot.request.begin == begin)
-            .is_some_and(|slot| slot.data.is_none())
+            .is_some_and(|slot| !slot.received)
     }
 }
 
@@ -315,6 +329,22 @@ mod tests {
         };
         assembler.apply_piece_message(&duplicate).unwrap();
         assert_eq!(assembler.assembled_piece(), Some(vec![1; 3]));
+    }
+
+    #[test]
+    fn completed_piece_buffer_can_be_taken_only_once() {
+        let mut assembler = PieceAssembler::new(7, 3).unwrap();
+        assembler
+            .apply_piece_message(&PeerMessage::Piece {
+                piece_index: 7,
+                begin: 0,
+                block: vec![1, 2, 3],
+            })
+            .unwrap();
+
+        assert_eq!(assembler.take_assembled_piece(), Some(vec![1, 2, 3]));
+        assert_eq!(assembler.take_assembled_piece(), None);
+        assert_eq!(assembler.assembled_piece(), None);
     }
 
     #[test]

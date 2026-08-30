@@ -363,6 +363,8 @@ pub struct PeerSession<S> {
     message_timeout: Duration,
 }
 
+const STANDARD_PIECE_FRAME_LENGTH: usize = 4 + 9 + BLOCK_LENGTH as usize;
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct PeerSessionStats {
     pub received_messages: u64,
@@ -630,7 +632,11 @@ where
             last_pex_sent_at: None,
             received_peer_message: false,
             sent_peer_message: false,
-            receive_buffer: Vec::new(),
+            receive_buffer: Vec::with_capacity(
+                max_message_length
+                    .saturating_add(4)
+                    .min(STANDARD_PIECE_FRAME_LENGTH),
+            ),
             receive_deadline: None,
             max_message_length,
             message_timeout,
@@ -3847,6 +3853,25 @@ mod tests {
     const INFO_HASH: [u8; 20] = [0x11; 20];
     const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
     const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+    #[test]
+    fn peer_session_preallocates_one_standard_piece_frame_with_limit_cap() {
+        let (stream, _) = tokio::io::duplex(1);
+        let standard = PeerSession::new(
+            stream,
+            PeerState::default(),
+            1024 * 1024,
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            standard.receive_buffer.capacity(),
+            STANDARD_PIECE_FRAME_LENGTH
+        );
+
+        let (stream, _) = tokio::io::duplex(1);
+        let limited = PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(1));
+        assert_eq!(limited.receive_buffer.capacity(), 68);
+    }
 
     #[tokio::test]
     async fn protocol_detection_accepts_a_complete_plaintext_handshake() {
