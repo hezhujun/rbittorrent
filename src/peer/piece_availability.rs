@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 
 pub fn encode_bitfield(pieces: &[bool]) -> Vec<u8> {
@@ -13,6 +14,62 @@ pub fn encode_bitfield(pieces: &[bool]) -> Vec<u8> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PeerPieceAvailability {
     pieces: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct PieceAvailabilityCounts {
+    counts: Vec<usize>,
+    peers: BTreeMap<u64, PeerPieceAvailability>,
+}
+
+impl PieceAvailabilityCounts {
+    pub(crate) fn new(piece_count: usize) -> Self {
+        Self {
+            counts: vec![0; piece_count],
+            peers: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn update_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<(), Box<dyn Error>> {
+        if availability.pieces.len() != self.counts.len() {
+            return Err("peer availability and count lengths must match".into());
+        }
+        let previous = self.peers.get(&peer_id);
+        let mut updated_counts = self.counts.clone();
+        for (index, has_piece) in availability.pieces.iter().copied().enumerate() {
+            let previously_had_piece = previous.is_some_and(|peer| peer.pieces[index]);
+            match (previously_had_piece, has_piece) {
+                (false, true) => {
+                    updated_counts[index] = updated_counts[index]
+                        .checked_add(1)
+                        .ok_or("piece availability count overflow")?;
+                }
+                (true, false) => updated_counts[index] -= 1,
+                _ => {}
+            }
+        }
+        self.counts = updated_counts;
+        self.peers.insert(peer_id, availability.clone());
+        Ok(())
+    }
+
+    pub(crate) fn remove_peer(&mut self, peer_id: u64) {
+        if let Some(peer) = self.peers.remove(&peer_id) {
+            for (count, has_piece) in self.counts.iter_mut().zip(peer.pieces) {
+                if has_piece {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn counts(&self) -> &[usize] {
+        &self.counts
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -55,6 +112,59 @@ impl PieceClaims {
         });
         if let Some(piece_index) = next {
             self.claimed[piece_index] = true;
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn claim_selected(
+        &mut self,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+        peer_copies: Option<&[usize]>,
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        match peer_copies {
+            Some(peer_copies) => self.claim_rarest_selected(peer, selected, peer_copies),
+            None => self.claim_next_selected(peer, selected),
+        }
+    }
+
+    /// Claims the least replicated eligible piece, using its index to break ties.
+    /// `peer_copies` counts known peers with each piece, including `peer` itself.
+    /// The caller must provide a snapshot consistent with this peer's availability.
+    pub fn claim_rarest_selected(
+        &mut self,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+        peer_copies: &[usize],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        if peer.pieces.len() != self.completed.len() {
+            return Err("piece claim and peer piece counts must match".into());
+        }
+        if selected.len() != self.completed.len() {
+            return Err("selected and completed piece counts must match".into());
+        }
+        if peer_copies.len() != self.completed.len() {
+            return Err("availability and completed piece counts must match".into());
+        }
+        if peer
+            .pieces
+            .iter()
+            .zip(peer_copies)
+            .any(|(has_piece, copies)| *has_piece && *copies == 0)
+        {
+            return Err("available peer piece must have a nonzero copy count".into());
+        }
+
+        let next = (0..self.completed.len())
+            .filter(|&index| {
+                selected[index]
+                    && peer.pieces[index]
+                    && !self.completed[index]
+                    && !self.claimed[index]
+            })
+            .min_by_key(|&index| (peer_copies[index], index));
+        if let Some(index) = next {
+            self.claimed[index] = true;
         }
         Ok(next)
     }
@@ -243,6 +353,47 @@ mod tests {
     }
 
     #[test]
+    fn availability_counts_replace_peer_snapshots_without_double_counting() {
+        let mut counts = PieceAvailabilityCounts::new(3);
+        let mut first = PeerPieceAvailability::new(3);
+        first.apply_bitfield(&[0b1100_0000]).unwrap();
+        counts.update_peer(7, &first).unwrap();
+        counts.update_peer(7, &first).unwrap();
+        assert_eq!(counts.counts(), &[1, 1, 0]);
+
+        first.apply_have(2).unwrap();
+        counts.update_peer(7, &first).unwrap();
+        let mut second = PeerPieceAvailability::new(3);
+        second.apply_bitfield(&[0b1010_0000]).unwrap();
+        counts.update_peer(8, &second).unwrap();
+        assert_eq!(counts.counts(), &[2, 1, 2]);
+    }
+
+    #[test]
+    fn availability_counts_remove_each_peer_once() {
+        let mut counts = PieceAvailabilityCounts::new(2);
+        let mut peer = PeerPieceAvailability::new(2);
+        peer.apply_bitfield(&[0b1100_0000]).unwrap();
+        counts.update_peer(4, &peer).unwrap();
+
+        counts.remove_peer(4);
+        counts.remove_peer(4);
+        assert_eq!(counts.counts(), &[0, 0]);
+    }
+
+    #[test]
+    fn availability_counts_reject_wrong_piece_count_without_mutation() {
+        let mut counts = PieceAvailabilityCounts::new(2);
+        let peer = PeerPieceAvailability::new(1);
+
+        assert_eq!(
+            counts.update_peer(1, &peer).unwrap_err().to_string(),
+            "peer availability and count lengths must match"
+        );
+        assert_eq!(counts.counts(), &[0, 0]);
+    }
+
+    #[test]
     fn selects_lowest_piece_that_peer_has_and_local_lacks() {
         let mut availability = PeerPieceAvailability::new(5);
         availability.apply_bitfield(&[0b0111_0000]).unwrap();
@@ -270,6 +421,118 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "local and peer piece counts must match"
+        );
+    }
+
+    #[test]
+    fn rarest_claim_prefers_fewer_copies_and_breaks_ties_by_index() {
+        let mut peer = PeerPieceAvailability::new(3);
+        peer.apply_bitfield(&[0b1110_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false; 3]);
+        let copies = [5, 1, 1];
+
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true; 3], &copies)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true; 3], &copies)
+                .unwrap(),
+            Some(2)
+        );
+        claims.release(1).unwrap();
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true; 3], &copies)
+                .unwrap(),
+            Some(1)
+        );
+        claims.complete(1).unwrap();
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true; 3], &copies)
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true; 3], &copies)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn rarest_claim_filters_unavailable_unselected_completed_and_claimed_pieces() {
+        let mut peer = PeerPieceAvailability::new(5);
+        peer.apply_bitfield(&[0b0111_1000]).unwrap();
+        let mut claims = PieceClaims::new(&[false, false, true, false, false]);
+        assert_eq!(
+            claims
+                .claim_next_selected(&peer, &[false, false, false, true, false])
+                .unwrap(),
+            Some(3)
+        );
+
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true, false, true, true, true], &[0, 1, 1, 1, 9])
+                .unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&peer, &[true, false, true, true, true], &[0, 1, 1, 1, 9])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn rarest_claim_rejects_invalid_snapshots_without_mutating_claims() {
+        let mut peer = PeerPieceAvailability::new(2);
+        peer.apply_bitfield(&[0b1100_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false; 2]);
+        let before = claims.clone();
+
+        for (selected, copies) in [
+            (&[true][..], &[1, 1][..]),
+            (&[true, true][..], &[1][..]),
+            (&[true, true][..], &[1, 0][..]),
+        ] {
+            assert!(
+                claims
+                    .claim_rarest_selected(&peer, selected, copies)
+                    .is_err()
+            );
+            assert_eq!(claims, before);
+        }
+        assert!(
+            claims
+                .claim_rarest_selected(&PeerPieceAvailability::new(1), &[true; 2], &[1; 2])
+                .is_err()
+        );
+        assert_eq!(claims, before);
+    }
+
+    #[test]
+    fn rarest_claim_handles_empty_torrents_and_peers_without_pieces() {
+        let mut claims = PieceClaims::new(&[]);
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&PeerPieceAvailability::new(0), &[], &[])
+                .unwrap(),
+            None
+        );
+        let mut claims = PieceClaims::new(&[false; 2]);
+        assert_eq!(
+            claims
+                .claim_rarest_selected(&PeerPieceAvailability::new(2), &[true; 2], &[0; 2])
+                .unwrap(),
+            None
         );
     }
 

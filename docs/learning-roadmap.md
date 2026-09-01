@@ -885,7 +885,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 ## 暂缓的优化清单
 
 - 更大的读缓冲、并行哈希和内存预分配策略。
-- 多 peer 并行调度、稀有优先、endgame 优化。
+- 多 peer 会话并发和排他 claim 已具备；稀有优先、endgame 按第四阶段逐步实现。
 - 错误类型统一、模块重构和公共 API 美化。
 - 清理严格 `cargo clippy --all-targets -- -D warnings` 报告的历史 lint；当前包含旧模块的类型复杂度、参数数量、可简化控制流和 API 风格提示，不在 BEP 9 收尾中穿插重构。
 - 数据库/更复杂的任务持久化。
@@ -968,6 +968,16 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 增加环境变量驱动的 ignored 公网 BEP 52 实战入口：显式要求 v2/hybrid magnet、目标相对路径和预期 SHA-256，最多等待 10 分钟并只在最终文件摘要一致时通过；仓库不写死不稳定或版权不明确的公共资源。
 - [x] 使用 libtorrent 2.1.1 独立生成并做种 98,377 字节 hybrid fixture，rbittorrent 从双 topic magnet 经真实 TCP 完成 BEP 9 metadata、v1→v2 handshake upgrade、7-piece hash layer、双哈希校验和落盘，约 6 秒完成且 SHA-256 为 `aeb742409b0cd311b587744d4a3e44431840cb98fa749eb363233ca9088d28ac`。实战修复了升级 hash 校验、hash-layer session 接收早期 bitfield，以及 `proof_layers` 应为 Merkle 总层数减请求块层数三项互操作问题；可用 `tools/bep52-libtorrent-seed.py` 重复验证。
 - [x] 完成 BEP 52 分支最终严格回归：933 个 lib、8 个 CLI 与 44 个默认集成测试串行全部通过，共 985 个默认测试；4 个 ignored 实战分别覆盖 BEP 29 公网 peer、WebTorrent/`utp-native`、公网 DHT bootstrap 和环境变量驱动的 BEP 52 公网 magnet。严格 Clippy、格式与 diff 检查通过，纯 v2 与 hybrid 接入到此闭环。
+
+## 第四阶段计划：下载调度策略
+
+本阶段以已验证的性能优化提交 `bdf2e0a` 为基线，在独立分支 `codex/rarest-first` 推进。现有多 peer 并发和排他 claim 已具备，不重复实现。下面状态独立于第三阶段的历史记录。
+
+- [x] 实现稀有优先领取核心 `PieceClaims::claim_rarest_selected`：从当前 peer 拥有、用户选中、未完成且未领取的 piece 中，选择已知 peer 副本数最少者；同值暂按索引排序。统计必须包含当前 peer；长度错误、peer 声明拥有却统计为零均在写入 claim 前拒绝。沿用 `release`/`complete` 状态迁移。先新增 4 个测试确认缺少实现，再完成规则；piece availability 全部 15 个定向测试通过。尚未接入生产 session，不改变当前下载顺序或 wire 字节。
+- [x] 汇总各连接的 bitfield/have：每个 session 使用单调 ID 保存完整 availability 快照，启动时先登记握手阶段预读的 bitfield，后续 bitfield/have 以新快照替换旧快照，重复 have 不重复计数。正常断线、错误、shutdown 及 private tracker generation 切换均撤销该 session 最后快照；重复移除幂等、长度错误事务性拒绝。
+- [x] 将共享副本快照与 rarest-first claim 接入 v1/hybrid 的统一多 peer 生产 session。本地双 peer 测试中 A 拥有 0/2、B 拥有 0/1/2，B 解 choke 后首个 Request 稳定选择唯一稀有的 piece 1；重复 have 不改变结果，两连接退出后计数归零。纯 v2 当前为单 peer 串行 runner，不存在同时在线的稀有度比较集；其多 peer 化是后续独立功能，届时可直接复用本统计与 claim 规则。
+- [x] 完成 rarest-first 收尾：18 个 availability/claim 测试、135 个 peer session 定向测试通过；989 个 lib、18 个 CLI 与 45 个默认集成测试串行全部通过，共 1052 个，8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。rarest-first 功能至此闭环，下一项独立功能为 endgame。
+- [ ] 再独立设计 endgame 重复请求、首个有效 block 胜出和 cancel 清理。
 
 ## 第三阶段：集中重构与性能优化
 
