@@ -387,6 +387,14 @@ pub struct SharedDownloadState {
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
 }
 
+pub struct SharedV2DownloadState {
+    pub file_manager: V2FileManager,
+    pub claims: PieceClaims,
+    piece_availability: PieceAvailabilityCounts,
+    next_availability_id: u64,
+    completed_pieces: tokio::sync::broadcast::Sender<u32>,
+}
+
 #[derive(Debug)]
 pub struct PeerSessionTaskResult {
     pub remote_address: SocketAddr,
@@ -621,6 +629,54 @@ impl SharedDownloadState {
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
         }
+    }
+}
+
+impl SharedV2DownloadState {
+    pub fn new(file_manager: V2FileManager) -> Self {
+        let claims = PieceClaims::new(&file_manager.finished_pieces);
+        let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
+        let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            file_manager,
+            claims,
+            piece_availability,
+            next_availability_id: 0,
+            completed_pieces,
+        }
+    }
+
+    pub fn allocate_availability_id(&mut self) -> Result<u64, Box<dyn Error>> {
+        let id = self.next_availability_id;
+        self.next_availability_id = self
+            .next_availability_id
+            .checked_add(1)
+            .ok_or("v2 peer availability id overflow")?;
+        Ok(id)
+    }
+
+    pub fn update_peer_availability(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<(), Box<dyn Error>> {
+        self.piece_availability.update_peer(peer_id, availability)
+    }
+
+    pub fn remove_peer_availability(&mut self, peer_id: u64) {
+        self.piece_availability.remove_peer(peer_id);
+    }
+
+    pub fn piece_availability_counts(&self) -> &[usize] {
+        self.piece_availability.counts()
+    }
+
+    pub fn subscribe_completed_pieces(&self) -> tokio::sync::broadcast::Receiver<u32> {
+        self.completed_pieces.subscribe()
+    }
+
+    pub fn publish_completed_piece(&self, piece_index: u32) {
+        let _ = self.completed_pieces.send(piece_index);
     }
 }
 
@@ -7580,6 +7636,55 @@ mod tests {
                 length: second.len() as u32,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn shared_v2_download_state_owns_claims_availability_and_completion_events() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let pieces = [b"first".as_slice(), b"second".as_slice()];
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, piece)| MetainfoV2File {
+                        path: vec![format!("{index}.bin")],
+                        length: piece.len() as u64,
+                        pieces_root: calculate_v2_file_root(piece),
+                    })
+                    .collect(),
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file =
+            V2FileItem::new(metainfo, [0x46; 32], temp_dir.path().to_path_buf()).unwrap();
+        file.finished_pieces[0] = true;
+        file.verified_pieces[0] = true;
+        let mut shared = SharedV2DownloadState::new(V2FileManager::new(file));
+
+        assert_eq!(shared.allocate_availability_id().unwrap(), 0);
+        assert_eq!(shared.allocate_availability_id().unwrap(), 1);
+        let mut peer = PeerPieceAvailability::new(2);
+        peer.apply_bitfield(&[0b1100_0000]).unwrap();
+        shared.update_peer_availability(0, &peer).unwrap();
+        assert_eq!(shared.piece_availability_counts(), &[1, 1]);
+        assert_eq!(
+            shared
+                .claims
+                .claim_selected(&peer, &[true, true], Some(&[1, 1]))
+                .unwrap(),
+            Some(1)
+        );
+
+        let mut completed = shared.subscribe_completed_pieces();
+        shared.publish_completed_piece(1);
+        assert_eq!(completed.recv().await.unwrap(), 1);
     }
 
     #[tokio::test]

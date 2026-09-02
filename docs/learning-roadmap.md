@@ -987,7 +987,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从已完成的 endgame 基线 `1d38d06` 新建 `codex/v2-multi-peer`。目标是移除纯 v2 runner 的单 peer 串行限制，并复用现有 availability、rarest-first、claim 与 endgame 状态机。
 
 - [x] 扩展纯 v2 piece 领取入口，使其接受可选的共享副本计数：有计数时按 rarest-first 选择；普通 claim 耗尽时进入 endgame。原 `start_next_v2_claimed_piece` 继续传入 `None`，保持单 peer 顺序与公开 API 行为。两块 v2 fixture 验证副本数 `[2, 1]` 时首先请求 piece 1；原 v2 claim/校验/落盘测试保持通过。
-- [ ] 建立纯 v2 共享下载状态，统一持有 `V2FileManager`、`PieceClaims`、availability 快照和完成事件。
+- [x] 建立 `SharedV2DownloadState`，统一持有 `V2FileManager`、从 finished bitmap 初始化的 `PieceClaims`、按单调 session ID 更新/移除的 availability 快照，以及 piece 完成 broadcast。定向测试验证已完成 piece 不会重新领取、可领取 piece 与副本计数一致、ID 单调且完成事件可订阅。该步骤只建立并发状态边界，尚未改变 runner 行为。
 - [ ] 将 outbound 与 routed inbound 纯 v2 peer 汇入并发 session scheduler，并接入 rarest-first/endgame。
 - [ ] 完成双 peer 纯 v2 实战、错误清理、完整回归与文档收尾。
 
