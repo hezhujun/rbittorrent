@@ -1345,6 +1345,16 @@ where
         file: &V2FileItem,
         claims: &mut PieceClaims,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        self.start_next_v2_claimed_piece_with_counts(file, claims, None)
+            .await
+    }
+
+    async fn start_next_v2_claimed_piece_with_counts(
+        &mut self,
+        file: &V2FileItem,
+        claims: &mut PieceClaims,
+        peer_copies: Option<&[usize]>,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
         let piece_count = file.metainfo.piece_count();
         if file.finished_pieces.len() != piece_count {
             return Err("finished piece count does not match v2 metainfo".into());
@@ -1352,12 +1362,17 @@ where
         if file.selected_pieces.len() != piece_count {
             return Err("selected piece count does not match v2 metainfo".into());
         }
-        let piece_index = claims.claim_next_selected(
-            self.peer_piece_availability
-                .as_ref()
-                .ok_or("peer piece availability is not configured")?,
-            &file.selected_pieces,
-        )?;
+        let peer = self
+            .peer_piece_availability
+            .as_ref()
+            .ok_or("peer piece availability is not configured")?;
+        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+            Some(piece_index) => Some(piece_index),
+            None => peer_copies
+                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .transpose()?
+                .flatten(),
+        };
         let Some(piece_index) = piece_index else {
             return Ok(None);
         };
@@ -7503,6 +7518,68 @@ mod tests {
         );
         assert_eq!(file.verified_pieces, vec![true]);
         assert_eq!(file.left, 0);
+    }
+
+    #[tokio::test]
+    async fn v2_claim_with_peer_counts_prefers_rarest_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let first = b"first";
+        let second = b"second";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![
+                    MetainfoV2File {
+                        path: vec!["first.bin".to_owned()],
+                        length: first.len() as u64,
+                        pieces_root: calculate_v2_file_root(first),
+                    },
+                    MetainfoV2File {
+                        path: vec!["second.bin".to_owned()],
+                        length: second.len() as u64,
+                        pieces_root: calculate_v2_file_root(second),
+                    },
+                ],
+            },
+            piece_layers: Default::default(),
+        };
+        let file = V2FileItem::new(metainfo, [0x45; 32], temp_dir.path().to_path_buf()).unwrap();
+        let mut claims = PieceClaims::new(&file.finished_pieces);
+        let (client, mut mock_peer) = tokio::io::duplex(256);
+        let state = PeerState {
+            am_interested: true,
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 128, Duration::from_secs(1));
+        session.configure_piece_availability(2).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1100_0000])
+            .unwrap();
+
+        assert_eq!(
+            session
+                .start_next_v2_claimed_piece_with_counts(&file, &mut claims, Some(&[2, 1]))
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut mock_peer, 128).await.unwrap(),
+            PeerMessage::Request {
+                piece_index: 1,
+                begin: 0,
+                length: second.len() as u32,
+            }
+        );
     }
 
     #[tokio::test]

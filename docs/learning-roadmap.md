@@ -982,6 +982,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
   - [x] 将 endgame 接入 v1/hybrid 共享多 peer session：普通 claim 耗尽后才申请额外 claim 并发送重复 Request；每块最多两个并行下载。首个通过哈希校验且成功落盘的 session 清空全部 claim，并广播完成事件；其他 session 仅对尚未收到的 block 发送对应 wire Cancel，忽略迟到 Piece，并立即继续调度。broadcast lag 时以共享完成 bitmap 兜底。纯 v2 runner 仍是单 peer 串行，当前没有可触发 endgame 的并发场景。
   - [x] 完成 endgame 实战与收尾：本地双 peer 真实 session 同时请求唯一 piece，首个有效响应成功落盘并发送 Have，败者收到精确 Cancel；败者随后发送迟到 Piece 不会重复落盘或记账。22 个 availability/claim、9 个 piece download、136 个 peer session 定向测试通过；995 个 lib、18 个 CLI 与 45 个默认集成测试串行全部通过，共 1058 个，8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。
 
+## 第五阶段计划：纯 v2 多 peer 调度
+
+本阶段从已完成的 endgame 基线 `1d38d06` 新建 `codex/v2-multi-peer`。目标是移除纯 v2 runner 的单 peer 串行限制，并复用现有 availability、rarest-first、claim 与 endgame 状态机。
+
+- [x] 扩展纯 v2 piece 领取入口，使其接受可选的共享副本计数：有计数时按 rarest-first 选择；普通 claim 耗尽时进入 endgame。原 `start_next_v2_claimed_piece` 继续传入 `None`，保持单 peer 顺序与公开 API 行为。两块 v2 fixture 验证副本数 `[2, 1]` 时首先请求 piece 1；原 v2 claim/校验/落盘测试保持通过。
+- [ ] 建立纯 v2 共享下载状态，统一持有 `V2FileManager`、`PieceClaims`、availability 快照和完成事件。
+- [ ] 将 outbound 与 routed inbound 纯 v2 peer 汇入并发 session scheduler，并接入 rarest-first/endgame。
+- [ ] 完成双 peer 纯 v2 实战、错误清理、完整回归与文档收尾。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
