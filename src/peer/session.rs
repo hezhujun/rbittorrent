@@ -379,6 +379,7 @@ pub struct SharedDownloadState {
     pub claims: PieceClaims,
     piece_availability: PieceAvailabilityCounts,
     next_availability_id: u64,
+    completed_pieces: tokio::sync::broadcast::Sender<u32>,
     hybrid_v2_metainfo: Option<std::sync::Arc<MetainfoV2>>,
     hybrid_v2_wire_info_hash: Option<[u8; 20]>,
     verified_metadata: Option<std::sync::Arc<[u8]>>,
@@ -522,11 +523,13 @@ impl SharedDownloadState {
     pub fn from_file_manager(file_manager: FileManager) -> Self {
         let claims = PieceClaims::new(&file_manager.finished_pieces);
         let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
+        let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
         Self {
             file_manager,
             claims,
             piece_availability,
             next_availability_id: 0,
+            completed_pieces,
             hybrid_v2_metainfo: None,
             hybrid_v2_wire_info_hash: None,
             verified_metadata: None,
@@ -605,11 +608,13 @@ impl SharedDownloadState {
     ) -> Self {
         let claims = PieceClaims::new(&file.finished_pieces);
         let piece_availability = PieceAvailabilityCounts::new(file.finished_pieces.len());
+        let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
         Self {
             file_manager: FileManager::new(file),
             claims,
             piece_availability,
             next_availability_id: 0,
+            completed_pieces,
             hybrid_v2_metainfo: None,
             hybrid_v2_wire_info_hash: None,
             verified_metadata,
@@ -1244,13 +1249,17 @@ where
         if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("selected piece count does not match metainfo".into());
         }
-        let piece_index = claims.claim_selected(
-            self.peer_piece_availability
-                .as_ref()
-                .ok_or("peer piece availability is not configured")?,
-            &file.selected_pieces,
-            peer_copies,
-        )?;
+        let peer = self
+            .peer_piece_availability
+            .as_ref()
+            .ok_or("peer piece availability is not configured")?;
+        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+            Some(piece_index) => Some(piece_index),
+            None => peer_copies
+                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .transpose()?
+                .flatten(),
+        };
         let Some(piece_index) = piece_index else {
             return Ok(None);
         };
@@ -1298,13 +1307,17 @@ where
         {
             return Err("finished piece count does not match hybrid metainfo".into());
         }
-        let piece_index = claims.claim_selected(
-            self.peer_piece_availability
-                .as_ref()
-                .ok_or("peer piece availability is not configured")?,
-            &file.selected_pieces,
-            peer_copies,
-        )?;
+        let peer = self
+            .peer_piece_availability
+            .as_ref()
+            .ok_or("peer piece availability is not configured")?;
+        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+            Some(piece_index) => Some(piece_index),
+            None => peer_copies
+                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .transpose()?
+                .flatten(),
+        };
         let Some(piece_index) = piece_index else {
             return Ok(None);
         };
@@ -1377,6 +1390,66 @@ where
             request.write_to(&mut self.stream).await?;
         }
         Ok(true)
+    }
+
+    async fn cancel_active_download_if_completed(
+        &mut self,
+        piece_index: u32,
+    ) -> Result<bool, Box<dyn Error>> {
+        if !self
+            .active_download
+            .as_ref()
+            .is_some_and(|plan| plan.piece_index == piece_index)
+        {
+            return Ok(false);
+        }
+        let plan = self
+            .active_download
+            .take()
+            .expect("matching active download was checked above");
+        for cancel in plan.pending_cancels() {
+            self.send(&cancel).await?;
+        }
+        Ok(true)
+    }
+
+    async fn schedule_after_external_completion(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedDownloadState>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut shared = shared.lock().await;
+        let SharedDownloadState {
+            file_manager,
+            claims,
+            piece_availability,
+            next_availability_id: _,
+            completed_pieces: _,
+            hybrid_v2_metainfo,
+            hybrid_v2_wire_info_hash: _,
+            verified_metadata: _,
+            runtime_data_manager: _,
+            transfer_stats: _,
+        } = &mut *shared;
+        self.update_interest(file_manager).await?;
+        if !self.state.peer_choking && self.state.am_interested && self.active_download.is_none() {
+            if let Some(v2) = hybrid_v2_metainfo.as_deref() {
+                self.start_next_hybrid_claimed_piece_with_counts(
+                    file_manager,
+                    v2,
+                    claims,
+                    Some(piece_availability.counts()),
+                )
+                .await?;
+            } else {
+                self.start_next_claimed_piece_with_counts(
+                    file_manager,
+                    claims,
+                    Some(piece_availability.counts()),
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn update_interest(&mut self, file: &FileItem) -> Result<bool, Box<dyn Error>> {
@@ -1521,7 +1594,7 @@ where
         file: &mut FileItem,
         claims: &mut PieceClaims,
     ) -> Result<(bool, bool), Box<dyn Error>> {
-        self.process_received_with_claims_and_v2(message, file, claims, None, None)
+        self.process_received_with_claims_and_v2(message, file, claims, None, None, None)
             .await
     }
 
@@ -1532,10 +1605,25 @@ where
         claims: &mut PieceClaims,
         hybrid_v2: Option<&MetainfoV2>,
         peer_copies: Option<&[usize]>,
+        completed_pieces: Option<&tokio::sync::broadcast::Sender<u32>>,
     ) -> Result<(bool, bool), Box<dyn Error>> {
+        if self
+            .completed_piece
+            .as_ref()
+            .is_some_and(|(piece_index, _piece, _received_bytes)| {
+                usize::try_from(*piece_index)
+                    .ok()
+                    .is_some_and(|index| file.finished_pieces.get(index).copied().unwrap_or(false))
+            })
+        {
+            self.completed_piece = None;
+        }
         let downloaded_piece_index = self.persist_completed_piece(file).await?;
         if let Some(piece_index) = downloaded_piece_index {
             claims.complete(usize::try_from(piece_index)?)?;
+            if let Some(completed_pieces) = completed_pieces {
+                let _ = completed_pieces.send(piece_index);
+            }
             self.send(&PeerMessage::Have { piece_index }).await?;
         }
         let downloaded = downloaded_piece_index.is_some();
@@ -1650,6 +1738,7 @@ where
         availability_id: u64,
     ) -> Result<PeerSessionStats, Box<dyn Error>> {
         let mut stats = PeerSessionStats::default();
+        let mut completed_piece_events = shared.lock().await.completed_pieces.subscribe();
         if let Some(availability) = &self.peer_piece_availability {
             shared
                 .lock()
@@ -1685,6 +1774,43 @@ where
                         let mut shared = shared.lock().await;
                         self.release_current_claim(&mut shared.claims)?;
                         return Ok(stats);
+                    }
+                    continue;
+                }
+                completed = completed_piece_events.recv() => {
+                    match completed {
+                        Ok(piece_index) => {
+                            if self.cancel_active_download_if_completed(piece_index).await? {
+                                self.schedule_after_external_completion(shared).await?;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let completed_active_piece = {
+                                let shared = shared.lock().await;
+                                self.active_download.as_ref().is_some_and(|plan| {
+                                    usize::try_from(plan.piece_index).ok().is_some_and(|index| {
+                                        shared
+                                            .file_manager
+                                            .finished_pieces
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(false)
+                                    })
+                                })
+                            };
+                            if completed_active_piece
+                                && let Some(piece_index) = self
+                                    .active_download
+                                    .as_ref()
+                                    .map(|plan| plan.piece_index)
+                                && self.cancel_active_download_if_completed(piece_index).await?
+                            {
+                                self.schedule_after_external_completion(shared).await?;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return Err("completed piece event channel is closed".into());
+                        }
                     }
                     continue;
                 }
@@ -1786,6 +1912,7 @@ where
                     claims,
                     piece_availability,
                     next_availability_id: _,
+                    completed_pieces,
                     hybrid_v2_metainfo,
                     hybrid_v2_wire_info_hash: _,
                     verified_metadata: _,
@@ -1799,6 +1926,7 @@ where
                         claims,
                         hybrid_v2_metainfo.as_deref(),
                         Some(piece_availability.counts()),
+                        Some(completed_pieces),
                     )
                     .await
                 {
@@ -8490,6 +8618,7 @@ mod tests {
                 &mut claims,
                 Some(&v2),
                 Some(&[1]),
+                None,
             )
             .await
             .unwrap();
@@ -8522,6 +8651,7 @@ mod tests {
                 &mut claims,
                 Some(&v2),
                 Some(&[1]),
+                None,
             )
             .await
             .unwrap();
@@ -8722,6 +8852,7 @@ mod tests {
             claims: PieceClaims::new(&file.finished_pieces),
             piece_availability: PieceAvailabilityCounts::new(file.finished_pieces.len()),
             next_availability_id: 0,
+            completed_pieces: tokio::sync::broadcast::channel(64).0,
             file_manager: FileManager::new(file),
             hybrid_v2_metainfo: None,
             hybrid_v2_wire_info_hash: None,
@@ -9024,6 +9155,190 @@ mod tests {
         let (results, ()) = tokio::join!(scheduler, peers);
         assert_eq!(results.unwrap().len(), 2);
         assert_eq!(shared.lock().await.piece_availability.counts(), &[0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn endgame_duplicate_is_cancelled_after_the_first_valid_piece_wins() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(2);
+
+        let (first_stream, mut first_peer) = tokio::io::duplex(256);
+        let mut first_session = PeerSession::new(
+            first_stream,
+            PeerState::default(),
+            256,
+            Duration::from_secs(1),
+        );
+        first_session.configure_piece_availability(1).unwrap();
+        first_session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        accepted_sender
+            .send((
+                "127.0.0.1:6101".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                first_session,
+            ))
+            .await
+            .unwrap();
+
+        let (second_stream, mut second_peer) = tokio::io::duplex(256);
+        let mut second_session = PeerSession::new(
+            second_stream,
+            PeerState::default(),
+            256,
+            Duration::from_secs(1),
+        );
+        second_session.configure_piece_availability(1).unwrap();
+        second_session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        accepted_sender
+            .send((
+                "127.0.0.1:6102".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: *b"-RB0001-REMOTE-PEER2",
+                },
+                second_session,
+            ))
+            .await
+            .unwrap();
+        drop(accepted_sender);
+
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (active_sessions, _) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            std::sync::Arc::clone(&shared),
+            2,
+            active_sessions,
+            None,
+            None,
+            None,
+            shutdown,
+        );
+        let peers = async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if shared.lock().await.piece_availability.counts() == [2] {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both peers must register availability");
+
+            PeerMessage::Unchoke
+                .write_to(&mut first_peer)
+                .await
+                .unwrap();
+            loop {
+                if matches!(
+                    PeerMessage::read_from(&mut first_peer, 256).await.unwrap(),
+                    PeerMessage::Request { piece_index: 0, .. }
+                ) {
+                    break;
+                }
+            }
+            PeerMessage::Unchoke
+                .write_to(&mut second_peer)
+                .await
+                .unwrap();
+            loop {
+                if matches!(
+                    PeerMessage::read_from(&mut second_peer, 256).await.unwrap(),
+                    PeerMessage::Request { piece_index: 0, .. }
+                ) {
+                    break;
+                }
+            }
+
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"hello".to_vec(),
+            }
+            .write_to(&mut first_peer)
+            .await
+            .unwrap();
+            loop {
+                if PeerMessage::read_from(&mut first_peer, 256).await.unwrap()
+                    == (PeerMessage::Have { piece_index: 0 })
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 256).await.unwrap(),
+                PeerMessage::Cancel {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 5
+                }
+            );
+
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"hello".to_vec(),
+            }
+            .write_to(&mut second_peer)
+            .await
+            .unwrap();
+            loop {
+                if PeerMessage::read_from(&mut second_peer, 256).await.unwrap()
+                    == PeerMessage::NotInterested
+                {
+                    break;
+                }
+            }
+            drop(first_peer);
+            drop(second_peer);
+        };
+
+        let (results, ()) = tokio::join!(scheduler, peers);
+        let results = results.unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .filter_map(|result| result.result.as_ref().ok())
+                .map(|stats| stats.downloaded_pieces)
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .find(|result| result.remote_address.port() == 6102)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .received_messages,
+            2
+        );
+        let shared = shared.lock().await;
+        assert_eq!(shared.file_manager.downloaded, 5);
+        assert_eq!(shared.file_manager.left, 0);
+        assert_eq!(shared.claims.claim_count(0), Some(0));
     }
 
     #[tokio::test(start_paused = true)]

@@ -33,6 +33,8 @@
 
 BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与安全过滤、按分钟限频的发送生命周期、可靠 added/dropped 状态，以及基于 BEP 10 `p` 的可连接入站地址；本地实战探针已验证远端扩展 ID 和监听端口。
 
+Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完成的 piece 都已在途时，`PieceClaims` 才允许同一 piece 的一个额外 claim；候选仍按稀有度及索引排序，每块最多两个并行 claim。v1/hybrid 共享多 peer session 在普通 claim 耗尽后会发送重复 Request；首个通过哈希校验并成功落盘的 session 原子完成该 piece，并通过共享完成事件通知其他 session。败者只为尚未收到的 block 发送 wire Cancel，忽略已经抵达的重复数据，并立即继续调度下一块；事件积压时以共享完成 bitmap 兜底。纯 v2 runner 仍是单 peer 串行，因此暂不存在可触发 endgame 的并发下载。完整默认回归现有 1058 个通过、8 个外部实战 ignored。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准

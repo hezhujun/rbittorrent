@@ -76,6 +76,7 @@ impl PieceAvailabilityCounts {
 pub struct PieceClaims {
     completed: Vec<bool>,
     claimed: Vec<bool>,
+    endgame_claimed: Vec<bool>,
 }
 
 impl PieceClaims {
@@ -83,6 +84,7 @@ impl PieceClaims {
         Self {
             completed: completed.to_vec(),
             claimed: vec![false; completed.len()],
+            endgame_claimed: vec![false; completed.len()],
         }
     }
 
@@ -169,6 +171,56 @@ impl PieceClaims {
         Ok(next)
     }
 
+    pub fn claim_endgame_selected(
+        &mut self,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+        peer_copies: &[usize],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        if peer.pieces.len() != self.completed.len() {
+            return Err("piece claim and peer piece counts must match".into());
+        }
+        if selected.len() != self.completed.len() {
+            return Err("selected and completed piece counts must match".into());
+        }
+        if peer_copies.len() != self.completed.len() {
+            return Err("availability and completed piece counts must match".into());
+        }
+        if peer
+            .pieces
+            .iter()
+            .zip(peer_copies)
+            .any(|(has_piece, copies)| *has_piece && *copies == 0)
+        {
+            return Err("available peer piece must have a nonzero copy count".into());
+        }
+        let all_selected_in_flight = (0..self.completed.len())
+            .all(|index| !selected[index] || self.completed[index] || self.claimed[index]);
+        if !all_selected_in_flight {
+            return Ok(None);
+        }
+
+        let next = (0..self.completed.len())
+            .filter(|&index| {
+                selected[index]
+                    && peer.pieces[index]
+                    && !self.completed[index]
+                    && self.claimed[index]
+                    && !self.endgame_claimed[index]
+            })
+            .min_by_key(|&index| (peer_copies[index], index));
+        if let Some(index) = next {
+            self.endgame_claimed[index] = true;
+        }
+        Ok(next)
+    }
+
+    pub fn claim_count(&self, piece_index: usize) -> Option<usize> {
+        self.claimed
+            .get(piece_index)
+            .map(|claimed| usize::from(*claimed) + usize::from(self.endgame_claimed[piece_index]))
+    }
+
     pub fn release(&mut self, piece_index: usize) -> Result<(), Box<dyn Error>> {
         let claimed = self
             .claimed
@@ -177,7 +229,11 @@ impl PieceClaims {
         if !*claimed {
             return Err("piece is not claimed".into());
         }
-        *claimed = false;
+        if self.endgame_claimed[piece_index] {
+            self.endgame_claimed[piece_index] = false;
+        } else {
+            *claimed = false;
+        }
         Ok(())
     }
 
@@ -190,6 +246,7 @@ impl PieceClaims {
             return Err("piece is not claimed".into());
         }
         *claimed = false;
+        self.endgame_claimed[piece_index] = false;
         self.completed[piece_index] = true;
         Ok(())
     }
@@ -534,6 +591,93 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn endgame_claim_starts_only_after_all_selected_pieces_are_claimed() {
+        let mut peer = PeerPieceAvailability::new(3);
+        peer.apply_bitfield(&[0b1110_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false; 3]);
+
+        assert_eq!(
+            claims
+                .claim_endgame_selected(&peer, &[true; 3], &[1, 1, 1])
+                .unwrap(),
+            None
+        );
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(0));
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(1));
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(2));
+        assert_eq!(
+            claims
+                .claim_endgame_selected(&peer, &[true; 3], &[3, 1, 2])
+                .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn endgame_claim_allows_only_one_duplicate_and_uses_rarity_order() {
+        let mut peer = PeerPieceAvailability::new(2);
+        peer.apply_bitfield(&[0b1100_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false; 2]);
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(0));
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(1));
+
+        assert_eq!(
+            claims
+                .claim_endgame_selected(&peer, &[true; 2], &[2, 1])
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            claims
+                .claim_endgame_selected(&peer, &[true; 2], &[2, 1])
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            claims
+                .claim_endgame_selected(&peer, &[true; 2], &[2, 1])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn endgame_release_and_completion_clear_duplicate_claims() {
+        let mut peer = PeerPieceAvailability::new(1);
+        peer.apply_bitfield(&[0b1000_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false]);
+        assert_eq!(claims.claim_next(&peer).unwrap(), Some(0));
+        assert_eq!(
+            claims.claim_endgame_selected(&peer, &[true], &[1]).unwrap(),
+            Some(0)
+        );
+        assert_eq!(claims.claim_count(0), Some(2));
+
+        claims.release(0).unwrap();
+        assert_eq!(claims.claim_count(0), Some(1));
+        assert_eq!(
+            claims.claim_endgame_selected(&peer, &[true], &[1]).unwrap(),
+            Some(0)
+        );
+        claims.complete(0).unwrap();
+        assert_eq!(claims.claim_count(0), Some(0));
+        assert_eq!(claims.claim_next(&peer).unwrap(), None);
+    }
+
+    #[test]
+    fn endgame_claim_rejects_mismatched_inputs_without_mutation() {
+        let mut peer = PeerPieceAvailability::new(1);
+        peer.apply_bitfield(&[0b1000_0000]).unwrap();
+        let mut claims = PieceClaims::new(&[false]);
+        claims.claim_next(&peer).unwrap();
+        let before = claims.clone();
+
+        assert!(claims.claim_endgame_selected(&peer, &[], &[1]).is_err());
+        assert!(claims.claim_endgame_selected(&peer, &[true], &[]).is_err());
+        assert_eq!(claims, before);
     }
 
     #[test]

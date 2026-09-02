@@ -234,6 +234,24 @@ impl PieceDownloadPlan {
             .collect()
     }
 
+    pub fn pending_cancels(&self) -> Vec<PeerMessage> {
+        self.pending_requests()
+            .into_iter()
+            .map(|request| match request {
+                PeerMessage::Request {
+                    piece_index,
+                    begin,
+                    length,
+                } => PeerMessage::Cancel {
+                    piece_index,
+                    begin,
+                    length,
+                },
+                _ => unreachable!("piece download plans contain only request messages"),
+            })
+            .collect()
+    }
+
     pub fn received_bytes(&self) -> u64 {
         self.received_bytes
     }
@@ -279,6 +297,33 @@ mod tests {
             })
             .unwrap();
         assert_eq!(plan.assembler.assembled_piece().unwrap(), b"end");
+    }
+
+    #[test]
+    fn pending_cancels_mirror_only_blocks_that_have_not_arrived() {
+        let info = MetainfoContent {
+            name: "file.bin".to_string(),
+            piece_length: 20_000,
+            pieces: vec![[1; 20]],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(20_000)),
+        };
+        let mut plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        plan.assembler
+            .apply_piece_message(&PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: vec![0; 16 * 1024],
+            })
+            .unwrap();
+
+        assert_eq!(
+            plan.pending_cancels(),
+            vec![PeerMessage::Cancel {
+                piece_index: 0,
+                begin: 16 * 1024,
+                length: 3_616,
+            }]
+        );
     }
 
     #[test]
