@@ -981,7 +981,6 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
   - [x] 扩展 `PieceClaims` endgame 核心：只有所有选中未完成 piece 都已在途时，才能为当前 peer 拥有的 piece 建立一个额外 claim；仍使用 rarest-first 及索引 tie-break，每个 piece 最多两个并行 claim。release 每次只减一个，complete 清空所有重复 claim。测试先证明缺少 API，再覆盖过早进入、稀有度、重复上限、release/complete 和错误事务性。尚未接入 session/wire。
   - [x] 将 endgame 接入 v1/hybrid 共享多 peer session：普通 claim 耗尽后才申请额外 claim 并发送重复 Request；每块最多两个并行下载。首个通过哈希校验且成功落盘的 session 清空全部 claim，并广播完成事件；其他 session 仅对尚未收到的 block 发送对应 wire Cancel，忽略迟到 Piece，并立即继续调度。broadcast lag 时以共享完成 bitmap 兜底。纯 v2 runner 仍是单 peer 串行，当前没有可触发 endgame 的并发场景。
   - [x] 完成 endgame 实战与收尾：本地双 peer 真实 session 同时请求唯一 piece，首个有效响应成功落盘并发送 Have，败者收到精确 Cancel；败者随后发送迟到 Piece 不会重复落盘或记账。22 个 availability/claim、9 个 piece download、136 个 peer session 定向测试通过；995 个 lib、18 个 CLI 与 45 个默认集成测试串行全部通过，共 1058 个，8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。
-  - [ ] 首个完整且哈希有效的 piece 胜出，向其他 peer 发送对应在途 block 的 Cancel，幂等忽略迟到 Piece。
 
 ## 第三阶段：集中重构与性能优化
 
