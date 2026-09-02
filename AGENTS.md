@@ -35,7 +35,7 @@ BEP 11 PEX 已完成：支持 IPv4/IPv6 wire 编解码、接收候选调度与�
 
 Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完成的 piece 都已在途时，`PieceClaims` 才允许同一 piece 的一个额外 claim；候选仍按稀有度及索引排序，每块最多两个并行 claim。v1/hybrid 共享多 peer session 在普通 claim 耗尽后会发送重复 Request；首个通过哈希校验并成功落盘的 session 原子完成该 piece，并通过共享完成事件通知其他 session。败者只为尚未收到的 block 发送 wire Cancel，忽略已经抵达的重复数据，并立即继续调度下一块；事件积压时以共享完成 bitmap 兜底。纯 v2 runner 仍是单 peer 串行，因此暂不存在可触发 endgame 的并发下载。完整默认回归现有 1058 个通过、8 个外部实战 ignored。
 
-第五阶段已在 `codex/v2-multi-peer` 开始，目标是让纯 v2 复用共享多 peer 调度。纯 v2 piece 领取已增加可选副本计数：有计数时执行 rarest-first，普通 claim 耗尽后可执行 endgame；原单 peer 调用保持原顺序。`SharedV2DownloadState` 现统一持有 `V2FileManager`、claims、按 session ID 维护的 availability 计数，以及 piece 完成 broadcast；构造时从恢复后的 finished bitmap 初始化 claims。该状态尚未接入并发纯 v2 runner，下一步为纯 v2 session 建立共享状态运行循环。
+第五阶段已在 `codex/v2-multi-peer` 开始，目标是让纯 v2 复用共享多 peer 调度。纯 v2 piece 领取已增加可选副本计数：有计数时执行 rarest-first，普通 claim 耗尽后可执行 endgame；原单 peer 调用保持原顺序。`SharedV2DownloadState` 统一持有 `V2FileManager`、claims、按 session ID 维护的 availability 计数，以及 piece 完成 broadcast；构造时从恢复后的 finished bitmap 初始化 claims。纯 v2 session 的共享运行循环现会登记初始/增量 availability、通过共享 claims 调度并在正常 shutdown 或错误时释放 claim 和副本贡献；双 session duplex 测试已验证普通下载不会重复领取。下一步将 outbound 与 routed inbound 连接汇入该循环的并发 scheduler。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
