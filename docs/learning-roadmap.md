@@ -999,9 +999,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从纯 v2 多 peer 完成提交 `c02e423` 新建 `codex/upload-choking`。当前 session 在收到 Interested 后立即 Unchoke，没有 torrent 级上传槽上限；本阶段逐步实现 regular 与 optimistic unchoke，再接入共享 peer lifecycle。
 
 - [x] 新增纯 `UploadSlotSelector` 状态机：只考虑 interested peers，regular slots 按最近窗口内对方上传给我们的字节数降序选择，同值按 session ID；regular 集合外额外选择一个 optimistic peer，并按 session ID 循环轮换。测试覆盖贡献排序、稳定 tie-break、过滤未感兴趣 peer、候选不足、optimistic 轮换和零槽位拒绝。该步骤不发送 wire 消息。
-- [ ] 建立共享上传槽 registry，记录 session interest、最近下载贡献和目标 choke 状态。
-- [ ] 以 10 秒 regular、30 秒 optimistic 周期驱动 Choke/Unchoke，并接入 v1/hybrid/v2 session。
-- [ ] 完成多 peer 实战、退出清理、完整回归与文档收尾。
+- [x] 建立共享上传槽 registry：每个 session 注册一个单调 ID 和 `watch<bool>` 目标，Interested/NotInterested 更新候选资格，收到的 Piece payload 累加为当前统计窗口的下载贡献；重复注册、未知 session 和字节计数溢出均明确拒绝。interest 变化和退出会立即重算可用槽位，unregister 幂等撤销 session 并关闭其 watch sender。
+- [x] 以 10 秒 regular、30 秒 optimistic 周期驱动生产 choking：v1/hybrid 与纯 v2 的共享 scheduler 每 10 秒按最近窗口贡献重选 4 个 regular slots、清零窗口，每第三次 tick 将 regular 集合外的 optimistic slot 按 session ID 轮换。session 只观察自己的 watch target 并在状态变化时写 Choke/Unchoke，registry mutex 不跨 socket I/O；旧单 session 教学 API 保留即时回应行为。
+- [x] 完成多 peer 实战、退出清理与阶段收尾：三条真实 duplex peer wire 在 1 个 regular + 1 个 optimistic 配置下验证第三条连接初始保持 choked，30 秒后旧 optimistic 收到 Choke、新连接收到 Unchoke；正常断线、错误、shutdown 和 private tracker 切换均由 task 收尾撤销 registry 状态。7 个上传槽定向测试和 wire rotation 测试通过；完整串行回归为 1011 个 lib、18 个 CLI 与 45 个默认集成测试，共 1074 个通过、8 个外部/公网实战 ignored。首轮中既有 magnet resume 用例超时，单独复跑及第二轮完整回归通过。严格 Clippy 与格式检查通过，第六阶段 choking 功能至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 

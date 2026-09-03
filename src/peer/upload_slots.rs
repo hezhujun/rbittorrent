@@ -1,5 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+
+#[derive(Debug)]
+struct UploadSlotEntry {
+    interested: bool,
+    downloaded_bytes: u64,
+    target: tokio::sync::watch::Sender<bool>,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct UploadSlotCandidate {
@@ -32,6 +39,14 @@ impl UploadSlotSelector {
     }
 
     pub fn select(&mut self, candidates: &[UploadSlotCandidate]) -> UploadSlotSelection {
+        self.select_with_optimistic_rotation(candidates, true)
+    }
+
+    fn select_with_optimistic_rotation(
+        &mut self,
+        candidates: &[UploadSlotCandidate],
+        rotate_optimistic: bool,
+    ) -> UploadSlotSelection {
         let mut interested = candidates
             .iter()
             .filter(|candidate| candidate.interested)
@@ -55,20 +70,127 @@ impl UploadSlotSelector {
             .filter(|session_id| !regular_ids.contains(session_id))
             .collect::<Vec<_>>();
         optimistic_candidates.sort_unstable();
-        let optimistic = self
-            .last_optimistic
-            .and_then(|previous| {
-                optimistic_candidates
-                    .iter()
-                    .copied()
-                    .find(|session_id| *session_id > previous)
-            })
-            .or_else(|| optimistic_candidates.first().copied());
+        let optimistic = if rotate_optimistic {
+            self.last_optimistic
+                .and_then(|previous| {
+                    optimistic_candidates
+                        .iter()
+                        .copied()
+                        .find(|session_id| *session_id > previous)
+                })
+                .or_else(|| optimistic_candidates.first().copied())
+        } else {
+            self.last_optimistic
+                .filter(|previous| optimistic_candidates.contains(previous))
+                .or_else(|| optimistic_candidates.first().copied())
+        };
         self.last_optimistic = optimistic;
 
         UploadSlotSelection {
             regular,
             optimistic,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct UploadSlotRegistry {
+    selector: UploadSlotSelector,
+    entries: BTreeMap<u64, UploadSlotEntry>,
+    regular_ticks: u64,
+}
+
+impl UploadSlotRegistry {
+    pub fn new(regular_slot_count: usize) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            selector: UploadSlotSelector::new(regular_slot_count)?,
+            entries: BTreeMap::new(),
+            regular_ticks: 0,
+        })
+    }
+
+    pub fn register(
+        &mut self,
+        session_id: u64,
+    ) -> Result<tokio::sync::watch::Receiver<bool>, Box<dyn Error>> {
+        if self.entries.contains_key(&session_id) {
+            return Err("upload slot session is already registered".into());
+        }
+        let (target, receiver) = tokio::sync::watch::channel(false);
+        self.entries.insert(
+            session_id,
+            UploadSlotEntry {
+                interested: false,
+                downloaded_bytes: 0,
+                target,
+            },
+        );
+        Ok(receiver)
+    }
+
+    pub fn unregister(&mut self, session_id: u64) {
+        self.entries.remove(&session_id);
+        self.apply_selection(false);
+    }
+
+    pub fn update_interest(
+        &mut self,
+        session_id: u64,
+        interested: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        self.entries
+            .get_mut(&session_id)
+            .ok_or("upload slot session is not registered")?
+            .interested = interested;
+        self.apply_selection(false);
+        Ok(())
+    }
+
+    pub fn record_downloaded_bytes(
+        &mut self,
+        session_id: u64,
+        bytes: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        let entry = self
+            .entries
+            .get_mut(&session_id)
+            .ok_or("upload slot session is not registered")?;
+        entry.downloaded_bytes = entry
+            .downloaded_bytes
+            .checked_add(bytes)
+            .ok_or("upload slot downloaded byte count overflow")?;
+        Ok(())
+    }
+
+    pub fn tick(&mut self) {
+        self.regular_ticks = self.regular_ticks.saturating_add(1);
+        let rotate_optimistic = self.regular_ticks.is_multiple_of(3);
+        self.apply_selection(rotate_optimistic);
+        for entry in self.entries.values_mut() {
+            entry.downloaded_bytes = 0;
+        }
+    }
+
+    fn apply_selection(&mut self, rotate_optimistic: bool) {
+        let candidates = self
+            .entries
+            .iter()
+            .map(|(session_id, entry)| UploadSlotCandidate {
+                session_id: *session_id,
+                interested: entry.interested,
+                downloaded_bytes: entry.downloaded_bytes,
+            })
+            .collect::<Vec<_>>();
+        let selection = self
+            .selector
+            .select_with_optimistic_rotation(&candidates, rotate_optimistic);
+        let selected = selection
+            .regular
+            .into_iter()
+            .chain(selection.optimistic)
+            .collect::<BTreeSet<_>>();
+        for (session_id, entry) in &self.entries {
+            entry.target.send_replace(selected.contains(session_id));
         }
     }
 }
@@ -156,5 +278,50 @@ mod tests {
     #[test]
     fn selector_rejects_zero_regular_slots() {
         assert!(UploadSlotSelector::new(0).is_err());
+    }
+
+    #[test]
+    fn registry_updates_targets_rotates_every_third_tick_and_cleans_up() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let first = registry.register(1).unwrap();
+        let second = registry.register(2).unwrap();
+        let third = registry.register(3).unwrap();
+        for session_id in 1..=3 {
+            registry.update_interest(session_id, true).unwrap();
+        }
+        registry.record_downloaded_bytes(1, 30).unwrap();
+        registry.record_downloaded_bytes(2, 20).unwrap();
+
+        registry.tick();
+        assert!(*first.borrow());
+        assert!(*second.borrow());
+        assert!(!*third.borrow());
+        registry.record_downloaded_bytes(1, 30).unwrap();
+        registry.record_downloaded_bytes(2, 20).unwrap();
+        registry.tick();
+        assert!(*second.borrow());
+        registry.record_downloaded_bytes(1, 30).unwrap();
+        registry.record_downloaded_bytes(2, 20).unwrap();
+        registry.tick();
+        assert!(*first.borrow());
+        assert!(!*second.borrow());
+        assert!(*third.borrow());
+
+        registry.unregister(1);
+        assert!(*second.borrow());
+        registry.unregister(2);
+        registry.unregister(3);
+        assert!(first.has_changed().is_err());
+    }
+
+    #[test]
+    fn registry_rejects_unknown_and_duplicate_sessions_transactionally() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let receiver = registry.register(7).unwrap();
+
+        assert!(registry.register(7).is_err());
+        assert!(registry.update_interest(8, true).is_err());
+        assert!(registry.record_downloaded_bytes(8, 1).is_err());
+        assert!(!*receiver.borrow());
     }
 }

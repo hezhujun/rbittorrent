@@ -37,7 +37,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第五阶段纯 v2 多 peer 调度已在 `codex/v2-multi-peer` 完成。`SharedV2DownloadState` 统一持有 `V2FileManager`、claims、按 session ID 维护的 availability 计数和完成 broadcast；`run_v2_peer_sessions` 管理并发上限、task 生命周期、活动数和结果汇总。生产 `run_prepared_v2_torrent` 会并行接纳 outbound TCP/uTP 与 routed inbound ready sessions，并复用 rarest-first 和 endgame：首个有效 piece 落盘后广播完成，败者发送缺失 block 的 Cancel，忽略迟到 Piece。双真实 TCP peer 通过 barrier 证明生产连接并发且分别领取不同 piece；完整默认回归现有 1066 个通过、8 个外部实战 ignored。
 
-第六阶段已在 `codex/upload-choking` 开始，目标是用全局上传槽替换每个 session 收到 Interested 就立即 Unchoke 的策略。首步新增纯 `UploadSlotSelector`：regular slots 按最近统计窗口内从该 peer 下载的字节数降序选择，session ID 负责稳定 tie-break；regular 集合外额外轮换一个 optimistic peer。该状态机尚未接入共享 session 与 wire Choke/Unchoke。
+第六阶段上传 choking 已在 `codex/upload-choking` 完成。torrent 级 `UploadSlotRegistry` 记录每个 session 的 interest、最近 10 秒 Piece payload 贡献和独立 `watch<bool>` 目标；4 个 regular slots 按贡献降序选择，同值按 session ID，regular 集合外另有一个每 30 秒轮换的 optimistic slot。v1/hybrid 与纯 v2 共享 scheduler 驱动重选，session 在不持有 registry mutex 时发送 Choke/Unchoke；断线、错误、shutdown 和 private tracker 切换都会撤销注册。三 peer duplex wire 已验证 optimistic rotation；完整默认回归现有 1074 个通过、8 个外部实战 ignored。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

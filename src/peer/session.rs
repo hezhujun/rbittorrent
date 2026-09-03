@@ -32,6 +32,7 @@ use crate::peer::piece_availability::{
 };
 use crate::peer::state::PeerState;
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
+use crate::peer::upload_slots::UploadSlotRegistry;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
 
@@ -366,6 +367,8 @@ pub struct PeerSession<S> {
 }
 
 const STANDARD_PIECE_FRAME_LENGTH: usize = 4 + 9 + BLOCK_LENGTH as usize;
+const REGULAR_UPLOAD_SLOT_COUNT: usize = 4;
+const UPLOAD_SLOT_RESELECT_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct PeerSessionStats {
@@ -385,6 +388,7 @@ pub struct SharedDownloadState {
     verified_metadata: Option<std::sync::Arc<[u8]>>,
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
+    upload_slots: UploadSlotRegistry,
 }
 
 pub struct SharedV2DownloadState {
@@ -393,6 +397,7 @@ pub struct SharedV2DownloadState {
     piece_availability: PieceAvailabilityCounts,
     next_availability_id: u64,
     completed_pieces: tokio::sync::broadcast::Sender<u32>,
+    upload_slots: UploadSlotRegistry,
 }
 
 #[derive(Debug)]
@@ -543,6 +548,8 @@ impl SharedDownloadState {
             verified_metadata: None,
             runtime_data_manager: None,
             transfer_stats: None,
+            upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT)
+                .expect("the default upload slot count is positive"),
         }
     }
 
@@ -628,6 +635,8 @@ impl SharedDownloadState {
             verified_metadata,
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
+            upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT)
+                .expect("the default upload slot count is positive"),
         }
     }
 }
@@ -643,6 +652,8 @@ impl SharedV2DownloadState {
             piece_availability,
             next_availability_id: 0,
             completed_pieces,
+            upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT)
+                .expect("the default upload slot count is positive"),
         }
     }
 
@@ -1500,6 +1511,7 @@ where
             verified_metadata: _,
             runtime_data_manager: _,
             transfer_stats: _,
+            upload_slots: _,
         } = &mut *shared;
         self.update_interest(file_manager).await?;
         if !self.state.peer_choking && self.state.am_interested && self.active_download.is_none() {
@@ -1541,6 +1553,7 @@ where
                 piece_availability,
                 next_availability_id: _,
                 completed_pieces: _,
+                upload_slots: _,
             } = &mut *shared;
             self.start_next_v2_claimed_piece_with_counts(
                 file_manager,
@@ -1582,6 +1595,22 @@ where
         };
         self.send(&next_message).await?;
         Ok(true)
+    }
+
+    async fn apply_upload_slot_target(
+        &mut self,
+        upload_target: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Box<dyn Error>> {
+        let should_unchoke = *upload_target.borrow_and_update();
+        let message = match (self.state.am_choking, should_unchoke) {
+            (true, true) => Some(PeerMessage::Unchoke),
+            (false, false) => Some(PeerMessage::Choke),
+            _ => None,
+        };
+        if let Some(message) = message {
+            self.send(&message).await?;
+        }
+        Ok(())
     }
 
     pub fn take_completed_piece(&mut self) -> Option<Vec<u8>> {
@@ -1694,10 +1723,13 @@ where
         file: &mut FileItem,
         claims: &mut PieceClaims,
     ) -> Result<(bool, bool), Box<dyn Error>> {
-        self.process_received_with_claims_and_v2(message, file, claims, None, None, None)
+        self.process_received_with_claims_and_v2(message, file, claims, None, None, None, true)
             .await
     }
 
+    // Keep hybrid verification, availability, completion events, and the legacy
+    // single-session choking behavior explicit at this protocol boundary.
+    #[allow(clippy::too_many_arguments)]
     async fn process_received_with_claims_and_v2(
         &mut self,
         message: &PeerMessage,
@@ -1706,6 +1738,7 @@ where
         hybrid_v2: Option<&MetainfoV2>,
         peer_copies: Option<&[usize]>,
         completed_pieces: Option<&tokio::sync::broadcast::Sender<u32>>,
+        auto_choking: bool,
     ) -> Result<(bool, bool), Box<dyn Error>> {
         if self
             .completed_piece
@@ -1728,7 +1761,9 @@ where
         }
         let downloaded = downloaded_piece_index.is_some();
         self.update_interest(file).await?;
-        self.update_choking(message).await?;
+        if auto_choking {
+            self.update_choking(message).await?;
+        }
         if *message == PeerMessage::Unchoke && self.resume_active_download().await? {
             // The active plan was resumed above.
         } else if !self.state.peer_choking
@@ -1825,6 +1860,7 @@ where
             .await
             .piece_availability
             .remove_peer(availability_id);
+        shared.lock().await.upload_slots.unregister(availability_id);
         result
     }
 
@@ -1846,6 +1882,7 @@ where
                 .piece_availability
                 .update_peer(availability_id, availability)?;
         }
+        let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut pex_queue = PexEventQueue::default();
         let mut registered_pex_address = None;
         let mut pex_events = pex_context
@@ -1875,6 +1912,11 @@ where
                         self.release_current_claim(&mut shared.claims)?;
                         return Ok(stats);
                     }
+                    continue;
+                }
+                changed = upload_target.changed() => {
+                    changed.map_err(|_| "upload slot registry is closed")?;
+                    self.apply_upload_slot_target(&mut upload_target).await?;
                     continue;
                 }
                 completed = completed_piece_events.recv() => {
@@ -1998,6 +2040,19 @@ where
                 let mut shared = shared.lock().await;
                 if matches!(
                     message,
+                    PeerMessage::Interested | PeerMessage::NotInterested
+                ) {
+                    shared
+                        .upload_slots
+                        .update_interest(availability_id, self.state.peer_interested)?;
+                }
+                if let PeerMessage::Piece { block, .. } = &message {
+                    shared
+                        .upload_slots
+                        .record_downloaded_bytes(availability_id, u64::try_from(block.len())?)?;
+                }
+                if matches!(
+                    message,
                     PeerMessage::Bitfield { .. } | PeerMessage::Have { .. }
                 ) {
                     shared.piece_availability.update_peer(
@@ -2018,6 +2073,7 @@ where
                     verified_metadata: _,
                     runtime_data_manager,
                     transfer_stats,
+                    upload_slots: _,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
                     .process_received_with_claims_and_v2(
@@ -2027,6 +2083,7 @@ where
                         hybrid_v2_metainfo.as_deref(),
                         Some(piece_availability.counts()),
                         Some(completed_pieces),
+                        false,
                     )
                     .await
                 {
@@ -2091,6 +2148,7 @@ where
                 .await
                 .update_peer_availability(availability_id, availability)?;
         }
+        let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         let result = async {
             let mut stats = PeerSessionStats::default();
@@ -2109,6 +2167,13 @@ where
                         if changed.is_err() || *shutdown.borrow() {
                             break Ok(stats);
                         }
+                        continue;
+                    }
+                    changed = upload_target.changed() => {
+                        changed.map_err(|_| "v2 upload slot registry is closed".to_owned())?;
+                        self.apply_upload_slot_target(&mut upload_target)
+                            .await
+                            .map_err(|error| error.to_string())?;
                         continue;
                     }
                     completed = completed_piece_events.recv() => {
@@ -2164,6 +2229,25 @@ where
                     .ok_or_else(|| "received message count overflow".to_owned())?;
 
                 let mut shared = shared.lock().await;
+                if matches!(
+                    message,
+                    PeerMessage::Interested | PeerMessage::NotInterested
+                ) {
+                    let interested = self.state.peer_interested;
+                    shared
+                        .upload_slots
+                        .update_interest(availability_id, interested)
+                        .map_err(|error| error.to_string())?;
+                }
+                if let PeerMessage::Piece { block, .. } = &message {
+                    shared
+                        .upload_slots
+                        .record_downloaded_bytes(
+                            availability_id,
+                            u64::try_from(block.len()).map_err(|error| error.to_string())?,
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
                 if matches!(
                     message,
                     PeerMessage::Bitfield { .. } | PeerMessage::Have { .. }
@@ -2228,6 +2312,7 @@ where
                         piece_availability,
                         next_availability_id: _,
                         completed_pieces: _,
+                        upload_slots: _,
                     } = &mut *shared;
                     self.start_next_v2_claimed_piece_with_counts(
                         file_manager,
@@ -2244,6 +2329,7 @@ where
         let mut shared = shared.lock().await;
         let release_result = self.release_current_claim(&mut shared.claims);
         shared.remove_peer_availability(availability_id);
+        shared.upload_slots.unregister(availability_id);
         release_result?;
         result.map_err(Into::into)
     }
@@ -3302,6 +3388,9 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
     let pex_registry = PexPeerRegistry::new();
+    let mut upload_slot_interval = tokio::time::interval(UPLOAD_SLOT_RESELECT_INTERVAL);
+    upload_slot_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    upload_slot_interval.tick().await;
     loop {
         if *shutdown.borrow() {
             break;
@@ -3310,6 +3399,9 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
+                _ = upload_slot_interval.tick() => {
+                    shared.lock().await.upload_slots.tick();
+                }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
                         let result = peer_session_task_result(joined);
@@ -3323,6 +3415,9 @@ where
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
+            _ = upload_slot_interval.tick() => {
+                shared.lock().await.upload_slots.tick();
+            }
             accepted = accepted_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = accepted else {
                     break;
@@ -3380,6 +3475,7 @@ where
                         .await
                         .piece_availability
                         .remove_peer(availability_id);
+                    shared.lock().await.upload_slots.unregister(availability_id);
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
                     } else if let Some(address) = session.pex_address(remote_address) {
@@ -3426,6 +3522,9 @@ where
     }
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
+    let mut upload_slot_interval = tokio::time::interval(UPLOAD_SLOT_RESELECT_INTERVAL);
+    upload_slot_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    upload_slot_interval.tick().await;
     loop {
         if *shutdown.borrow() {
             break;
@@ -3434,6 +3533,9 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
+                _ = upload_slot_interval.tick() => {
+                    shared.lock().await.upload_slots.tick();
+                }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
                         results.push(peer_session_task_result(joined));
@@ -3446,6 +3548,9 @@ where
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
+            _ = upload_slot_interval.tick() => {
+                shared.lock().await.upload_slots.tick();
+            }
             ready = ready_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = ready else {
                     break;
@@ -9538,6 +9643,7 @@ mod tests {
                 Some(&v2),
                 Some(&[1]),
                 None,
+                true,
             )
             .await
             .unwrap();
@@ -9571,6 +9677,7 @@ mod tests {
                 Some(&v2),
                 Some(&[1]),
                 None,
+                true,
             )
             .await
             .unwrap();
@@ -9778,6 +9885,7 @@ mod tests {
             verified_metadata: None,
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
+            upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
         });
         let (client, mut mock_peer) = tokio::io::duplex(1024);
         let mut session = PeerSession::new(
@@ -10377,6 +10485,93 @@ mod tests {
 
         let (results, ()) = tokio::join!(scheduler, peers);
         assert_eq!(results.unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_session_scheduler_rotates_optimistic_upload_slot_on_wire() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let mut state = SharedDownloadState::new(file);
+        state.upload_slots = UploadSlotRegistry::new(1).unwrap();
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(3);
+        let mut peers = Vec::new();
+        for (offset, peer_id) in [
+            *b"-RB0001-UPLOAD-PEER1",
+            *b"-RB0001-UPLOAD-PEER2",
+            *b"-RB0001-UPLOAD-PEER3",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (stream, peer) = tokio::io::duplex(128);
+            accepted_sender
+                .send((
+                    SocketAddr::from(([127, 0, 0, 1], 6201 + u16::try_from(offset).unwrap())),
+                    Handshake {
+                        reserved: [0; 8],
+                        info_hash: INFO_HASH,
+                        peer_id,
+                    },
+                    PeerSession::new(stream, PeerState::default(), 128, Duration::from_secs(120)),
+                ))
+                .await
+                .unwrap();
+            peers.push(peer);
+        }
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(
+            accepted_receiver,
+            shared,
+            3,
+            active_sessions,
+            None,
+            None,
+            None,
+            shutdown,
+        );
+        let peer_flow = async {
+            for peer in &mut peers {
+                PeerMessage::Interested.write_to(peer).await.unwrap();
+            }
+            active_session_count
+                .wait_for(|count| *count == 3)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                PeerMessage::read_from(&mut peers[0], 128).await.unwrap(),
+                PeerMessage::Unchoke
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut peers[1], 128).await.unwrap(),
+                PeerMessage::Unchoke
+            );
+            assert!(
+                tokio::time::timeout(Duration::ZERO, PeerMessage::read_from(&mut peers[2], 128),)
+                    .await
+                    .is_err()
+            );
+
+            for _ in 0..3 {
+                tokio::time::advance(UPLOAD_SLOT_RESELECT_INTERVAL).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                PeerMessage::read_from(&mut peers[1], 128).await.unwrap(),
+                PeerMessage::Choke
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut peers[2], 128).await.unwrap(),
+                PeerMessage::Unchoke
+            );
+            stop.send_replace(true);
+        };
+
+        let (results, ()) = tokio::join!(scheduler, peer_flow);
+        assert_eq!(results.unwrap().len(), 3);
     }
 
     #[tokio::test]
