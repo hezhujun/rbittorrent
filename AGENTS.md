@@ -39,6 +39,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第六阶段上传 choking 已在 `codex/upload-choking` 完成。torrent 级 `UploadSlotRegistry` 记录每个 session 的 interest、最近 10 秒 Piece payload 贡献和独立 `watch<bool>` 目标；4 个 regular slots 按贡献降序选择，同值按 session ID，regular 集合外另有一个每 30 秒轮换的 optimistic slot。v1/hybrid 与纯 v2 共享 scheduler 驱动重选，session 在不持有 registry mutex 时发送 Choke/Unchoke；断线、错误、shutdown 和 private tracker 切换都会撤销注册。三 peer duplex wire 已验证 optimistic rotation；完整默认回归现有 1074 个通过、8 个外部实战 ignored。
 
+第七阶段已在 `codex/seeding-choking` 开始。`UploadSlotSelector` 已显式区分 Downloading 与 Seeding：下载态保持最近贡献排序；做种态在 interested session ID 圆环上按 regular slot 数量逐轮前进，避免下载完成后贡献全为零导致固定 ID 长期占槽。该模式尚未接入 registry 和生产 scheduler；下一步由 torrent 完成状态驱动模式切换。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准
