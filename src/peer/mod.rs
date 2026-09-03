@@ -8,6 +8,7 @@ pub mod peer_id;
 pub mod pex;
 pub mod piece_availability;
 pub mod session;
+pub mod snub;
 pub mod state;
 pub mod transport;
 pub mod upload_slots;

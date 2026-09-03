@@ -1011,6 +1011,14 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 让 registry 根据 torrent 是否完成切换选择模式：`left > 0` 为 Downloading，`left == 0` 为 Seeding；初始共享状态、piece 成功落盘后的完成瞬间及每次 scheduler tick 都同步该模式。模式实际变化时清空旧下载贡献、regular tick、optimistic 与做种游标，立即建立新模式的第一组槽；重复设置同一模式不扰动当前选择。Interest/退出只保留仍合格的 regular peers 并填补空位，不推进公平轮次。
 - [x] 将做种态周期接入 v1/hybrid/v2 scheduler 并完成收尾：每个 10 秒 tick 推进 seeding regular 圆环，optimistic 仍按每第三个 tick 轮换；下载态原 30 秒 optimistic 行为保持。三 peer duplex wire 分别验证下载态贡献策略和完成 torrent 的做种公平轮换，旧 regular 收到 Choke、新 peer 收到 Unchoke，shutdown 后 registry 无残留 session。11 个上传槽测试、111 个无公网 session 定向测试通过；完整串行回归为 1016 个 lib、18 个 CLI 与 45 个默认集成测试，共 1079 个通过、8 个外部/公网实战 ignored。严格 Clippy、格式与 diff 检查通过，第七阶段做种态 choking 至此闭环。
 
+## 第八阶段计划：peer snubbing
+
+本阶段从做种态 choking 完成提交 `caf4ec7` 新建 `codex/peer-snubbing`。目标是识别已有 block 请求在途、但长时间没有交付有效数据的 peer，使其不再占用 regular upload slot，同时保留通过 optimistic unchoke 恢复的机会。
+
+- [x] 新增纯 `PeerSnubTracker` 状态机：只有存在在途 Request 且连续 60 秒没有 Piece block 进展时才判定 snubbed，连接空闲本身不触发；发送 Request 增加在途数，收到 block 消耗一个请求并刷新剩余请求的计时，Cancel 只消耗请求，在途归零立即清除计时。测试覆盖 59/60 秒边界、进展重置、多请求、取消、零超时、计数溢出和 underflow，错误保持状态不变。尚未接入下载 plan、slot selector 或 wire。
+- [ ] 将真实 Request/Cancel/有效 Piece block 生命周期接入每个 peer session，并按可注入时钟发布 snubbed 状态。
+- [ ] regular slot 排除 snubbed peer、optimistic 仍允许其恢复，补充 wire 恢复和完整回归。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
