@@ -994,6 +994,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 接入纯 v2 rarest-first/endgame 完成竞争：session 订阅共享完成事件，首个通过 SHA-256/Merkle 校验并落盘的 piece 清空全部 claim；重复下载者只为未收到的 block 发送 Cancel，broadcast lag 以 finished bitmap 兜底，迟到 Piece 不重复落盘或计数，取消后可立即继续领取。
 - [x] 完成纯 v2 多 peer 实战与收尾：双 session duplex 覆盖普通 claim 排他、availability/claim 清理、初始写失败和 endgame Cancel/迟到 Piece；双真实 TCP peer 生产 runner 使用 barrier 要求两条连接同时建立，并验证分别请求、校验、落盘两个不同 piece。58 个 v2 定向测试通过；1003 个 lib、18 个 CLI 与 45 个默认集成测试串行全部通过，共 1066 个，8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。第五阶段至此闭环。
 
+## 第六阶段计划：上传槽位与 choking 策略
+
+本阶段从纯 v2 多 peer 完成提交 `c02e423` 新建 `codex/upload-choking`。当前 session 在收到 Interested 后立即 Unchoke，没有 torrent 级上传槽上限；本阶段逐步实现 regular 与 optimistic unchoke，再接入共享 peer lifecycle。
+
+- [x] 新增纯 `UploadSlotSelector` 状态机：只考虑 interested peers，regular slots 按最近窗口内对方上传给我们的字节数降序选择，同值按 session ID；regular 集合外额外选择一个 optimistic peer，并按 session ID 循环轮换。测试覆盖贡献排序、稳定 tie-break、过滤未感兴趣 peer、候选不足、optimistic 轮换和零槽位拒绝。该步骤不发送 wire 消息。
+- [ ] 建立共享上传槽 registry，记录 session interest、最近下载贡献和目标 choke 状态。
+- [ ] 以 10 秒 regular、30 秒 optimistic 周期驱动 Choke/Unchoke，并接入 v1/hybrid/v2 session。
+- [ ] 完成多 peer 实战、退出清理、完整回归与文档收尾。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
