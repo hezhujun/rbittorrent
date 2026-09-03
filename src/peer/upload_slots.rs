@@ -32,6 +32,7 @@ pub struct UploadSlotSelector {
     regular_slot_count: usize,
     last_optimistic: Option<u64>,
     seeding_offset: usize,
+    last_seeding_regular: Vec<u64>,
 }
 
 impl UploadSlotSelector {
@@ -43,6 +44,7 @@ impl UploadSlotSelector {
             regular_slot_count,
             last_optimistic: None,
             seeding_offset: 0,
+            last_seeding_regular: Vec::new(),
         })
     }
 
@@ -57,11 +59,22 @@ impl UploadSlotSelector {
     ) -> UploadSlotSelection {
         match mode {
             UploadSlotMode::Downloading => self.select_with_optimistic_rotation(candidates, true),
-            UploadSlotMode::Seeding => self.select_seeding(candidates),
+            UploadSlotMode::Seeding => self.select_seeding(candidates, true, true),
         }
     }
 
-    fn select_seeding(&mut self, candidates: &[UploadSlotCandidate]) -> UploadSlotSelection {
+    fn reset_mode_state(&mut self) {
+        self.last_optimistic = None;
+        self.seeding_offset = 0;
+        self.last_seeding_regular.clear();
+    }
+
+    fn select_seeding(
+        &mut self,
+        candidates: &[UploadSlotCandidate],
+        rotate_regular: bool,
+        rotate_optimistic: bool,
+    ) -> UploadSlotSelection {
         let mut interested = candidates
             .iter()
             .filter(|candidate| candidate.interested)
@@ -70,6 +83,7 @@ impl UploadSlotSelector {
         interested.sort_unstable();
         if interested.is_empty() {
             self.seeding_offset = 0;
+            self.last_seeding_regular.clear();
             self.last_optimistic = None;
             return UploadSlotSelection {
                 regular: Vec::new(),
@@ -79,24 +93,47 @@ impl UploadSlotSelector {
 
         self.seeding_offset %= interested.len();
         let regular_count = self.regular_slot_count.min(interested.len());
-        let regular = (0..regular_count)
-            .map(|offset| interested[(self.seeding_offset + offset) % interested.len()])
-            .collect::<Vec<_>>();
-        self.seeding_offset = (self.seeding_offset + regular_count) % interested.len();
+        let mut regular = if rotate_regular {
+            Vec::new()
+        } else {
+            self.last_seeding_regular
+                .iter()
+                .copied()
+                .filter(|session_id| interested.contains(session_id))
+                .take(regular_count)
+                .collect::<Vec<_>>()
+        };
+        let mut visited = 0;
+        while regular.len() < regular_count && visited < interested.len() {
+            let session_id = interested[(self.seeding_offset + visited) % interested.len()];
+            if !regular.contains(&session_id) {
+                regular.push(session_id);
+            }
+            visited += 1;
+        }
+        if rotate_regular {
+            self.seeding_offset = (self.seeding_offset + regular_count) % interested.len();
+        }
+        self.last_seeding_regular.clone_from(&regular);
         let regular_ids = regular.iter().copied().collect::<BTreeSet<_>>();
         let optimistic_candidates = interested
             .into_iter()
             .filter(|session_id| !regular_ids.contains(session_id))
             .collect::<Vec<_>>();
-        let optimistic = self
-            .last_optimistic
-            .and_then(|previous| {
-                optimistic_candidates
-                    .iter()
-                    .copied()
-                    .find(|session_id| *session_id > previous)
-            })
-            .or_else(|| optimistic_candidates.first().copied());
+        let optimistic = if rotate_optimistic {
+            self.last_optimistic
+                .and_then(|previous| {
+                    optimistic_candidates
+                        .iter()
+                        .copied()
+                        .find(|session_id| *session_id > previous)
+                })
+                .or_else(|| optimistic_candidates.first().copied())
+        } else {
+            self.last_optimistic
+                .filter(|previous| optimistic_candidates.contains(previous))
+                .or_else(|| optimistic_candidates.first().copied())
+        };
         self.last_optimistic = optimistic;
 
         UploadSlotSelection {
@@ -161,6 +198,7 @@ pub struct UploadSlotRegistry {
     selector: UploadSlotSelector,
     entries: BTreeMap<u64, UploadSlotEntry>,
     regular_ticks: u64,
+    mode: UploadSlotMode,
 }
 
 impl UploadSlotRegistry {
@@ -169,6 +207,7 @@ impl UploadSlotRegistry {
             selector: UploadSlotSelector::new(regular_slot_count)?,
             entries: BTreeMap::new(),
             regular_ticks: 0,
+            mode: UploadSlotMode::Downloading,
         })
     }
 
@@ -193,7 +232,7 @@ impl UploadSlotRegistry {
 
     pub fn unregister(&mut self, session_id: u64) {
         self.entries.remove(&session_id);
-        self.apply_selection(false);
+        self.apply_selection(false, false);
     }
 
     pub fn update_interest(
@@ -205,7 +244,7 @@ impl UploadSlotRegistry {
             .get_mut(&session_id)
             .ok_or("upload slot session is not registered")?
             .interested = interested;
-        self.apply_selection(false);
+        self.apply_selection(false, false);
         Ok(())
     }
 
@@ -225,16 +264,49 @@ impl UploadSlotRegistry {
         Ok(())
     }
 
+    pub fn set_mode(&mut self, mode: UploadSlotMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.regular_ticks = 0;
+        self.selector.reset_mode_state();
+        for entry in self.entries.values_mut() {
+            entry.downloaded_bytes = 0;
+        }
+        self.apply_selection(matches!(mode, UploadSlotMode::Seeding), true);
+    }
+
+    #[cfg(test)]
+    pub fn interested_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.interested)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn selected_session_ids(&self) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| *entry.target.borrow())
+            .map(|(session_id, _)| *session_id)
+            .collect()
+    }
+
     pub fn tick(&mut self) {
         self.regular_ticks = self.regular_ticks.saturating_add(1);
         let rotate_optimistic = self.regular_ticks.is_multiple_of(3);
-        self.apply_selection(rotate_optimistic);
+        self.apply_selection(
+            matches!(self.mode, UploadSlotMode::Seeding),
+            rotate_optimistic,
+        );
         for entry in self.entries.values_mut() {
             entry.downloaded_bytes = 0;
         }
     }
 
-    fn apply_selection(&mut self, rotate_optimistic: bool) {
+    fn apply_selection(&mut self, rotate_regular: bool, rotate_optimistic: bool) {
         let candidates = self
             .entries
             .iter()
@@ -244,9 +316,15 @@ impl UploadSlotRegistry {
                 downloaded_bytes: entry.downloaded_bytes,
             })
             .collect::<Vec<_>>();
-        let selection = self
-            .selector
-            .select_with_optimistic_rotation(&candidates, rotate_optimistic);
+        let selection = match self.mode {
+            UploadSlotMode::Downloading => self
+                .selector
+                .select_with_optimistic_rotation(&candidates, rotate_optimistic),
+            UploadSlotMode::Seeding => {
+                self.selector
+                    .select_seeding(&candidates, rotate_regular, rotate_optimistic)
+            }
+        };
         let selected = selection
             .regular
             .into_iter()
@@ -439,5 +517,59 @@ mod tests {
                 .regular,
             vec![2, 3]
         );
+    }
+
+    #[test]
+    fn registry_switches_to_seeding_and_rotates_only_on_ticks() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let first = registry.register(1).unwrap();
+        let second = registry.register(2).unwrap();
+        let third = registry.register(3).unwrap();
+        for session_id in 1..=3 {
+            registry.update_interest(session_id, true).unwrap();
+        }
+        registry.record_downloaded_bytes(3, 100).unwrap();
+        registry.tick();
+        assert!(!*first.borrow());
+        assert!(*second.borrow());
+        assert!(*third.borrow());
+
+        registry.set_mode(UploadSlotMode::Seeding);
+        assert!(*first.borrow());
+        assert!(*second.borrow());
+        assert!(!*third.borrow());
+        registry.update_interest(3, true).unwrap();
+        assert!(*first.borrow());
+        assert!(*second.borrow());
+        assert!(!*third.borrow());
+
+        registry.tick();
+        assert!(*first.borrow());
+        assert!(*second.borrow());
+        assert!(!*third.borrow());
+        registry.tick();
+        assert!(*first.borrow());
+        assert!(!*second.borrow());
+        assert!(*third.borrow());
+    }
+
+    #[test]
+    fn changing_modes_clears_stale_download_contribution() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let first = registry.register(1).unwrap();
+        let second = registry.register(2).unwrap();
+        let third = registry.register(3).unwrap();
+        for session_id in 1..=3 {
+            registry.update_interest(session_id, true).unwrap();
+        }
+        registry.record_downloaded_bytes(3, 100).unwrap();
+
+        registry.set_mode(UploadSlotMode::Seeding);
+        registry.set_mode(UploadSlotMode::Downloading);
+        registry.tick();
+
+        assert!(*first.borrow());
+        assert!(*second.borrow());
+        assert!(!*third.borrow());
     }
 }

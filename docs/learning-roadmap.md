@@ -1008,8 +1008,8 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从上传 choking 完成提交 `0837ff8` 新建 `codex/seeding-choking`。下载态可以按 peer 最近贡献执行 tit-for-tat；本地完成下载后不再接收 Piece，若仍按贡献排序，regular slots 会退化为固定 session ID，因此做种态需要独立的公平轮换策略。
 
 - [x] 为纯 `UploadSlotSelector` 增加显式 `Downloading/Seeding` 模式：Downloading 保持贡献降序；Seeding 忽略历史下载贡献，在 interested session ID 稳定圆环上每轮前进 regular slot 数量，并继续从 regular 集合之外选择 optimistic peer。测试覆盖两轮 regular 公平轮换、未 interested 过滤、optimistic 选择，以及下载态排序不回归。该步骤尚未接入 registry 与生产 session。
-- [ ] 让 registry 根据 torrent 是否完成切换选择模式，并定义下载完成瞬间的窗口/游标迁移。
-- [ ] 将做种态周期接入 v1/hybrid/v2 scheduler，补充 wire 公平性、peer 加入/退出和完整回归。
+- [x] 让 registry 根据 torrent 是否完成切换选择模式：`left > 0` 为 Downloading，`left == 0` 为 Seeding；初始共享状态、piece 成功落盘后的完成瞬间及每次 scheduler tick 都同步该模式。模式实际变化时清空旧下载贡献、regular tick、optimistic 与做种游标，立即建立新模式的第一组槽；重复设置同一模式不扰动当前选择。Interest/退出只保留仍合格的 regular peers 并填补空位，不推进公平轮次。
+- [x] 将做种态周期接入 v1/hybrid/v2 scheduler 并完成收尾：每个 10 秒 tick 推进 seeding regular 圆环，optimistic 仍按每第三个 tick 轮换；下载态原 30 秒 optimistic 行为保持。三 peer duplex wire 分别验证下载态贡献策略和完成 torrent 的做种公平轮换，旧 regular 收到 Choke、新 peer 收到 Unchoke，shutdown 后 registry 无残留 session。11 个上传槽测试、111 个无公网 session 定向测试通过；完整串行回归为 1016 个 lib、18 个 CLI 与 45 个默认集成测试，共 1079 个通过、8 个外部/公网实战 ignored。严格 Clippy、格式与 diff 检查通过，第七阶段做种态 choking 至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 
