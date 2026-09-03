@@ -1523,6 +1523,35 @@ where
         Ok(())
     }
 
+    async fn schedule_after_external_v2_completion(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedV2DownloadState>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut shared = shared.lock().await;
+        if shared.file_manager.left == 0 {
+            if self.state.am_interested {
+                self.send(&PeerMessage::NotInterested).await?;
+            }
+            return Ok(());
+        }
+        if !self.state.peer_choking && self.active_download.is_none() {
+            let SharedV2DownloadState {
+                file_manager,
+                claims,
+                piece_availability,
+                next_availability_id: _,
+                completed_pieces: _,
+            } = &mut *shared;
+            self.start_next_v2_claimed_piece_with_counts(
+                file_manager,
+                claims,
+                Some(piece_availability.counts()),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn update_interest(&mut self, file: &FileItem) -> Result<bool, Box<dyn Error>> {
         let Some(availability) = &self.peer_piece_availability else {
             return Ok(false);
@@ -2062,6 +2091,7 @@ where
                 .await
                 .update_peer_availability(availability_id, availability)?;
         }
+        let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         let result = async {
             let mut stats = PeerSessionStats::default();
             if shared.lock().await.file_manager.left > 0 {
@@ -2081,9 +2111,51 @@ where
                         }
                         continue;
                     }
-                    received = self.receive_next() => match received {
+                    completed = completed_piece_events.recv() => {
+                        match completed {
+                            Ok(piece_index) => {
+                                if self
+                                    .cancel_active_download_if_completed(piece_index)
+                                    .await
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    self.schedule_after_external_v2_completion(shared)
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let completed_piece = {
+                                    let shared = shared.lock().await;
+                                    self.active_download.as_ref().and_then(|plan| {
+                                        let index = usize::try_from(plan.piece_index).ok()?;
+                                        shared.file_manager.finished_pieces.get(index).copied()
+                                            .filter(|finished| *finished)
+                                            .map(|_| plan.piece_index)
+                                    })
+                                };
+                                if let Some(piece_index) = completed_piece
+                                    && self
+                                        .cancel_active_download_if_completed(piece_index)
+                                        .await
+                                        .map_err(|error| error.to_string())?
+                                {
+                                    self.schedule_after_external_v2_completion(shared)
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                break Err("v2 completed piece event channel is closed".to_owned());
+                            }
+                        }
+                        continue;
+                    }
+                    received = async {
+                        self.receive_next().await.map_err(|error| error.to_string())
+                    } => match received {
                         Ok(message) => message,
-                    Err(error) => break Err(error.to_string()),
+                        Err(error) => break Err(error),
                     },
                 };
                 stats.received_messages = stats
@@ -2103,6 +2175,20 @@ where
                     shared
                         .update_peer_availability(availability_id, availability)
                         .map_err(|error| error.to_string())?;
+                }
+                if self.completed_piece.as_ref().is_some_and(
+                    |(piece_index, _piece, _received_bytes)| {
+                        usize::try_from(*piece_index).ok().is_some_and(|index| {
+                            shared
+                                .file_manager
+                                .finished_pieces
+                                .get(index)
+                                .copied()
+                                .unwrap_or(false)
+                        })
+                    },
+                ) {
+                    self.completed_piece = None;
                 }
                 if let Some(piece_index) = self
                     .persist_completed_v2_piece(&mut shared.file_manager)
@@ -3985,6 +4071,92 @@ pub struct V2PeerDownloadConfig {
     pub handshake_timeout: Duration,
     pub message_timeout: Duration,
     pub max_message_length: usize,
+}
+
+pub async fn connect_v2_peer_session(
+    connector: &OutboundPeerConnector,
+    remote: SocketAddr,
+    config: V2PeerDownloadConfig,
+    local_listen_port: u16,
+    local_dht_port: Option<u16>,
+    local_verified_pieces: &[bool],
+    allow_pex: bool,
+) -> Result<(Handshake, PeerSession<PeerTransport>), Box<dyn Error>> {
+    let stream = connector
+        .connect_for_torrent(remote, config.connection_timeout, config.wire_info_hash)
+        .await?;
+    let (handshake, session) = establish_outbound_peer_session_with_policy(
+        stream,
+        config.expected_peer_id,
+        config.wire_info_hash,
+        config.local_peer_id,
+        None,
+        Some(local_listen_port),
+        local_dht_port,
+        allow_pex,
+        true,
+        local_verified_pieces,
+        config.max_message_length,
+        config.handshake_timeout,
+        config.message_timeout,
+    )
+    .await?;
+    if !handshake.supports_v2() {
+        return Err("peer does not advertise BitTorrent v2 support".into());
+    }
+    Ok((handshake, session))
+}
+
+pub async fn prepare_routed_v2_peer_session(
+    routed: RoutedInboundPeer,
+    config: V2PeerDownloadConfig,
+    local_listen_port: u16,
+    local_dht_port: Option<u16>,
+    local_verified_pieces: &[bool],
+    allow_pex: bool,
+) -> Result<(SocketAddr, Handshake, PeerSession<PeerTransport>), Box<dyn Error>> {
+    let RoutedInboundPeer {
+        mut stream,
+        remote_address,
+        handshake,
+    } = routed;
+    if handshake.info_hash != config.wire_info_hash {
+        return Err("routed v2 peer info hash does not match torrent".into());
+    }
+    if !handshake.supports_v2() {
+        return Err("peer does not advertise BitTorrent v2 support".into());
+    }
+    if let Some(expected_peer_id) = config.expected_peer_id
+        && handshake.peer_id != expected_peer_id
+    {
+        return Err("peer handshake peer ID does not match expected peer ID".into());
+    }
+    let (remote_handshake, state) = complete_inbound_handshake_and_initial_messages(
+        &mut stream,
+        handshake,
+        PeerHandshakeConfig {
+            info_hash: config.wire_info_hash,
+            upgraded_info_hash: None,
+            local_peer_id: config.local_peer_id,
+            local_metadata_size: None,
+            local_listen_port: Some(local_listen_port),
+            local_dht_port,
+            allow_pex,
+            enable_v2: true,
+            local_verified_pieces: Some(local_verified_pieces),
+        },
+    )
+    .await?;
+    let mut session = PeerSession::new(
+        stream,
+        state,
+        config.max_message_length,
+        config.message_timeout,
+    );
+    session.configure_piece_availability(local_verified_pieces.len())?;
+    session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
+        || remote_handshake.supports_extension_protocol();
+    Ok((remote_address, remote_handshake, session))
 }
 
 pub async fn download_v2_stream<S>(
@@ -7964,6 +8136,127 @@ mod tests {
         assert_eq!(shared.piece_availability_counts(), &[0, 0]);
         assert_eq!(shared.claims.claim_count(0), Some(0));
         assert_eq!(shared.claims.claim_count(1), Some(0));
+    }
+
+    #[tokio::test]
+    async fn shared_v2_endgame_cancels_loser_and_ignores_late_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"piece";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let file = V2FileItem::new(metainfo, [0x4b; 32], temp_dir.path().to_path_buf()).unwrap();
+        let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(V2FileManager::new(file)));
+        let (first_stream, mut first_peer) = tokio::io::duplex(128);
+        let (second_stream, mut second_peer) = tokio::io::duplex(128);
+        let mut first = PeerSession::new(
+            first_stream,
+            PeerState::default(),
+            128,
+            Duration::from_secs(1),
+        );
+        let mut second = PeerSession::new(
+            second_stream,
+            PeerState::default(),
+            128,
+            Duration::from_secs(1),
+        );
+        for session in [&mut first, &mut second] {
+            session.configure_piece_availability(1).unwrap();
+            session
+                .peer_piece_availability
+                .as_mut()
+                .unwrap()
+                .apply_bitfield(&[0b1000_0000])
+                .unwrap();
+        }
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let first_run = first.run_with_shared_v2_state(&shared, shutdown.clone(), 0);
+        let second_run = second.run_with_shared_v2_state(&shared, shutdown, 1);
+        let peers = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 128).await.unwrap(),
+                PeerMessage::Interested
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 128).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke
+                .write_to(&mut first_peer)
+                .await
+                .unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut first_peer, 128).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Unchoke
+                .write_to(&mut second_peer)
+                .await
+                .unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut second_peer, 128).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut first_peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 128).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 128).await.unwrap(),
+                PeerMessage::Cancel {
+                    piece_index: 0,
+                    begin: 0,
+                    length: piece.len() as u32,
+                }
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut second_peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 128).await.unwrap(),
+                PeerMessage::NotInterested
+            );
+            drop(first_peer);
+            drop(second_peer);
+        };
+
+        let (first_result, second_result, ()) = tokio::join!(first_run, second_run, peers);
+        let downloaded = [first_result.unwrap(), second_result.unwrap()]
+            .into_iter()
+            .map(|stats| stats.downloaded_pieces)
+            .sum::<u64>();
+        assert_eq!(downloaded, 1);
+        let shared = shared.lock().await;
+        assert_eq!(shared.file_manager.downloaded, piece.len() as u64);
+        assert_eq!(shared.file_manager.left, 0);
+        assert_eq!(shared.claims.claim_count(0), Some(0));
     }
 
     #[tokio::test]

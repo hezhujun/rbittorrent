@@ -990,8 +990,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 建立 `SharedV2DownloadState`，统一持有 `V2FileManager`、从 finished bitmap 初始化的 `PieceClaims`、按单调 session ID 更新/移除的 availability 快照，以及 piece 完成 broadcast。定向测试验证已完成 piece 不会重新领取、可领取 piece 与副本计数一致、ID 单调且完成事件可订阅。该步骤只建立并发状态边界，尚未改变 runner 行为。
 - [x] 为单个纯 v2 session 建立共享状态运行循环：启动时登记握手阶段得到的 bitfield，后续 bitfield/have 替换对应 session 快照；Request 使用共享 claims 和副本计数，完成 piece 走 v2 哈希、落盘、claim complete、完成事件和 Have 顺序。正常 shutdown、读取/写入错误都会释放当前 claim 并移除 availability。双 session duplex 测试验证两端同时拥有两块时各自请求不同 piece，退出后 claims/计数归零；断开 peer 导致初始 Interested 写失败时也不会遗留计数。该循环尚未替换生产 runner。
 - [x] 新增纯 v2 ready-session scheduler：使用 `JoinSet` 在显式上限内运行共享 v2 session，为每个 task 分配 availability ID，发布活动 session 数，并统一汇总远端地址、peer ID、统计或错误。测试覆盖上限为 1 时第二个 ready session 不会提前启动、shutdown 会等待活动 task 清理，以及零并发配置被拒绝。任务内部错误在清理 await 前收敛为 `String`，保证 future 满足 Tokio `Send` 约束。
-- [ ] 将 outbound 与 routed inbound 纯 v2 peer 汇入并发 session scheduler，并接入 rarest-first/endgame。
-- [ ] 完成双 peer 纯 v2 实战、错误清理、完整回归与文档收尾。
+- [x] 将生产 `run_prepared_v2_torrent` 从逐 peer 独占 `&mut V2FileManager` 的串行循环改为 ready-session 生产者与共享 scheduler：outbound TCP/uTP 握手和 routed inbound 握手均转换为同一种 `PeerSession<PeerTransport>`，持续接收 tracker/DHT refill 与 inbound peer；文件完成或候选耗尽时关闭 scheduler，并从唯一共享状态取回 `V2FileManager`。tracker started/refill/completed、DHT、MSE connector、v2 capability、resume 和返回结果语义保持。
+- [x] 接入纯 v2 rarest-first/endgame 完成竞争：session 订阅共享完成事件，首个通过 SHA-256/Merkle 校验并落盘的 piece 清空全部 claim；重复下载者只为未收到的 block 发送 Cancel，broadcast lag 以 finished bitmap 兜底，迟到 Piece 不重复落盘或计数，取消后可立即继续领取。
+- [x] 完成纯 v2 多 peer 实战与收尾：双 session duplex 覆盖普通 claim 排他、availability/claim 清理、初始写失败和 endgame Cancel/迟到 Piece；双真实 TCP peer 生产 runner 使用 barrier 要求两条连接同时建立，并验证分别请求、校验、落盘两个不同 piece。58 个 v2 定向测试通过；1003 个 lib、18 个 CLI 与 45 个默认集成测试串行全部通过，共 1066 个，8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。第五阶段至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 
