@@ -43,7 +43,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第八阶段 peer snubbing 已在 `codex/peer-snubbing` 完成。`PeerSession` 对首次发送的逻辑 Request 计数，unchoke 重发只重启 60 秒等待窗口；只有 assembler 接受的匹配且此前缺失 Piece block 才消耗请求并刷新进展，错误、其他 piece 和重复 block 不会解除 snub，endgame Cancel 会撤销对应在途项。v1/hybrid/v2 session 每秒向共享 upload registry 发布状态，有效 block 立即恢复；下载态 regular slots 排除 snubbed peer，但 optimistic slot 仍允许其恢复，做种公平轮换不受影响。相同状态和相同 slot target 不产生无效 watch 唤醒。完整默认回归现有 1088 个通过、8 个外部实战 ignored。
 
-第九阶段已从提交 `d1b1805` 新建 `bep06`，开始实现 BEP 6 Fast Extension。首步仅完成握手 `reserved[7] & 0x04` 能力位及 Suggest Piece、Have All、Have None、Reject Request、Allowed Fast 的严格 wire codec；尚未接入双方协商与 session 语义。下一步实现 capability gating 和 Have All/Have None availability。
+第九阶段 BEP 6 Fast Extension 已在 `bep06` 完成。所有 TCP/uTP、v1/hybrid/v2 出入站 session 均协商 `reserved[7] & 0x04`，使用 Bitfield/Have All/Have None 唯一初始 availability 声明；fast Request 账本保证 Piece/Reject 对应并容纳 Cancel 竞态，Choke 会在保留 Allowed Fast 请求的同时显式拒绝其他排队请求。Allowed Fast 按远端 IPv4 `/24` 与 raw wire info hash 的规范 SHA-1 算法生成默认 10 项，IPv6 不生成；Suggest Piece 会优先调度但仍服从选择、完成、availability 和 claim 约束。真实 TCP loopback 已验证协商、Have None 和官方向量一致的 Allowed Fast 集合。完整默认回归现有 1101 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

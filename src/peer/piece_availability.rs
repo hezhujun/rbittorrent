@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 
 pub fn encode_bitfield(pieces: &[bool]) -> Vec<u8> {
@@ -128,6 +128,29 @@ impl PieceClaims {
             Some(peer_copies) => self.claim_rarest_selected(peer, selected, peer_copies),
             None => self.claim_next_selected(peer, selected),
         }
+    }
+
+    pub(crate) fn claim_piece_selected(
+        &mut self,
+        piece_index: usize,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+    ) -> Result<bool, Box<dyn Error>> {
+        if peer.pieces.len() != self.completed.len() {
+            return Err("piece claim and peer piece counts must match".into());
+        }
+        if selected.len() != self.completed.len() {
+            return Err("selected and completed piece counts must match".into());
+        }
+        let eligible = piece_index < self.completed.len()
+            && selected[piece_index]
+            && peer.pieces[piece_index]
+            && !self.completed[piece_index]
+            && !self.claimed[piece_index];
+        if eligible {
+            self.claimed[piece_index] = true;
+        }
+        Ok(eligible)
     }
 
     /// Claims the least replicated eligible piece, using its index to break ties.
@@ -286,8 +309,31 @@ impl PeerPieceAvailability {
         Ok(())
     }
 
+    pub fn apply_have_all(&mut self) {
+        self.pieces.fill(true);
+    }
+
+    pub fn apply_have_none(&mut self) {
+        self.pieces.fill(false);
+    }
+
     pub fn has_piece(&self, piece_index: usize) -> bool {
         self.pieces.get(piece_index).copied().unwrap_or(false)
+    }
+
+    pub fn piece_count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn retain_piece_indexes(&mut self, allowed: &HashSet<u32>) {
+        for (index, piece) in self.pieces.iter_mut().enumerate() {
+            if !u32::try_from(index)
+                .ok()
+                .is_some_and(|index| allowed.contains(&index))
+            {
+                *piece = false;
+            }
+        }
     }
 
     pub fn apply_have(&mut self, piece_index: u32) -> Result<(), Box<dyn Error>> {
@@ -297,6 +343,16 @@ impl PeerPieceAvailability {
             .get_mut(piece_index)
             .ok_or("have piece index is out of range")?;
         *piece = true;
+        Ok(())
+    }
+
+    pub fn mark_piece_unusable(&mut self, piece_index: u32) -> Result<(), Box<dyn Error>> {
+        let piece_index = usize::try_from(piece_index)?;
+        let piece = self
+            .pieces
+            .get_mut(piece_index)
+            .ok_or("rejected piece index is out of range")?;
+        *piece = false;
         Ok(())
     }
 
@@ -392,6 +448,17 @@ mod tests {
         assert!(!availability.has_piece(0));
         assert!(availability.has_piece(1));
         assert!(!availability.has_piece(2));
+    }
+
+    #[test]
+    fn have_all_and_have_none_replace_the_complete_availability_snapshot() {
+        let mut availability = PeerPieceAvailability::new(3);
+
+        availability.apply_have_all();
+        assert!((0..3).all(|index| availability.has_piece(index)));
+
+        availability.apply_have_none();
+        assert!((0..3).all(|index| !availability.has_piece(index)));
     }
 
     #[test]

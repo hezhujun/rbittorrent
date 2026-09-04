@@ -1025,9 +1025,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从 peer snubbing 完成提交 `d1b1805` 新建 `bep06`。Fast Extension 只有在连接双方均设置握手最后一个 reserved byte 的 `0x04` 位时启用；它用明确请求响应、allowed-fast 和紧凑 availability 消息改善 choke 竞态与新 peer 冷启动。
 
 - [x] 增加握手 fast-extension 能力位检查/设置，并为 message ID 13–17 建立 wire codec：`Suggest Piece`/`Allowed Fast` 携带一个大端 piece index，`Have All`/`Have None` 无 payload，`Reject Request` 携带与 Request 相同的 index/begin/length。测试覆盖 reserved bit 不破坏 BEP 5/BEP 52 位、五类消息往返及所有固定长度错误。该步骤只建立字节边界，尚未在未协商连接中接受这些消息。
-- [ ] 接入双方能力协商，并实现 Have All/Have None 的首消息与 availability 语义。
-- [ ] 实现 Reject Request 的一请求一响应、choke/cancel 竞态与下载 plan 清理。
-- [ ] 实现 Allowed Fast 集合生成、choked 请求例外、Suggest Piece，并完成生产实战与全量回归。
+- [x] 接入双方能力协商，并实现 Have All/Have None 的首消息与 availability 语义：所有出入站握手均声明 fast 位，只有双方都声明时才启用扩展；fast peer 必须紧接握手发送 Bitfield、Have All 或 Have None 三者之一，未协商的 fast 消息、重复/迟到声明及越界索引都会终止 session。三种声明统一更新共享副本统计，并支持 metadata 阶段延迟配置 piece 数量。
+- [x] 实现 Reject Request 的一请求一响应、choke/cancel 竞态与下载 plan 清理：session 以 `(piece, begin, length)` 记录每个 fast Request，Piece/Reject 精确消费账本，未请求响应终止连接，Cancel 后的合法迟到响应仍可被识别。Reject 会释放当前 claim 并让该 peer 的对应 piece 暂时不可选；发送 Choke 时先写 Choke，再拒绝普通排队请求，但保留 Allowed Fast 请求；choked 状态收到普通 Request 会立即 Reject，上传读取失败也以 Reject 收尾。
+- [x] 实现 Allowed Fast 与 Suggest Piece 并完成生产接线：按 BEP 6 的 IPv4 `/24 + raw info hash` SHA-1 链生成默认 10 个稳定、无重复索引，官方 1313-piece 向量精确匹配；IPv6 因规范未定义而不生成。v1/hybrid/v2 的 outbound lifecycle 与 routed inbound session 均按真实远端 IP 发送集合；choked 下载/上传只开放对端/本地许可集合，Suggest Piece 优先于普通及 rarest-first 选择但仍服从 selected、finished、availability 和 claim 约束。真实 TCP loopback 验证 fast 握手、Have None 和完整 Allowed Fast 集合。分支收尾完整回归为 1040 个 lib、18 个 CLI 与 43 个默认集成测试，共 1101 个通过、8 个外部/公网实战 ignored；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。BEP 6 至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 

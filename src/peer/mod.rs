@@ -1,6 +1,7 @@
 pub mod block;
 pub mod download;
 pub mod extension;
+pub mod fast;
 pub mod handshake;
 pub mod message;
 pub mod metadata;

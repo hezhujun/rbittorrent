@@ -18,6 +18,7 @@ use crate::metainfo::{
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
+use crate::peer::fast::generate_allowed_fast_set;
 use crate::peer::handshake::{HANDSHAKE_LENGTH, Handshake};
 use crate::peer::message::{PeerHashRequest, PeerMessage, PeerMessageReadError};
 use crate::peer::metadata::{
@@ -337,6 +338,30 @@ impl PendingUploadRequests {
     pub fn clear(&mut self) {
         self.requests.clear();
     }
+
+    fn drain(&mut self) -> impl Iterator<Item = PeerMessage> + '_ {
+        self.requests.drain(..)
+    }
+}
+
+fn reject_for_request(message: &PeerMessage) -> Option<PeerMessage> {
+    match message {
+        PeerMessage::Request {
+            piece_index,
+            begin,
+            length,
+        }
+        | PeerMessage::Cancel {
+            piece_index,
+            begin,
+            length,
+        } => Some(PeerMessage::RejectRequest {
+            piece_index: *piece_index,
+            begin: *begin,
+            length: *length,
+        }),
+        _ => None,
+    }
 }
 
 pub struct PeerSession<S> {
@@ -349,9 +374,17 @@ pub struct PeerSession<S> {
     completed_piece: Option<(u32, Vec<u8>, u64)>,
     snub_tracker: PeerSnubTracker,
     accepted_piece_block: bool,
+    rejected_piece: Option<u32>,
+    local_allowed_fast: HashSet<u32>,
+    remote_allowed_fast: HashSet<u32>,
+    outstanding_fast_requests: HashSet<(u32, u32, u32)>,
+    suggested_pieces: VecDeque<u32>,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
+    deferred_fast_availability: Option<bool>,
     defer_piece_availability: bool,
+    fast_extension_enabled: bool,
+    received_initial_availability: bool,
     remote_extensions: BTreeMap<Vec<u8>, u8>,
     remote_metadata_size: Option<u64>,
     remote_listen_port: Option<u16>,
@@ -374,6 +407,7 @@ const REGULAR_UPLOAD_SLOT_COUNT: usize = 4;
 const UPLOAD_SLOT_RESELECT_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_SNUB_TIMEOUT: Duration = Duration::from_secs(60);
 const PEER_SNUB_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_ALLOWED_FAST_COUNT: usize = 10;
 
 fn upload_slot_mode(left: u64) -> UploadSlotMode {
     if left == 0 {
@@ -731,9 +765,17 @@ where
             completed_piece: None,
             snub_tracker: PeerSnubTracker::new(PEER_SNUB_TIMEOUT),
             accepted_piece_block: false,
+            rejected_piece: None,
+            local_allowed_fast: HashSet::new(),
+            remote_allowed_fast: HashSet::new(),
+            outstanding_fast_requests: HashSet::new(),
+            suggested_pieces: VecDeque::new(),
             peer_piece_availability: None,
             initial_bitfield: None,
+            deferred_fast_availability: None,
             defer_piece_availability: false,
+            fast_extension_enabled: false,
+            received_initial_availability: false,
             remote_extensions: BTreeMap::new(),
             remote_metadata_size: None,
             remote_listen_port: None,
@@ -762,6 +804,79 @@ where
 
     pub fn set_tracker_generation(&mut self, generation: u64) {
         self.tracker_generation = Some(generation);
+    }
+
+    fn enable_fast_extension(&mut self) {
+        self.fast_extension_enabled = true;
+    }
+
+    pub(crate) async fn configure_allowed_fast(
+        &mut self,
+        info_hash: [u8; 20],
+        peer_ip: IpAddr,
+        piece_count: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.fast_extension_enabled {
+            return Ok(());
+        }
+        let IpAddr::V4(peer_ip) = peer_ip else {
+            return Ok(());
+        };
+        let indexes =
+            generate_allowed_fast_set(info_hash, peer_ip, piece_count, DEFAULT_ALLOWED_FAST_COUNT)?;
+        self.local_allowed_fast = indexes.iter().copied().collect();
+        for piece_index in indexes {
+            self.send(&PeerMessage::AllowedFast { piece_index }).await?;
+        }
+        Ok(())
+    }
+
+    fn downloadable_availability(&self) -> Result<PeerPieceAvailability, Box<dyn Error>> {
+        let mut availability = self
+            .peer_piece_availability
+            .clone()
+            .ok_or("peer piece availability is not configured")?;
+        if self.state.peer_choking {
+            availability.retain_piece_indexes(&self.remote_allowed_fast);
+        }
+        Ok(availability)
+    }
+
+    fn can_request_piece(&self) -> bool {
+        !self.state.peer_choking || !self.remote_allowed_fast.is_empty()
+    }
+
+    fn take_suggested_piece(
+        &mut self,
+        peer: &PeerPieceAvailability,
+        finished: &[bool],
+        selected: &[bool],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        while let Some(piece_index) = self.suggested_pieces.pop_front() {
+            let piece_index = usize::try_from(piece_index)?;
+            if selected.get(piece_index) == Some(&true)
+                && finished.get(piece_index) == Some(&false)
+                && peer.has_piece(piece_index)
+            {
+                return Ok(Some(piece_index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn claim_suggested_piece(
+        &mut self,
+        claims: &mut PieceClaims,
+        peer: &PeerPieceAvailability,
+        selected: &[bool],
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        while let Some(piece_index) = self.suggested_pieces.pop_front() {
+            let piece_index = usize::try_from(piece_index)?;
+            if claims.claim_piece_selected(piece_index, peer, selected)? {
+                return Ok(Some(piece_index));
+            }
+        }
+        Ok(None)
     }
 
     pub fn remote_extension_id(&self, name: &[u8]) -> Option<u8> {
@@ -1067,6 +1182,38 @@ where
         if matches!(&message, PeerMessage::Bitfield { .. }) && self.received_peer_message {
             return Err("bitfield must be the first peer message".into());
         }
+        let fast_message = matches!(
+            &message,
+            PeerMessage::SuggestPiece { .. }
+                | PeerMessage::HaveAll
+                | PeerMessage::HaveNone
+                | PeerMessage::RejectRequest { .. }
+                | PeerMessage::AllowedFast { .. }
+        );
+        if fast_message && !self.fast_extension_enabled {
+            return Err("peer sent a fast extension message without negotiation".into());
+        }
+        if matches!(&message, PeerMessage::HaveAll | PeerMessage::HaveNone)
+            && self.received_peer_message
+        {
+            return Err("have all or have none must be the first peer message".into());
+        }
+        if self.fast_extension_enabled
+            && !self.defer_piece_availability
+            && !self.received_initial_availability
+            && !matches!(
+                &message,
+                PeerMessage::Bitfield { .. }
+                    | PeerMessage::HaveAll
+                    | PeerMessage::HaveNone
+                    | PeerMessage::Extended {
+                        extension_id: EXTENDED_HANDSHAKE_ID,
+                        ..
+                    }
+            )
+        {
+            return Err("fast peer must declare initial piece availability first".into());
+        }
         self.state.apply_received_message(&message);
         match &message {
             PeerMessage::Choke => tracing::debug!("peer choked this session"),
@@ -1140,6 +1287,25 @@ where
             self.received_dht_ports.push_back(*port);
         }
         match &message {
+            PeerMessage::AllowedFast { piece_index }
+            | PeerMessage::SuggestPiece { piece_index } => {
+                let piece_count = self
+                    .peer_piece_availability
+                    .as_ref()
+                    .ok_or("peer piece availability is not configured")?
+                    .piece_count();
+                if usize::try_from(*piece_index)? >= piece_count {
+                    return Err("fast extension piece index is out of range".into());
+                }
+                if matches!(&message, PeerMessage::AllowedFast { .. }) {
+                    self.remote_allowed_fast.insert(*piece_index);
+                } else if !self.suggested_pieces.contains(piece_index) {
+                    self.suggested_pieces.push_back(*piece_index);
+                }
+            }
+            _ => {}
+        }
+        match &message {
             PeerMessage::Bitfield { bytes } if self.defer_piece_availability => {
                 self.initial_bitfield = Some(bytes.clone());
             }
@@ -1154,13 +1320,90 @@ where
                 .as_mut()
                 .ok_or("peer piece availability is not configured")?
                 .apply_have(*piece_index)?,
+            PeerMessage::HaveAll if self.defer_piece_availability => {
+                self.deferred_fast_availability = Some(true);
+            }
+            PeerMessage::HaveNone if self.defer_piece_availability => {
+                self.deferred_fast_availability = Some(false);
+            }
+            PeerMessage::HaveAll => self
+                .peer_piece_availability
+                .as_mut()
+                .ok_or("peer piece availability is not configured")?
+                .apply_have_all(),
+            PeerMessage::HaveNone => self
+                .peer_piece_availability
+                .as_mut()
+                .ok_or("peer piece availability is not configured")?
+                .apply_have_none(),
             _ => {}
+        }
+        if matches!(
+            &message,
+            PeerMessage::Bitfield { .. } | PeerMessage::HaveAll | PeerMessage::HaveNone
+        ) {
+            self.received_initial_availability = true;
         }
         if matches!(
             &message,
             PeerMessage::Request { .. } | PeerMessage::Cancel { .. }
         ) {
-            self.pending_uploads.apply_message(&self.state, &message)?;
+            let queued_before = self.pending_uploads.len();
+            let mut upload_state = self.state.clone();
+            if let PeerMessage::Request { piece_index, .. } = &message
+                && self.fast_extension_enabled
+                && self.local_allowed_fast.contains(piece_index)
+            {
+                upload_state.am_choking = false;
+            }
+            self.pending_uploads
+                .apply_message(&upload_state, &message)?;
+            let cancelled_queued_request = matches!(&message, PeerMessage::Cancel { .. })
+                && self.pending_uploads.len() < queued_before;
+            if self.fast_extension_enabled
+                && ((matches!(&message, PeerMessage::Request { .. })
+                    && self.state.am_choking
+                    && self.pending_uploads.len() == queued_before)
+                    || cancelled_queued_request)
+                && let Some(reject) = reject_for_request(&message)
+            {
+                self.send(&reject).await?;
+            }
+        }
+        let fast_piece_response = if self.fast_extension_enabled {
+            match &message {
+                PeerMessage::Piece {
+                    piece_index,
+                    begin,
+                    block,
+                } => Some((
+                    *piece_index,
+                    *begin,
+                    u32::try_from(block.len()).map_err(|_| "piece block length exceeds u32")?,
+                )),
+                PeerMessage::RejectRequest {
+                    piece_index,
+                    begin,
+                    length,
+                } => Some((*piece_index, *begin, *length)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(request) = fast_piece_response
+            && !self.outstanding_fast_requests.remove(&request)
+        {
+            return Err("fast peer responded to a request that was not outstanding".into());
+        }
+        if fast_piece_response.is_some() {
+            match &message {
+                PeerMessage::Piece { .. } => self
+                    .snub_tracker
+                    .block_received_at(tokio::time::Instant::now())?,
+                PeerMessage::RejectRequest { .. } => self.snub_tracker.cancelled_request()?,
+                _ => unreachable!(),
+            }
         }
         if let PeerMessage::Piece { piece_index, .. } = &message
             && let Some(plan) = self
@@ -1171,13 +1414,46 @@ where
             let received_before = plan.received_bytes();
             let completed = plan.apply_piece_message(&message)?;
             self.accepted_piece_block = plan.received_bytes() > received_before;
-            if self.accepted_piece_block {
+            if self.accepted_piece_block && !self.fast_extension_enabled {
                 self.snub_tracker
                     .block_received_at(tokio::time::Instant::now())?;
             }
             if let Some(piece) = completed {
                 self.completed_piece = Some((plan.piece_index, piece, plan.received_bytes()));
                 self.active_download = None;
+            }
+        }
+        if let PeerMessage::RejectRequest {
+            piece_index,
+            begin,
+            length,
+        } = &message
+        {
+            let matches_active = self.active_download.as_ref().is_some_and(|plan| {
+                plan.piece_index == *piece_index
+                    && plan.pending_requests().iter().any(|request| {
+                        matches!(
+                            request,
+                            PeerMessage::Request {
+                                piece_index: request_piece,
+                                begin: request_begin,
+                                length: request_length,
+                            } if request_piece == piece_index
+                                && request_begin == begin
+                                && request_length == length
+                        )
+                    })
+            });
+            if !self.fast_extension_enabled && !matches_active {
+                return Err("peer rejected a request that was not outstanding".into());
+            }
+            if matches_active {
+                self.active_download = None;
+                self.rejected_piece = Some(*piece_index);
+                self.peer_piece_availability
+                    .as_mut()
+                    .ok_or("peer piece availability is not configured")?
+                    .mark_piece_unusable(*piece_index)?;
             }
         }
         if !matches!(
@@ -1251,7 +1527,27 @@ where
             self.sent_peer_message = true;
         }
         if message == &PeerMessage::Choke {
-            self.pending_uploads.clear();
+            if self.fast_extension_enabled {
+                let mut allowed = VecDeque::new();
+                let mut rejects = Vec::new();
+                for request in self.pending_uploads.drain() {
+                    if matches!(
+                        &request,
+                        PeerMessage::Request { piece_index, .. }
+                            if self.local_allowed_fast.contains(piece_index)
+                    ) {
+                        allowed.push_back(request);
+                    } else if let Some(reject) = reject_for_request(&request) {
+                        rejects.push(reject);
+                    }
+                }
+                self.pending_uploads.requests = allowed;
+                for reject in rejects {
+                    reject.write_to(&mut self.stream).await?;
+                }
+            } else {
+                self.pending_uploads.clear();
+            }
         }
         Ok(())
     }
@@ -1271,6 +1567,14 @@ where
             self.initial_bitfield = Some(bytes);
             return Err(error);
         }
+        if let Some(have_all) = self.deferred_fast_availability {
+            if have_all {
+                availability.apply_have_all();
+            } else {
+                availability.apply_have_none();
+            }
+            self.deferred_fast_availability = None;
+        }
         self.peer_piece_availability = Some(availability);
         Ok(())
     }
@@ -1279,7 +1583,7 @@ where
         &mut self,
         plan: PieceDownloadPlan,
     ) -> Result<(), Box<dyn Error>> {
-        if self.state.peer_choking {
+        if self.state.peer_choking && !self.remote_allowed_fast.contains(&plan.piece_index) {
             return Err("cannot request piece while peer is choking".into());
         }
         if self.active_download.is_some() {
@@ -1298,6 +1602,18 @@ where
         let pending_requests = plan.pending_requests();
         for request in &pending_requests {
             request.write_to(&mut self.stream).await?;
+            if self.fast_extension_enabled {
+                let PeerMessage::Request {
+                    piece_index,
+                    begin,
+                    length,
+                } = request
+                else {
+                    unreachable!()
+                };
+                self.outstanding_fast_requests
+                    .insert((*piece_index, *begin, *length));
+            }
         }
         let now = tokio::time::Instant::now();
         for _ in pending_requests {
@@ -1311,17 +1627,23 @@ where
         &mut self,
         file: &FileItem,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        if !self.can_request_piece() {
+            return Err("cannot request piece while peer is choking".into());
+        }
         if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("finished piece count does not match metainfo".into());
         }
         if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("selected piece count does not match metainfo".into());
         }
-        let piece_index = self
-            .peer_piece_availability
-            .as_ref()
-            .ok_or("peer piece availability is not configured")?
-            .select_next_selected_piece(&file.finished_pieces, &file.selected_pieces)?;
+        let peer = self.downloadable_availability()?;
+        let piece_index =
+            match self.take_suggested_piece(&peer, &file.finished_pieces, &file.selected_pieces)? {
+                Some(piece_index) => Some(piece_index),
+                None => {
+                    peer.select_next_selected_piece(&file.finished_pieces, &file.selected_pieces)?
+                }
+            };
         let Some(piece_index) = piece_index else {
             return Ok(None);
         };
@@ -1346,20 +1668,24 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        if !self.can_request_piece() {
+            return Err("cannot request piece while peer is choking".into());
+        }
         if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("finished piece count does not match metainfo".into());
         }
         if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
             return Err("selected piece count does not match metainfo".into());
         }
-        let peer = self
-            .peer_piece_availability
-            .as_ref()
-            .ok_or("peer piece availability is not configured")?;
-        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+        let peer = self.downloadable_availability()?;
+        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
+        let piece_index = match match suggested {
+            Some(piece_index) => Some(piece_index),
+            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
+        } {
             Some(piece_index) => Some(piece_index),
             None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
                 .transpose()?
                 .flatten(),
         };
@@ -1405,19 +1731,23 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        if !self.can_request_piece() {
+            return Err("cannot request piece while peer is choking".into());
+        }
         if file.finished_pieces.len() != file.metainfo.info.pieces.len()
             || file.finished_pieces.len() != v2.piece_count()
         {
             return Err("finished piece count does not match hybrid metainfo".into());
         }
-        let peer = self
-            .peer_piece_availability
-            .as_ref()
-            .ok_or("peer piece availability is not configured")?;
-        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+        let peer = self.downloadable_availability()?;
+        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
+        let piece_index = match match suggested {
+            Some(piece_index) => Some(piece_index),
+            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
+        } {
             Some(piece_index) => Some(piece_index),
             None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
                 .transpose()?
                 .flatten(),
         };
@@ -1458,6 +1788,9 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        if !self.can_request_piece() {
+            return Err("cannot request piece while peer is choking".into());
+        }
         let piece_count = file.metainfo.piece_count();
         if file.finished_pieces.len() != piece_count {
             return Err("finished piece count does not match v2 metainfo".into());
@@ -1465,14 +1798,15 @@ where
         if file.selected_pieces.len() != piece_count {
             return Err("selected piece count does not match v2 metainfo".into());
         }
-        let peer = self
-            .peer_piece_availability
-            .as_ref()
-            .ok_or("peer piece availability is not configured")?;
-        let piece_index = match claims.claim_selected(peer, &file.selected_pieces, peer_copies)? {
+        let peer = self.downloadable_availability()?;
+        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
+        let piece_index = match match suggested {
+            Some(piece_index) => Some(piece_index),
+            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
+        } {
             Some(piece_index) => Some(piece_index),
             None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(peer, &file.selected_pieces, copies))
+                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
                 .transpose()?
                 .flatten(),
         };
@@ -1559,7 +1893,7 @@ where
             upload_slots: _,
         } = &mut *shared;
         self.update_interest(file_manager).await?;
-        if !self.state.peer_choking && self.state.am_interested && self.active_download.is_none() {
+        if self.can_request_piece() && self.state.am_interested && self.active_download.is_none() {
             if let Some(v2) = hybrid_v2_metainfo.as_deref() {
                 self.start_next_hybrid_claimed_piece_with_counts(
                     file_manager,
@@ -1591,7 +1925,7 @@ where
             }
             return Ok(());
         }
-        if !self.state.peer_choking && self.active_download.is_none() {
+        if self.can_request_piece() && self.active_download.is_none() {
             let SharedV2DownloadState {
                 file_manager,
                 claims,
@@ -1717,13 +2051,44 @@ where
     }
 
     pub async fn send_next_upload(&mut self, file: &mut FileItem) -> Result<bool, Box<dyn Error>> {
-        send_next_pending_upload(
-            &mut self.stream,
-            file,
-            &self.state,
-            &mut self.pending_uploads,
-        )
-        .await
+        let Some(request) = self.pending_uploads.requests.front().cloned() else {
+            return Ok(false);
+        };
+        let allowed_while_choked = matches!(
+            &request,
+            PeerMessage::Request { piece_index, .. }
+                if self.fast_extension_enabled && self.local_allowed_fast.contains(piece_index)
+        );
+        if self.state.am_choking && !allowed_while_choked {
+            return Ok(false);
+        }
+        match piece_response_for_request(file, &request)
+            .await
+            .map_err(|error| error.to_string())
+        {
+            Ok(response) => {
+                let PeerMessage::Piece { block, .. } = &response else {
+                    unreachable!();
+                };
+                let uploaded = file
+                    .uploaded
+                    .checked_add(u64::try_from(block.len())?)
+                    .ok_or("uploaded byte count overflow")?;
+                response.write_to(&mut self.stream).await?;
+                file.uploaded = uploaded;
+                self.pending_uploads.pop_next();
+                Ok(true)
+            }
+            Err(error) if self.fast_extension_enabled => {
+                let reject = reject_for_request(&request)
+                    .expect("pending uploads contain only request messages");
+                reject.write_to(&mut self.stream).await?;
+                self.pending_uploads.pop_next();
+                tracing::debug!(%error, "fast upload request rejected");
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn process_next(
@@ -1740,7 +2105,7 @@ where
         self.update_choking(&message).await?;
         if message == PeerMessage::Unchoke && self.resume_active_download().await? {
             // The active plan was resumed above.
-        } else if !self.state.peer_choking
+        } else if self.can_request_piece()
             && self.state.am_interested
             && self.active_download.is_none()
         {
@@ -1785,6 +2150,9 @@ where
         completed_pieces: Option<&tokio::sync::broadcast::Sender<u32>>,
         auto_choking: bool,
     ) -> Result<(bool, bool), Box<dyn Error>> {
+        if let Some(piece_index) = self.rejected_piece.take() {
+            claims.release(usize::try_from(piece_index)?)?;
+        }
         if self
             .completed_piece
             .as_ref()
@@ -1811,7 +2179,7 @@ where
         }
         if *message == PeerMessage::Unchoke && self.resume_active_download().await? {
             // The active plan was resumed above.
-        } else if !self.state.peer_choking
+        } else if self.can_request_piece()
             && self.state.am_interested
             && self.active_download.is_none()
         {
@@ -1836,7 +2204,8 @@ where
                 self.completed_piece
                     .as_ref()
                     .map(|(piece_index, _piece, _received_bytes)| *piece_index)
-            });
+            })
+            .or(self.rejected_piece);
         if let Some(piece_index) = piece_index {
             claims.release(usize::try_from(piece_index)?)?;
         }
@@ -2093,6 +2462,12 @@ where
 
             let (downloaded, uploaded, transfer_stats) = {
                 let mut shared = shared.lock().await;
+                if let Some(piece_index) = self.rejected_piece.take() {
+                    shared
+                        .claims
+                        .release(usize::try_from(piece_index).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                }
                 if matches!(
                     message,
                     PeerMessage::Interested | PeerMessage::NotInterested
@@ -2113,7 +2488,11 @@ where
                 }
                 if matches!(
                     message,
-                    PeerMessage::Bitfield { .. } | PeerMessage::Have { .. }
+                    PeerMessage::Bitfield { .. }
+                        | PeerMessage::Have { .. }
+                        | PeerMessage::HaveAll
+                        | PeerMessage::HaveNone
+                        | PeerMessage::RejectRequest { .. }
                 ) {
                     shared.piece_availability.update_peer(
                         availability_id,
@@ -2300,6 +2679,12 @@ where
                     .ok_or_else(|| "received message count overflow".to_owned())?;
 
                 let mut shared = shared.lock().await;
+                if let Some(piece_index) = self.rejected_piece.take() {
+                    shared
+                        .claims
+                        .release(usize::try_from(piece_index).map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?;
+                }
                 if matches!(
                     message,
                     PeerMessage::Interested | PeerMessage::NotInterested
@@ -2329,7 +2714,11 @@ where
                 }
                 if matches!(
                     message,
-                    PeerMessage::Bitfield { .. } | PeerMessage::Have { .. }
+                    PeerMessage::Bitfield { .. }
+                        | PeerMessage::Have { .. }
+                        | PeerMessage::HaveAll
+                        | PeerMessage::HaveNone
+                        | PeerMessage::RejectRequest { .. }
                 ) {
                     let availability = self
                         .peer_piece_availability
@@ -2386,7 +2775,7 @@ where
                 {
                     continue;
                 }
-                if !self.state.peer_choking && self.active_download.is_none() {
+                if self.can_request_piece() && self.active_download.is_none() {
                     let SharedV2DownloadState {
                         file_manager,
                         claims,
@@ -2618,7 +3007,7 @@ pub(crate) async fn connect_peer_session_with_policy(
         return Err("peer id matches local peer id".into());
     }
     let stream = connect_to_peer(peer, connection_timeout).await?;
-    establish_outbound_peer_session_with_policy(
+    let (handshake, mut session) = establish_outbound_peer_session_with_policy(
         PeerTransport::from(stream),
         peer.peer_id,
         info_hash,
@@ -2633,7 +3022,13 @@ pub(crate) async fn connect_peer_session_with_policy(
         handshake_timeout,
         message_timeout,
     )
-    .await
+    .await?;
+    if let Ok(peer_ip) = peer.ip.parse() {
+        session
+            .configure_allowed_fast(info_hash, peer_ip, local_verified_pieces.len())
+            .await?;
+    }
+    Ok((handshake, session))
 }
 
 /// Completes the outbound BitTorrent handshake over an already-connected transport.
@@ -2718,10 +3113,14 @@ where
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.mark_outbound();
     session.configure_piece_availability(local_verified_pieces.len())?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
         || remote_handshake.supports_extension_protocol()
+        || remote_handshake.supports_fast_extension()
         || (local_dht_port.is_some() && remote_handshake.supports_dht());
     Ok((remote_handshake, session))
 }
@@ -2759,6 +3158,9 @@ pub async fn download_metadata_from_peer(
     }
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.defer_piece_availability = true;
     while session.remote_extension_id(b"ut_metadata").is_none()
         || session.remote_metadata_size().is_none()
@@ -2802,6 +3204,9 @@ pub async fn download_hybrid_metadata_from_peer(
         return Err("peer does not support the extension protocol".into());
     }
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.defer_piece_availability = true;
     while session.remote_extension_id(b"ut_metadata").is_none()
         || session.remote_metadata_size().is_none()
@@ -2877,6 +3282,9 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
         return Err("peer does not support the extension protocol".into());
     }
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.defer_piece_availability = true;
     while session.remote_extension_id(b"ut_metadata").is_none()
         || session.remote_metadata_size().is_none()
@@ -2906,7 +3314,7 @@ pub async fn download_hybrid_piece_layers_from_peer(
     message_timeout: Duration,
 ) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
     let mut stream = connect_to_peer(peer, connection_timeout).await?;
-    let (_remote_handshake, state) = exchange_handshake_and_initial_messages(
+    let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
             info_hash: v2_wire_info_hash,
@@ -2925,6 +3333,9 @@ pub async fn download_hybrid_piece_layers_from_peer(
     )
     .await?;
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.configure_piece_availability(skeleton.piece_count())?;
     session.download_v2_piece_layers(skeleton).await
 }
@@ -3079,7 +3490,8 @@ pub async fn accept_peer_session(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<(Handshake, PeerSession<TcpStream>), Box<dyn Error>> {
-    accept_peer_session_with_listen_port(
+    let peer_ip = stream.peer_addr()?.ip();
+    let (handshake, mut session) = accept_peer_session_with_listen_port(
         stream,
         info_hash,
         local_peer_id,
@@ -3093,7 +3505,11 @@ pub async fn accept_peer_session(
         handshake_timeout,
         message_timeout,
     )
-    .await
+    .await?;
+    session
+        .configure_allowed_fast(info_hash, peer_ip, local_verified_pieces.len())
+        .await?;
+    Ok((handshake, session))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3132,9 +3548,13 @@ where
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.configure_piece_availability(local_verified_pieces.len())?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
-        || remote_handshake.supports_extension_protocol();
+        || remote_handshake.supports_extension_protocol()
+        || remote_handshake.supports_fast_extension();
     Ok((remote_handshake, session))
 }
 
@@ -3175,9 +3595,16 @@ async fn accept_routed_peer_session(
     )
     .await?;
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session
+        .configure_allowed_fast(info_hash, remote_address.ip(), local_verified_pieces.len())
+        .await?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
-        || remote_handshake.supports_extension_protocol();
+        || remote_handshake.supports_extension_protocol()
+        || remote_handshake.supports_fast_extension();
     Ok((remote_address, remote_handshake, session))
 }
 
@@ -4130,6 +4557,7 @@ where
         peer_id,
     };
     local_handshake.enable_extension_protocol();
+    local_handshake.enable_fast_extension();
     if enable_v2 {
         local_handshake.enable_v2();
     }
@@ -4154,13 +4582,7 @@ where
         return Err("peer handshake peer id does not match tracker response".into());
     }
     let mut state = PeerState::default();
-    if let Some(pieces) = local_verified_pieces.filter(|pieces| pieces.iter().any(|piece| *piece)) {
-        PeerMessage::Bitfield {
-            bytes: encode_bitfield(pieces),
-        }
-        .write_to(stream)
-        .await?;
-    }
+    send_initial_piece_availability(stream, &remote_handshake, local_verified_pieces).await?;
     if remote_handshake.supports_dht()
         && let Some(port) = local_dht_port
     {
@@ -4227,6 +4649,7 @@ where
         peer_id,
     };
     local_handshake.enable_extension_protocol();
+    local_handshake.enable_fast_extension();
     if enable_v2 {
         local_handshake.enable_v2();
     }
@@ -4237,13 +4660,7 @@ where
         local_handshake.enable_dht();
     }
     local_handshake.write_to(stream).await?;
-    if local_verified_pieces.iter().any(|piece| *piece) {
-        PeerMessage::Bitfield {
-            bytes: encode_bitfield(local_verified_pieces),
-        }
-        .write_to(stream)
-        .await?;
-    }
+    send_initial_piece_availability(stream, &remote_handshake, Some(local_verified_pieces)).await?;
     if remote_handshake.supports_dht()
         && let Some(port) = local_dht_port
     {
@@ -4258,6 +4675,38 @@ where
         extended_handshake.write_to(stream).await?;
     }
     Ok((remote_handshake, PeerState::default()))
+}
+
+async fn send_initial_piece_availability<S>(
+    stream: &mut S,
+    remote_handshake: &Handshake,
+    pieces: Option<&[bool]>,
+) -> Result<(), Box<dyn Error>>
+where
+    S: AsyncWrite + Unpin,
+{
+    let pieces = pieces.unwrap_or_default();
+    let message = if remote_handshake.supports_fast_extension() {
+        if !pieces.is_empty() && pieces.iter().all(|piece| *piece) {
+            Some(PeerMessage::HaveAll)
+        } else if pieces.iter().all(|piece| !*piece) {
+            Some(PeerMessage::HaveNone)
+        } else {
+            Some(PeerMessage::Bitfield {
+                bytes: encode_bitfield(pieces),
+            })
+        }
+    } else if pieces.iter().any(|piece| *piece) {
+        Some(PeerMessage::Bitfield {
+            bytes: encode_bitfield(pieces),
+        })
+    } else {
+        None
+    };
+    if let Some(message) = message {
+        message.write_to(stream).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -4283,7 +4732,7 @@ pub async fn connect_v2_peer_session(
     let stream = connector
         .connect_for_torrent(remote, config.connection_timeout, config.wire_info_hash)
         .await?;
-    let (handshake, session) = establish_outbound_peer_session_with_policy(
+    let (handshake, mut session) = establish_outbound_peer_session_with_policy(
         stream,
         config.expected_peer_id,
         config.wire_info_hash,
@@ -4302,6 +4751,13 @@ pub async fn connect_v2_peer_session(
     if !handshake.supports_v2() {
         return Err("peer does not advertise BitTorrent v2 support".into());
     }
+    session
+        .configure_allowed_fast(
+            config.wire_info_hash,
+            remote.ip(),
+            local_verified_pieces.len(),
+        )
+        .await?;
     Ok((handshake, session))
 }
 
@@ -4351,9 +4807,20 @@ pub async fn prepare_routed_v2_peer_session(
         config.max_message_length,
         config.message_timeout,
     );
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session
+        .configure_allowed_fast(
+            config.wire_info_hash,
+            remote_address.ip(),
+            local_verified_pieces.len(),
+        )
+        .await?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
-        || remote_handshake.supports_extension_protocol();
+        || remote_handshake.supports_extension_protocol()
+        || remote_handshake.supports_fast_extension();
     Ok((remote_address, remote_handshake, session))
 }
 
@@ -4405,9 +4872,13 @@ where
         config.max_message_length,
         config.message_timeout,
     );
+    if remote_handshake.supports_fast_extension() {
+        session.enable_fast_extension();
+    }
     session.configure_piece_availability(file.metainfo.piece_count())?;
     session.sent_peer_message = file.verified_pieces.iter().any(|piece| *piece)
-        || remote_handshake.supports_extension_protocol();
+        || remote_handshake.supports_extension_protocol()
+        || remote_handshake.supports_fast_extension();
     let mut claims = PieceClaims::new(&file.finished_pieces);
     let mut stats = PeerSessionStats::default();
     if file.left == 0 {
@@ -9228,6 +9699,384 @@ mod tests {
         bitfield.write_to(&mut mock_peer).await.unwrap();
 
         assert_eq!(session.receive_next().await.unwrap(), bitfield);
+    }
+
+    #[tokio::test]
+    async fn peer_session_accepts_have_all_only_after_fast_negotiation_and_as_first_message() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.configure_piece_availability(3).unwrap();
+        PeerMessage::HaveAll.write_to(&mut mock_peer).await.unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "peer sent a fast extension message without negotiation"
+        );
+
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.enable_fast_extension();
+        session.configure_piece_availability(3).unwrap();
+        PeerMessage::HaveAll.write_to(&mut mock_peer).await.unwrap();
+        assert_eq!(session.receive_next().await.unwrap(), PeerMessage::HaveAll);
+        assert!((0..3).all(|index| {
+            session
+                .peer_piece_availability
+                .as_ref()
+                .unwrap()
+                .has_piece(index)
+        }));
+
+        PeerMessage::HaveNone
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "have all or have none must be the first peer message"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_peer_must_declare_availability_before_regular_messages() {
+        let (client, mut mock_peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "fast peer must declare initial piece availability first"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_peer_reject_releases_active_piece_for_rescheduling() {
+        let info = MetainfoContent {
+            name: "download.bin".to_owned(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
+        };
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveAll.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        session
+            .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+            .await
+            .unwrap();
+        let request = PeerMessage::read_from(&mut peer, 64).await.unwrap();
+        let PeerMessage::Request {
+            piece_index,
+            begin,
+            length,
+        } = request
+        else {
+            panic!("expected request")
+        };
+        PeerMessage::RejectRequest {
+            piece_index,
+            begin,
+            length,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            session.receive_next().await.unwrap(),
+            PeerMessage::RejectRequest { .. }
+        ));
+        assert!(session.active_download.is_none());
+        assert_eq!(session.rejected_piece, Some(0));
+        assert!(
+            !session
+                .peer_piece_availability
+                .as_ref()
+                .unwrap()
+                .has_piece(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_choked_peer_rejects_regular_request_but_serves_allowed_fast_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("upload.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveNone.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 1,
+            length: 3,
+        };
+        request.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::RejectRequest {
+                piece_index: 0,
+                begin: 1,
+                length: 3,
+            }
+        );
+
+        session.local_allowed_fast.insert(0);
+        request.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.pending_upload_count(), 1);
+        assert!(session.send_next_upload(&mut file).await.unwrap());
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 1,
+                block: b"ell".to_vec(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_choke_rejects_every_queued_upload_request() {
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                am_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveNone.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        };
+        request.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+
+        session.send(&PeerMessage::Choke).await.unwrap();
+
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::Choke
+        );
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::RejectRequest {
+                piece_index: 0,
+                begin: 0,
+                length: 5,
+            }
+        );
+        assert_eq!(session.pending_upload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn fast_choke_keeps_queued_allowed_fast_request() {
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                am_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        session.local_allowed_fast.insert(0);
+        PeerMessage::HaveNone.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        session.send(&PeerMessage::Choke).await.unwrap();
+
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::Choke
+        );
+        assert_eq!(session.pending_upload_count(), 1);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                PeerMessage::read_from(&mut peer, 64),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_peer_rejects_unsolicited_piece_response() {
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveNone.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "fast peer responded to a request that was not outstanding"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_suggest_piece_is_preferred_over_normal_piece_order() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.metainfo.info.pieces = vec![Sha1::digest(b"hello").into(); 2];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(10));
+        file.total_size = 10;
+        file.left = 10;
+        file.selected_pieces = vec![true; 2];
+        file.finished_pieces = vec![false; 2];
+        file.verified_pieces = vec![false; 2];
+        let (client, mut peer) = tokio::io::duplex(256);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(2).unwrap();
+        PeerMessage::HaveAll.write_to(&mut peer).await.unwrap();
+        PeerMessage::SuggestPiece { piece_index: 1 }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        session.receive_next().await.unwrap();
+        session.receive_next().await.unwrap();
+
+        assert_eq!(
+            session.start_next_unfinished_piece(&file).await.unwrap(),
+            Some(1)
+        );
+        assert!(matches!(
+            PeerMessage::read_from(&mut peer, 64).await.unwrap(),
+            PeerMessage::Request { piece_index: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_peer_session_negotiates_fast_and_sends_initial_allowed_set() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (mut stream, remote_address) = listener.accept().await.unwrap();
+            let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert!(local_handshake.supports_fast_extension());
+            let mut remote_handshake = Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            };
+            remote_handshake.enable_fast_extension();
+            remote_handshake.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 64).await.unwrap(),
+                PeerMessage::HaveNone
+            );
+            let mut received = Vec::new();
+            for _ in 0..DEFAULT_ALLOWED_FAST_COUNT {
+                let PeerMessage::AllowedFast { piece_index } =
+                    PeerMessage::read_from(&mut stream, 64).await.unwrap()
+                else {
+                    panic!("expected allowed-fast message")
+                };
+                received.push(piece_index);
+            }
+            assert_eq!(
+                received,
+                generate_allowed_fast_set(
+                    INFO_HASH,
+                    match remote_address.ip() {
+                        IpAddr::V4(ip) => ip,
+                        IpAddr::V6(_) => panic!("expected IPv4 loopback"),
+                    },
+                    16,
+                    DEFAULT_ALLOWED_FAST_COUNT,
+                )
+                .unwrap()
+            );
+        });
+        let peer = PeerInfo {
+            peer_id: Some(REMOTE_PEER_ID),
+            ip: address.ip().to_string(),
+            port: address.port(),
+        };
+
+        let (handshake, session) = connect_peer_session_with_policy(
+            &peer,
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &[false; 16],
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        assert!(handshake.supports_fast_extension());
+        assert_eq!(session.local_allowed_fast.len(), DEFAULT_ALLOWED_FAST_COUNT);
+        peer_task.await.unwrap();
     }
 
     #[tokio::test]

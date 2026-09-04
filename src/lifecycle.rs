@@ -669,6 +669,16 @@ fn spawn_outbound_connect(
                 if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer) {
                     return (peer, Ok(None));
                 }
+                if let Err(error) = session
+                    .configure_allowed_fast(
+                        remote_handshake.info_hash,
+                        address.ip(),
+                        verified.len(),
+                    )
+                    .await
+                {
+                    return (peer, Err(error.to_string()));
+                }
                 if let Some(generation) = tracker_generation {
                     session.set_tracker_generation(generation);
                 }
