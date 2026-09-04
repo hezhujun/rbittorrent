@@ -20,6 +20,7 @@ use crate::dht::runtime::{
 use crate::file_manager::{
     FileDownloadStatus, FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager,
 };
+use crate::http_seed::{download_from_http_seeds, parse_http_seed_urls};
 use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
 use crate::lsd::SharedLsdService;
 use crate::magnet::{MagnetDocument, V2MagnetLink};
@@ -1312,6 +1313,7 @@ async fn prepare_torrent_with_discovery(
         selected_pieces,
         hybrid_v2_metainfo,
         hybrid_v2_info_hash,
+        http_seed_urls,
     ) = if source.starts_with("magnet:") {
         let (magnet, hybrid_v2_topic) = match MagnetDocument::parse(&source)? {
             MagnetDocument::V1(magnet) => (magnet, None),
@@ -1473,12 +1475,14 @@ async fn prepare_torrent_with_discovery(
             selected_pieces,
             hybrid_v2_metainfo,
             hybrid_v2_info_hash,
+            Vec::new(),
         )
     } else {
         let torrent_path = PathBuf::from(&source);
         let encoded = tokio::fs::read(&torrent_path).await?;
         let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
         let verified_metadata = encoded[info_start..info_end].to_vec();
+        let http_seed_urls = parse_http_seed_urls(&encoded)?;
         let (metainfo, info_hash, hybrid_v2_metainfo, hybrid_v2_info_hash) =
             match MetainfoDocument::parse(&encoded)? {
                 MetainfoDocument::V1 {
@@ -1515,6 +1519,7 @@ async fn prepare_torrent_with_discovery(
             selected_pieces,
             hybrid_v2_metainfo,
             hybrid_v2_info_hash,
+            http_seed_urls,
         )
     };
 
@@ -1566,6 +1571,17 @@ async fn prepare_torrent_with_discovery(
             v2: v2_info_hash,
         }
         .persistent_id();
+    }
+    if !http_seed_urls.is_empty() {
+        let completed = download_from_http_seeds(
+            &reqwest::Client::new(),
+            &http_seed_urls,
+            info_hash,
+            &mut file,
+            hybrid_v2_metainfo.as_ref(),
+        )
+        .await?;
+        tracing::info!(completed, "downloaded pieces from BEP 17 HTTP seeds");
     }
     let file_id = file.id.clone();
     runtime_data_manager.add_file(file).await?;

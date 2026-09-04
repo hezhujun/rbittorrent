@@ -2,18 +2,42 @@ use std::error::Error;
 use std::fmt::Write;
 use std::time::Duration;
 
+use crate::bencode::BencodeValue;
+use crate::file_manager::{FileItem, FileManager};
+use crate::metainfo::MetainfoV2;
+use crate::peer::download::PieceDownloadPlan;
+use crate::peer::message::PeerMessage;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum HttpSeedResponse {
     Piece(Vec<u8>),
     RetryAfter(Duration),
 }
 
-pub fn build_http_seed_url(
-    base_url: &str,
-    info_hash: [u8; 20],
-    piece_index: u32,
-) -> Result<url::Url, Box<dyn Error>> {
-    let mut url = url::Url::parse(base_url)?;
+pub fn parse_http_seed_urls(encoded_metainfo: &[u8]) -> Result<Vec<String>, Box<dyn Error>> {
+    let BencodeValue::Dict(mut metainfo) = BencodeValue::decode(encoded_metainfo)? else {
+        return Err("metainfo must be a dictionary".into());
+    };
+    let Some(value) = metainfo.remove(b"httpseeds".as_slice()) else {
+        return Ok(Vec::new());
+    };
+    let BencodeValue::List(urls) = value else {
+        return Err("httpseeds must be a list".into());
+    };
+    urls.into_iter()
+        .map(|url| {
+            let BencodeValue::String(url) = url else {
+                return Err("each httpseeds entry must be a byte string".into());
+            };
+            let url = String::from_utf8(url)?;
+            validate_http_seed_url(&url)?;
+            Ok(url)
+        })
+        .collect()
+}
+
+fn validate_http_seed_url(seed_url: &str) -> Result<(), Box<dyn Error>> {
+    let url = url::Url::parse(seed_url)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("HTTP seed URL must use http or https".into());
     }
@@ -23,6 +47,16 @@ pub fn build_http_seed_url(
     if url.fragment().is_some() {
         return Err("HTTP seed URL must not contain a fragment".into());
     }
+    Ok(())
+}
+
+pub fn build_http_seed_url(
+    base_url: &str,
+    info_hash: [u8; 20],
+    piece_index: u32,
+) -> Result<url::Url, Box<dyn Error>> {
+    validate_http_seed_url(base_url)?;
+    let mut url = url::Url::parse(base_url)?;
 
     let mut query = url.query().unwrap_or_default().to_owned();
     if !query.is_empty() {
@@ -35,6 +69,110 @@ pub fn build_http_seed_url(
     )?;
     url.set_query(Some(&query));
     Ok(url)
+}
+
+async fn fetch_piece(
+    client: &reqwest::Client,
+    url: url::Url,
+    expected_length: usize,
+) -> Result<HttpSeedResponse, Box<dyn Error>> {
+    let response = client.get(url).send().await?;
+    if response.content_length().is_some_and(|length| {
+        usize::try_from(length).map_or(true, |length| length > expected_length.max(32))
+    }) {
+        return Err("HTTP seed response exceeds its expected body limit".into());
+    }
+    let status = response.status().as_u16();
+    let mut response = response;
+    let mut body = Vec::new();
+    let limit = if status == 503 { 32 } else { expected_length };
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err("HTTP seed response exceeds its expected body limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    classify_http_seed_response(status, body, expected_length)
+}
+
+fn verify_http_seed_piece(
+    file: &FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+    piece_index: u32,
+    piece: Vec<u8>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut plan = match hybrid_v2 {
+        Some(v2) => PieceDownloadPlan::from_hybrid_metainfo(&file.metainfo.info, v2, piece_index)?,
+        None => PieceDownloadPlan::from_metainfo(&file.metainfo.info, piece_index)?,
+    };
+    let mut verified_piece = None;
+    for (block_index, block) in piece.chunks(16 * 1024).enumerate() {
+        verified_piece = plan.apply_piece_message(&PeerMessage::Piece {
+            piece_index,
+            begin: u32::try_from(block_index * 16 * 1024)?,
+            block: block.to_vec(),
+        })?;
+    }
+    verified_piece.ok_or_else(|| "HTTP seed piece assembly did not complete".into())
+}
+
+pub async fn download_from_http_seeds(
+    client: &reqwest::Client,
+    seed_urls: &[String],
+    info_hash: [u8; 20],
+    file: &mut FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+) -> Result<usize, Box<dyn Error>> {
+    let mut completed = 0;
+    for piece_index in 0..file.finished_pieces.len() {
+        if !file.selected_pieces[piece_index] || file.finished_pieces[piece_index] {
+            continue;
+        }
+        let piece_index_wire = u32::try_from(piece_index)?;
+        let plan = match hybrid_v2 {
+            Some(v2) => {
+                PieceDownloadPlan::from_hybrid_metainfo(&file.metainfo.info, v2, piece_index_wire)?
+            }
+            None => PieceDownloadPlan::from_metainfo(&file.metainfo.info, piece_index_wire)?,
+        };
+        let expected_length = usize::try_from(plan.piece_length)?;
+        let mut downloaded = None;
+        for seed_url in seed_urls {
+            for attempt in 0..3 {
+                let url = build_http_seed_url(seed_url, info_hash, piece_index_wire)?;
+                match fetch_piece(client, url, expected_length).await {
+                    Ok(HttpSeedResponse::Piece(piece)) => {
+                        match verify_http_seed_piece(file, hybrid_v2, piece_index_wire, piece) {
+                            Ok(piece) => {
+                                downloaded = Some(piece);
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, seed = %seed_url, piece_index, "HTTP seed returned an invalid piece")
+                            }
+                        }
+                    }
+                    Ok(HttpSeedResponse::RetryAfter(delay)) if attempt < 2 => {
+                        tokio::time::sleep(delay).await;
+                    }
+                    Ok(HttpSeedResponse::RetryAfter(_)) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, seed = %seed_url, piece_index, "HTTP seed request failed");
+                        break;
+                    }
+                }
+            }
+            if downloaded.is_some() {
+                break;
+            }
+        }
+        let Some(piece) = downloaded else {
+            continue;
+        };
+        FileManager::verify_and_write_piece(file, u64::from(piece_index_wire), &piece).await?;
+        completed += 1;
+    }
+    Ok(completed)
 }
 
 pub fn classify_http_seed_response(
@@ -68,6 +206,43 @@ pub fn classify_http_seed_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bittorrent_value::BittorrentValue;
+    use crate::file_manager::FileDownloadStatus;
+    use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
+    use once_cell::sync::OnceCell;
+    use sha1::{Digest, Sha1};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn metadata_parses_http_seed_list_and_rejects_wrong_shapes() {
+        let encoded = BencodeValue::from(BittorrentValue::Dict(BTreeMap::from([
+            (
+                "httpseeds".to_owned(),
+                BittorrentValue::List(vec![
+                    BittorrentValue::String("https://one.example/seed".to_owned()),
+                    BittorrentValue::Bytes(b"http://two.example/seed".to_vec()),
+                ]),
+            ),
+            ("info".to_owned(), BittorrentValue::Dict(BTreeMap::new())),
+        ])))
+        .encode();
+        assert_eq!(
+            parse_http_seed_urls(&encoded).unwrap(),
+            [
+                "https://one.example/seed".to_owned(),
+                "http://two.example/seed".to_owned()
+            ]
+        );
+
+        let invalid = BencodeValue::from(BittorrentValue::Dict(BTreeMap::from([(
+            "httpseeds".to_owned(),
+            BittorrentValue::String("https://not-a-list.example".to_owned()),
+        )])))
+        .encode();
+        assert!(parse_http_seed_urls(&invalid).is_err());
+    }
 
     #[test]
     fn request_url_preserves_raw_hash_piece_and_existing_query() {
@@ -121,5 +296,85 @@ mod tests {
         assert!(classify_http_seed_response(503, b"0".to_vec(), 6).is_err());
         assert!(classify_http_seed_response(503, b"later".to_vec(), 6).is_err());
         assert!(classify_http_seed_response(404, Vec::new(), 6).is_err());
+    }
+
+    #[tokio::test]
+    async fn real_http_seed_download_verifies_and_writes_piece() {
+        let piece = b"HTTP seed piece";
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let length = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..length]);
+            assert!(request.starts_with("GET /seed?info_hash="));
+            assert!(request.contains("&piece=0 HTTP/1.1"));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        piece.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(piece).await.unwrap();
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoContent {
+                name: "http-seed.bin".to_owned(),
+                piece_length: piece.len() as i64,
+                pieces: vec![Sha1::digest(piece).into()],
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
+            },
+        };
+        let mut file = FileItem {
+            id: "http-seed".to_owned(),
+            metainfo,
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: piece.len() as u64,
+            downloaded: 0,
+            uploaded: 0,
+            left: piece.len() as u64,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+
+        assert_eq!(
+            download_from_http_seeds(
+                &reqwest::Client::new(),
+                &[format!("http://{address}/seed")],
+                [0x17; 20],
+                &mut file,
+                None,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        server.await.unwrap();
+        assert_eq!(
+            tokio::fs::read(temp_dir.path().join("http-seed.bin"))
+                .await
+                .unwrap(),
+            piece
+        );
+        assert_eq!(file.left, 0);
+        assert_eq!(file.verified_pieces, vec![true]);
     }
 }

@@ -1042,9 +1042,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从 BEP 16 完成提交 `99a2276` 新建 `bep17`。HTTP seed 是受 torrent 元数据约束的辅助 piece 来源，不替代 tracker 或 peer wire；下载结果仍必须经过既有 piece 哈希校验后才能落盘。
 
 - [x] 建立无网络依赖的 BEP 17 请求/响应边界：在 HTTP(S) seed URL 的既有 query 后追加 raw 20-byte `info_hash` 百分号编码与十进制 `piece`；拒绝非 HTTP(S)、缺少 host 和 fragment URL。响应只接受长度与目标完整 piece 精确一致的 200 body，或 body 为正 ASCII 整数秒数的 503 Retry-After；其他状态、错误长度、零值和非整数延迟均拒绝。4 个定向测试通过；本步尚未实现可选 `ranges`、解析顶层 `httpseeds` 或执行 HTTP I/O。
-- [ ] 解析并保存 v1/hybrid metainfo 顶层 `httpseeds` URL 列表。
-- [ ] 实现可注入 HTTP client、503/backoff 与完整 piece 下载校验。
-- [ ] 接入 rarest-first/claims 生产调度，完成本地 HTTP server 实战和全量回归。
+- [x] 解析 v1/hybrid `.torrent` 顶层 `httpseeds`：字段必须是 byte-string URL 列表，每项必须是无 fragment、带 host 的 HTTP(S) 地址；缺省字段保持空列表。解析直接读取完整 metainfo 的顶层字典，不把 `httpseeds` 混入 raw `info` 或 info hash；magnet 只有 BEP 9 raw info，无法携带该顶层字段，因此保持无 HTTP seed。
+- [x] 实现异步 HTTP client 与完整 piece 校验：响应按 Content-Length 和流式累计长度双重限制，避免超过目标 piece（503 body 单独限 32 bytes）；200 数据按 16 KiB block 输入既有 `PieceDownloadPlan`，v1 校验 SHA-1，hybrid 同时校验 SHA-1/SHA-256。损坏数据和连接错误转向下一 seed，503 严格采用 body 指定的正整数秒数并最多重试三次；只有验证成功才交给 `FileManager` 写盘和更新 downloaded/left/bitmap。
+- [x] 接入本地 torrent 生产 prepare：HTTP seed 在 peer session 启动前预填所有 selected、unfinished 的完整 pieces，因此与 peer claims 不会并发重复；未取得的 piece 原样留给后续 tracker/DHT/PEX peer 调度。真实 loopback HTTP server 端到端验证顶层元数据、raw info-hash query、piece 下载、哈希、落盘与 `left=0`。分支收尾完整串行回归为 1058 个 lib、19 个 CLI 与 46 个默认集成测试，共 1123 个通过、8 个外部/公网实战 ignored；严格 Clippy、格式与 diff 检查通过。BEP 17 至此闭环；本实现始终请求完整 piece，不使用可选 `ranges`。
 
 ## 第三阶段：集中重构与性能优化
 
