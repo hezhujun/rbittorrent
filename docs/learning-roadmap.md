@@ -1029,6 +1029,14 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 实现 Reject Request 的一请求一响应、choke/cancel 竞态与下载 plan 清理：session 以 `(piece, begin, length)` 记录每个 fast Request，Piece/Reject 精确消费账本，未请求响应终止连接，Cancel 后的合法迟到响应仍可被识别。Reject 会释放当前 claim 并让该 peer 的对应 piece 暂时不可选；发送 Choke 时先写 Choke，再拒绝普通排队请求，但保留 Allowed Fast 请求；choked 状态收到普通 Request 会立即 Reject，上传读取失败也以 Reject 收尾。
 - [x] 实现 Allowed Fast 与 Suggest Piece 并完成生产接线：按 BEP 6 的 IPv4 `/24 + raw info hash` SHA-1 链生成默认 10 个稳定、无重复索引，官方 1313-piece 向量精确匹配；IPv6 因规范未定义而不生成。v1/hybrid/v2 的 outbound lifecycle 与 routed inbound session 均按真实远端 IP 发送集合；choked 下载/上传只开放对端/本地许可集合，Suggest Piece 优先于普通及 rarest-first 选择但仍服从 selected、finished、availability 和 claim 约束。真实 TCP loopback 验证 fast 握手、Have None 和完整 Allowed Fast 集合。分支收尾完整回归为 1040 个 lib、18 个 CLI 与 43 个默认集成测试，共 1101 个通过、8 个外部/公网实战 ignored；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。BEP 6 至此闭环。
 
+## 第十阶段计划：BEP 16 Superseeding
+
+本阶段从 BEP 6 完成提交 `010489a` 新建 `bep16`。Super-seed 仅适合初始做种者：对新 peer 伪装为无库存，每次只暴露一个 piece，并在确认该 piece 已由接收者传播给另一 peer 后才继续暴露，从而减少首发种子的重复上传。
+
+- [x] 新增纯 `SuperSeedScheduler`：保存 peer availability 快照、每个 peer 当前被暴露的 piece 及每片累计暴露次数。选择时优先从未暴露且目标 peer 缺少的 piece，全部暴露后按当前副本数、暴露次数、索引稳定选择；接收者自身 Have 不足以推进，必须观察到另一在线 peer 也拥有该片。快照长度和索引错误不改变状态，peer 退出会幂等撤销其快照与 assignment。5 个定向测试通过；该步骤尚未发送 Have/Suggest Piece，也未接入生产做种 lifecycle。
+- [ ] 将 super-seed assignment 接入共享 peer session，以 Have None 开场并仅用 Have/Suggest Piece 暴露当前 piece。
+- [ ] 增加显式启用方式、v1/hybrid/v2 生产实战及完整回归。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

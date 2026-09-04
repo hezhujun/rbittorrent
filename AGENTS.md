@@ -45,6 +45,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第九阶段 BEP 6 Fast Extension 已在 `bep06` 完成。所有 TCP/uTP、v1/hybrid/v2 出入站 session 均协商 `reserved[7] & 0x04`，使用 Bitfield/Have All/Have None 唯一初始 availability 声明；fast Request 账本保证 Piece/Reject 对应并容纳 Cancel 竞态，Choke 会在保留 Allowed Fast 请求的同时显式拒绝其他排队请求。Allowed Fast 按远端 IPv4 `/24` 与 raw wire info hash 的规范 SHA-1 算法生成默认 10 项，IPv6 不生成；Suggest Piece 会优先调度但仍服从选择、完成、availability 和 claim 约束。真实 TCP loopback 已验证协商、Have None 和官方向量一致的 Allowed Fast 集合。完整默认回归现有 1101 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
+第十阶段已从提交 `010489a` 新建 `bep16`，开始实现 BEP 16 Superseeding。首步纯 `SuperSeedScheduler` 已完成：优先向 peer 分配从未暴露且其缺少的 piece，全部暴露后按在线副本数、暴露次数和索引选择；只有接收者拥有且另一在线 peer 也出现同一 piece 才允许推进，退出会撤销快照与 assignment。该状态机尚未接入 Have None、Have/Suggest Piece 或生产 lifecycle；下一步建立 session wire 边界。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准

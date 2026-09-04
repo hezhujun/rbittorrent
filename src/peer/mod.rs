@@ -11,5 +11,6 @@ pub mod piece_availability;
 pub mod session;
 pub mod snub;
 pub mod state;
+pub mod super_seed;
 pub mod transport;
 pub mod upload_slots;
