@@ -1037,6 +1037,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 将 super-seed assignment 接入共享 peer session：握手使用全 false availability，Fast peer 收到 `Have None`，普通 peer 不收到虚假的完整 Bitfield；注册后每个 session 只用 `Have` 暴露当前 assignment，协商 BEP 6 时再发送 `Suggest Piece`。Bitfield/Have/Have All/Have None 更新 torrent 级快照并通过 `watch` 唤醒目标 session；仅接收者 Have 不推进，观察到另一在线 peer 也拥有该片后才分配下一片。未暴露 piece 的 Request 不进入上传队列，Fast peer 会收到 Reject Request；assignment 切换也会清理旧请求，连接退出会撤销快照、assignment 和通知 sender。双 session wire 测试覆盖完整传播门槛，v1/hybrid 与纯 v2 共用同一规则。
 - [x] 增加显式 `--super-seed` 并完成生产接入：仅允许 `left == 0` 的完整 torrent 启用，否则在启动 peer lifecycle 前明确失败；v1 与 hybrid 在共享状态启用，纯 v2 runner 保留原 API 并由独立 super-seed 入口启用，完成态 session 不再按下载完成条件提前退出。真实 TCP loopback 已验证 Fast handshake 后依次发送 `Have None → Have(0) → Suggest Piece(0)`，纯 v2 共享 session 也验证只暴露单片。分支收尾完整串行回归为 1052 个 lib、19 个 CLI 与 45 个默认集成测试，共 1116 个通过、8 个外部/公网实战 ignored；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。BEP 16 至此闭环。
 
+## 第十一阶段计划：BEP 17 HTTP Seeding
+
+本阶段从 BEP 16 完成提交 `99a2276` 新建 `bep17`。HTTP seed 是受 torrent 元数据约束的辅助 piece 来源，不替代 tracker 或 peer wire；下载结果仍必须经过既有 piece 哈希校验后才能落盘。
+
+- [x] 建立无网络依赖的 BEP 17 请求/响应边界：在 HTTP(S) seed URL 的既有 query 后追加 raw 20-byte `info_hash` 百分号编码与十进制 `piece`；拒绝非 HTTP(S)、缺少 host 和 fragment URL。响应只接受长度与目标完整 piece 精确一致的 200 body，或 body 为正 ASCII 整数秒数的 503 Retry-After；其他状态、错误长度、零值和非整数延迟均拒绝。4 个定向测试通过；本步尚未实现可选 `ranges`、解析顶层 `httpseeds` 或执行 HTTP I/O。
+- [ ] 解析并保存 v1/hybrid metainfo 顶层 `httpseeds` URL 列表。
+- [ ] 实现可注入 HTTP client、503/backoff 与完整 piece 下载校验。
+- [ ] 接入 rarest-first/claims 生产调度，完成本地 HTTP server 实战和全量回归。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

@@ -4,6 +4,7 @@ pub mod compact;
 pub mod dht;
 pub mod encryption;
 pub mod file_manager;
+pub mod http_seed;
 pub mod lifecycle;
 pub mod logging;
 pub mod lsd;

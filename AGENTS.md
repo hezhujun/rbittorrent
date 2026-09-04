@@ -47,6 +47,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第十阶段 BEP 16 Superseeding 已在 `bep16` 完成。显式 `--super-seed` 仅接受 `left == 0` 的完整 torrent；v1、hybrid 与纯 v2 在握手阶段伪装为无库存，Fast peer 收到 Have None，随后每个 session 只通过 Have 和可选 Suggest Piece 暴露一个 assignment。torrent 级 registry 复用 peer availability 快照，只有接收者拥有且另一在线 peer 也出现同一 piece 才推进；未暴露 piece 不可上传，切换和退出都会清理旧请求、快照与通知。真实 TCP loopback 已验证 Have None、Have、Suggest Piece 顺序，完整默认回归现有 1116 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
+第十一阶段已从提交 `99a2276` 新建 `bep17`，开始实现 BEP 17 HTTP Seeding。首步已建立完整 piece 请求 URL 与响应分类原语：raw 20-byte info hash 直接百分号编码，200 必须精确匹配 piece 长度，503 body 解析为正整数秒数。该原语尚未接入顶层 `httpseeds` 元数据、HTTP client 或生产 claim 调度；下一步解析并保存 v1/hybrid 的 HTTP seed URL 列表。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准
