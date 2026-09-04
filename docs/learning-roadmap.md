@@ -1020,6 +1020,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 将 snubbed 状态接入下载态 upload registry：每个 v1/hybrid/v2 session 每秒发布当前状态，有有效 block 时立即恢复；peer 正在 choke 我方时不判 snub，并在 unchoke 重发后重新等待完整窗口。regular slots 会排除 snubbed peer，optimistic 候选仍包含它，既不让无响应连接持续占用 tit-for-tat 槽，又保留恢复机会；贡献统计也只接纳下载 assembler 真正接受的 block，避免错误或重复 Piece 获得信用。做种态没有在途下载请求，原公平轮换不变。
 - [x] 完成 peer snubbing 收尾：5 个 tracker、14 个 upload-slot 和 146 个 peer-session 定向测试覆盖 59/60 秒边界、多请求进展、Cancel、unchoke 重发、错误/重复 wire Piece、regular 排除与 optimistic 恢复资格；相同 snub 状态不重选、相同 slot target 不唤醒 session，避免每秒检查造成无效广播。完整串行回归为 1025 个 lib、18 个 CLI 与 45 个默认集成测试，共 1088 个通过、8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings` 与格式检查通过，第八阶段 peer snubbing 至此闭环。
 
+## 第九阶段计划：BEP 6 Fast Extension
+
+本阶段从 peer snubbing 完成提交 `d1b1805` 新建 `bep06`。Fast Extension 只有在连接双方均设置握手最后一个 reserved byte 的 `0x04` 位时启用；它用明确请求响应、allowed-fast 和紧凑 availability 消息改善 choke 竞态与新 peer 冷启动。
+
+- [x] 增加握手 fast-extension 能力位检查/设置，并为 message ID 13–17 建立 wire codec：`Suggest Piece`/`Allowed Fast` 携带一个大端 piece index，`Have All`/`Have None` 无 payload，`Reject Request` 携带与 Request 相同的 index/begin/length。测试覆盖 reserved bit 不破坏 BEP 5/BEP 52 位、五类消息往返及所有固定长度错误。该步骤只建立字节边界，尚未在未协商连接中接受这些消息。
+- [ ] 接入双方能力协商，并实现 Have All/Have None 的首消息与 availability 语义。
+- [ ] 实现 Reject Request 的一请求一响应、choke/cancel 竞态与下载 plan 清理。
+- [ ] 实现 Allowed Fast 集合生成、choked 请求例外、Suggest Piece，并完成生产实战与全量回归。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

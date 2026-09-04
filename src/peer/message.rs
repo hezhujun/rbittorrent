@@ -57,6 +57,19 @@ pub enum PeerMessage {
     Port {
         port: u16,
     },
+    SuggestPiece {
+        piece_index: u32,
+    },
+    HaveAll,
+    HaveNone,
+    RejectRequest {
+        piece_index: u32,
+        begin: u32,
+        length: u32,
+    },
+    AllowedFast {
+        piece_index: u32,
+    },
     Extended {
         extension_id: u8,
         payload: Vec<u8>,
@@ -133,6 +146,15 @@ impl PeerMessage {
                 encoded.extend_from_slice(&port.to_be_bytes());
                 encoded
             }
+            Self::SuggestPiece { piece_index } => encode_piece_index_message(13, *piece_index),
+            Self::HaveAll => encode_state_message(14),
+            Self::HaveNone => encode_state_message(15),
+            Self::RejectRequest {
+                piece_index,
+                begin,
+                length,
+            } => encode_block_range_message(16, *piece_index, *begin, *length),
+            Self::AllowedFast { piece_index } => encode_piece_index_message(17, *piece_index),
             Self::Extended {
                 extension_id,
                 payload,
@@ -235,6 +257,37 @@ impl PeerMessage {
                 }
                 Ok(Self::Port { port })
             }
+            id @ (13 | 17) => {
+                if length != 5 {
+                    return Err("fast piece index message length prefix must be 5".into());
+                }
+                let piece_index = u32::from_be_bytes(encoded[5..9].try_into()?);
+                if id == 13 {
+                    Ok(Self::SuggestPiece { piece_index })
+                } else {
+                    Ok(Self::AllowedFast { piece_index })
+                }
+            }
+            id @ (14 | 15) => {
+                if length != 1 {
+                    return Err("have all and have none message length prefix must be 1".into());
+                }
+                if id == 14 {
+                    Ok(Self::HaveAll)
+                } else {
+                    Ok(Self::HaveNone)
+                }
+            }
+            16 => {
+                if length != 13 {
+                    return Err("reject request message length prefix must be 13".into());
+                }
+                Ok(Self::RejectRequest {
+                    piece_index: u32::from_be_bytes(encoded[5..9].try_into()?),
+                    begin: u32::from_be_bytes(encoded[9..13].try_into()?),
+                    length: u32::from_be_bytes(encoded[13..17].try_into()?),
+                })
+            }
             20 => {
                 if length < 2 {
                     return Err("extended message must contain an extension id".into());
@@ -314,6 +367,22 @@ fn encode_state_message(id: u8) -> Vec<u8> {
     encoded
 }
 
+fn encode_piece_index_message(id: u8, piece_index: u32) -> Vec<u8> {
+    let mut encoded = 5_u32.to_be_bytes().to_vec();
+    encoded.push(id);
+    encoded.extend_from_slice(&piece_index.to_be_bytes());
+    encoded
+}
+
+fn encode_block_range_message(id: u8, piece_index: u32, begin: u32, length: u32) -> Vec<u8> {
+    let mut encoded = 13_u32.to_be_bytes().to_vec();
+    encoded.push(id);
+    encoded.extend_from_slice(&piece_index.to_be_bytes());
+    encoded.extend_from_slice(&begin.to_be_bytes());
+    encoded.extend_from_slice(&length.to_be_bytes());
+    encoded
+}
+
 fn encode_hash_message(id: u8, request: &PeerHashRequest, hashes: &[u8]) -> Vec<u8> {
     let length = 49 + u32::try_from(hashes.len()).expect("hash payload length must fit in u32");
     let mut encoded = length.to_be_bytes().to_vec();
@@ -347,6 +416,53 @@ fn decode_hash_request(encoded: &[u8]) -> Result<PeerHashRequest, Box<dyn Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_extension_messages_round_trip_their_network_byte_order_layouts() {
+        let cases = [
+            (
+                13,
+                PeerMessage::SuggestPiece {
+                    piece_index: 0x0102_0304,
+                },
+            ),
+            (14, PeerMessage::HaveAll),
+            (15, PeerMessage::HaveNone),
+            (
+                16,
+                PeerMessage::RejectRequest {
+                    piece_index: 0x0102_0304,
+                    begin: 0x0506_0708,
+                    length: 0x090a_0b0c,
+                },
+            ),
+            (
+                17,
+                PeerMessage::AllowedFast {
+                    piece_index: 0x0506_0708,
+                },
+            ),
+        ];
+
+        for (expected_id, message) in cases {
+            let encoded = message.encode();
+            assert_eq!(encoded[4], expected_id);
+            assert_eq!(PeerMessage::decode(&encoded).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn fast_extension_messages_reject_wrong_fixed_lengths() {
+        for encoded in [
+            vec![0, 0, 0, 1, 13],
+            vec![0, 0, 0, 5, 14, 0, 0, 0, 0],
+            vec![0, 0, 0, 5, 15, 0, 0, 0, 0],
+            vec![0, 0, 0, 5, 16, 0, 0, 0, 0],
+            vec![0, 0, 0, 1, 17],
+        ] {
+            assert!(PeerMessage::decode(&encoded).is_err());
+        }
+    }
 
     #[test]
     fn v2_hash_messages_round_trip_the_fixed_header_and_binary_hashes() {

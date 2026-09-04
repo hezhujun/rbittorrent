@@ -9,6 +9,8 @@ const DHT_BYTE: usize = 7;
 const DHT_MASK: u8 = 0x01;
 const V2_BYTE: usize = 7;
 const V2_MASK: u8 = 0x10;
+const FAST_EXTENSION_BYTE: usize = 7;
+const FAST_EXTENSION_MASK: u8 = 0x04;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Handshake {
@@ -40,6 +42,14 @@ impl Handshake {
 
     pub fn enable_v2(&mut self) {
         self.reserved[V2_BYTE] |= V2_MASK;
+    }
+
+    pub fn supports_fast_extension(&self) -> bool {
+        self.reserved[FAST_EXTENSION_BYTE] & FAST_EXTENSION_MASK != 0
+    }
+
+    pub fn enable_fast_extension(&mut self) {
+        self.reserved[FAST_EXTENSION_BYTE] |= FAST_EXTENSION_MASK;
     }
 
     pub fn encode(&self) -> [u8; HANDSHAKE_LENGTH] {
@@ -190,6 +200,26 @@ mod tests {
             Handshake::decode(&handshake.encode())
                 .unwrap()
                 .supports_v2()
+        );
+    }
+
+    #[test]
+    fn handshake_checks_and_enables_bep6_reserved_bit_without_changing_other_bits() {
+        let mut handshake = Handshake {
+            reserved: [0x80, 0, 0, 0, 0, 0x10, 0, 0x11],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!handshake.supports_fast_extension());
+
+        handshake.enable_fast_extension();
+
+        assert!(handshake.supports_fast_extension());
+        assert_eq!(handshake.reserved, [0x80, 0, 0, 0, 0, 0x10, 0, 0x15]);
+        assert!(
+            Handshake::decode(&handshake.encode())
+                .unwrap()
+                .supports_fast_extension()
         );
     }
 
