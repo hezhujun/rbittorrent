@@ -1034,8 +1034,8 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从 BEP 6 完成提交 `010489a` 新建 `bep16`。Super-seed 仅适合初始做种者：对新 peer 伪装为无库存，每次只暴露一个 piece，并在确认该 piece 已由接收者传播给另一 peer 后才继续暴露，从而减少首发种子的重复上传。
 
 - [x] 新增纯 `SuperSeedScheduler`：保存 peer availability 快照、每个 peer 当前被暴露的 piece 及每片累计暴露次数。选择时优先从未暴露且目标 peer 缺少的 piece，全部暴露后按当前副本数、暴露次数、索引稳定选择；接收者自身 Have 不足以推进，必须观察到另一在线 peer 也拥有该片。快照长度和索引错误不改变状态，peer 退出会幂等撤销其快照与 assignment。5 个定向测试通过；该步骤尚未发送 Have/Suggest Piece，也未接入生产做种 lifecycle。
-- [ ] 将 super-seed assignment 接入共享 peer session，以 Have None 开场并仅用 Have/Suggest Piece 暴露当前 piece。
-- [ ] 增加显式启用方式、v1/hybrid/v2 生产实战及完整回归。
+- [x] 将 super-seed assignment 接入共享 peer session：握手使用全 false availability，Fast peer 收到 `Have None`，普通 peer 不收到虚假的完整 Bitfield；注册后每个 session 只用 `Have` 暴露当前 assignment，协商 BEP 6 时再发送 `Suggest Piece`。Bitfield/Have/Have All/Have None 更新 torrent 级快照并通过 `watch` 唤醒目标 session；仅接收者 Have 不推进，观察到另一在线 peer 也拥有该片后才分配下一片。未暴露 piece 的 Request 不进入上传队列，Fast peer 会收到 Reject Request；assignment 切换也会清理旧请求，连接退出会撤销快照、assignment 和通知 sender。双 session wire 测试覆盖完整传播门槛，v1/hybrid 与纯 v2 共用同一规则。
+- [x] 增加显式 `--super-seed` 并完成生产接入：仅允许 `left == 0` 的完整 torrent 启用，否则在启动 peer lifecycle 前明确失败；v1 与 hybrid 在共享状态启用，纯 v2 runner 保留原 API 并由独立 super-seed 入口启用，完成态 session 不再按下载完成条件提前退出。真实 TCP loopback 已验证 Fast handshake 后依次发送 `Have None → Have(0) → Suggest Piece(0)`，纯 v2 共享 session 也验证只暴露单片。分支收尾完整串行回归为 1052 个 lib、19 个 CLI 与 45 个默认集成测试，共 1116 个通过、8 个外部/公网实战 ignored；严格 `cargo clippy --all-targets -- -D warnings`、格式与 diff 检查通过。BEP 16 至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 

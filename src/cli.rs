@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 use rbittorrent::dht::compact::CompactNode6;
 
-pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--pcp] [--nat-pmp] [--upnp]";
+pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CliArguments {
@@ -18,6 +18,7 @@ pub(crate) struct CliArguments {
     pub(crate) nat_pmp_enabled: bool,
     pub(crate) pcp_enabled: bool,
     pub(crate) mse_enabled: bool,
+    pub(crate) super_seed_enabled: bool,
 }
 
 pub(crate) fn parse_arguments(
@@ -33,6 +34,7 @@ pub(crate) fn parse_arguments(
     let mut nat_pmp_enabled = false;
     let mut pcp_enabled = false;
     let mut mse_enabled = false;
+    let mut super_seed_enabled = false;
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
             "--no-dht-bootstrap" => dht_bootstrap_enabled = false,
@@ -40,6 +42,7 @@ pub(crate) fn parse_arguments(
             "--nat-pmp" => nat_pmp_enabled = true,
             "--pcp" => pcp_enabled = true,
             "--mse" => mse_enabled = true,
+            "--super-seed" => super_seed_enabled = true,
             "--dht-bootstrap" => {
                 dht_bootstrap_hosts.push(parse_dht_bootstrap_host(&arguments.next().ok_or(USAGE)?)?)
             }
@@ -64,6 +67,7 @@ pub(crate) fn parse_arguments(
         nat_pmp_enabled,
         pcp_enabled,
         mse_enabled,
+        super_seed_enabled,
     })
 }
 
@@ -144,6 +148,7 @@ mod tests {
                 nat_pmp_enabled: false,
                 pcp_enabled: false,
                 mse_enabled: false,
+                super_seed_enabled: false,
             }
         );
         assert_eq!(
@@ -164,6 +169,7 @@ mod tests {
                 nat_pmp_enabled: false,
                 pcp_enabled: false,
                 mse_enabled: false,
+                super_seed_enabled: false,
             }
         );
     }
@@ -219,6 +225,19 @@ mod tests {
         assert!(!parsed.pcp_enabled);
         assert!(!parsed.nat_pmp_enabled);
         assert!(!parsed.upnp_enabled);
+    }
+
+    #[test]
+    fn command_enables_super_seed_only_when_requested() {
+        let parsed = parse_arguments(
+            ["test.torrent", "downloads", "--super-seed"]
+                .map(str::to_string)
+                .into_iter(),
+        )
+        .unwrap();
+
+        assert!(parsed.super_seed_enabled);
+        assert!(!parsed.mse_enabled);
     }
 
     #[test]

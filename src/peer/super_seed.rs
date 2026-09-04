@@ -9,6 +9,12 @@ pub struct SuperSeedScheduler {
     reveal_counts: Vec<usize>,
 }
 
+#[derive(Debug)]
+pub struct SuperSeedRegistry {
+    scheduler: SuperSeedScheduler,
+    assignments: BTreeMap<u64, tokio::sync::watch::Sender<Option<u32>>>,
+}
+
 impl SuperSeedScheduler {
     pub fn new(piece_count: usize) -> Self {
         Self {
@@ -83,11 +89,73 @@ impl SuperSeedScheduler {
         self.assignments.insert(peer_id, piece_index);
         Ok(Some(piece_index))
     }
+
+    fn assignment(&self, peer_id: u64) -> Option<usize> {
+        self.assignments.get(&peer_id).copied()
+    }
+}
+
+impl SuperSeedRegistry {
+    pub fn new(piece_count: usize) -> Self {
+        Self {
+            scheduler: SuperSeedScheduler::new(piece_count),
+            assignments: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        peer_id: u64,
+        availability: &[bool],
+    ) -> Result<tokio::sync::watch::Receiver<Option<u32>>, Box<dyn Error>> {
+        if self.assignments.contains_key(&peer_id) {
+            return Err("super-seed peer is already registered".into());
+        }
+        self.scheduler.update_peer(peer_id, availability)?;
+        let assignment = self
+            .scheduler
+            .assign_next(peer_id)?
+            .map(u32::try_from)
+            .transpose()?;
+        let (sender, receiver) = tokio::sync::watch::channel(assignment);
+        self.assignments.insert(peer_id, sender);
+        Ok(receiver)
+    }
+
+    pub fn update_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &[bool],
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.assignments.contains_key(&peer_id) {
+            return Err("super-seed peer is not registered".into());
+        }
+        self.scheduler.update_peer(peer_id, availability)?;
+        let peer_ids = self.assignments.keys().copied().collect::<Vec<_>>();
+        for peer_id in peer_ids {
+            self.scheduler.assign_next(peer_id)?;
+            let assignment = self
+                .scheduler
+                .assignment(peer_id)
+                .map(u32::try_from)
+                .transpose()?;
+            let sender = &self.assignments[&peer_id];
+            if *sender.borrow() != assignment {
+                sender.send_replace(assignment);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unregister(&mut self, peer_id: u64) {
+        self.assignments.remove(&peer_id);
+        self.scheduler.remove_peer(peer_id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SuperSeedScheduler;
+    use super::{SuperSeedRegistry, SuperSeedScheduler};
 
     #[test]
     fn assigns_unrevealed_pieces_before_reusing_rare_pieces() {
@@ -156,5 +224,24 @@ mod tests {
         scheduler.remove_peer(10);
         scheduler.update_peer(10, &[false, false]).unwrap();
         assert_eq!(scheduler.assign_next(10).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn registry_notifies_original_peer_only_after_observed_propagation() {
+        let mut registry = SuperSeedRegistry::new(2);
+        let mut first = registry.register(10, &[false, false]).unwrap();
+        let second = registry.register(20, &[false, false]).unwrap();
+        assert_eq!(*first.borrow_and_update(), Some(0));
+        assert_eq!(*second.borrow(), Some(1));
+
+        registry.update_peer(10, &[true, false]).unwrap();
+        assert!(!first.has_changed().unwrap());
+        registry.update_peer(20, &[true, false]).unwrap();
+        assert!(first.has_changed().unwrap());
+        assert_eq!(*first.borrow_and_update(), Some(1));
+
+        registry.unregister(10);
+        registry.unregister(10);
+        assert!(first.has_changed().is_err());
     }
 }

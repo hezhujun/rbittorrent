@@ -30,6 +30,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
                 pcp_enabled: arguments.pcp_enabled,
             },
             mse_enabled: arguments.mse_enabled,
+            super_seed_enabled: arguments.super_seed_enabled,
         },
     )
     .await;

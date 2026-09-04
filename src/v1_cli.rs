@@ -26,6 +26,14 @@ pub(crate) async fn run_v1_cli(
         .input
         .outbound_connector
         .with_mse(network.mse_enabled);
+    if network.super_seed_enabled {
+        prepared
+            .input
+            .shared_state
+            .lock()
+            .await
+            .enable_super_seed()?;
+    }
     let mapping = open_if_enabled(network.port_mapping, prepared.listener_address.port()).await;
     let result = run_with_mapping(mapping, run_prepared_torrent(prepared, shutdown)).await;
     let result = result?;

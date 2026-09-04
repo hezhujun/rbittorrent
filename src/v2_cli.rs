@@ -5,8 +5,8 @@ use rbittorrent::magnet::V2MagnetLink;
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
-    create_peer_id, prepare_v2_magnet, prepare_v2_torrent_file, run_prepared_v2_torrent,
-    spawn_v2_dht_runtime,
+    create_peer_id, prepare_v2_magnet, prepare_v2_torrent_file,
+    run_prepared_v2_torrent_with_super_seed, spawn_v2_dht_runtime,
 };
 use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::sync::watch;
@@ -71,8 +71,9 @@ pub(crate) async fn run_v2_cli(
     let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let mut shutdown_receiver = shutdown.subscribe();
     let download = async {
-        let download = run_prepared_v2_torrent(
+        let download = run_prepared_v2_torrent_with_super_seed(
             prepared,
+            network.super_seed_enabled,
             &tracker,
             dht_handle.as_ref(),
             Some(&mut routed_inbound),

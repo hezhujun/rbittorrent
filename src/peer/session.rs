@@ -33,6 +33,7 @@ use crate::peer::piece_availability::{
 };
 use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
+use crate::peer::super_seed::SuperSeedRegistry;
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
@@ -378,6 +379,8 @@ pub struct PeerSession<S> {
     local_allowed_fast: HashSet<u32>,
     remote_allowed_fast: HashSet<u32>,
     outstanding_fast_requests: HashSet<(u32, u32, u32)>,
+    super_seed_piece: Option<u32>,
+    super_seed_enabled: bool,
     suggested_pieces: VecDeque<u32>,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
@@ -443,6 +446,7 @@ pub struct SharedDownloadState {
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
     upload_slots: UploadSlotRegistry,
+    super_seed: Option<SuperSeedRegistry>,
 }
 
 pub struct SharedV2DownloadState {
@@ -452,6 +456,7 @@ pub struct SharedV2DownloadState {
     next_availability_id: u64,
     completed_pieces: tokio::sync::broadcast::Sender<u32>,
     upload_slots: UploadSlotRegistry,
+    super_seed: Option<SuperSeedRegistry>,
 }
 
 #[derive(Debug)]
@@ -604,6 +609,7 @@ impl SharedDownloadState {
             runtime_data_manager: None,
             transfer_stats: None,
             upload_slots,
+            super_seed: None,
         }
     }
 
@@ -639,6 +645,26 @@ impl SharedDownloadState {
         self.transfer_stats = Some(transfer_stats);
     }
 
+    pub fn enable_super_seed(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.file_manager.left != 0 {
+            return Err("super-seed mode requires a complete torrent".into());
+        }
+        u32::try_from(self.file_manager.finished_pieces.len())
+            .map_err(|_| "super-seed piece count exceeds the wire piece index range")?;
+        self.super_seed = Some(SuperSeedRegistry::new(
+            self.file_manager.finished_pieces.len(),
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn advertised_pieces(&self) -> Vec<bool> {
+        if self.super_seed.is_some() {
+            vec![false; self.file_manager.verified_pieces.len()]
+        } else {
+            self.file_manager.verified_pieces.clone()
+        }
+    }
+
     pub(crate) fn publish_transfer_stats(&self) {
         if let Some(sender) = &self.transfer_stats {
             sender.send_replace(TrackerTransferStats {
@@ -669,6 +695,34 @@ impl SharedDownloadState {
         Ok(id)
     }
 
+    fn register_super_seed_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<Option<tokio::sync::watch::Receiver<Option<u32>>>, Box<dyn Error>> {
+        self.super_seed
+            .as_mut()
+            .map(|registry| registry.register(peer_id, availability.pieces()))
+            .transpose()
+    }
+
+    fn update_super_seed_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(registry) = &mut self.super_seed {
+            registry.update_peer(peer_id, availability.pieces())?;
+        }
+        Ok(())
+    }
+
+    fn unregister_super_seed_peer(&mut self, peer_id: u64) {
+        if let Some(registry) = &mut self.super_seed {
+            registry.unregister(peer_id);
+        }
+    }
+
     fn new_with_transfer_stats(
         file: FileItem,
         verified_metadata: Option<std::sync::Arc<[u8]>>,
@@ -691,6 +745,7 @@ impl SharedDownloadState {
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
             upload_slots,
+            super_seed: None,
         }
     }
 }
@@ -708,6 +763,7 @@ impl SharedV2DownloadState {
             next_availability_id: 0,
             completed_pieces,
             upload_slots,
+            super_seed: None,
         }
     }
 
@@ -718,6 +774,58 @@ impl SharedV2DownloadState {
             .checked_add(1)
             .ok_or("v2 peer availability id overflow")?;
         Ok(id)
+    }
+
+    fn register_super_seed_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<Option<tokio::sync::watch::Receiver<Option<u32>>>, Box<dyn Error>> {
+        self.super_seed
+            .as_mut()
+            .map(|registry| registry.register(peer_id, availability.pieces()))
+            .transpose()
+    }
+
+    fn update_super_seed_peer(
+        &mut self,
+        peer_id: u64,
+        availability: &PeerPieceAvailability,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(registry) = &mut self.super_seed {
+            registry.update_peer(peer_id, availability.pieces())?;
+        }
+        Ok(())
+    }
+
+    fn unregister_super_seed_peer(&mut self, peer_id: u64) {
+        if let Some(registry) = &mut self.super_seed {
+            registry.unregister(peer_id);
+        }
+    }
+
+    pub fn enable_super_seed(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.file_manager.left != 0 {
+            return Err("super-seed mode requires a complete torrent".into());
+        }
+        u32::try_from(self.file_manager.finished_pieces.len())
+            .map_err(|_| "super-seed piece count exceeds the wire piece index range")?;
+        self.super_seed = Some(SuperSeedRegistry::new(
+            self.file_manager.finished_pieces.len(),
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn advertised_pieces(&self) -> Vec<bool> {
+        if self.super_seed.is_some() {
+            vec![false; self.file_manager.verified_pieces.len()]
+        } else {
+            self.file_manager.verified_pieces.clone()
+        }
+    }
+
+    pub(crate) fn is_super_seed(&self) -> bool {
+        self.super_seed.is_some()
     }
 
     pub fn update_peer_availability(
@@ -769,6 +877,8 @@ where
             local_allowed_fast: HashSet::new(),
             remote_allowed_fast: HashSet::new(),
             outstanding_fast_requests: HashSet::new(),
+            super_seed_piece: None,
+            super_seed_enabled: false,
             suggested_pieces: VecDeque::new(),
             peer_piece_availability: None,
             initial_bitfield: None,
@@ -844,6 +954,38 @@ where
 
     fn can_request_piece(&self) -> bool {
         !self.state.peer_choking || !self.remote_allowed_fast.is_empty()
+    }
+
+    async fn apply_super_seed_assignment(
+        &mut self,
+        piece_index: Option<u32>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.super_seed_enabled = true;
+        self.super_seed_piece = piece_index;
+        let mut retained = VecDeque::new();
+        let mut rejected = Vec::new();
+        for request in self.pending_uploads.drain() {
+            if matches!(request, PeerMessage::Request { piece_index: requested, .. } if Some(requested) == piece_index)
+            {
+                retained.push_back(request);
+            } else if self.fast_extension_enabled
+                && let Some(reject) = reject_for_request(&request)
+            {
+                rejected.push(reject);
+            }
+        }
+        self.pending_uploads.requests = retained;
+        for reject in rejected {
+            self.send(&reject).await?;
+        }
+        if let Some(piece_index) = piece_index {
+            self.send(&PeerMessage::Have { piece_index }).await?;
+            if self.fast_extension_enabled {
+                self.send(&PeerMessage::SuggestPiece { piece_index })
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     fn take_suggested_piece(
@@ -1350,9 +1492,18 @@ where
         ) {
             let queued_before = self.pending_uploads.len();
             let mut upload_state = self.state.clone();
+            let denied_by_super_seed = matches!(
+                &message,
+                PeerMessage::Request { piece_index, .. }
+                    if self.super_seed_enabled && self.super_seed_piece != Some(*piece_index)
+            );
+            if denied_by_super_seed {
+                upload_state.am_choking = true;
+            }
             if let PeerMessage::Request { piece_index, .. } = &message
                 && self.fast_extension_enabled
                 && self.local_allowed_fast.contains(piece_index)
+                && !denied_by_super_seed
             {
                 upload_state.am_choking = false;
             }
@@ -1362,7 +1513,7 @@ where
                 && self.pending_uploads.len() < queued_before;
             if self.fast_extension_enabled
                 && ((matches!(&message, PeerMessage::Request { .. })
-                    && self.state.am_choking
+                    && (self.state.am_choking || denied_by_super_seed)
                     && self.pending_uploads.len() == queued_before)
                     || cancelled_queued_request)
                 && let Some(reject) = reject_for_request(&message)
@@ -1535,6 +1686,8 @@ where
                         &request,
                         PeerMessage::Request { piece_index, .. }
                             if self.local_allowed_fast.contains(piece_index)
+                                && (!self.super_seed_enabled
+                                    || self.super_seed_piece == Some(*piece_index))
                     ) {
                         allowed.push_back(request);
                     } else if let Some(reject) = reject_for_request(&request) {
@@ -1891,6 +2044,7 @@ where
             runtime_data_manager: _,
             transfer_stats: _,
             upload_slots: _,
+            super_seed: _,
         } = &mut *shared;
         self.update_interest(file_manager).await?;
         if self.can_request_piece() && self.state.am_interested && self.active_download.is_none() {
@@ -1933,6 +2087,7 @@ where
                 next_availability_id: _,
                 completed_pieces: _,
                 upload_slots: _,
+                super_seed: _,
             } = &mut *shared;
             self.start_next_v2_claimed_piece_with_counts(
                 file_manager,
@@ -2059,6 +2214,20 @@ where
             PeerMessage::Request { piece_index, .. }
                 if self.fast_extension_enabled && self.local_allowed_fast.contains(piece_index)
         );
+        let allowed_by_super_seed = matches!(
+            &request,
+            PeerMessage::Request { piece_index, .. }
+                if !self.super_seed_enabled || self.super_seed_piece == Some(*piece_index)
+        );
+        if !allowed_by_super_seed {
+            if self.fast_extension_enabled {
+                let reject = reject_for_request(&request)
+                    .expect("pending uploads contain only request messages");
+                reject.write_to(&mut self.stream).await?;
+            }
+            self.pending_uploads.pop_next();
+            return Ok(false);
+        }
         if self.state.am_choking && !allowed_while_choked {
             return Ok(false);
         }
@@ -2274,6 +2443,10 @@ where
             .await
             .piece_availability
             .remove_peer(availability_id);
+        shared
+            .lock()
+            .await
+            .unregister_super_seed_peer(availability_id);
         shared.lock().await.upload_slots.unregister(availability_id);
         result
     }
@@ -2290,11 +2463,22 @@ where
         let mut stats = PeerSessionStats::default();
         let mut completed_piece_events = shared.lock().await.completed_pieces.subscribe();
         if let Some(availability) = &self.peer_piece_availability {
+            let mut state = shared.lock().await;
+            state
+                .piece_availability
+                .update_peer(availability_id, availability)?;
+        }
+        let mut super_seed_assignment = if let Some(availability) = &self.peer_piece_availability {
             shared
                 .lock()
                 .await
-                .piece_availability
-                .update_peer(availability_id, availability)?;
+                .register_super_seed_peer(availability_id, availability)?
+        } else {
+            None
+        };
+        if let Some(receiver) = &mut super_seed_assignment {
+            let assignment = *receiver.borrow_and_update();
+            self.apply_super_seed_assignment(assignment).await?;
         }
         let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut pex_queue = PexEventQueue::default();
@@ -2334,6 +2518,20 @@ where
                 changed = upload_target.changed() => {
                     changed.map_err(|_| "upload slot registry is closed")?;
                     self.apply_upload_slot_target(&mut upload_target).await?;
+                    continue;
+                }
+                changed = async {
+                    match &mut super_seed_assignment {
+                        Some(receiver) => receiver.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    changed.map_err(|_| "super-seed assignment registry is closed")?;
+                    let assignment = *super_seed_assignment
+                        .as_mut()
+                        .expect("super-seed receiver exists in this select branch")
+                        .borrow_and_update();
+                    self.apply_super_seed_assignment(assignment).await?;
                     continue;
                 }
                 _ = snub_interval.tick() => {
@@ -2494,12 +2692,14 @@ where
                         | PeerMessage::HaveNone
                         | PeerMessage::RejectRequest { .. }
                 ) {
-                    shared.piece_availability.update_peer(
-                        availability_id,
-                        self.peer_piece_availability
-                            .as_ref()
-                            .ok_or("peer piece availability is not configured")?,
-                    )?;
+                    let availability = self
+                        .peer_piece_availability
+                        .as_ref()
+                        .ok_or("peer piece availability is not configured")?;
+                    shared
+                        .piece_availability
+                        .update_peer(availability_id, availability)?;
+                    shared.update_super_seed_peer(availability_id, availability)?;
                 }
                 let SharedDownloadState {
                     file_manager,
@@ -2513,6 +2713,7 @@ where
                     runtime_data_manager,
                     transfer_stats,
                     upload_slots,
+                    super_seed: _,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
                     .process_received_with_claims_and_v2(
@@ -2588,6 +2789,27 @@ where
                 .await
                 .update_peer_availability(availability_id, availability)?;
         }
+        let mut super_seed_assignment = if let Some(availability) = &self.peer_piece_availability {
+            shared
+                .lock()
+                .await
+                .register_super_seed_peer(availability_id, availability)?
+        } else {
+            None
+        };
+        if let Some(receiver) = &mut super_seed_assignment {
+            let assignment = *receiver.borrow_and_update();
+            let assignment_result = self
+                .apply_super_seed_assignment(assignment)
+                .await
+                .map_err(|error| error.to_string());
+            if let Err(error) = assignment_result {
+                let mut state = shared.lock().await;
+                state.remove_peer_availability(availability_id);
+                state.unregister_super_seed_peer(availability_id);
+                return Err(error.into());
+            }
+        }
         let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         let mut snub_interval = tokio::time::interval(PEER_SNUB_CHECK_INTERVAL);
@@ -2615,6 +2837,22 @@ where
                     changed = upload_target.changed() => {
                         changed.map_err(|_| "v2 upload slot registry is closed".to_owned())?;
                         self.apply_upload_slot_target(&mut upload_target)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    changed = async {
+                        match &mut super_seed_assignment {
+                            Some(receiver) => receiver.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        changed.map_err(|_| "v2 super-seed assignment registry is closed".to_owned())?;
+                        let assignment = *super_seed_assignment
+                            .as_mut()
+                            .expect("super-seed receiver exists in this select branch")
+                            .borrow_and_update();
+                        self.apply_super_seed_assignment(assignment)
                             .await
                             .map_err(|error| error.to_string())?;
                         continue;
@@ -2727,6 +2965,9 @@ where
                     shared
                         .update_peer_availability(availability_id, availability)
                         .map_err(|error| error.to_string())?;
+                    shared
+                        .update_super_seed_peer(availability_id, availability)
+                        .map_err(|error| error.to_string())?;
                 }
                 if self.completed_piece.as_ref().is_some_and(
                     |(piece_index, _piece, _received_bytes)| {
@@ -2765,6 +3006,9 @@ where
                 let mode = upload_slot_mode(shared.file_manager.left);
                 shared.upload_slots.set_mode(mode);
                 if shared.file_manager.left == 0 {
+                    if shared.is_super_seed() {
+                        continue;
+                    }
                     break Ok(stats);
                 }
                 if message == PeerMessage::Unchoke
@@ -2783,6 +3027,7 @@ where
                         next_availability_id: _,
                         completed_pieces: _,
                         upload_slots: _,
+                        super_seed: _,
                     } = &mut *shared;
                     self.start_next_v2_claimed_piece_with_counts(
                         file_manager,
@@ -2799,6 +3044,7 @@ where
         let mut shared = shared.lock().await;
         let release_result = self.release_current_claim(&mut shared.claims);
         shared.remove_peer_availability(availability_id);
+        shared.unregister_super_seed_peer(availability_id);
         shared.upload_slots.unregister(availability_id);
         release_result?;
         result.map_err(Into::into)
@@ -3989,6 +4235,10 @@ where
                         .await
                         .piece_availability
                         .remove_peer(availability_id);
+                    shared
+                        .lock()
+                        .await
+                        .unregister_super_seed_peer(availability_id);
                     shared.lock().await.upload_slots.unregister(availability_id);
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
@@ -4290,7 +4540,7 @@ pub async fn run_peer_service_with_shared_state(
                 .as_ref()
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
-            state.file_manager.verified_pieces.clone(),
+            state.advertised_pieces(),
             !state.file_manager.file().metainfo.private,
             state.hybrid_v2_metainfo.is_some(),
         )
@@ -4370,7 +4620,7 @@ pub async fn run_peer_service_with_routed_inbound(
                 .as_ref()
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
-            state.file_manager.verified_pieces.clone(),
+            state.advertised_pieces(),
             !state.file_manager.file().metainfo.private,
             state.hybrid_v2_metainfo.is_some(),
         )
@@ -6897,6 +7147,258 @@ mod tests {
         let (result, ()) = tokio::join!(runner, peer);
 
         assert_eq!(result.unwrap().received_messages, 2);
+    }
+
+    #[tokio::test]
+    async fn shared_super_seed_session_reveals_only_its_assigned_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let mut state = SharedDownloadState::new(file);
+        state.enable_super_seed().unwrap();
+        assert_eq!(state.advertised_pieces(), vec![false]);
+        let shared = tokio::sync::Mutex::new(state);
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let runner = session.run_with_shared_state(&shared, None, shutdown);
+        let peer_side = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 128).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            shutdown_sender.send_replace(true);
+        };
+        let (result, ()) = tokio::join!(runner, peer_side);
+
+        assert_eq!(result.unwrap(), PeerSessionStats::default());
+    }
+
+    #[tokio::test]
+    async fn super_seed_real_tcp_handshake_masks_seed_and_reveals_one_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let mut state = SharedDownloadState::new(file);
+        state.enable_super_seed().unwrap();
+        let advertised = state.advertised_pieces();
+        let shared = tokio::sync::Mutex::new(state);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert!(handshake.supports_fast_extension());
+            let mut response = Handshake {
+                reserved: [0; 8],
+                info_hash: INFO_HASH,
+                peer_id: REMOTE_PEER_ID,
+            };
+            response.enable_fast_extension();
+            response.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 128).await.unwrap(),
+                PeerMessage::HaveNone
+            );
+            PeerMessage::HaveNone.write_to(&mut stream).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 128).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 128).await.unwrap(),
+                PeerMessage::SuggestPiece { piece_index: 0 }
+            );
+            shutdown_sender.send_replace(true);
+        });
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (_, mut session) = establish_outbound_peer_session_with_policy(
+            stream,
+            Some(REMOTE_PEER_ID),
+            INFO_HASH,
+            LOCAL_PEER_ID,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &advertised,
+            128,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        session
+            .run_with_shared_state(&shared, None, shutdown)
+            .await
+            .unwrap();
+        remote.await.unwrap();
+    }
+
+    #[test]
+    fn super_seed_rejects_incomplete_torrent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.left = file.total_size;
+        file.downloaded = 0;
+        file.status = FileDownloadStatus::Downloading;
+        let mut state = SharedDownloadState::new(file);
+
+        assert_eq!(
+            state.enable_super_seed().unwrap_err().to_string(),
+            "super-seed mode requires a complete torrent"
+        );
+        assert_eq!(state.advertised_pieces(), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn shared_v2_super_seed_session_reveals_only_its_assigned_piece() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"v2 seed";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "v2-seed".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["piece.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file =
+            V2FileItem::new(metainfo, [0x16; 32], temp_dir.path().to_path_buf()).unwrap();
+        file.downloaded = file.total_size;
+        file.left = 0;
+        file.status = FileDownloadStatus::Completed;
+        file.finished_pieces = vec![true];
+        file.verified_pieces = vec![true];
+        let mut state = SharedV2DownloadState::new(V2FileManager::new(file));
+        state.enable_super_seed().unwrap();
+        assert_eq!(state.advertised_pieces(), vec![false]);
+        let shared = tokio::sync::Mutex::new(state);
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let runner = session.run_with_shared_v2_state(&shared, shutdown, 7);
+        let peer_side = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 128).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            shutdown_sender.send_replace(true);
+        };
+        let (result, ()) = tokio::join!(runner, peer_side);
+
+        assert_eq!(result.unwrap(), PeerSessionStats::default());
+    }
+
+    #[tokio::test]
+    async fn super_seed_session_advances_after_piece_reaches_another_peer() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), true);
+        file.metainfo.info.pieces =
+            vec![Sha1::digest(b"hello").into(), Sha1::digest(b"world").into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(10));
+        file.total_size = 10;
+        file.downloaded = 10;
+        file.selected_pieces = vec![true, true];
+        file.finished_pieces = vec![true, true];
+        file.verified_pieces = vec![true, true];
+        let mut state = SharedDownloadState::new(file);
+        state.enable_super_seed().unwrap();
+        let shared = tokio::sync::Mutex::new(state);
+        let (first_stream, mut first_peer) = tokio::io::duplex(256);
+        let (second_stream, mut second_peer) = tokio::io::duplex(256);
+        let mut first = PeerSession::new(
+            first_stream,
+            PeerState::default(),
+            256,
+            Duration::from_secs(1),
+        );
+        let mut second = PeerSession::new(
+            second_stream,
+            PeerState::default(),
+            256,
+            Duration::from_secs(1),
+        );
+        first.configure_piece_availability(2).unwrap();
+        second.configure_piece_availability(2).unwrap();
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let first_run = first.run_with_shared_state(&shared, None, shutdown.clone());
+        let second_run = second.run_with_shared_state(&shared, None, shutdown);
+        let peers = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 256).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 256).await.unwrap(),
+                PeerMessage::Have { piece_index: 1 }
+            );
+            PeerMessage::Have { piece_index: 0 }
+                .write_to(&mut first_peer)
+                .await
+                .unwrap();
+            PeerMessage::Have { piece_index: 0 }
+                .write_to(&mut second_peer)
+                .await
+                .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 256).await.unwrap(),
+                PeerMessage::Have { piece_index: 1 }
+            );
+            shutdown_sender.send_replace(true);
+        };
+        let (first_result, second_result, ()) = tokio::join!(first_run, second_run, peers);
+
+        first_result.unwrap();
+        second_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn super_seed_session_ignores_request_for_unrevealed_piece() {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let mut session = PeerSession::new(
+            stream,
+            PeerState {
+                am_choking: false,
+                ..PeerState::default()
+            },
+            128,
+            Duration::from_secs(1),
+        );
+        session.apply_super_seed_assignment(Some(0)).await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 128).await.unwrap(),
+            PeerMessage::Have { piece_index: 0 }
+        );
+        PeerMessage::Request {
+            piece_index: 1,
+            begin: 0,
+            length: 5,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        session.receive_next().await.unwrap();
+
+        assert_eq!(session.pending_upload_count(), 0);
     }
 
     #[tokio::test]
@@ -10828,6 +11330,7 @@ mod tests {
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
             upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
+            super_seed: None,
         });
         let (client, mut mock_peer) = tokio::io::duplex(1024);
         let mut session = PeerSession::new(

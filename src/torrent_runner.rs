@@ -148,7 +148,41 @@ impl PreparedV2Torrent {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
+    prepared: PreparedV2Torrent,
+    tracker: &TrackerManager<C>,
+    dht_runtime: Option<&DhtRuntimeHandle>,
+    routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
+    connector: &OutboundPeerConnector,
+    local_peer_id: [u8; 20],
+    listen_port: u16,
+    tracker_source_ips: &[std::net::IpAddr],
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_message_length: usize,
+) -> Result<V2TorrentRunResult, Box<dyn Error>> {
+    run_prepared_v2_torrent_with_super_seed(
+        prepared,
+        false,
+        tracker,
+        dht_runtime,
+        routed_inbound,
+        connector,
+        local_peer_id,
+        listen_port,
+        tracker_source_ips,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        max_message_length,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     mut prepared: PreparedV2Torrent,
+    super_seed: bool,
     tracker: &TrackerManager<C>,
     dht_runtime: Option<&DhtRuntimeHandle>,
     mut routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
@@ -161,6 +195,9 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
     message_timeout: Duration,
     max_message_length: usize,
 ) -> Result<V2TorrentRunResult, Box<dyn Error>> {
+    if super_seed && prepared.file_manager.left != 0 {
+        return Err("super-seed mode requires a complete torrent".into());
+    }
     if listen_port == 0 {
         return Err("v2 tracker announce port must be non-zero".into());
     }
@@ -227,6 +264,9 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
     let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
         prepared.file_manager,
     )));
+    if super_seed {
+        shared.lock().await.enable_super_seed()?;
+    }
     let (ready_sender, ready_receiver) = tokio::sync::mpsc::channel(20);
     let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
     let (stop_sessions, session_shutdown) = tokio::sync::watch::channel(false);
@@ -242,7 +282,11 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
     let allow_pex = !shared.lock().await.file_manager.metainfo.private;
     let feed_sessions = async {
         loop {
-            if shared.lock().await.file_manager.left == 0 {
+            let download_complete = {
+                let state = shared.lock().await;
+                state.file_manager.left == 0 && !state.is_super_seed()
+            };
+            if download_complete {
                 break;
             }
             if let Some(peer) = peers.pop_front() {
@@ -263,7 +307,7 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
                         continue;
                     }
                 };
-                let verified = shared.lock().await.file_manager.verified_pieces.clone();
+                let verified = shared.lock().await.advertised_pieces();
                 let config = V2PeerDownloadConfig {
                     wire_info_hash: identity.wire_info_hash(),
                     local_peer_id,
@@ -328,7 +372,7 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
                         ip: routed.remote_address.ip().to_string(),
                         port: routed.remote_address.port(),
                     };
-                    let verified = shared.lock().await.file_manager.verified_pieces.clone();
+                    let verified = shared.lock().await.advertised_pieces();
                     match prepare_routed_v2_peer_session(
                         routed,
                         V2PeerDownloadConfig {
@@ -372,7 +416,7 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
                                     ip: routed.remote_address.ip().to_string(),
                                     port: routed.remote_address.port(),
                                 };
-                                let verified = shared.lock().await.file_manager.verified_pieces.clone();
+                                let verified = shared.lock().await.advertised_pieces();
                                 let config = V2PeerDownloadConfig {
                                     wire_info_hash: identity.wire_info_hash(),
                                     local_peer_id,
@@ -469,7 +513,7 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
                                 ip: routed.remote_address.ip().to_string(),
                                 port: routed.remote_address.port(),
                             };
-                            let verified = shared.lock().await.file_manager.verified_pieces.clone();
+                            let verified = shared.lock().await.advertised_pieces();
                             let config = V2PeerDownloadConfig {
                                 wire_info_hash: identity.wire_info_hash(),
                                 local_peer_id,

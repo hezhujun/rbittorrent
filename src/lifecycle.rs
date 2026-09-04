@@ -77,7 +77,7 @@ impl VerifiedPiecesSource {
         match self {
             #[cfg(test)]
             Self::Snapshot(pieces) => pieces.clone(),
-            Self::Shared(shared) => shared.lock().await.file_manager.verified_pieces.clone(),
+            Self::Shared(shared) => shared.lock().await.advertised_pieces(),
         }
     }
 }

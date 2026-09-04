@@ -325,6 +325,10 @@ impl PeerPieceAvailability {
         self.pieces.len()
     }
 
+    pub(crate) fn pieces(&self) -> &[bool] {
+        &self.pieces
+    }
+
     pub fn retain_piece_indexes(&mut self, allowed: &HashSet<u32>) {
         for (index, piece) in self.pieces.iter_mut().enumerate() {
             if !u32::try_from(index)
