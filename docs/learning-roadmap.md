@@ -1016,8 +1016,9 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从做种态 choking 完成提交 `caf4ec7` 新建 `codex/peer-snubbing`。目标是识别已有 block 请求在途、但长时间没有交付有效数据的 peer，使其不再占用 regular upload slot，同时保留通过 optimistic unchoke 恢复的机会。
 
 - [x] 新增纯 `PeerSnubTracker` 状态机：只有存在在途 Request 且连续 60 秒没有 Piece block 进展时才判定 snubbed，连接空闲本身不触发；发送 Request 增加在途数，收到 block 消耗一个请求并刷新剩余请求的计时，Cancel 只消耗请求，在途归零立即清除计时。测试覆盖 59/60 秒边界、进展重置、多请求、取消、零超时、计数溢出和 underflow，错误保持状态不变。尚未接入下载 plan、slot selector 或 wire。
-- [ ] 将真实 Request/Cancel/有效 Piece block 生命周期接入每个 peer session，并按可注入时钟发布 snubbed 状态。
-- [ ] regular slot 排除 snubbed peer、optimistic 仍允许其恢复，补充 wire 恢复和完整回归。
+- [x] 将 tracker 接入 `PeerSession` 的真实下载生命周期：首次发送的每个逻辑 Request 增加一个在途项；choke 后 unchoke 重发只重启等待窗口，不重复计数；assembler 仅在接受此前缺失的匹配 Piece block 时消耗一项并刷新剩余请求的 60 秒窗口，错误 piece、其他 piece 和重复 block 都不算进展；endgame 收到共享完成事件后，每个实际发送的 Cancel 对应撤销一个在途项。Tokio 单调时钟让生产定时检查与确定性边界测试使用同一时间类型。v1、hybrid 与纯 v2 共用这套 session/plan 路径。
+- [x] 将 snubbed 状态接入下载态 upload registry：每个 v1/hybrid/v2 session 每秒发布当前状态，有有效 block 时立即恢复；peer 正在 choke 我方时不判 snub，并在 unchoke 重发后重新等待完整窗口。regular slots 会排除 snubbed peer，optimistic 候选仍包含它，既不让无响应连接持续占用 tit-for-tat 槽，又保留恢复机会；贡献统计也只接纳下载 assembler 真正接受的 block，避免错误或重复 Piece 获得信用。做种态没有在途下载请求，原公平轮换不变。
+- [x] 完成 peer snubbing 收尾：5 个 tracker、14 个 upload-slot 和 146 个 peer-session 定向测试覆盖 59/60 秒边界、多请求进展、Cancel、unchoke 重发、错误/重复 wire Piece、regular 排除与 optimistic 恢复资格；相同 snub 状态不重选、相同 slot target 不唤醒 session，避免每秒检查造成无效广播。完整串行回归为 1025 个 lib、18 个 CLI 与 45 个默认集成测试，共 1088 个通过、8 个外部/公网实战 ignored。严格 `cargo clippy --all-targets -- -D warnings` 与格式检查通过，第八阶段 peer snubbing 至此闭环。
 
 ## 第三阶段：集中重构与性能优化
 

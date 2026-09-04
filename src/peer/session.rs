@@ -30,6 +30,7 @@ use crate::peer::pex::{
 use crate::peer::piece_availability::{
     PeerPieceAvailability, PieceAvailabilityCounts, PieceClaims, encode_bitfield,
 };
+use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
@@ -346,6 +347,8 @@ pub struct PeerSession<S> {
     pending_uploads: PendingUploadRequests,
     active_download: Option<PieceDownloadPlan>,
     completed_piece: Option<(u32, Vec<u8>, u64)>,
+    snub_tracker: PeerSnubTracker,
+    accepted_piece_block: bool,
     peer_piece_availability: Option<PeerPieceAvailability>,
     initial_bitfield: Option<Vec<u8>>,
     defer_piece_availability: bool,
@@ -369,6 +372,8 @@ pub struct PeerSession<S> {
 const STANDARD_PIECE_FRAME_LENGTH: usize = 4 + 9 + BLOCK_LENGTH as usize;
 const REGULAR_UPLOAD_SLOT_COUNT: usize = 4;
 const UPLOAD_SLOT_RESELECT_INTERVAL: Duration = Duration::from_secs(10);
+const PEER_SNUB_TIMEOUT: Duration = Duration::from_secs(60);
+const PEER_SNUB_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 fn upload_slot_mode(left: u64) -> UploadSlotMode {
     if left == 0 {
@@ -724,6 +729,8 @@ where
             pending_uploads: PendingUploadRequests::default(),
             active_download: None,
             completed_piece: None,
+            snub_tracker: PeerSnubTracker::new(PEER_SNUB_TIMEOUT),
+            accepted_piece_block: false,
             peer_piece_availability: None,
             initial_bitfield: None,
             defer_piece_availability: false,
@@ -1029,6 +1036,7 @@ where
     }
 
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
+        self.accepted_piece_block = false;
         let mut idle_probe_sent = false;
         let message = loop {
             if self.receive_deadline.is_none() {
@@ -1159,10 +1167,18 @@ where
                 .active_download
                 .as_mut()
                 .filter(|plan| plan.piece_index == *piece_index)
-            && let Some(piece) = plan.apply_piece_message(&message)?
         {
-            self.completed_piece = Some((plan.piece_index, piece, plan.received_bytes()));
-            self.active_download = None;
+            let received_before = plan.received_bytes();
+            let completed = plan.apply_piece_message(&message)?;
+            self.accepted_piece_block = plan.received_bytes() > received_before;
+            if self.accepted_piece_block {
+                self.snub_tracker
+                    .block_received_at(tokio::time::Instant::now())?;
+            }
+            if let Some(piece) = completed {
+                self.completed_piece = Some((plan.piece_index, piece, plan.received_bytes()));
+                self.active_download = None;
+            }
         }
         if !matches!(
             &message,
@@ -1279,8 +1295,13 @@ where
             request_count = plan.requests.len(),
             "starting piece download"
         );
-        for request in plan.pending_requests() {
+        let pending_requests = plan.pending_requests();
+        for request in &pending_requests {
             request.write_to(&mut self.stream).await?;
+        }
+        let now = tokio::time::Instant::now();
+        for _ in pending_requests {
+            self.snub_tracker.request_sent_at(now)?;
         }
         self.active_download = Some(plan);
         Ok(())
@@ -1486,6 +1507,10 @@ where
         for request in plan.pending_requests() {
             request.write_to(&mut self.stream).await?;
         }
+        if self.snub_tracker.outstanding_requests() > 0 {
+            self.snub_tracker
+                .restart_wait_at(tokio::time::Instant::now())?;
+        }
         Ok(true)
     }
 
@@ -1506,8 +1531,13 @@ where
             .expect("matching active download was checked above");
         for cancel in plan.pending_cancels() {
             self.send(&cancel).await?;
+            self.snub_tracker.cancelled_request()?;
         }
         Ok(true)
+    }
+
+    fn is_snubbed_at(&self, now: tokio::time::Instant) -> bool {
+        !self.state.peer_choking && self.snub_tracker.is_snubbed_at(now)
     }
 
     async fn schedule_after_external_completion(
@@ -1913,6 +1943,9 @@ where
         }
         let mut pex_interval = tokio::time::interval(Duration::from_secs(1));
         pex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut snub_interval = tokio::time::interval(PEER_SNUB_CHECK_INTERVAL);
+        snub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        snub_interval.tick().await;
         loop {
             if *shutdown.borrow() {
                 let mut shared = shared.lock().await;
@@ -1932,6 +1965,13 @@ where
                 changed = upload_target.changed() => {
                     changed.map_err(|_| "upload slot registry is closed")?;
                     self.apply_upload_slot_target(&mut upload_target).await?;
+                    continue;
+                }
+                _ = snub_interval.tick() => {
+                    shared.lock().await.upload_slots.update_snubbed(
+                        availability_id,
+                        self.is_snubbed_at(tokio::time::Instant::now()),
+                    )?;
                     continue;
                 }
                 completed = completed_piece_events.recv() => {
@@ -2061,10 +2101,15 @@ where
                         .upload_slots
                         .update_interest(availability_id, self.state.peer_interested)?;
                 }
-                if let PeerMessage::Piece { block, .. } = &message {
+                if self.accepted_piece_block
+                    && let PeerMessage::Piece { block, .. } = &message
+                {
                     shared
                         .upload_slots
                         .record_downloaded_bytes(availability_id, u64::try_from(block.len())?)?;
+                }
+                if self.accepted_piece_block {
+                    shared.upload_slots.update_snubbed(availability_id, false)?;
                 }
                 if matches!(
                     message,
@@ -2166,6 +2211,9 @@ where
         }
         let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
+        let mut snub_interval = tokio::time::interval(PEER_SNUB_CHECK_INTERVAL);
+        snub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        snub_interval.tick().await;
         let result = async {
             let mut stats = PeerSessionStats::default();
             if shared.lock().await.file_manager.left > 0 {
@@ -2190,6 +2238,13 @@ where
                         self.apply_upload_slot_target(&mut upload_target)
                             .await
                             .map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    _ = snub_interval.tick() => {
+                        shared.lock().await.upload_slots.update_snubbed(
+                            availability_id,
+                            self.is_snubbed_at(tokio::time::Instant::now()),
+                        ).map_err(|error| error.to_string())?;
                         continue;
                     }
                     completed = completed_piece_events.recv() => {
@@ -2255,13 +2310,21 @@ where
                         .update_interest(availability_id, interested)
                         .map_err(|error| error.to_string())?;
                 }
-                if let PeerMessage::Piece { block, .. } = &message {
+                if self.accepted_piece_block
+                    && let PeerMessage::Piece { block, .. } = &message
+                {
                     shared
                         .upload_slots
                         .record_downloaded_bytes(
                             availability_id,
                             u64::try_from(block.len()).map_err(|error| error.to_string())?,
                         )
+                        .map_err(|error| error.to_string())?;
+                }
+                if self.accepted_piece_block {
+                    shared
+                        .upload_slots
+                        .update_snubbed(availability_id, false)
                         .map_err(|error| error.to_string())?;
                 }
                 if matches!(
@@ -11157,6 +11220,75 @@ mod tests {
                 .unwrap(),
             second_request
         );
+        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_session_snubbing_tracks_only_new_piece_blocks_and_recovers_on_progress() {
+        let mut piece = vec![0x41; crate::peer::block::BLOCK_LENGTH as usize];
+        piece.extend_from_slice(b"end");
+        let info = MetainfoContent {
+            name: "snub.bin".to_string(),
+            piece_length: i64::try_from(piece.len()).unwrap(),
+            pieces: vec![Sha1::digest(&piece).into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(piece.len() as u64)),
+        };
+        let plan = PieceDownloadPlan::from_metainfo(&info, 0).unwrap();
+        let (client, mut mock_peer) = tokio::io::duplex(64 * 1024);
+        let state = PeerState {
+            peer_choking: false,
+            ..PeerState::default()
+        };
+        let mut session = PeerSession::new(client, state, 64 * 1024, Duration::from_secs(1));
+        let requested_at = tokio::time::Instant::now();
+        session.start_piece_download(plan).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                PeerMessage::read_from(&mut mock_peer, 64 * 1024)
+                    .await
+                    .unwrap(),
+                PeerMessage::Request { .. }
+            ));
+        }
+        assert_eq!(session.snub_tracker.outstanding_requests(), 2);
+        assert!(session.is_snubbed_at(requested_at + Duration::from_secs(61)));
+
+        PeerMessage::Piece {
+            piece_index: 1,
+            begin: 0,
+            block: vec![0x41; crate::peer::block::BLOCK_LENGTH as usize],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert!(!session.accepted_piece_block);
+        assert_eq!(session.snub_tracker.outstanding_requests(), 2);
+
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![0x41; crate::peer::block::BLOCK_LENGTH as usize],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert!(session.accepted_piece_block);
+        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+        assert!(!session.is_snubbed_at(tokio::time::Instant::now()));
+
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![0x41; crate::peer::block::BLOCK_LENGTH as usize],
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert!(!session.accepted_piece_block);
+        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
     }
 
     #[tokio::test]

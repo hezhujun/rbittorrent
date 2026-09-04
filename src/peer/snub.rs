@@ -1,5 +1,7 @@
 use std::error::Error;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 #[derive(Debug)]
 pub struct PeerSnubTracker {
@@ -68,6 +70,20 @@ impl PeerSnubTracker {
         Ok(())
     }
 
+    pub fn restart_wait_at(&mut self, now: Instant) -> Result<(), Box<dyn Error>> {
+        if self.outstanding_requests == 0 {
+            return Err("peer snub tracker cannot restart without an outstanding request".into());
+        }
+        if self
+            .last_progress_at
+            .is_some_and(|last_progress| now < last_progress)
+        {
+            return Err("peer snub clock moved backwards".into());
+        }
+        self.last_progress_at = Some(now);
+        Ok(())
+    }
+
     pub fn outstanding_requests(&self) -> u32 {
         self.outstanding_requests
     }
@@ -88,7 +104,9 @@ impl PeerSnubTracker {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
 
     use super::PeerSnubTracker;
 
@@ -134,12 +152,28 @@ mod tests {
     }
 
     #[test]
+    fn retransmitting_after_unchoke_restarts_wait_without_counting_requests_twice() {
+        let start = Instant::now();
+        let mut tracker = PeerSnubTracker::new(Duration::from_secs(60));
+        tracker.request_sent_at(start).unwrap();
+
+        tracker
+            .restart_wait_at(start + Duration::from_secs(50))
+            .unwrap();
+
+        assert_eq!(tracker.outstanding_requests(), 1);
+        assert!(!tracker.is_snubbed_at(start + Duration::from_secs(109)));
+        assert!(tracker.is_snubbed_at(start + Duration::from_secs(110)));
+    }
+
+    #[test]
     fn invalid_timeout_overflow_and_underflow_leave_state_unchanged() {
         assert!(PeerSnubTracker::try_new(Duration::ZERO).is_err());
         let start = Instant::now();
         let mut tracker = PeerSnubTracker::new(Duration::from_secs(60));
         assert!(tracker.block_received_at(start).is_err());
         assert!(tracker.cancelled_request().is_err());
+        assert!(tracker.restart_wait_at(start).is_err());
         assert_eq!(tracker.outstanding_requests(), 0);
 
         tracker.set_outstanding_requests_for_test(u32::MAX);

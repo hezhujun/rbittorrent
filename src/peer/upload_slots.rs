@@ -4,6 +4,7 @@ use std::error::Error;
 #[derive(Debug)]
 struct UploadSlotEntry {
     interested: bool,
+    snubbed: bool,
     downloaded_bytes: u64,
     target: tokio::sync::watch::Sender<bool>,
 }
@@ -12,6 +13,7 @@ struct UploadSlotEntry {
 pub struct UploadSlotCandidate {
     pub session_id: u64,
     pub interested: bool,
+    pub snubbed: bool,
     pub downloaded_bytes: u64,
 }
 
@@ -160,6 +162,7 @@ impl UploadSlotSelector {
         });
         let regular = interested
             .iter()
+            .filter(|candidate| !candidate.snubbed)
             .take(self.regular_slot_count)
             .map(|candidate| candidate.session_id)
             .collect::<Vec<_>>();
@@ -223,6 +226,7 @@ impl UploadSlotRegistry {
             session_id,
             UploadSlotEntry {
                 interested: false,
+                snubbed: false,
                 downloaded_bytes: 0,
                 target,
             },
@@ -244,6 +248,19 @@ impl UploadSlotRegistry {
             .get_mut(&session_id)
             .ok_or("upload slot session is not registered")?
             .interested = interested;
+        self.apply_selection(false, false);
+        Ok(())
+    }
+
+    pub fn update_snubbed(&mut self, session_id: u64, snubbed: bool) -> Result<(), Box<dyn Error>> {
+        let entry = self
+            .entries
+            .get_mut(&session_id)
+            .ok_or("upload slot session is not registered")?;
+        if entry.snubbed == snubbed {
+            return Ok(());
+        }
+        entry.snubbed = snubbed;
         self.apply_selection(false, false);
         Ok(())
     }
@@ -313,6 +330,7 @@ impl UploadSlotRegistry {
             .map(|(session_id, entry)| UploadSlotCandidate {
                 session_id: *session_id,
                 interested: entry.interested,
+                snubbed: entry.snubbed,
                 downloaded_bytes: entry.downloaded_bytes,
             })
             .collect::<Vec<_>>();
@@ -331,7 +349,10 @@ impl UploadSlotRegistry {
             .chain(selection.optimistic)
             .collect::<BTreeSet<_>>();
         for (session_id, entry) in &self.entries {
-            entry.target.send_replace(selected.contains(session_id));
+            let selected = selected.contains(session_id);
+            if *entry.target.borrow() != selected {
+                entry.target.send_replace(selected);
+            }
         }
     }
 }
@@ -344,6 +365,7 @@ mod tests {
         UploadSlotCandidate {
             session_id,
             interested,
+            snubbed: false,
             downloaded_bytes,
         }
     }
@@ -379,6 +401,21 @@ mod tests {
                 ])
                 .regular,
             vec![3, 5]
+        );
+    }
+
+    #[test]
+    fn snubbed_peer_loses_regular_slot_but_remains_an_optimistic_candidate() {
+        let mut selector = UploadSlotSelector::new(1).unwrap();
+        let mut snubbed = candidate(1, true, 100);
+        snubbed.snubbed = true;
+
+        assert_eq!(
+            selector.select(&[snubbed, candidate(2, true, 10)]),
+            UploadSlotSelection {
+                regular: vec![2],
+                optimistic: Some(1),
+            }
         );
     }
 
@@ -462,8 +499,42 @@ mod tests {
 
         assert!(registry.register(7).is_err());
         assert!(registry.update_interest(8, true).is_err());
+        assert!(registry.update_snubbed(8, true).is_err());
         assert!(registry.record_downloaded_bytes(8, 1).is_err());
         assert!(!*receiver.borrow());
+    }
+
+    #[test]
+    fn registry_reselects_immediately_when_peer_becomes_snubbed_or_recovers() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let first = registry.register(1).unwrap();
+        let second = registry.register(2).unwrap();
+        registry.update_interest(1, true).unwrap();
+        registry.update_interest(2, true).unwrap();
+        registry.record_downloaded_bytes(1, 100).unwrap();
+        registry.record_downloaded_bytes(2, 10).unwrap();
+        registry.tick();
+        assert!(*first.borrow());
+
+        registry.update_snubbed(1, true).unwrap();
+        assert!(*first.borrow(), "snubbed peer keeps the optimistic slot");
+        assert!(*second.borrow(), "healthy peer takes the regular slot");
+
+        registry.update_snubbed(1, false).unwrap();
+        assert!(*first.borrow());
+        assert!(
+            *second.borrow(),
+            "existing optimistic choice remains stable"
+        );
+    }
+
+    #[test]
+    fn unchanged_snub_state_does_not_wake_session_watchers() {
+        let mut registry = super::UploadSlotRegistry::new(1).unwrap();
+        let receiver = registry.register(1).unwrap();
+
+        registry.update_snubbed(1, false).unwrap();
+        assert!(!receiver.has_changed().unwrap());
     }
 
     #[test]

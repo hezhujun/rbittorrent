@@ -41,7 +41,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第七阶段做种态 choking 已在 `codex/seeding-choking` 完成。`UploadSlotSelector` 显式区分 Downloading 与 Seeding：下载态保持最近贡献排序；做种态在 interested session ID 圆环上按 regular slot 数量逐轮前进。共享 registry 在 `left == 0` 时切换做种态，清空旧贡献和轮换状态，并由 v1/hybrid/v2 scheduler 每 10 秒推进 regular 轮次、每 30 秒轮换 optimistic；Interest/退出只填补空位，不意外推进轮次。三 peer duplex wire 已验证 Choke/Unchoke 公平切换及退出清理；完整默认回归现有 1079 个通过、8 个外部实战 ignored。
 
-第八阶段已在 `codex/peer-snubbing` 开始。首步新增纯 `PeerSnubTracker`：只有存在 block 请求在途且连续 60 秒没有有效 Piece 进展才判定 snubbed；连接空闲不触发，Piece 刷新进展，Cancel 和完成全部在途请求会停止计时。该状态机尚未接入 session 和 upload slot；下一步把真实 Request/Cancel/Piece 生命周期接入每个 peer。
+第八阶段 peer snubbing 已在 `codex/peer-snubbing` 完成。`PeerSession` 对首次发送的逻辑 Request 计数，unchoke 重发只重启 60 秒等待窗口；只有 assembler 接受的匹配且此前缺失 Piece block 才消耗请求并刷新进展，错误、其他 piece 和重复 block 不会解除 snub，endgame Cancel 会撤销对应在途项。v1/hybrid/v2 session 每秒向共享 upload registry 发布状态，有效 block 立即恢复；下载态 regular slots 排除 snubbed peer，但 optimistic slot 仍允许其恢复，做种公平轮换不受影响。相同状态和相同 slot target 不产生无效 watch 唤醒。完整默认回归现有 1088 个通过、8 个外部实战 ignored。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
