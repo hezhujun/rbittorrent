@@ -1124,6 +1124,15 @@ BEP 22 允许客户端根据公网 IP 的 PTR 域名逐级查询 `_bittorrent-tr
 - [x] 隔离本地范围：发现的 Tracker 只保存在当前 TrackerManager 内存中，不写全局 Tracker 注册表、不进入 BEP 28 TEX，也不改写 metainfo。private torrent 在 Manager 层强制关闭，即使 CLI 请求启用也不会进行 PTR/SRV 或本地 announce。BEP 10 `yourip` 是规范允许但非必需的另一公网地址来源，当前使用已完成的 BEP 24 来源。
 - [x] 完成 BEP 22 收尾：7 个 lib 定向测试与 1 个 CLI 测试覆盖查询规划、SRV 转换、非公网地址、显式启用、public 故障回退和 private 隔离；完整串行回归为 1110 个 lib、21 个 CLI 与 48 个默认集成测试，共 1179 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。
 
+## 第十七阶段计划：BEP 25 Alternate Cache Discovery
+
+BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查询 `bittorrent-tracker.<domain>` 的 A/AAAA，而不是 `_bittorrent-tracker._tcp` SRV。命中的主机作为普通 HTTP Tracker 使用；private torrent 同样不得参与。
+
+- [x] 复用 BEP 22 的 PTR 域名校验和父域停止规则，生成 BEP 25 `bittorrent-tracker.<domain>` A/AAAA 查询序列。1 个定向测试覆盖规范示例、IP 字面量和非法标签；格式与 diff 检查通过。
+- [ ] 扩展可注入 resolver，按顺序在首个 A/AAAA 命中处停止，并安全构造 HTTP Tracker URL。
+- [ ] 将 BEP 25 作为 BEP 22 SRV 未发现时的替代发现路径接入显式开关，复用完整 announce 生命周期和 private/注册表/TEX 隔离。
+- [ ] 完成生产边界、完整回归与分支收尾。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

@@ -6,6 +6,7 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::{Name, RData};
 
 const SERVICE_PREFIX: &str = "_bittorrent-tracker._tcp.";
+const CACHE_PREFIX: &str = "bittorrent-tracker.";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SrvTarget {
@@ -152,6 +153,15 @@ fn is_public_unicast(ip: IpAddr) -> bool {
 /// ordinary top-level domains are never queried. Two-letter country-code
 /// domains remain eligible, as explicitly allowed by BEP 22.
 pub fn srv_query_names(reverse_name: &str) -> Result<Vec<String>, &'static str> {
+    iterative_query_names(reverse_name, SERVICE_PREFIX)
+}
+
+/// Builds the BEP 25 A/AAAA lookup sequence from a reverse-DNS hostname.
+pub fn cache_query_names(reverse_name: &str) -> Result<Vec<String>, &'static str> {
+    iterative_query_names(reverse_name, CACHE_PREFIX)
+}
+
+fn iterative_query_names(reverse_name: &str, prefix: &str) -> Result<Vec<String>, &'static str> {
     let normalized = reverse_name
         .trim()
         .trim_end_matches('.')
@@ -165,7 +175,7 @@ pub fn srv_query_names(reverse_name: &str) -> Result<Vec<String>, &'static str> 
         if remaining.len() == 1 && remaining[0].len() != 2 {
             break;
         }
-        queries.push(format!("{SERVICE_PREFIX}{}.", remaining.join(".")));
+        queries.push(format!("{prefix}{}.", remaining.join(".")));
     }
     Ok(queries)
 }
@@ -244,6 +254,21 @@ mod tests {
         for invalid in ["", "localhost", "192.0.2.1", "bad..example", "-bad.example"] {
             assert!(srv_query_names(invalid).is_err(), "accepted {invalid:?}");
         }
+    }
+
+    #[test]
+    fn bep25_queries_prefixed_hostnames_with_the_same_parent_boundary() {
+        assert_eq!(
+            cache_query_names("adsl-69-107-0-14.dsl.pltn13.pacbell.net.").unwrap(),
+            vec![
+                "bittorrent-tracker.adsl-69-107-0-14.dsl.pltn13.pacbell.net.",
+                "bittorrent-tracker.dsl.pltn13.pacbell.net.",
+                "bittorrent-tracker.pltn13.pacbell.net.",
+                "bittorrent-tracker.pacbell.net.",
+            ]
+        );
+        assert!(cache_query_names("192.0.2.1").is_err());
+        assert!(cache_query_names("invalid..example.net").is_err());
     }
 
     #[tokio::test]
