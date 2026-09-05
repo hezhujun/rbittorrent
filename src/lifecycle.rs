@@ -867,10 +867,13 @@ where
             Some(std::sync::Arc::clone(&download_state_manager)),
             transfer_stats_sender.clone(),
         );
-        shared.configure_tex_trackers(
-            file.metainfo.private,
-            tracker_tiers.iter().flatten().map(String::as_str),
-        );
+        let metainfo_tiers = file.metainfo.tracker_tiers();
+        let verified_trackers = metainfo_tiers
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(started_trackers.iter().map(String::as_str));
+        shared.configure_tex_trackers(file.metainfo.private, verified_trackers);
     }
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     peer_batch_sender.send(tracker_peers).await?;

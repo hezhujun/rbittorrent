@@ -267,11 +267,12 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     let mut peers = VecDeque::from(peers);
     let mut outbound_failures = Vec::new();
     let private = prepared.file_manager.metainfo.private;
-    let tex_trackers = prepared
-        .tracker_tiers
+    let metainfo_tracker_tiers = prepared.file_manager.metainfo.tracker_tiers();
+    let tex_trackers = metainfo_tracker_tiers
         .iter()
         .flatten()
         .cloned()
+        .chain(started_trackers.iter().cloned())
         .collect::<Vec<_>>();
     let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
         prepared.file_manager,
@@ -1835,7 +1836,11 @@ pub async fn run_torrent_task(
         None => {
             input.shared_state.lock().await.configure_tex_trackers(
                 file.metainfo.private,
-                input.tracker_tiers.iter().flatten().map(String::as_str),
+                file.metainfo
+                    .tracker_tiers()
+                    .iter()
+                    .flatten()
+                    .map(String::as_str),
             );
             let (tex_peer_sender, tex_peer_receiver) = tokio::sync::mpsc::channel(1);
             let tex_worker = watch_tex_tracker_candidates(
