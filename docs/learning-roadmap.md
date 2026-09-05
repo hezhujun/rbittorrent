@@ -1114,6 +1114,15 @@ BEP 21 将“已完成全部选中内容、但有意不下载其余文件”的�
 - [x] 接入 Tracker 生命周期：partial seed 的初始、tier fallback、周期 refill 和完成态 HTTP announce 均保持 `paused`；显式 `stopped` 仍有更高优先级。BEP 15 UDP announce 没有 paused 事件码，因此使用事件码 0 兼容，不扩造 wire 值。
 - [x] 完成 BEP 21 收尾：5 个定向测试覆盖 partial-seed 边界、HTTP paused、UDP 兼容映射、upload-only codec 与真实共享 session 广告；完整串行回归为 1103 个 lib、20 个 CLI 与 48 个默认集成测试，共 1171 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。当前项目没有 Tracker scrape 客户端，因此规范新增的 scrape `downloaders` 字段留待 scrape 功能接入时实现。
 
+## 第十六阶段计划：BEP 22 Local Tracker Discovery
+
+BEP 22 允许客户端根据公网 IP 的 PTR 域名逐级查询 `_bittorrent-tracker._tcp` SRV 记录，发现 ISP 提供的本地 Tracker。该协议状态为 Deferred、客户端实现可选；private torrent 必须完全禁用本地 Tracker announce。
+
+- [x] 实现无网络依赖的 SRV 查询名规划：规范化 PTR 尾点与大小写，从完整主机名逐级删除最左标签；普通顶级域名不查询，规范明确允许的两字符国家域名保留。拒绝 IP 字面量、单标签、空标签、超长或非法 DNS 标签。2 个定向测试覆盖规范示例、ccTLD 与不可信 PTR 边界，严格全目标 Clippy、格式与 diff 检查通过。
+- [ ] 增加可注入的 PTR/SRV resolver，按顺序在首个非空 SRV 响应处停止，并将记录安全转换为 HTTP Tracker URL。
+- [ ] 用显式 CLI 开关接入 v1/hybrid/纯 v2 生命周期；仅公开 torrent 使用 BEP 24 或 peer `yourip` 得到的公网地址发现并 announce，本地 Tracker 失败不得阻断原 tracker/DHT/peer 路径。
+- [ ] 完成生产边界、private 隔离、完整回归与分支收尾。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
