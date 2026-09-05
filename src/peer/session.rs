@@ -2700,6 +2700,8 @@ where
         }
         let mut pex_interval = tokio::time::interval(Duration::from_secs(1));
         pex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tex_interval = tokio::time::interval(Duration::from_secs(1));
+        tex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut snub_interval = tokio::time::interval(PEER_SNUB_CHECK_INTERVAL);
         snub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         snub_interval.tick().await;
@@ -2785,6 +2787,14 @@ where
                 _ = pex_interval.tick(), if pex_events.is_some() => {
                     self.send_pending_pex_at(&mut pex_queue, tokio::time::Instant::now())
                         .await?;
+                    continue;
+                }
+                _ = tex_interval.tick() => {
+                    let trackers = shared.lock().await.tex_snapshot();
+                    if let Some(trackers) = trackers {
+                        self.send_tex_at(&trackers, tokio::time::Instant::now())
+                            .await?;
+                    }
                     continue;
                 }
                 event = async {
@@ -3036,6 +3046,8 @@ where
         }
         let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
+        let mut tex_interval = tokio::time::interval(Duration::from_secs(1));
+        tex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut snub_interval = tokio::time::interval(PEER_SNUB_CHECK_INTERVAL);
         snub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         snub_interval.tick().await;
@@ -3086,6 +3098,15 @@ where
                             availability_id,
                             self.is_snubbed_at(tokio::time::Instant::now()),
                         ).map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    _ = tex_interval.tick() => {
+                        let trackers = shared.lock().await.tex_snapshot();
+                        if let Some(trackers) = trackers {
+                            self.send_tex_at(&trackers, tokio::time::Instant::now())
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
                         continue;
                     }
                     completed = completed_piece_events.recv() => {
@@ -7491,6 +7512,62 @@ mod tests {
         let (runner, ()) = tokio::join!(runner, peer_flow);
         runner.unwrap();
         assert!(shared.lock().await.take_tex_candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_public_shared_session_sends_promoted_tex_increment() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let initial_tracker = "https://static.example/announce";
+        let promoted_tracker = "https://promoted.example/announce";
+        let mut state = SharedDownloadState::new(file);
+        state.configure_tex_trackers(false, [initial_tracker]);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let runner_shared = std::sync::Arc::clone(&shared);
+        let runner = session.run_with_shared_state(&runner_shared, None, shutdown);
+        let peer_shared = std::sync::Arc::clone(&shared);
+        let peer_flow = async move {
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"lt_tex".to_vec(), 9)]),
+                metadata_size: None,
+            }
+            .encode_message_with_tracker_hash(None, Some(tracker_list_hash([initial_tracker])))
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            let advertised = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+            assert_eq!(
+                ExtendedHandshake::decode_tracker_hash(&advertised).unwrap(),
+                Some(tracker_list_hash([initial_tracker]))
+            );
+
+            assert!(
+                peer_shared
+                    .lock()
+                    .await
+                    .promote_tex_tracker(promoted_tracker)
+                    .unwrap()
+            );
+            let increment = tokio::time::timeout(
+                Duration::from_secs(2),
+                PeerMessage::read_from(&mut peer, 4096),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                TexMessage::decode(&increment, 9).unwrap().added,
+                vec![promoted_tracker]
+            );
+            shutdown_sender.send_replace(true);
+        };
+        let (runner, ()) = tokio::join!(runner, peer_flow);
+        runner.unwrap();
     }
 
     #[tokio::test]

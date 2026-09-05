@@ -10,6 +10,7 @@ use crate::peer::message::PeerMessage;
 pub const LT_TEX_EXTENSION_ID: u8 = 3;
 pub const MAX_TEX_TRACKERS: usize = 256;
 pub const MAX_TEX_TRACKER_URL_BYTES: usize = 2 * 1024;
+pub const MAX_TEX_CANDIDATES: usize = 4 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TexMessage {
@@ -44,11 +45,14 @@ impl TexTrackerState {
 
     pub fn receive(&mut self, session_id: u64, message: TexMessage) {
         for tracker in message.added {
-            if !self.verified.contains(&tracker) {
+            if self.verified.contains(&tracker) {
+                continue;
+            }
+            if let Some(sources) = self.candidates.get_mut(&tracker) {
+                sources.insert(session_id);
+            } else if self.candidates.len() < MAX_TEX_CANDIDATES {
                 self.candidates
-                    .entry(tracker)
-                    .or_default()
-                    .insert(session_id);
+                    .insert(tracker, BTreeSet::from([session_id]));
             }
         }
     }
@@ -369,5 +373,37 @@ mod tests {
         );
 
         assert_eq!(state.tracker_hash(), tracker_list_hash([verified]));
+    }
+
+    #[test]
+    fn candidate_pool_is_bounded_but_existing_candidate_accepts_another_source() {
+        let mut state = TexTrackerState::default();
+        for index in 0..MAX_TEX_CANDIDATES {
+            state.receive(
+                1,
+                TexMessage {
+                    added: vec![format!("https://tracker-{index}.example/announce")],
+                },
+            );
+        }
+        let existing = "https://tracker-0.example/announce".to_owned();
+        state.receive(
+            2,
+            TexMessage {
+                added: vec![
+                    existing.clone(),
+                    "https://overflow.example/announce".to_owned(),
+                ],
+            },
+        );
+
+        assert_eq!(state.candidate_trackers().len(), MAX_TEX_CANDIDATES);
+        assert!(
+            !state
+                .candidate_trackers()
+                .contains(&"https://overflow.example/announce".to_owned())
+        );
+        state.remove_session(1);
+        assert_eq!(state.candidate_trackers(), vec![existing]);
     }
 }
