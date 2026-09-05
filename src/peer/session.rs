@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
@@ -34,6 +34,7 @@ use crate::peer::piece_availability::{
 use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
 use crate::peer::super_seed::SuperSeedRegistry;
+use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, tracker_list_hash};
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
@@ -391,12 +392,16 @@ pub struct PeerSession<S> {
     remote_extensions: BTreeMap<Vec<u8>, u8>,
     remote_metadata_size: Option<u64>,
     remote_listen_port: Option<u16>,
+    remote_tracker_hash: Option<[u8; 20]>,
     received_dht_ports: VecDeque<u16>,
     is_outbound: bool,
     received_pex_messages: VecDeque<PexMessage>,
     has_received_pex: bool,
     accepted_pex_ips: HashSet<IpAddr>,
     last_pex_sent_at: Option<tokio::time::Instant>,
+    received_tex_messages: VecDeque<TexMessage>,
+    announced_tex_trackers: BTreeSet<String>,
+    last_tex_sent_at: Option<tokio::time::Instant>,
     received_peer_message: bool,
     sent_peer_message: bool,
     receive_buffer: Vec<u8>,
@@ -889,12 +894,16 @@ where
             remote_extensions: BTreeMap::new(),
             remote_metadata_size: None,
             remote_listen_port: None,
+            remote_tracker_hash: None,
             received_dht_ports: VecDeque::new(),
             is_outbound: false,
             received_pex_messages: VecDeque::new(),
             has_received_pex: false,
             accepted_pex_ips: HashSet::new(),
             last_pex_sent_at: None,
+            received_tex_messages: VecDeque::new(),
+            announced_tex_trackers: BTreeSet::new(),
+            last_tex_sent_at: None,
             received_peer_message: false,
             sent_peer_message: false,
             receive_buffer: Vec::with_capacity(
@@ -1060,6 +1069,59 @@ where
 
     pub fn take_received_pex(&mut self) -> Option<PexMessage> {
         self.received_pex_messages.pop_front()
+    }
+
+    pub fn remote_tracker_hash(&self) -> Option<[u8; 20]> {
+        self.remote_tracker_hash
+    }
+
+    pub fn take_received_tex(&mut self) -> Option<TexMessage> {
+        self.received_tex_messages.pop_front()
+    }
+
+    pub async fn send_tex_at(
+        &mut self,
+        verified_trackers: &[String],
+        now: tokio::time::Instant,
+    ) -> Result<bool, Box<dyn Error>> {
+        let Some(extension_id) = self.remote_extension_id(b"lt_tex") else {
+            return Ok(false);
+        };
+        if let Some(last_sent_at) = self.last_tex_sent_at {
+            let Some(elapsed) = now.checked_duration_since(last_sent_at) else {
+                return Ok(false);
+            };
+            if elapsed < Duration::from_secs(120) {
+                return Ok(false);
+            }
+        }
+        let normalized = verified_trackers
+            .iter()
+            .filter_map(|tracker| crate::peer::tex::normalize_tracker_url(tracker).ok())
+            .collect::<BTreeSet<_>>();
+        if self.announced_tex_trackers.is_empty()
+            && self.remote_tracker_hash
+                == Some(tracker_list_hash(normalized.iter().map(String::as_str)))
+        {
+            self.announced_tex_trackers = normalized;
+            return Ok(false);
+        }
+        let added = normalized
+            .difference(&self.announced_tex_trackers)
+            .take(crate::peer::tex::MAX_TEX_TRACKERS)
+            .cloned()
+            .collect::<Vec<_>>();
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let message = TexMessage {
+            added: added.clone(),
+        }
+        .encode(extension_id)?;
+        self.send(&message).await?;
+        self.announced_tex_trackers.extend(added);
+        self.last_tex_sent_at = Some(now);
+        Ok(true)
     }
 
     pub async fn send_pending_pex_at(
@@ -1380,6 +1442,15 @@ where
             }
         ) {
             let handshake = ExtendedHandshake::decode_message(&message)?;
+            if let Some(tracker_hash) = ExtendedHandshake::decode_tracker_hash(&message)? {
+                if self
+                    .remote_tracker_hash
+                    .is_some_and(|current| current != tracker_hash)
+                {
+                    return Err("peer changed tracker hash during the session".into());
+                }
+                self.remote_tracker_hash = Some(tracker_hash);
+            }
             if let Some(listen_port) = ExtendedHandshake::decode_listen_port(&message)? {
                 if self
                     .remote_listen_port
@@ -1424,6 +1495,16 @@ where
             let pex = PexMessage::decode(&message, UT_PEX_EXTENSION_ID, !self.has_received_pex)?;
             self.has_received_pex = true;
             self.received_pex_messages.push_back(pex);
+        }
+        if matches!(
+            &message,
+            PeerMessage::Extended {
+                extension_id: LT_TEX_EXTENSION_ID,
+                ..
+            }
+        ) {
+            self.received_tex_messages
+                .push_back(TexMessage::decode(&message, LT_TEX_EXTENSION_ID)?);
         }
         if let PeerMessage::Port { port } = &message {
             self.received_dht_ports.push_back(*port);
@@ -7080,6 +7161,105 @@ mod tests {
             Some(&UT_METADATA_EXTENSION_ID)
         );
         assert!(!private.contains_key(b"ut_pex".as_slice()));
+    }
+
+    #[tokio::test]
+    async fn peer_session_receives_tex_and_remembers_binary_tracker_hash() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let tracker_hash = [7; 20];
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"lt_tex".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message_with_tracker_hash(None, Some(tracker_hash))
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.remote_tracker_hash(), Some(tracker_hash));
+
+        let tex = TexMessage {
+            added: vec!["https://tracker.example/announce".to_owned()],
+        };
+        tex.encode(LT_TEX_EXTENSION_ID)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.take_received_tex(), Some(tex));
+        assert_eq!(session.take_received_tex(), None);
+    }
+
+    #[tokio::test]
+    async fn peer_session_sends_tex_changes_with_remote_id_at_most_every_two_minutes() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"lt_tex".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message_with_tracker_hash(None, Some([0; 20]))
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        let started_at = tokio::time::Instant::now();
+        let mut trackers = vec!["https://one.example/announce".to_owned()];
+        assert!(session.send_tex_at(&trackers, started_at).await.unwrap());
+        let first = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+        assert_eq!(TexMessage::decode(&first, 9).unwrap().added, trackers);
+
+        trackers.push("https://two.example/announce".to_owned());
+        assert!(
+            !session
+                .send_tex_at(&trackers, started_at + Duration::from_secs(119))
+                .await
+                .unwrap()
+        );
+        assert!(
+            session
+                .send_tex_at(&trackers, started_at + Duration::from_secs(120))
+                .await
+                .unwrap()
+        );
+        let second = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+        assert_eq!(
+            TexMessage::decode(&second, 9).unwrap().added,
+            vec!["https://two.example/announce"]
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_tracker_hash_omits_redundant_initial_tex_message() {
+        let trackers = vec!["https://same.example/announce".to_owned()];
+        let hash = tracker_list_hash(trackers.iter().map(String::as_str));
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        ExtendedHandshake {
+            extensions: BTreeMap::from([(b"lt_tex".to_vec(), 9)]),
+            metadata_size: None,
+        }
+        .encode_message_with_tracker_hash(None, Some(hash))
+        .unwrap()
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+
+        assert!(
+            !session
+                .send_tex_at(&trackers, tokio::time::Instant::now())
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

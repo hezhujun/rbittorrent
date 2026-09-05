@@ -21,6 +21,22 @@ impl ExtendedHandshake {
         &self,
         listen_port: Option<u16>,
     ) -> Result<PeerMessage, Box<dyn Error>> {
+        self.encode_message_with_options(listen_port, None)
+    }
+
+    pub fn encode_message_with_tracker_hash(
+        &self,
+        listen_port: Option<u16>,
+        tracker_hash: Option<[u8; 20]>,
+    ) -> Result<PeerMessage, Box<dyn Error>> {
+        self.encode_message_with_options(listen_port, tracker_hash)
+    }
+
+    fn encode_message_with_options(
+        &self,
+        listen_port: Option<u16>,
+        tracker_hash: Option<[u8; 20]>,
+    ) -> Result<PeerMessage, Box<dyn Error>> {
         let extensions = self
             .extensions
             .iter()
@@ -43,6 +59,9 @@ impl ExtendedHandshake {
                 return Err("extended handshake p must be between 1 and 65535".into());
             }
             fields.insert(b"p".to_vec(), BencodeValue::Integer(i64::from(listen_port)));
+        }
+        if let Some(tracker_hash) = tracker_hash {
+            fields.insert(b"tr".to_vec(), BencodeValue::String(tracker_hash.to_vec()));
         }
         let payload = BencodeValue::Dict(fields).encode();
 
@@ -133,6 +152,30 @@ impl ExtendedHandshake {
                     .ok_or("extended handshake p must be between 1 and 65535")?,
             )),
             Some(_) => Err("extended handshake p must be an integer".into()),
+        }
+    }
+
+    pub fn decode_tracker_hash(message: &PeerMessage) -> Result<Option<[u8; 20]>, Box<dyn Error>> {
+        let PeerMessage::Extended {
+            extension_id,
+            payload,
+        } = message
+        else {
+            return Err("expected extended peer message".into());
+        };
+        if *extension_id != EXTENDED_HANDSHAKE_ID {
+            return Err("extended handshake message id must be 0".into());
+        }
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+            return Err("extended handshake payload must be a dictionary".into());
+        };
+        match fields.remove(b"tr".as_slice()) {
+            None => Ok(None),
+            Some(BencodeValue::String(hash)) => Ok(Some(
+                hash.try_into()
+                    .map_err(|_| "extended handshake tr must be 20 bytes")?,
+            )),
+            Some(_) => Err("extended handshake tr must be a byte string".into()),
         }
     }
 }
@@ -235,6 +278,53 @@ mod tests {
             ExtendedHandshake::decode_listen_port(&message).unwrap(),
             Some(6881)
         );
+    }
+
+    #[test]
+    fn extended_handshake_encodes_and_decodes_binary_tracker_hash() {
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"lt_tex".to_vec(), 3)]),
+            metadata_size: None,
+        };
+        let tracker_hash = [0xa5; 20];
+
+        let message = handshake
+            .encode_message_with_tracker_hash(Some(6881), Some(tracker_hash))
+            .unwrap();
+
+        assert_eq!(
+            ExtendedHandshake::decode_tracker_hash(&message).unwrap(),
+            Some(tracker_hash)
+        );
+        assert_eq!(
+            ExtendedHandshake::decode_listen_port(&message).unwrap(),
+            Some(6881)
+        );
+    }
+
+    #[test]
+    fn extended_handshake_rejects_non_binary_or_wrong_length_tracker_hash() {
+        for (payload, expected) in [
+            (
+                b"d2:tri1ee".as_slice(),
+                "extended handshake tr must be a byte string",
+            ),
+            (
+                b"d2:tr19:abcdefghijklmnopqrse".as_slice(),
+                "extended handshake tr must be 20 bytes",
+            ),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert_eq!(
+                ExtendedHandshake::decode_tracker_hash(&message)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
     }
 
     #[test]
