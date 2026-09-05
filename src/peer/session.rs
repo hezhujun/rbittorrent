@@ -34,7 +34,7 @@ use crate::peer::piece_availability::{
 use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
 use crate::peer::super_seed::SuperSeedRegistry;
-use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, tracker_list_hash};
+use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, TexTrackerState, tracker_list_hash};
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
@@ -402,6 +402,7 @@ pub struct PeerSession<S> {
     received_tex_messages: VecDeque<TexMessage>,
     announced_tex_trackers: BTreeSet<String>,
     last_tex_sent_at: Option<tokio::time::Instant>,
+    tex_advertised: bool,
     received_peer_message: bool,
     sent_peer_message: bool,
     receive_buffer: Vec<u8>,
@@ -452,6 +453,7 @@ pub struct SharedDownloadState {
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
     upload_slots: UploadSlotRegistry,
     super_seed: Option<SuperSeedRegistry>,
+    tex_trackers: Option<TexTrackerState>,
 }
 
 pub struct SharedV2DownloadState {
@@ -462,6 +464,7 @@ pub struct SharedV2DownloadState {
     completed_pieces: tokio::sync::broadcast::Sender<u32>,
     upload_slots: UploadSlotRegistry,
     super_seed: Option<SuperSeedRegistry>,
+    tex_trackers: Option<TexTrackerState>,
 }
 
 #[derive(Debug)]
@@ -615,6 +618,7 @@ impl SharedDownloadState {
             transfer_stats: None,
             upload_slots,
             super_seed: None,
+            tex_trackers: None,
         }
     }
 
@@ -648,6 +652,50 @@ impl SharedDownloadState {
         self.verified_metadata = verified_metadata;
         self.runtime_data_manager = runtime_data_manager;
         self.transfer_stats = Some(transfer_stats);
+    }
+
+    pub fn configure_tex_trackers<'a>(
+        &mut self,
+        private: bool,
+        trackers: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
+    }
+
+    pub fn tex_verified_trackers(&self) -> Vec<String> {
+        self.tex_trackers
+            .as_ref()
+            .map_or_else(Vec::new, TexTrackerState::verified_trackers)
+    }
+
+    fn tex_snapshot(&self) -> Option<Vec<String>> {
+        self.tex_trackers
+            .as_ref()
+            .map(TexTrackerState::verified_trackers)
+    }
+
+    pub fn take_tex_candidates(&self) -> Vec<String> {
+        self.tex_trackers
+            .as_ref()
+            .map_or_else(Vec::new, TexTrackerState::candidate_trackers)
+    }
+
+    pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
+        self.tex_trackers
+            .as_mut()
+            .map_or(Ok(false), |state| state.record_announce_success(tracker))
+    }
+
+    pub(crate) fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
+        if let Some(state) = &mut self.tex_trackers {
+            state.receive(session_id, message);
+        }
+    }
+
+    fn remove_tex_session(&mut self, session_id: u64) {
+        if let Some(state) = &mut self.tex_trackers {
+            state.remove_session(session_id);
+        }
     }
 
     pub fn enable_super_seed(&mut self) -> Result<(), Box<dyn Error>> {
@@ -751,6 +799,7 @@ impl SharedDownloadState {
             transfer_stats: Some(transfer_stats),
             upload_slots,
             super_seed: None,
+            tex_trackers: None,
         }
     }
 }
@@ -769,6 +818,45 @@ impl SharedV2DownloadState {
             completed_pieces,
             upload_slots,
             super_seed: None,
+            tex_trackers: None,
+        }
+    }
+
+    pub fn configure_tex_trackers<'a>(
+        &mut self,
+        private: bool,
+        trackers: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
+    }
+
+    fn tex_snapshot(&self) -> Option<Vec<String>> {
+        self.tex_trackers
+            .as_ref()
+            .map(TexTrackerState::verified_trackers)
+    }
+
+    pub fn tex_candidates(&self) -> Vec<String> {
+        self.tex_trackers
+            .as_ref()
+            .map_or_else(Vec::new, TexTrackerState::candidate_trackers)
+    }
+
+    pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
+        self.tex_trackers
+            .as_mut()
+            .map_or(Ok(false), |state| state.record_announce_success(tracker))
+    }
+
+    fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
+        if let Some(state) = &mut self.tex_trackers {
+            state.receive(session_id, message);
+        }
+    }
+
+    fn remove_tex_session(&mut self, session_id: u64) {
+        if let Some(state) = &mut self.tex_trackers {
+            state.remove_session(session_id);
         }
     }
 
@@ -904,6 +992,7 @@ where
             received_tex_messages: VecDeque::new(),
             announced_tex_trackers: BTreeSet::new(),
             last_tex_sent_at: None,
+            tex_advertised: false,
             received_peer_message: false,
             sent_peer_message: false,
             receive_buffer: Vec::with_capacity(
@@ -1122,6 +1211,25 @@ where
         self.announced_tex_trackers.extend(added);
         self.last_tex_sent_at = Some(now);
         Ok(true)
+    }
+
+    async fn advertise_tex(&mut self, verified_trackers: &[String]) -> Result<(), Box<dyn Error>> {
+        if self.tex_advertised {
+            return Ok(());
+        }
+        let message = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID)]),
+            metadata_size: None,
+        }
+        .encode_message_with_tracker_hash(
+            None,
+            Some(tracker_list_hash(
+                verified_trackers.iter().map(String::as_str),
+            )),
+        )?;
+        message.write_to(&mut self.stream).await?;
+        self.tex_advertised = true;
+        Ok(())
     }
 
     pub async fn send_pending_pex_at(
@@ -2126,6 +2234,7 @@ where
             transfer_stats: _,
             upload_slots: _,
             super_seed: _,
+            tex_trackers: _,
         } = &mut *shared;
         self.update_interest(file_manager).await?;
         if self.can_request_piece() && self.state.am_interested && self.active_download.is_none() {
@@ -2169,6 +2278,7 @@ where
                 completed_pieces: _,
                 upload_slots: _,
                 super_seed: _,
+                tex_trackers: _,
             } = &mut *shared;
             self.start_next_v2_claimed_piece_with_counts(
                 file_manager,
@@ -2529,6 +2639,7 @@ where
             .await
             .unregister_super_seed_peer(availability_id);
         shared.lock().await.upload_slots.unregister(availability_id);
+        shared.lock().await.remove_tex_session(availability_id);
         result
     }
 
@@ -2707,6 +2818,25 @@ where
                     return Err(error_message.into());
                 }
             };
+            if matches!(
+                message,
+                PeerMessage::Extended {
+                    extension_id: EXTENDED_HANDSHAKE_ID,
+                    ..
+                }
+            ) {
+                let trackers = shared.lock().await.tex_snapshot();
+                if let Some(trackers) = trackers {
+                    self.advertise_tex(&trackers).await?;
+                }
+            }
+            while let Some(tex) = self.take_received_tex() {
+                shared.lock().await.receive_tex(availability_id, tex);
+            }
+            if let Some(trackers) = shared.lock().await.tex_snapshot() {
+                self.send_tex_at(&trackers, tokio::time::Instant::now())
+                    .await?;
+            }
             if let Some((remote_address, _)) = &pex_context
                 && let Some(dht_candidates) = dht_candidates
             {
@@ -2795,6 +2925,7 @@ where
                     transfer_stats,
                     upload_slots,
                     super_seed: _,
+                    tex_trackers: _,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
                     .process_received_with_claims_and_v2(
@@ -2997,6 +3128,29 @@ where
                     .checked_add(1)
                     .ok_or_else(|| "received message count overflow".to_owned())?;
 
+                if matches!(
+                    message,
+                    PeerMessage::Extended {
+                        extension_id: EXTENDED_HANDSHAKE_ID,
+                        ..
+                    }
+                ) {
+                    let trackers = shared.lock().await.tex_snapshot();
+                    if let Some(trackers) = trackers {
+                        self.advertise_tex(&trackers)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                while let Some(tex) = self.take_received_tex() {
+                    shared.lock().await.receive_tex(availability_id, tex);
+                }
+                if let Some(trackers) = shared.lock().await.tex_snapshot() {
+                    self.send_tex_at(&trackers, tokio::time::Instant::now())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+
                 let mut shared = shared.lock().await;
                 if let Some(piece_index) = self.rejected_piece.take() {
                     shared
@@ -3109,6 +3263,7 @@ where
                         completed_pieces: _,
                         upload_slots: _,
                         super_seed: _,
+                        tex_trackers: _,
                     } = &mut *shared;
                     self.start_next_v2_claimed_piece_with_counts(
                         file_manager,
@@ -4321,6 +4476,7 @@ where
                         .await
                         .unregister_super_seed_peer(availability_id);
                     shared.lock().await.upload_slots.unregister(availability_id);
+                    shared.lock().await.remove_tex_session(availability_id);
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
                     } else if let Some(address) = session.pex_address(remote_address) {
@@ -4418,6 +4574,7 @@ where
                         .run_with_shared_v2_state(&shared, session_shutdown, availability_id)
                         .await
                         .map_err(|error| error.to_string());
+                    shared.lock().await.remove_tex_session(availability_id);
                     PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
@@ -7260,6 +7417,84 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn public_shared_session_advertises_tex_collects_candidate_and_cleans_up_source() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), false);
+        let mut state = SharedDownloadState::new(file);
+        state.configure_tex_trackers(false, ["https://static.example/announce"]);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let runner_shared = std::sync::Arc::clone(&shared);
+        let runner = session.run_with_shared_state(&runner_shared, None, shutdown);
+        let peer_shared = std::sync::Arc::clone(&shared);
+        let peer_flow = async move {
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"lt_tex".to_vec(), 9)]),
+                metadata_size: None,
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            let advertised = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+            assert_eq!(
+                ExtendedHandshake::decode_message(&advertised)
+                    .unwrap()
+                    .extensions
+                    .get(b"lt_tex".as_slice()),
+                Some(&LT_TEX_EXTENSION_ID)
+            );
+            assert_eq!(
+                ExtendedHandshake::decode_tracker_hash(&advertised).unwrap(),
+                Some(tracker_list_hash(["https://static.example/announce"]))
+            );
+
+            TexMessage {
+                added: vec!["https://candidate.example/announce".to_owned()],
+            }
+            .encode(LT_TEX_EXTENSION_ID)
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if !peer_shared.lock().await.take_tex_candidates().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            shutdown_sender.send_replace(true);
+        };
+        let (runner, ()) = tokio::join!(runner, peer_flow);
+        runner.unwrap();
+        assert!(shared.lock().await.take_tex_candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_shared_session_does_not_advertise_or_collect_tex() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = upload_file_item(temp_dir.path(), true);
+        let mut state = SharedDownloadState::new(file);
+        state.configure_tex_trackers(true, ["https://private.example/announce"]);
+        assert!(state.tex_snapshot().is_none());
+        state.receive_tex(
+            1,
+            TexMessage {
+                added: vec!["https://injected.example/announce".to_owned()],
+            },
+        );
+        assert!(state.take_tex_candidates().is_empty());
     }
 
     #[tokio::test]
@@ -11511,6 +11746,7 @@ mod tests {
             transfer_stats: None,
             upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
             super_seed: None,
+            tex_trackers: None,
         });
         let (client, mut mock_peer) = tokio::io::duplex(1024);
         let mut session = PeerSession::new(

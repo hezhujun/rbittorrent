@@ -263,9 +263,20 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     peers.retain(|peer| seen_peers.insert((peer.ip.clone(), peer.port)));
     let mut peers = VecDeque::from(peers);
     let mut outbound_failures = Vec::new();
+    let private = prepared.file_manager.metainfo.private;
+    let tex_trackers = prepared
+        .tracker_tiers
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
     let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
         prepared.file_manager,
     )));
+    shared
+        .lock()
+        .await
+        .configure_tex_trackers(private, tex_trackers.iter().map(String::as_str));
     if super_seed {
         shared.lock().await.enable_super_seed()?;
     }
@@ -283,6 +294,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     let identity = prepared.identity;
     let allow_pex = !shared.lock().await.file_manager.metainfo.private;
     let feed_sessions = async {
+        let mut attempted_tex_trackers = HashSet::new();
         loop {
             let download_complete = {
                 let state = shared.lock().await;
@@ -467,6 +479,34 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                 event: None,
             };
             let mut refill = Vec::new();
+            let tex_candidates = shared.lock().await.tex_candidates();
+            attempted_tex_trackers.retain(|candidate| tex_candidates.contains(candidate));
+            if let Some(candidate) = tex_candidates
+                .into_iter()
+                .find(|candidate| attempted_tex_trackers.insert(candidate.clone()))
+            {
+                let mut tiers = [vec![candidate.clone()]];
+                let mut tex_started = HashSet::new();
+                match tracker
+                    .request_tiers(&mut tiers, &refill_request, &mut tex_started)
+                    .await
+                {
+                    Ok((_tracker, TrackerResponse::Success(success))) => {
+                        shared.lock().await.promote_tex_tracker(&candidate)?;
+                        refill.extend(success.peers);
+                    }
+                    Ok((_tracker, TrackerResponse::Failed(failure))) => tracing::debug!(
+                        tracker = candidate,
+                        reason = failure.fail_reason,
+                        "v2 TEX candidate rejected announce"
+                    ),
+                    Err(error) => tracing::debug!(
+                        tracker = candidate,
+                        %error,
+                        "v2 TEX candidate announce failed"
+                    ),
+                }
+            }
             if !prepared.tracker_tiers.is_empty() {
                 let response = if tracker_source_ips.is_empty() {
                     tracker

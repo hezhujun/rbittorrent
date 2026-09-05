@@ -1083,6 +1083,16 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 健康失败只统计连接、DNS、超时和协议/响应解析错误；明确的 tracker `failure reason` 证明端点可达，不因当前 torrent 被拒绝而降低全局健康。关闭阶段 `stopped` 失败不计入，避免退出网络环境变化污染下一次启动。
 - [x] 完成健康管理收尾：6 个注册表状态测试与 3 个 manager 健康边界测试覆盖旧格式、退避、恢复、淘汰、未验证静态候选、明确拒绝和 stopped；完整串行默认回归为 1080 个 lib、20 个 CLI 与 48 个集成测试，共 1148 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式和 diff 检查通过。
 
+## 第十三阶段计划：BEP 28 Tracker Exchange
+
+BEP 28 通过 BEP 10 的 `lt_tex` 扩展在同一 swarm 的 peer 间交换已验证 tracker。握手中的 `tr` 是规范化 tracker 列表按字节排序并直接拼接后的 20-byte binary SHA-1；消息只发送 `added` 增量。远端消息属于不可信输入，收到的 URL 在成功 announce 前不得向其他 peer 传播。
+
+- [x] 实现 URL 规范化、tracker 列表摘要与 TEX wire codec：协议和主机名转小写，RFC 2396 unreserved 百分号编码解码，其余编码统一小写十六进制；排序、去重后直接输入 SHA-1。单 URL 限 2 KiB、单消息限 256 项，拒绝空列表、重复、错误扩展 ID、非 UTF-8、含凭据/fragment 及不支持的 scheme。
+- [x] 实现 torrent 级 verified/candidate 状态：元数据、magnet、外部公共列表及历史注册表中的静态 tracker 作为初始 verified；TEX 接收项按 session 保存来源集合，session 退出只撤销自己的来源；只有 announce 成功才晋升 verified、进入 `tr` 和后续增量传播。
+- [x] 接入 BEP 10 session 生命周期：公开 v1、hybrid、纯 v2 在收到远端扩展握手后广告本地 `lt_tex=3` 与 binary `tr`；发送使用远端声明的 ID。摘要相同省略冗余完整列表，摘要不同时发送 verified 全量，之后只发新增项且至少间隔 120 秒，每包最多 256 项。
+- [x] 接入低信任候选探测：v1/hybrid 使用独立 worker，纯 v2 在 refill 路径探测；每个仍有来源的候选只进行一次无事件 announce，失败不重试，成功响应的 peers 进入既有连接调度，同时由 TrackerManager 写入全局注册表并清除健康退避。private torrent 不创建 TEX 状态、不广告、不收集、不探测或传播。
+- [x] 完成 BEP 28 收尾：URL/codec、摘要、候选来源、session 增量与公开/private 生产边界测试通过；完整串行回归为 1093 个 lib、20 个 CLI 与 48 个默认集成测试，共 1161 个通过、8 个外部/公网实战 ignored。首轮命中既有 BEP 53 magnet 二次启动超时，精确复跑及第二轮完整回归通过；严格全目标 Clippy、格式与 diff 检查通过。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

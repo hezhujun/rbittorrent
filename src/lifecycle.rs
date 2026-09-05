@@ -17,6 +17,7 @@ use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, Tracker
 
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
 const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+const TEX_CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 fn tracker_replenishment_enabled(private: bool) -> bool {
     !private
@@ -50,6 +51,57 @@ async fn forward_discovered_peers(
                     }
                 }
                 None => return Ok(()),
+            }
+        }
+    }
+}
+
+async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
+    tracker_manager: &TrackerManager<C>,
+    shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
+    tracker_request: TrackerRequestParam,
+    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut attempted = std::collections::HashSet::new();
+    let mut interval = tokio::time::interval(TEX_CANDIDATE_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = interval.tick() => {
+                let candidates = shared.lock().await.take_tex_candidates();
+                attempted.retain(|tracker| candidates.contains(tracker));
+                let Some(candidate) = candidates.into_iter().find(|tracker| attempted.insert(tracker.clone())) else {
+                    continue;
+                };
+                let mut tiers = [vec![candidate.clone()]];
+                let mut started = std::collections::HashSet::new();
+                let mut request = tracker_request.clone();
+                request.event = None;
+                let announce = tracker_manager
+                    .request_tiers(&mut tiers, &request, &mut started)
+                    .await
+                    .map_err(|error| error.to_string());
+                match announce {
+                    Ok((_tracker, TrackerResponse::Success(success))) => {
+                        shared.lock().await.promote_tex_tracker(&candidate)
+                            .map_err(|error| error.to_string())?;
+                        if !success.peers.is_empty() {
+                            peer_batches.send(success.peers).await
+                                .map_err(|_| "peer batch receiver was dropped".to_owned())?;
+                        }
+                    }
+                    Ok((_tracker, TrackerResponse::Failed(failure))) => {
+                        tracing::debug!(tracker = candidate, reason = failure.fail_reason, "TEX candidate rejected announce");
+                    }
+                    Err(error) => tracing::debug!(tracker = candidate, %error, "TEX candidate announce failed"),
+                }
             }
         }
     }
@@ -786,11 +838,18 @@ where
             file.clone(),
         )))
     });
-    shared_state.lock().await.configure_service(
-        verified_metadata.clone().map(std::sync::Arc::<[u8]>::from),
-        Some(std::sync::Arc::clone(&download_state_manager)),
-        transfer_stats_sender.clone(),
-    );
+    {
+        let mut shared = shared_state.lock().await;
+        shared.configure_service(
+            verified_metadata.clone().map(std::sync::Arc::<[u8]>::from),
+            Some(std::sync::Arc::clone(&download_state_manager)),
+            transfer_stats_sender.clone(),
+        );
+        shared.configure_tex_trackers(
+            file.metainfo.private,
+            tracker_tiers.iter().flatten().map(String::as_str),
+        );
+    }
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     peer_batch_sender.send(tracker_peers).await?;
     let discovered_peer_forwarder = discovered_peers.map(|discovered| {
@@ -853,6 +912,7 @@ where
         private_tracker_observations,
         shutdown.subscribe(),
     );
+    let tex_peer_batches = peer_batch_sender.clone();
     let replenishment = async {
         if is_private {
             let mut private_shutdown = shutdown.subscribe();
@@ -888,8 +948,15 @@ where
             .await
             .map_err(|error| error.to_string())
     };
+    let tex_candidates = watch_tex_tracker_candidates(
+        tracker_manager,
+        std::sync::Arc::clone(&shared_state),
+        tracker_request.clone(),
+        tex_peer_batches,
+        shutdown.subscribe(),
+    );
     let tracker = async {
-        let (latest, ()) = tokio::try_join!(periodic_tracker, replenishment)?;
+        let (latest, (), ()) = tokio::try_join!(periodic_tracker, replenishment, tex_candidates)?;
         Ok::<TrackerResponse, String>(latest)
     };
     let peer_lifecycle = async {
@@ -1023,6 +1090,11 @@ pub async fn run_static_peer_lifecycle(
         verified_metadata.clone().map(std::sync::Arc::<[u8]>::from),
         Some(std::sync::Arc::clone(&download_state_manager)),
         transfer_stats_sender.clone(),
+    );
+    let static_tracker_tiers = file.metainfo.tracker_tiers();
+    shared_state.lock().await.configure_tex_trackers(
+        file.metainfo.private,
+        static_tracker_tiers.iter().flatten().map(String::as_str),
     );
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
