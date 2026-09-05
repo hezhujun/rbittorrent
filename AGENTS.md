@@ -53,6 +53,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 非 BEP 的公共 Tracker 列表发现已完成。CLI `--public-tracker-list <HTTPS-URL>` 使用 15 秒超时和 256 KiB 流式上限获取纯文本列表，只保留 HTTP(S) 与带端口 UDP tracker，去除非法、含凭据、fragment、超长及重复 URL，最多 256 项。公共条目作为单个最低优先级 fallback tier 接入 v1、hybrid 与纯 v2 torrent/magnet，不改写元数据；magnet 仅在 metadata 到手并确认公开后合并，BEP 27 private torrent 完全禁用。列表失败只记录 warning。6 个模块测试、13 个 CLI 定向测试、严格全目标 Clippy、格式与 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过，两个既有 magnet 二次启动用例曾在整套运行中超时，单独复跑通过。
 
+可用 Tracker 注册表已在 `codex/tracker-registry` 完成。公开 torrent 运行中实际 announce 成功的 URL 及最近成功时间会并发安全、原子地写入 `.rbittorrent/trackers.json`，后续启动将历史已验证地址与本次外部静态公共列表合并为 fallback 候选；静态候选只有成功后才持久化。首次、周期、completed、stopped 共享 tracker manager 成功观察点，magnet bootstrap 成功项在 metadata 确认公开后补登记。BEP 27 private torrent 不加载候选、不挂观察器、不写全局注册表。注册表最多保留最近 4096 项。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准

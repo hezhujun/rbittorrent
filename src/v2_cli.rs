@@ -77,6 +77,13 @@ pub(crate) async fn run_v2_cli(
     if added > 0 {
         tracing::info!(added, "public tracker fallback tier added");
     }
+    if !private {
+        network
+            .tracker_registry
+            .record_successes_now(prepared.started_trackers.iter())
+            .await;
+        tracker.attach_successful_tracker_registry(network.tracker_registry.clone())?;
+    }
     let wire_info_hash = prepared.identity.wire_info_hash();
     let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let mut shutdown_receiver = shutdown.subscribe();

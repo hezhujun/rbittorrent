@@ -1063,6 +1063,16 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 完成 v1、hybrid、纯 v2 的 torrent/magnet 接入：公共条目去除与原 tiers 重复的 URL 后组成单个最低优先级 fallback tier，不改写 metainfo 或 magnet。torrent 在 metadata 已知后合并；magnet 也只在 metadata 到手并确认 `private=false` 后合并，因此公共 tracker 不参与未知 private 状态的 metadata bootstrap。private torrent 保持原 tiers，公共列表完全不参与 announce。
 - [x] 完成功能收尾：6 个公共列表单测与 13 个 CLI 定向测试通过，严格全目标 Clippy、格式和 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过。既有两个 magnet 二次启动用例在完整套件中各发生一次超时，均在失败后单独精确复跑通过，与本次仅追加 tracker tier 的路径无稳定关联。
 
+## 客户端功能：可用 Tracker 注册表
+
+外部公共列表保持静态、只读候选；内部注册表只收集公开 torrent 运行中实际 announce 成功的 tracker，并供后续任务复用。private torrent 不读取候选、不写入注册表。
+
+- [x] 新增 `.rbittorrent/trackers.json` 状态模型：每项保存 URL 与 Unix 秒级最近成功时间，同 URL 保留最新时间并按时间降序加载；只接受无凭据、无 fragment 的 HTTP(S) 或带显式端口 UDP URL，最多保留最近 4096 项。缺失文件视为空，非法记录明确报错。
+- [x] 实现并发安全的 read-merge-write 与临时文件原子 rename：每次成功记录先读取磁盘最新快照，再合并和写回，避免同进程多个 registry 实例互相覆盖。3 个无网络测试覆盖缺失加载、重复更新时间、无临时文件残留、非法输入不改文件及并发合并。
+- [x] 将成功观察器接入 `TrackerManager::request_tiers_inner`：首次、周期、completed 和 stopped announce 只要返回成功响应就更新注册表；持久化失败仅记录 warning，不把网络成功改判为下载失败。公开 magnet 在 metadata 确认后补记 bootstrap 阶段成功的 tracker，再启用后续观察；private torrent 始终不挂观察器。
+- [x] 启动时加载历史已验证 tracker，并与本次外部公共列表合并为最低优先级 fallback 候选；静态候选只有 announce 成功后才进入内部注册表。v1、hybrid 与纯 v2 共用同一规则。
+- [x] 完成功能收尾：3 个注册表状态测试、1 个 tracker manager 成功观察测试及 13 个 CLI 定向测试通过；完整串行默认回归为 1074 个 lib、20 个 CLI 与 48 个集成测试，共 1142 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式和 diff 检查通过。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

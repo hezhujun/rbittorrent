@@ -3,7 +3,7 @@ use std::error::Error;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use tokio::sync::Mutex as AsyncMutex;
@@ -12,6 +12,7 @@ use urlencoding;
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
+use crate::tracker::registry::TrackerRegistry;
 use crate::tracker::request_param::{
     TrackerAnnouncementEvent, TrackerRequestParam, TrackerTransferStats,
 };
@@ -24,6 +25,23 @@ use crate::tracker::udp::{
 pub enum TrackerProtocol {
     Http,
     Udp,
+}
+
+enum TrackerCandidateFailure {
+    Rejected(String),
+    Request(String),
+}
+
+fn successful_tracker_response(
+    response: Result<TrackerResponse, Box<dyn Error>>,
+) -> Result<TrackerResponseSuccessInfo, TrackerCandidateFailure> {
+    match response {
+        Ok(TrackerResponse::Success(success)) => Ok(success),
+        Ok(TrackerResponse::Failed(failure)) => {
+            Err(TrackerCandidateFailure::Rejected(failure.fail_reason))
+        }
+        Err(error) => Err(TrackerCandidateFailure::Request(error.to_string())),
+    }
 }
 
 pub fn tracker_protocol(tracker: &str) -> Result<TrackerProtocol, Box<dyn Error>> {
@@ -152,6 +170,7 @@ pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
     announce_key: u32,
     udp_clients: AsyncMutex<HashMap<String, Arc<AsyncMutex<DefaultUdpTrackerClient>>>>,
     source_bound_udp_clients: AsyncMutex<SourceBoundUdpTrackerClients>,
+    successful_tracker_registry: std::sync::OnceLock<Arc<TrackerRegistry>>,
 }
 
 impl TrackerManager<ReqwestTrackerHttpClient> {
@@ -166,6 +185,7 @@ impl TrackerManager<ReqwestTrackerHttpClient> {
             source_bound_udp_clients: AsyncMutex::new(SourceBoundUdpTrackerClients::with_key(
                 announce_key,
             )),
+            successful_tracker_registry: std::sync::OnceLock::new(),
         }
     }
 }
@@ -186,6 +206,28 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             source_bound_udp_clients: AsyncMutex::new(SourceBoundUdpTrackerClients::with_key(
                 announce_key,
             )),
+            successful_tracker_registry: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn attach_successful_tracker_registry(
+        &self,
+        registry: Arc<TrackerRegistry>,
+    ) -> Result<(), &'static str> {
+        self.successful_tracker_registry
+            .set(registry)
+            .map_err(|_| "successful tracker registry is already attached")
+    }
+
+    async fn record_successful_tracker(&self, tracker: &str) {
+        let Some(registry) = self.successful_tracker_registry.get() else {
+            return;
+        };
+        let successful_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        if let Err(error) = registry.record_success(tracker, successful_at).await {
+            tracing::warn!(tracker, %error, "successful tracker could not be persisted");
         }
     }
 
@@ -349,7 +391,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         Some(TrackerAnnouncementEvent::Started)
                     };
                 }
-                let response = match source_ips {
+                let request_result = match source_ips {
                     Some(source_ips) => match tracker_protocol(&tracker)
                         .map_err(|error| std::io::Error::other(error.to_string()))
                     {
@@ -368,35 +410,34 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     },
                     None => self.request(&tracker, &candidate_request).await,
                 };
-                match response {
-                    Ok(response @ TrackerResponse::Success(_)) => {
-                        if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
-                            started_trackers.insert(tracker.clone());
-                        }
-                        tier.remove(tracker_index);
-                        tier.insert(0, tracker.clone());
-                        return Ok((tracker, response));
-                    }
-                    Ok(TrackerResponse::Failed(failure)) => {
+                let success = match successful_tracker_response(request_result) {
+                    Ok(success) => success,
+                    Err(TrackerCandidateFailure::Rejected(reason)) => {
                         tracing::warn!(
                             tracker = %tracker,
-                            reason = %failure.fail_reason,
+                            %reason,
                             "tracker candidate rejected announce"
                         );
-                        last_error = Some(format!(
-                            "tracker {tracker} rejected announce: {}",
-                            failure.fail_reason
-                        ));
+                        last_error = Some(format!("tracker {tracker} rejected announce: {reason}"));
+                        continue;
                     }
-                    Err(error) => {
+                    Err(TrackerCandidateFailure::Request(error)) => {
                         tracing::warn!(
                             tracker = %tracker,
                             %error,
                             "tracker candidate request failed"
                         );
                         last_error = Some(format!("tracker {tracker} request failed: {error}"));
+                        continue;
                     }
+                };
+                if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
+                    started_trackers.insert(tracker.clone());
                 }
+                tier.remove(tracker_index);
+                tier.insert(0, tracker.clone());
+                self.record_successful_tracker(&tracker).await;
+                return Ok((tracker, TrackerResponse::Success(success)));
             }
         }
 
@@ -915,6 +956,41 @@ mod tests {
             })
         );
         assert_eq!(response, direct_http_response);
+    }
+
+    #[tokio::test]
+    async fn successful_tier_announce_is_recorded_when_registry_is_attached() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(TrackerRegistry::new(directory.path().join("trackers.json")));
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: b"d8:intervali60e5:peers0:e".to_vec(),
+        });
+        manager
+            .attach_successful_tracker_registry(registry.clone())
+            .unwrap();
+        let tracker = "https://tracker.example/announce".to_owned();
+        let mut tiers = vec![vec![tracker.clone()]];
+        let mut started = HashSet::new();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+
+        manager
+            .request_tiers(&mut tiers, &request, &mut started)
+            .await
+            .unwrap();
+
+        let saved = registry.load().await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url, tracker);
+        assert!(saved[0].last_successful_at > 0);
     }
 
     #[tokio::test]

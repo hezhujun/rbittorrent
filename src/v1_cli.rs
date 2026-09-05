@@ -40,6 +40,16 @@ pub(crate) async fn run_v1_cli(
     if added > 0 {
         tracing::info!(added, "public tracker fallback tier added");
     }
+    if !private {
+        network
+            .tracker_registry
+            .record_successes_now(prepared.input.started_trackers.iter())
+            .await;
+        prepared
+            .input
+            .tracker
+            .attach_successful_tracker_registry(network.tracker_registry.clone())?;
+    }
     prepared.input.outbound_connector = prepared
         .input
         .outbound_connector

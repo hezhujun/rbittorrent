@@ -3,6 +3,7 @@ use rbittorrent::logging;
 use rbittorrent::tracker::public_list::{
     ReqwestPublicTrackerListClient, download_public_tracker_list,
 };
+use rbittorrent::tracker::registry::TrackerRegistry;
 
 use crate::cli::CliArguments;
 use crate::dht_options::DhtOptions;
@@ -15,7 +16,19 @@ use crate::v2_cli::run_v2_cli;
 pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::create_dir_all(&arguments.download_directory).await?;
     let _log_guard = logging::init(&arguments.download_directory)?;
-    let public_trackers = match arguments.public_tracker_list.as_deref() {
+    let tracker_registry = std::sync::Arc::new(TrackerRegistry::new(
+        arguments
+            .download_directory
+            .join(".rbittorrent/trackers.json"),
+    ));
+    let mut public_trackers = match tracker_registry.load().await {
+        Ok(saved) => saved.into_iter().map(|tracker| tracker.url).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "saved tracker registry could not be loaded; starting empty");
+            Vec::new()
+        }
+    };
+    let external_trackers = match arguments.public_tracker_list.as_deref() {
         Some(source) => match download_public_tracker_list(
             &ReqwestPublicTrackerListClient::default(),
             source,
@@ -38,6 +51,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
         },
         None => Vec::new(),
     };
+    public_trackers.extend(external_trackers);
     let result = run_download(
         arguments.source,
         arguments.download_directory,
@@ -51,6 +65,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
         PeerNetworkOptions {
             tracker_source_ips: arguments.tracker_source_ips,
             public_trackers,
+            tracker_registry,
             port_mapping: PortMappingOptions {
                 upnp_enabled: arguments.upnp_enabled,
                 nat_pmp_enabled: arguments.nat_pmp_enabled,

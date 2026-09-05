@@ -81,6 +81,8 @@ rbittorrent ./example.torrent ./downloads \
 
 列表下载失败不会阻止任务启动。程序不会改写 torrent 或 magnet；重复、非法和超限条目会被忽略，BEP 27 private torrent 不会接入公共 tracker。由于 magnet 在取得 metadata 前无法确认 private 标志，公共 tracker 不参与未知 metadata 的首次发现；无自带 tracker 的 magnet 仍需通过 DHT、缓存或显式 peer 取得 metadata。
 
+公开 torrent 运行过程中 announce 成功的 tracker 会写入下载目录的 `.rbittorrent/trackers.json`，记录 URL 和最近成功时间。后续启动会优先加载这些已验证地址，再合并本次 `--public-tracker-list` 提供的静态候选；只有真正成功的候选才进入注册表。private torrent 的 tracker 不会读取到当前任务，也不会写入全局注册表。
+
 运行期间按 `Ctrl-C` 会触发优雅停止，发布最新统计并原子保存恢复状态。运行日志写入下载目录下的 `rbittorrent.log`；任务状态和 peer/metadata 缓存保存在下载目录及 `.rbittorrent` 子目录中。
 
 ## 测试
