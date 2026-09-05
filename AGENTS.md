@@ -55,6 +55,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 可用 Tracker 注册表已在 `codex/tracker-registry` 完成。公开 torrent 运行中实际 announce 成功的 URL 及最近成功时间会并发安全、原子地写入 `.rbittorrent/trackers.json`，后续启动将历史已验证地址与本次外部静态公共列表合并为 fallback 候选；静态候选只有成功后才持久化。首次、周期、completed、stopped 共享 tracker manager 成功观察点，magnet bootstrap 成功项在 metadata 确认公开后补登记。BEP 27 private torrent 不加载候选、不挂观察器、不写全局注册表。注册表最多保留最近 4096 项。
 
+Tracker 健康管理已在 `codex/tracker-health` 完成。注册表用向前兼容字段保存连续传输失败次数与下次重试时间，按 1/5/15/60 分钟退避；成功清零，冷却期跳过，连续失败至少 5 次且超过 30 天未成功才淘汰。本次运行另有内存冷却覆盖尚未入库或刚淘汰的静态候选。明确 `failure reason` 不惩罚端点全局健康，`stopped` 失败也不计入；private torrent 仍完全隔离。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准

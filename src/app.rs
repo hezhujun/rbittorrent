@@ -21,7 +21,10 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
             .download_directory
             .join(".rbittorrent/trackers.json"),
     ));
-    let mut public_trackers = match tracker_registry.load().await {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let mut public_trackers = match tracker_registry.load_available(now).await {
         Ok(saved) => saved.into_iter().map(|tracker| tracker.url).collect(),
         Err(error) => {
             tracing::warn!(%error, "saved tracker registry could not be loaded; starting empty");
