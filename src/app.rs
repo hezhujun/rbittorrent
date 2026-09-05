@@ -69,6 +69,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
             tracker_source_ips: arguments.tracker_source_ips,
             public_trackers,
             tracker_registry,
+            local_tracker_discovery: arguments.local_tracker_discovery,
             port_mapping: PortMappingOptions {
                 upnp_enabled: arguments.upnp_enabled,
                 nat_pmp_enabled: arguments.nat_pmp_enabled,

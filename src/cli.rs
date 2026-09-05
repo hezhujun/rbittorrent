@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 use rbittorrent::dht::compact::CompactNode6;
 
-pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]";
+pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--local-tracker-discovery] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CliArguments {
@@ -15,6 +15,7 @@ pub(crate) struct CliArguments {
     pub(crate) dht_bootstrap_enabled: bool,
     pub(crate) tracker_source_ips: Vec<IpAddr>,
     pub(crate) public_tracker_list: Option<String>,
+    pub(crate) local_tracker_discovery: bool,
     pub(crate) upnp_enabled: bool,
     pub(crate) nat_pmp_enabled: bool,
     pub(crate) pcp_enabled: bool,
@@ -32,6 +33,7 @@ pub(crate) fn parse_arguments(
     let mut dht_bootstrap_enabled = true;
     let mut tracker_source_ips = Vec::new();
     let mut public_tracker_list = None;
+    let mut local_tracker_discovery = false;
     let mut upnp_enabled = false;
     let mut nat_pmp_enabled = false;
     let mut pcp_enabled = false;
@@ -45,6 +47,7 @@ pub(crate) fn parse_arguments(
             "--pcp" => pcp_enabled = true,
             "--mse" => mse_enabled = true,
             "--super-seed" => super_seed_enabled = true,
+            "--local-tracker-discovery" => local_tracker_discovery = true,
             "--dht-bootstrap" => {
                 dht_bootstrap_hosts.push(parse_dht_bootstrap_host(&arguments.next().ok_or(USAGE)?)?)
             }
@@ -74,6 +77,7 @@ pub(crate) fn parse_arguments(
         dht_bootstrap_enabled,
         tracker_source_ips,
         public_tracker_list,
+        local_tracker_discovery,
         upnp_enabled,
         nat_pmp_enabled,
         pcp_enabled,
@@ -156,6 +160,7 @@ mod tests {
                 dht_bootstrap_enabled: true,
                 tracker_source_ips: Vec::new(),
                 public_tracker_list: None,
+                local_tracker_discovery: false,
                 upnp_enabled: false,
                 nat_pmp_enabled: false,
                 pcp_enabled: false,
@@ -178,6 +183,7 @@ mod tests {
                 dht_bootstrap_enabled: true,
                 tracker_source_ips: Vec::new(),
                 public_tracker_list: None,
+                local_tracker_discovery: false,
                 upnp_enabled: false,
                 nat_pmp_enabled: false,
                 pcp_enabled: false,
@@ -440,5 +446,20 @@ mod tests {
         ] {
             assert!(parse_arguments(arguments.into_iter().map(str::to_owned)).is_err());
         }
+    }
+
+    #[test]
+    fn bep22_local_tracker_discovery_is_explicitly_opt_in() {
+        let default =
+            parse_arguments(["test.torrent", "downloads"].map(str::to_owned).into_iter()).unwrap();
+        assert!(!default.local_tracker_discovery);
+
+        let enabled = parse_arguments(
+            ["test.torrent", "downloads", "--local-tracker-discovery"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(enabled.local_tracker_discovery);
     }
 }

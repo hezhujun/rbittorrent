@@ -222,7 +222,19 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     let tracker_peers = if let Some((selected, response)) = prepared.bootstrap_tracker.take() {
         selected_tracker = Some(selected);
         match response {
-            TrackerResponse::Success(success) => success.peers,
+            TrackerResponse::Success(success) => {
+                let mut peers = success.peers;
+                peers.extend(
+                    tracker
+                        .announce_discovered_local_trackers(
+                            success.external_ip,
+                            &request,
+                            tracker_source_ips,
+                        )
+                        .await,
+                );
+                peers
+            }
             TrackerResponse::Failed(failure) => {
                 return Err(
                     format!("v2 tracker rejected announce: {}", failure.fail_reason).into(),
@@ -1756,6 +1768,7 @@ pub async fn run_torrent_task(
     tracker_request.mark_partial_seed(file.is_partial_seed());
     tracker_request.set_port_from_listener(input.listener.listener())?;
 
+    let used_bootstrap_response = input.bootstrap_response.is_some();
     let (selected_tracker, initial_response) = match (
         input.bootstrap_response,
         input.static_peers.is_empty(),
@@ -1802,6 +1815,22 @@ pub async fn run_torrent_task(
             interval = success.interval,
             peers = success.peers.len(),
             "initial tracker announce succeeded"
+        );
+    }
+
+    let mut initial_response = initial_response;
+    if used_bootstrap_response
+        && let Some(TrackerResponse::Success(success)) = &mut initial_response
+    {
+        success.peers.extend(
+            input
+                .tracker
+                .announce_discovered_local_trackers(
+                    success.external_ip,
+                    &tracker_request,
+                    &input.tracker_source_ips,
+                )
+                .await,
         );
     }
 

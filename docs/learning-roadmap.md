@@ -1119,9 +1119,10 @@ BEP 21 将“已完成全部选中内容、但有意不下载其余文件”的�
 BEP 22 允许客户端根据公网 IP 的 PTR 域名逐级查询 `_bittorrent-tracker._tcp` SRV 记录，发现 ISP 提供的本地 Tracker。该协议状态为 Deferred、客户端实现可选；private torrent 必须完全禁用本地 Tracker announce。
 
 - [x] 实现无网络依赖的 SRV 查询名规划：规范化 PTR 尾点与大小写，从完整主机名逐级删除最左标签；普通顶级域名不查询，规范明确允许的两字符国家域名保留。拒绝 IP 字面量、单标签、空标签、超长或非法 DNS 标签。2 个定向测试覆盖规范示例、ccTLD 与不可信 PTR 边界，严格全目标 Clippy、格式与 diff 检查通过。
-- [ ] 增加可注入的 PTR/SRV resolver，按顺序在首个非空 SRV 响应处停止，并将记录安全转换为 HTTP Tracker URL。
-- [ ] 用显式 CLI 开关接入 v1/hybrid/纯 v2 生命周期；仅公开 torrent 使用 BEP 24 或 peer `yourip` 得到的公网地址发现并 announce，本地 Tracker 失败不得阻断原 tracker/DHT/peer 路径。
-- [ ] 完成生产边界、private 隔离、完整回归与分支收尾。
+- [x] 增加可注入的 PTR/SRV resolver 与 Hickory 系统 DNS 实现：按顺序在每个 PTR 名称的首个非空 SRV 响应处停止；拒绝非公网单播地址、非法目标、零端口和表示服务不可用的根目标。合法记录按 priority、weight 稳定排序、去重并转换为 `http://host:port/announce`。
+- [x] 用显式 `--local-tracker-discovery` 开关接入 v1/hybrid/纯 v2 生命周期。仅公开 torrent 启用；BEP 24 `external ip` 驱动首次发现，初始、paused、周期、completed、stopped 均同步 announce。公共 Tracker 后续故障时，已发现的本地 Tracker仍可独立返回 peers；发现及 announce 失败不阻断原 tracker/DHT/peer 路径。
+- [x] 隔离本地范围：发现的 Tracker 只保存在当前 TrackerManager 内存中，不写全局 Tracker 注册表、不进入 BEP 28 TEX，也不改写 metainfo。private torrent 在 Manager 层强制关闭，即使 CLI 请求启用也不会进行 PTR/SRV 或本地 announce。BEP 10 `yourip` 是规范允许但非必需的另一公网地址来源，当前使用已完成的 BEP 24 来源。
+- [x] 完成 BEP 22 收尾：7 个 lib 定向测试与 1 个 CLI 测试覆盖查询规划、SRV 转换、非公网地址、显式启用、public 故障回退和 private 隔离；完整串行回归为 1110 个 lib、21 个 CLI 与 48 个默认集成测试，共 1179 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。
 
 ## 第三阶段：集中重构与性能优化
 

@@ -3,6 +3,7 @@ use std::error::Error;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
@@ -12,6 +13,7 @@ use urlencoding;
 
 use crate::bencode::BencodeValue;
 use crate::bittorrent_value::BittorrentValue;
+use crate::tracker::local_discovery::{HickoryLocalTrackerResolver, discover_local_trackers};
 use crate::tracker::registry::TrackerRegistry;
 use crate::tracker::request_param::{
     TrackerAnnouncementEvent, TrackerRequestParam, TrackerTransferStats,
@@ -182,6 +184,11 @@ pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
     source_bound_udp_clients: AsyncMutex<SourceBoundUdpTrackerClients>,
     successful_tracker_registry: std::sync::OnceLock<Arc<TrackerRegistry>>,
     runtime_retry_after: AsyncMutex<HashMap<String, u64>>,
+    local_tracker_discovery: AtomicBool,
+    local_tracker_resolver: std::sync::OnceLock<HickoryLocalTrackerResolver>,
+    local_trackers: AsyncMutex<Vec<String>>,
+    local_started_trackers: AsyncMutex<HashSet<String>>,
+    local_discovered_ips: AsyncMutex<HashSet<IpAddr>>,
 }
 
 impl TrackerManager<ReqwestTrackerHttpClient> {
@@ -198,6 +205,11 @@ impl TrackerManager<ReqwestTrackerHttpClient> {
             )),
             successful_tracker_registry: std::sync::OnceLock::new(),
             runtime_retry_after: AsyncMutex::new(HashMap::new()),
+            local_tracker_discovery: AtomicBool::new(false),
+            local_tracker_resolver: std::sync::OnceLock::new(),
+            local_trackers: AsyncMutex::new(Vec::new()),
+            local_started_trackers: AsyncMutex::new(HashSet::new()),
+            local_discovered_ips: AsyncMutex::new(HashSet::new()),
         }
     }
 }
@@ -220,7 +232,38 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             )),
             successful_tracker_registry: std::sync::OnceLock::new(),
             runtime_retry_after: AsyncMutex::new(HashMap::new()),
+            local_tracker_discovery: AtomicBool::new(false),
+            local_tracker_resolver: std::sync::OnceLock::new(),
+            local_trackers: AsyncMutex::new(Vec::new()),
+            local_started_trackers: AsyncMutex::new(HashSet::new()),
+            local_discovered_ips: AsyncMutex::new(HashSet::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn enable_local_tracker_discovery(&self) {
+        self.local_tracker_discovery.store(true, Ordering::Relaxed);
+    }
+
+    pub fn configure_local_tracker_discovery(&self, enabled: bool, private: bool) {
+        self.local_tracker_discovery
+            .store(enabled && !private, Ordering::Relaxed);
+    }
+
+    pub async fn announce_discovered_local_trackers(
+        &self,
+        external_ip: Option<IpAddr>,
+        request: &TrackerRequestParam,
+        source_ips: &[IpAddr],
+    ) -> Vec<crate::tracker::response::PeerInfo> {
+        if let Some(external_ip) = external_ip {
+            self.discover_local_trackers_for(external_ip).await;
+        }
+        self.announce_local_trackers(request, (!source_ips.is_empty()).then_some(source_ips))
+            .await
+            .into_iter()
+            .flat_map(|(_, success)| success.peers)
+            .collect()
     }
 
     pub fn attach_successful_tracker_registry(
@@ -414,6 +457,90 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             .await
     }
 
+    async fn discover_local_trackers_for(&self, external_ip: IpAddr) {
+        if !self.local_tracker_discovery.load(Ordering::Relaxed)
+            || !self.local_discovered_ips.lock().await.insert(external_ip)
+        {
+            return;
+        }
+        if self.local_tracker_resolver.get().is_none() {
+            match HickoryLocalTrackerResolver::from_system_config() {
+                Ok(resolver) => {
+                    let _ = self.local_tracker_resolver.set(resolver);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "BEP 22 DNS resolver could not be initialized");
+                    return;
+                }
+            }
+        }
+        let Some(resolver) = self.local_tracker_resolver.get() else {
+            return;
+        };
+        match discover_local_trackers(resolver, external_ip).await {
+            Ok(discovered) => {
+                let mut trackers = self.local_trackers.lock().await;
+                for tracker in discovered {
+                    if !trackers.contains(&tracker) {
+                        tracing::info!(%tracker, %external_ip, "BEP 22 local tracker discovered");
+                        trackers.push(tracker);
+                    }
+                }
+            }
+            Err(error) => tracing::debug!(%external_ip, %error, "BEP 22 discovery failed"),
+        }
+    }
+
+    async fn announce_local_trackers(
+        &self,
+        request: &TrackerRequestParam,
+        source_ips: Option<&[IpAddr]>,
+    ) -> Vec<(String, TrackerResponseSuccessInfo)> {
+        if !self.local_tracker_discovery.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let trackers = self.local_trackers.lock().await.clone();
+        let mut successes = Vec::new();
+        for tracker in trackers {
+            let mut local_request = request.clone();
+            if matches!(
+                request.event,
+                None | Some(TrackerAnnouncementEvent::Started | TrackerAnnouncementEvent::Paused)
+            ) {
+                local_request.event = if request.event == Some(TrackerAnnouncementEvent::Paused) {
+                    Some(TrackerAnnouncementEvent::Paused)
+                } else if self.local_started_trackers.lock().await.contains(&tracker) {
+                    None
+                } else {
+                    Some(TrackerAnnouncementEvent::Started)
+                };
+            }
+            let response = match source_ips {
+                Some(source_ips) => {
+                    self.request_http_from_sources(&tracker, source_ips, &local_request)
+                        .await
+                }
+                None => self.request(&tracker, &local_request).await,
+            };
+            match successful_tracker_response(response) {
+                Ok(success) => {
+                    if matches!(
+                        local_request.event,
+                        Some(TrackerAnnouncementEvent::Started | TrackerAnnouncementEvent::Paused)
+                    ) {
+                        self.local_started_trackers
+                            .lock()
+                            .await
+                            .insert(tracker.clone());
+                    }
+                    successes.push((tracker, success));
+                }
+                Err(_) => tracing::debug!(%tracker, "BEP 22 local tracker announce failed"),
+            }
+        }
+        successes
+    }
+
     async fn request_periodic_tiers(
         &self,
         tiers: &mut [Vec<String>],
@@ -478,7 +605,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     },
                     None => self.request(&tracker, &candidate_request).await,
                 };
-                let success = match successful_tracker_response(request_result) {
+                let mut success = match successful_tracker_response(request_result) {
                     Ok(success) => success,
                     Err(TrackerCandidateFailure::Rejected(reason)) => {
                         tracing::warn!(
@@ -510,12 +637,52 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 }
                 if let Some(external_ip) = success.external_ip {
                     tracing::info!(tracker = %tracker, %external_ip, "tracker observed external IP");
+                    self.discover_local_trackers_for(external_ip).await;
+                }
+                for (_, local) in self
+                    .announce_local_trackers(&candidate_request, source_ips)
+                    .await
+                {
+                    success.interval = success.interval.min(local.interval);
+                    let mut known = success
+                        .peers
+                        .iter()
+                        .map(|peer| (peer.ip.clone(), peer.port))
+                        .collect::<HashSet<_>>();
+                    success.peers.extend(
+                        local
+                            .peers
+                            .into_iter()
+                            .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
+                    );
                 }
                 tier.remove(tracker_index);
                 tier.insert(0, tracker.clone());
                 self.record_successful_tracker(&tracker).await;
                 return Ok((tracker, TrackerResponse::Success(success)));
             }
+        }
+
+        let mut local = self
+            .announce_local_trackers(request, source_ips)
+            .await
+            .into_iter();
+        if let Some((tracker, mut success)) = local.next() {
+            for (_, additional) in local {
+                success.interval = success.interval.min(additional.interval);
+                let mut known = success
+                    .peers
+                    .iter()
+                    .map(|peer| (peer.ip.clone(), peer.port))
+                    .collect::<HashSet<_>>();
+                success.peers.extend(
+                    additional
+                        .peers
+                        .into_iter()
+                        .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
+                );
+            }
+            return Ok((tracker, TrackerResponse::Success(success)));
         }
 
         Err(last_error
@@ -955,6 +1122,95 @@ mod tests {
 
     struct RecordingTrackerSleeper {
         durations: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    #[tokio::test]
+    async fn bep22_enabled_manager_announces_to_local_tracker_without_registering_it() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingTrackerHttpClient {
+            response: b"d8:intervali1800e5:peers0:e".to_vec(),
+            urls: Arc::clone(&urls),
+        });
+        manager.enable_local_tracker_discovery();
+        manager
+            .local_trackers
+            .lock()
+            .await
+            .push("http://local.example:6969/announce".to_owned());
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut tiers = vec![vec!["https://public.example/announce".to_owned()]];
+        manager
+            .request_tiers(&mut tiers, &request, &mut HashSet::new())
+            .await
+            .unwrap();
+
+        let urls = urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].host_str(), Some("public.example"));
+        assert_eq!(urls[1].host_str(), Some("local.example"));
+        assert!(
+            urls[1]
+                .query_pairs()
+                .any(|(key, value)| { key == "event" && value == "started" })
+        );
+        assert!(manager.successful_tracker_registry.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn bep22_cached_local_tracker_survives_public_tracker_failure() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Err("public unavailable"),
+                Ok(b"d8:intervali900e5:peers0:e".to_vec()),
+            ])),
+            urls: Arc::clone(&urls),
+        });
+        manager.enable_local_tracker_discovery();
+        manager
+            .local_trackers
+            .lock()
+            .await
+            .push("http://local.example:6969/announce".to_owned());
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut tiers = vec![vec!["https://public.example/announce".to_owned()]];
+
+        let (selected, response) = manager
+            .request_tiers(&mut tiers, &request, &mut HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(selected, "http://local.example:6969/announce");
+        assert!(matches!(response, TrackerResponse::Success(_)));
+        assert_eq!(urls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bep22_private_torrent_cannot_enable_local_discovery() {
+        let manager = TrackerManager::with_client(MockTrackerHttpClient {
+            response: Vec::new(),
+        });
+        manager.configure_local_tracker_discovery(true, true);
+        assert!(!manager.local_tracker_discovery.load(Ordering::Relaxed));
+        manager.configure_local_tracker_discovery(true, false);
+        assert!(manager.local_tracker_discovery.load(Ordering::Relaxed));
     }
 
     impl TrackerSleeper for RecordingTrackerSleeper {

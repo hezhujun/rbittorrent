@@ -1,6 +1,150 @@
+use std::collections::HashSet;
+use std::future::Future;
 use std::net::IpAddr;
 
+use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::{Name, RData};
+
 const SERVICE_PREFIX: &str = "_bittorrent-tracker._tcp.";
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SrvTarget {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target: String,
+}
+
+pub trait LocalTrackerResolver {
+    fn reverse_lookup(
+        &self,
+        external_ip: IpAddr,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
+
+    fn srv_lookup(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<Vec<SrvTarget>, String>> + Send;
+}
+
+pub struct HickoryLocalTrackerResolver {
+    resolver: TokioResolver,
+}
+
+impl HickoryLocalTrackerResolver {
+    pub fn from_system_config() -> Result<Self, String> {
+        Ok(Self {
+            resolver: TokioResolver::builder_tokio()
+                .map_err(|error| error.to_string())?
+                .build()
+                .map_err(|error| error.to_string())?,
+        })
+    }
+}
+
+impl LocalTrackerResolver for HickoryLocalTrackerResolver {
+    async fn reverse_lookup(&self, external_ip: IpAddr) -> Result<Vec<String>, String> {
+        let lookup = self
+            .resolver
+            .reverse_lookup(Name::from(external_ip))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::PTR(ptr) => Some(ptr.0.to_utf8()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn srv_lookup(&self, query: &str) -> Result<Vec<SrvTarget>, String> {
+        let lookup = self
+            .resolver
+            .srv_lookup(query)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::SRV(srv) => Some(SrvTarget {
+                    priority: srv.priority,
+                    weight: srv.weight,
+                    port: srv.port,
+                    target: srv.target.to_utf8(),
+                }),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+pub async fn discover_local_trackers<R: LocalTrackerResolver>(
+    resolver: &R,
+    external_ip: IpAddr,
+) -> Result<Vec<String>, String> {
+    if !is_public_unicast(external_ip) {
+        return Err("BEP 22 requires a public unicast external IP".to_owned());
+    }
+    let reverse_names = resolver.reverse_lookup(external_ip).await?;
+    let mut trackers = Vec::new();
+    let mut seen = HashSet::new();
+    for reverse_name in reverse_names {
+        let Ok(query_names) = srv_query_names(&reverse_name) else {
+            continue;
+        };
+        for query in query_names {
+            let Ok(mut targets) = resolver.srv_lookup(&query).await else {
+                continue;
+            };
+            targets.retain(|target| {
+                target.port != 0 && !target.target.trim_end_matches('.').is_empty()
+            });
+            if targets.is_empty() {
+                continue;
+            }
+            targets.sort_by_key(|target| (target.priority, std::cmp::Reverse(target.weight)));
+            for target in targets {
+                let host = target.target.trim_end_matches('.').to_ascii_lowercase();
+                if validate_reverse_name(&host).is_ok() {
+                    let tracker = format!("http://{host}:{}/announce", target.port);
+                    if seen.insert(tracker.clone()) {
+                        trackers.push(tracker);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    Ok(trackers)
+}
+
+fn is_public_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && !ip.is_documentation()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unique_local()
+                && !ip.is_unicast_link_local()
+                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
+}
 
 /// Builds the BEP 22 SRV lookup sequence from a reverse-DNS hostname.
 ///
@@ -52,6 +196,26 @@ fn validate_reverse_name(name: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
+    struct MockResolver {
+        reverse_names: Vec<String>,
+        srv_answers: std::collections::HashMap<String, Vec<SrvTarget>>,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl LocalTrackerResolver for MockResolver {
+        async fn reverse_lookup(&self, _external_ip: IpAddr) -> Result<Vec<String>, String> {
+            Ok(self.reverse_names.clone())
+        }
+
+        async fn srv_lookup(&self, query: &str) -> Result<Vec<SrvTarget>, String> {
+            self.queries.lock().unwrap().push(query.to_owned());
+            self.srv_answers
+                .get(query)
+                .cloned()
+                .ok_or_else(|| "not found".to_owned())
+        }
+    }
+
     #[test]
     fn bep22_queries_each_parent_until_a_generic_top_level_domain() {
         assert_eq!(
@@ -79,6 +243,80 @@ mod tests {
         );
         for invalid in ["", "localhost", "192.0.2.1", "bad..example", "-bad.example"] {
             assert!(srv_query_names(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bep22_discovery_stops_at_first_srv_answer_and_builds_tracker_urls() {
+        let answer_name = "_bittorrent-tracker._tcp.example.net.".to_owned();
+        let resolver = MockResolver {
+            reverse_names: vec!["host.access.example.net.".to_owned()],
+            srv_answers: std::collections::HashMap::from([(
+                answer_name.clone(),
+                vec![
+                    SrvTarget {
+                        priority: 10,
+                        weight: 1,
+                        port: 8080,
+                        target: "SECOND.example.net.".to_owned(),
+                    },
+                    SrvTarget {
+                        priority: 5,
+                        weight: 0,
+                        port: 6969,
+                        target: "tracker.example.net.".to_owned(),
+                    },
+                    SrvTarget {
+                        priority: 0,
+                        weight: 0,
+                        port: 0,
+                        target: "invalid.example.net.".to_owned(),
+                    },
+                ],
+            )]),
+            queries: std::sync::Mutex::new(Vec::new()),
+        };
+
+        assert_eq!(
+            discover_local_trackers(&resolver, "8.8.8.8".parse().unwrap())
+                .await
+                .unwrap(),
+            vec![
+                "http://tracker.example.net:6969/announce",
+                "http://second.example.net:8080/announce",
+            ]
+        );
+        assert_eq!(
+            *resolver.queries.lock().unwrap(),
+            vec![
+                "_bittorrent-tracker._tcp.host.access.example.net.",
+                "_bittorrent-tracker._tcp.access.example.net.",
+                answer_name.as_str(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bep22_rejects_non_public_external_addresses_before_dns() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "192.0.2.1",
+            "::1",
+            "fd00::1",
+        ] {
+            let resolver = MockResolver {
+                reverse_names: vec!["host.example.net".to_owned()],
+                srv_answers: std::collections::HashMap::new(),
+                queries: std::sync::Mutex::new(Vec::new()),
+            };
+            assert!(
+                discover_local_trackers(&resolver, address.parse().unwrap())
+                    .await
+                    .is_err()
+            );
+            assert!(resolver.queries.lock().unwrap().is_empty());
         }
     }
 }

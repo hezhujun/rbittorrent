@@ -77,6 +77,7 @@ pub(crate) async fn run_v2_cli(
     if added > 0 {
         tracing::info!(added, "public tracker fallback tier added");
     }
+    tracker.configure_local_tracker_discovery(network.local_tracker_discovery, private);
     if !private {
         network
             .tracker_registry
