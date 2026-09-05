@@ -1046,6 +1046,14 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 实现异步 HTTP client 与完整 piece 校验：响应按 Content-Length 和流式累计长度双重限制，避免超过目标 piece（503 body 单独限 32 bytes）；200 数据按 16 KiB block 输入既有 `PieceDownloadPlan`，v1 校验 SHA-1，hybrid 同时校验 SHA-1/SHA-256。损坏数据和连接错误转向下一 seed，503 严格采用 body 指定的正整数秒数并最多重试三次；只有验证成功才交给 `FileManager` 写盘和更新 downloaded/left/bitmap。
 - [x] 接入本地 torrent 生产 prepare：HTTP seed 在 peer session 启动前预填所有 selected、unfinished 的完整 pieces，因此与 peer claims 不会并发重复；未取得的 piece 原样留给后续 tracker/DHT/PEX peer 调度。真实 loopback HTTP server 端到端验证顶层元数据、raw info-hash query、piece 下载、哈希、落盘与 `left=0`。分支收尾完整串行回归为 1058 个 lib、19 个 CLI 与 46 个默认集成测试，共 1123 个通过、8 个外部/公网实战 ignored；严格 Clippy、格式与 diff 检查通过。BEP 17 至此闭环；本实现始终请求完整 piece，不使用可选 `ranges`。
 
+## 第十二阶段计划：BEP 19 WebSeed
+
+本阶段从 BEP 17 完成提交 `66ae3d7` 新建 `bep19`。BEP 19 使用普通 HTTP/FTP 文件服务器和 byte ranges 提供 torrent 数据，与 BEP 17 的脚本式 `info_hash + piece` 请求不同；当前客户端先实现 HTTP(S)，按规范忽略尚不支持的 FTP。
+
+- [x] 建立顶层 `url-list` 与文件 URL 边界：兼容单 byte string 和 URL 列表，只保留无 fragment、带 host 的 HTTP(S) URL；单文件完整 URL 原样使用，目录 URL 追加 torrent name，多文件追加 torrent name 与逐段编码的文件路径。4 个无网络定向测试覆盖正常和错误输入；本步尚未发起 Range 请求或组装跨文件 piece。
+- [ ] 实现 HTTP Range 响应校验和单文件 piece 下载。
+- [ ] 实现多文件 piece 的分段请求、哈希校验、生产接入与本地实战。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
