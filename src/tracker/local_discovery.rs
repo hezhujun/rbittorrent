@@ -26,6 +26,8 @@ pub trait LocalTrackerResolver {
         &self,
         query: &str,
     ) -> impl Future<Output = Result<Vec<SrvTarget>, String>> + Send;
+
+    fn ip_lookup(&self, query: &str) -> impl Future<Output = Result<Vec<IpAddr>, String>> + Send;
 }
 
 pub struct HickoryLocalTrackerResolver {
@@ -80,6 +82,15 @@ impl LocalTrackerResolver for HickoryLocalTrackerResolver {
             })
             .collect())
     }
+
+    async fn ip_lookup(&self, query: &str) -> Result<Vec<IpAddr>, String> {
+        let lookup = self
+            .resolver
+            .lookup_ip(query)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(lookup.iter().collect())
+    }
 }
 
 pub async fn discover_local_trackers<R: LocalTrackerResolver>(
@@ -92,8 +103,8 @@ pub async fn discover_local_trackers<R: LocalTrackerResolver>(
     let reverse_names = resolver.reverse_lookup(external_ip).await?;
     let mut trackers = Vec::new();
     let mut seen = HashSet::new();
-    for reverse_name in reverse_names {
-        let Ok(query_names) = srv_query_names(&reverse_name) else {
+    for reverse_name in &reverse_names {
+        let Ok(query_names) = srv_query_names(reverse_name) else {
             continue;
         };
         for query in query_names {
@@ -119,7 +130,25 @@ pub async fn discover_local_trackers<R: LocalTrackerResolver>(
             break;
         }
     }
-    Ok(trackers)
+    if !trackers.is_empty() {
+        return Ok(trackers);
+    }
+
+    for reverse_name in reverse_names {
+        let Ok(query_names) = cache_query_names(&reverse_name) else {
+            continue;
+        };
+        for query in query_names {
+            match resolver.ip_lookup(&query).await {
+                Ok(addresses) if !addresses.is_empty() => {
+                    let host = query.trim_end_matches('.').to_ascii_lowercase();
+                    return Ok(vec![format!("http://{host}/announce")]);
+                }
+                _ => continue,
+            }
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn is_public_unicast(ip: IpAddr) -> bool {
@@ -206,10 +235,13 @@ fn validate_reverse_name(name: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
     struct MockResolver {
         reverse_names: Vec<String>,
         srv_answers: std::collections::HashMap<String, Vec<SrvTarget>>,
+        ip_answers: std::collections::HashMap<String, Vec<IpAddr>>,
         queries: std::sync::Mutex<Vec<String>>,
+        ip_queries: std::sync::Mutex<Vec<String>>,
     }
 
     impl LocalTrackerResolver for MockResolver {
@@ -220,6 +252,14 @@ mod tests {
         async fn srv_lookup(&self, query: &str) -> Result<Vec<SrvTarget>, String> {
             self.queries.lock().unwrap().push(query.to_owned());
             self.srv_answers
+                .get(query)
+                .cloned()
+                .ok_or_else(|| "not found".to_owned())
+        }
+
+        async fn ip_lookup(&self, query: &str) -> Result<Vec<IpAddr>, String> {
+            self.ip_queries.lock().unwrap().push(query.to_owned());
+            self.ip_answers
                 .get(query)
                 .cloned()
                 .ok_or_else(|| "not found".to_owned())
@@ -300,6 +340,7 @@ mod tests {
                 ],
             )]),
             queries: std::sync::Mutex::new(Vec::new()),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -319,6 +360,38 @@ mod tests {
                 answer_name.as_str(),
             ]
         );
+        assert!(resolver.ip_queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bep25_falls_back_to_first_resolvable_cache_tracker_hostname() {
+        let hit = "bittorrent-tracker.example.net.".to_owned();
+        let resolver = MockResolver {
+            reverse_names: vec!["host.access.example.net.".to_owned()],
+            ip_answers: std::collections::HashMap::from([(
+                hit.clone(),
+                vec![
+                    "192.0.2.20".parse().unwrap(),
+                    "2001:db8::20".parse().unwrap(),
+                ],
+            )]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            discover_local_trackers(&resolver, "8.8.8.8".parse().unwrap())
+                .await
+                .unwrap(),
+            vec!["http://bittorrent-tracker.example.net/announce"]
+        );
+        assert_eq!(
+            *resolver.ip_queries.lock().unwrap(),
+            vec![
+                "bittorrent-tracker.host.access.example.net.",
+                "bittorrent-tracker.access.example.net.",
+                hit.as_str(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -333,8 +406,7 @@ mod tests {
         ] {
             let resolver = MockResolver {
                 reverse_names: vec!["host.example.net".to_owned()],
-                srv_answers: std::collections::HashMap::new(),
-                queries: std::sync::Mutex::new(Vec::new()),
+                ..Default::default()
             };
             assert!(
                 discover_local_trackers(&resolver, address.parse().unwrap())

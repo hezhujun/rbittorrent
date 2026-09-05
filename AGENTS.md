@@ -4,7 +4,7 @@
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。
 
-- 按 BEP 逐个学习和实现协议，本地计划内 BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32、BEP 7、BEP 14、BEP 47、BEP 29、BEP 28、BEP 24、BEP 21 和 BEP 22 已完成；多 torrent 并发下载也已完成。
+- 按 BEP 逐个学习和实现协议，本地计划内 BEP 03、BEP 20、BEP 23、BEP 12、BEP 15、BEP 10、BEP 9、BEP 11、BEP 53、BEP 5、BEP 32、BEP 7、BEP 14、BEP 47、BEP 29、BEP 28、BEP 24、BEP 21、BEP 22 和 BEP 25 已完成；多 torrent 并发下载也已完成。
 - 协议正确性和可理解性优先于代码抽象、性能和功能数量。
 - 所有计划内 BEP 完成后，再集中进行代码重构与性能优化。
 
@@ -64,6 +64,8 @@ BEP 24 Tracker Returns External IP 已在 `bep24` 完成。HTTP Tracker 成功�
 BEP 21 Extension for partial seeds 已在 `bep21` 完成。v1/hybrid 与纯 v2 在 `left == 0` 且选择集合同时包含选中和未选中 piece 时进入 partial-seed 状态；远端确认 BEP 10 后发送 `upload_only=1` 扩展握手更新。HTTP Tracker 的初始、fallback、周期与完成 announce 持续使用 `event=paused`，显式 stopped 优先；BEP 15 UDP 没有 paused 事件码，因此兼容映射为 0。当前没有 scrape 客户端，`downloaders` 字段暂不适用。完整默认回归现有 1171 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
 BEP 22 Local Tracker Discovery 已在 `bep22` 完成。显式 `--local-tracker-discovery` 仅对公开 v1、hybrid 和纯 v2 生效；BEP 24 公网地址经严格公网单播过滤后执行 PTR，并从具体主机域名逐级查询 `_bittorrent-tracker._tcp` SRV。发现的 HTTP Tracker参与完整 announce 生命周期和 peer 合并，但只保存在 torrent 当前内存，不写全局注册表、不通过 TEX 传播、不改 metainfo；失败不阻断原发现路径，private torrent 在 Manager 层强制禁用。完整默认回归现有 1179 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
+
+BEP 25 Alternate Cache Discovery 已在 `bep25` 完成。启用本地 Tracker发现时，只有 BEP 22 的 SRV 路径全部无结果才逐级查询 `bittorrent-tracker.<domain>` A/AAAA；首个命中主机名转为普通 HTTP Tracker并复用相同 announce 生命周期。客户端外部地址仍要求公网单播，ISP 缓存地址允许位于内网；private、全局注册表、TEX 和 metainfo 隔离规则保持不变。完整默认回归现有 1181 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

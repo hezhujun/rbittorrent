@@ -469,7 +469,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     let _ = self.local_tracker_resolver.set(resolver);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "BEP 22 DNS resolver could not be initialized");
+                    tracing::warn!(%error, "local tracker DNS resolver could not be initialized");
                     return;
                 }
             }
@@ -482,12 +482,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 let mut trackers = self.local_trackers.lock().await;
                 for tracker in discovered {
                     if !trackers.contains(&tracker) {
-                        tracing::info!(%tracker, %external_ip, "BEP 22 local tracker discovered");
+                        tracing::info!(%tracker, %external_ip, "BEP 22/25 local tracker discovered");
                         trackers.push(tracker);
                     }
                 }
             }
-            Err(error) => tracing::debug!(%external_ip, %error, "BEP 22 discovery failed"),
+            Err(error) => tracing::debug!(%external_ip, %error, "BEP 22/25 discovery failed"),
         }
     }
 
@@ -535,7 +535,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     }
                     successes.push((tracker, success));
                 }
-                Err(_) => tracing::debug!(%tracker, "BEP 22 local tracker announce failed"),
+                Err(_) => tracing::debug!(%tracker, "local tracker announce failed"),
             }
         }
         successes

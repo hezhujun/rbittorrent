@@ -1129,9 +1129,10 @@ BEP 22 允许客户端根据公网 IP 的 PTR 域名逐级查询 `_bittorrent-tr
 BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查询 `bittorrent-tracker.<domain>` 的 A/AAAA，而不是 `_bittorrent-tracker._tcp` SRV。命中的主机作为普通 HTTP Tracker 使用；private torrent 同样不得参与。
 
 - [x] 复用 BEP 22 的 PTR 域名校验和父域停止规则，生成 BEP 25 `bittorrent-tracker.<domain>` A/AAAA 查询序列。1 个定向测试覆盖规范示例、IP 字面量和非法标签；格式与 diff 检查通过。
-- [ ] 扩展可注入 resolver，按顺序在首个 A/AAAA 命中处停止，并安全构造 HTTP Tracker URL。
-- [ ] 将 BEP 25 作为 BEP 22 SRV 未发现时的替代发现路径接入显式开关，复用完整 announce 生命周期和 private/注册表/TEX 隔离。
-- [ ] 完成生产边界、完整回归与分支收尾。
+- [x] 扩展可注入 resolver 与 Hickory 生产实现，按顺序在首个非空 A/AAAA 响应处停止；返回地址用于确认缓存 Tracker存在，HTTP URL 保留规范查询主机名 `http://bittorrent-tracker.<domain>/announce`，不把某个 A/AAAA 地址固化进 URL。
+- [x] 将 BEP 25 作为 BEP 22 所有 SRV 查询均无有效结果时的替代路径接入现有显式 `--local-tracker-discovery` 开关。发现结果复用初始、paused、周期、completed、stopped announce、peer 合并和公共 Tracker故障回退。
+- [x] 保持安全边界：只有客户端外部 IP 必须是公网单播；ISP 缓存自身允许解析到内网地址。private torrent 仍在 Manager 层强制禁用；缓存 Tracker只存在当前 torrent 内存，不写全局注册表、不进入 BEP 28 TEX、不改 metainfo。
+- [x] 完成 BEP 25 收尾：2 个定向测试覆盖规范查询序列、SRV 优先、A/AAAA 首次命中、主机名 URL 和错误边界；BEP 22 的 7 个定向测试原样通过。完整串行回归为 1112 个 lib、21 个 CLI 与 48 个默认集成测试，共 1181 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。
 
 ## 第三阶段：集中重构与性能优化
 
