@@ -1,6 +1,7 @@
 use rbittorrent::torrent_runner::{
     prepare_torrent_with_dht_and_tracker_sources, run_prepared_torrent,
 };
+use rbittorrent::tracker::public_list::append_public_tracker_tier;
 use std::path::PathBuf;
 use tokio::sync::watch;
 
@@ -22,6 +23,23 @@ pub(crate) async fn run_v1_cli(
         network.tracker_source_ips,
     )
     .await?;
+    let private = prepared
+        .input
+        .shared_state
+        .lock()
+        .await
+        .file_manager
+        .file()
+        .metainfo
+        .private;
+    let added = append_public_tracker_tier(
+        &mut prepared.input.tracker_tiers,
+        &network.public_trackers,
+        private,
+    );
+    if added > 0 {
+        tracing::info!(added, "public tracker fallback tier added");
+    }
     prepared.input.outbound_connector = prepared
         .input
         .outbound_connector

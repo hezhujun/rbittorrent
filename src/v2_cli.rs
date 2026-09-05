@@ -8,6 +8,7 @@ use rbittorrent::torrent_runner::{
     create_peer_id, prepare_v2_magnet, prepare_v2_torrent_file,
     run_prepared_v2_torrent_with_super_seed, spawn_v2_dht_runtime,
 };
+use rbittorrent::tracker::public_list::append_public_tracker_tier;
 use rbittorrent::tracker::tracker_manager::TrackerManager;
 use tokio::sync::watch;
 
@@ -48,7 +49,7 @@ pub(crate) async fn run_v2_cli(
     } else {
         (None, None)
     };
-    let prepared = match magnet {
+    let mut prepared = match magnet {
         Some(magnet) => {
             prepare_v2_magnet(
                 magnet,
@@ -67,6 +68,15 @@ pub(crate) async fn run_v2_cli(
         }
         None => prepare_v2_torrent_file(source, download_directory).await?,
     };
+    let private = prepared.file_manager.file().metainfo.private;
+    let added = append_public_tracker_tier(
+        &mut prepared.tracker_tiers,
+        &network.public_trackers,
+        private,
+    );
+    if added > 0 {
+        tracing::info!(added, "public tracker fallback tier added");
+    }
     let wire_info_hash = prepared.identity.wire_info_hash();
     let mut routed_inbound = listener.register(wire_info_hash, 20).await?;
     let mut shutdown_receiver = shutdown.subscribe();

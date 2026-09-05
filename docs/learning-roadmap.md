@@ -1054,6 +1054,15 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 - [x] 实现严格 HTTP Range 数据边界：请求发送闭区间 `Range: bytes=start-end`，只接受 206，并要求 `Content-Range` 起止精确匹配；声明长度、流式累计长度与目标区间必须一致，错误状态、缺失/越界 header、过长或截断 body 均不进入 piece 校验。真实 loopback server 验证 wire 请求和响应。
 - [x] 完成单文件、多文件与生产接入：piece 通过既有映射拆为文件区间，BEP 47 padding 原位补零且不计网络流量，真实文件逐段请求并按序组装；v1 校验 SHA-1，hybrid 同时校验 SHA-1/SHA-256，哈希失败按规范弃用该 URL，成功后才写盘和更新状态。HTTP/连接失败保留镜像并让其他 seed 或常规 peer 接手。真实多文件实战验证一个 piece 跨两文件的两条 Range 与落盘，生产 prepare 实战贯通 `url-list → Range → hash → left=0`。首次完整回归命中既有 magnet resume 超时，单测和第二轮全量均通过；最终 1064 个 lib、19 个 CLI 与 48 个默认集成测试，共 1131 个通过、8 个外部/公网实战 ignored，严格 Clippy、格式和 diff 检查通过。BEP 19 至此闭环；FTP 与长 gap 批量 Range 属于可选的后续能力，当前以正确性优先按 piece/file chunk 请求。
 
+## 客户端功能：公共 Tracker 列表发现
+
+该功能不对应 BEP，只在运行时为公开 torrent/magnet 补充低优先级 tracker 候选；不得改写原始元数据，且 BEP 27 private torrent 必须禁用。
+
+- [x] 新增无网络依赖的公共 tracker 文本解析器：响应上限 256 KiB、单 URL 上限 2 KiB、最多保留 256 项；逐行忽略空白、注释、非法 URL、含凭据 URL 和重复项，只接受带 host 的 HTTP(S) 及带显式端口的 UDP tracker，并保持首次出现顺序。非 UTF-8 与响应整体超限明确报错。3 个定向测试覆盖正常解析、非法输入、保序去重及全部资源边界；本步尚未下载远程列表或接入 torrent/magnet 生命周期。
+- [x] 增加 `--public-tracker-list <HTTPS-URL>` 与可注入下载边界：列表源必须是无凭据、无 fragment 的 HTTPS URL，重定向不得降级到 HTTP；请求最长等待 15 秒，Content-Length 和流式响应均执行 256 KiB 上限。HTTP、解析或超时失败只记录 warning，不阻止原下载流程。
+- [x] 完成 v1、hybrid、纯 v2 的 torrent/magnet 接入：公共条目去除与原 tiers 重复的 URL 后组成单个最低优先级 fallback tier，不改写 metainfo 或 magnet。torrent 在 metadata 已知后合并；magnet 也只在 metadata 到手并确认 `private=false` 后合并，因此公共 tracker 不参与未知 private 状态的 metadata bootstrap。private torrent 保持原 tiers，公共列表完全不参与 announce。
+- [x] 完成功能收尾：6 个公共列表单测与 13 个 CLI 定向测试通过，严格全目标 Clippy、格式和 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过。既有两个 magnet 二次启动用例在完整套件中各发生一次超时，均在失败后单独精确复跑通过，与本次仅追加 tracker tier 的路径无稳定关联。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

@@ -51,6 +51,8 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第十二阶段 BEP 19 WebSeed 已在 `bep19` 完成。顶层 `url-list` 兼容单 URL/列表，当前按规范忽略未支持的 FTP；HTTP(S) 单文件目录补 name，多文件逐段追加 name/path。Range 请求只接受起止、声明长度和实际 body 全部匹配的 206；跨文件 piece 按既有映射分段请求，padding 补零，v1/hybrid 哈希成功后才落盘，哈希失败弃用镜像，其他失败保留给 seed/peer 回退。真实 loopback 已验证生产单文件和跨两文件 piece，完整默认回归现有 1131 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。FTP 与长 gap 批量 Range 未实现，当前按 piece/file chunk 请求。
 
+非 BEP 的公共 Tracker 列表发现已完成。CLI `--public-tracker-list <HTTPS-URL>` 使用 15 秒超时和 256 KiB 流式上限获取纯文本列表，只保留 HTTP(S) 与带端口 UDP tracker，去除非法、含凭据、fragment、超长及重复 URL，最多 256 项。公共条目作为单个最低优先级 fallback tier 接入 v1、hybrid 与纯 v2 torrent/magnet，不改写元数据；magnet 仅在 metadata 到手并确认公开后合并，BEP 27 private torrent 完全禁用。列表失败只记录 warning。6 个模块测试、13 个 CLI 定向测试、严格全目标 Clippy、格式与 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过，两个既有 magnet 二次启动用例曾在整套运行中超时，单独复跑通过。
+
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 
 ## 完成一个小步骤的标准

@@ -1,5 +1,8 @@
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::logging;
+use rbittorrent::tracker::public_list::{
+    ReqwestPublicTrackerListClient, download_public_tracker_list,
+};
 
 use crate::cli::CliArguments;
 use crate::dht_options::DhtOptions;
@@ -12,6 +15,29 @@ use crate::v2_cli::run_v2_cli;
 pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::create_dir_all(&arguments.download_directory).await?;
     let _log_guard = logging::init(&arguments.download_directory)?;
+    let public_trackers = match arguments.public_tracker_list.as_deref() {
+        Some(source) => match download_public_tracker_list(
+            &ReqwestPublicTrackerListClient::default(),
+            source,
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        {
+            Ok(trackers) => {
+                tracing::info!(
+                    source,
+                    trackers = trackers.len(),
+                    "public tracker list loaded"
+                );
+                trackers
+            }
+            Err(error) => {
+                tracing::warn!(source, %error, "public tracker list unavailable; continuing without it");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let result = run_download(
         arguments.source,
         arguments.download_directory,
@@ -24,6 +50,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
         },
         PeerNetworkOptions {
             tracker_source_ips: arguments.tracker_source_ips,
+            public_trackers,
             port_mapping: PortMappingOptions {
                 upnp_enabled: arguments.upnp_enabled,
                 nat_pmp_enabled: arguments.nat_pmp_enabled,
