@@ -138,7 +138,7 @@ impl PreparedV2Torrent {
         port: u16,
         event: Option<TrackerAnnouncementEvent>,
     ) -> TrackerRequestParam {
-        TrackerRequestParam {
+        let mut request = TrackerRequestParam {
             info_hash: self.identity.wire_info_hash(),
             peer_id: local_peer_id,
             ip: None,
@@ -147,7 +147,9 @@ impl PreparedV2Torrent {
             downloaded: self.file_manager.downloaded,
             left: self.file_manager.left,
             event,
-        }
+        };
+        request.mark_partial_seed(self.file_manager.file().is_partial_seed());
+        request
     }
 }
 
@@ -464,15 +466,16 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                 continue;
             }
 
-            let (uploaded, downloaded, left) = {
+            let (uploaded, downloaded, left, partial_seed) = {
                 let shared = shared.lock().await;
                 (
                     shared.file_manager.uploaded,
                     shared.file_manager.downloaded,
                     shared.file_manager.left,
+                    shared.file_manager.file().is_partial_seed(),
                 )
             };
-            let refill_request = TrackerRequestParam {
+            let mut refill_request = TrackerRequestParam {
                 info_hash: identity.wire_info_hash(),
                 peer_id: local_peer_id,
                 ip: None,
@@ -482,6 +485,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                 left,
                 event: None,
             };
+            refill_request.mark_partial_seed(partial_seed);
             let mut refill = Vec::new();
             let tex_candidates = shared.lock().await.tex_candidates();
             attempted_tex_trackers.retain(|candidate| tex_candidates.contains(candidate));
@@ -637,7 +641,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
         .into());
     }
     if !prepared.tracker_tiers.is_empty() {
-        let completed = TrackerRequestParam {
+        let mut completed = TrackerRequestParam {
             info_hash: identity.wire_info_hash(),
             peer_id: local_peer_id,
             ip: None,
@@ -647,6 +651,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
             left: file_manager.left,
             event: Some(TrackerAnnouncementEvent::Completed),
         };
+        completed.mark_partial_seed(file_manager.file().is_partial_seed());
         if tracker_source_ips.is_empty() {
             tracker
                 .request_tiers(
@@ -1748,6 +1753,7 @@ pub async fn run_torrent_task(
         left: file.left,
         event: Some(TrackerAnnouncementEvent::Started),
     };
+    tracker_request.mark_partial_seed(file.is_partial_seed());
     tracker_request.set_port_from_listener(input.listener.listener())?;
 
     let (selected_tracker, initial_response) = match (

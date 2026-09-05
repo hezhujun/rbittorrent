@@ -6,6 +6,7 @@ pub enum TrackerAnnouncementEvent {
     Started,
     Stopped,
     Completed,
+    Paused,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -21,6 +22,7 @@ impl TrackerAnnouncementEvent {
             Self::Started => "started",
             Self::Stopped => "stopped",
             Self::Completed => "completed",
+            Self::Paused => "paused",
         }
     }
 }
@@ -75,6 +77,12 @@ pub struct TrackerRequestParam {
 }
 
 impl TrackerRequestParam {
+    pub fn mark_partial_seed(&mut self, partial_seed: bool) {
+        if partial_seed && self.event != Some(TrackerAnnouncementEvent::Stopped) {
+            self.event = Some(TrackerAnnouncementEvent::Paused);
+        }
+    }
+
     pub fn set_port_from_listener(&mut self, listener: &TcpListener) -> std::io::Result<()> {
         self.port = listener.local_addr()?.port();
         Ok(())
@@ -111,5 +119,10 @@ mod tests {
 
         assert_eq!(lifecycle.completion_event(0), None);
         assert_eq!(lifecycle.completion_event(0), None);
+    }
+
+    #[test]
+    fn bep21_paused_event_uses_the_http_tracker_value() {
+        assert_eq!(TrackerAnnouncementEvent::Paused.as_str(), "paused");
     }
 }

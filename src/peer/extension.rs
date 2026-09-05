@@ -17,6 +17,45 @@ impl ExtendedHandshake {
         self.encode_message_with_listen_port(None)
     }
 
+    pub fn encode_upload_only_message(&self) -> Result<PeerMessage, Box<dyn Error>> {
+        let mut fields = BTreeMap::from([(b"upload_only".to_vec(), BencodeValue::Integer(1))]);
+        fields.insert(
+            b"m".to_vec(),
+            BencodeValue::Dict(
+                self.extensions
+                    .iter()
+                    .map(|(name, id)| (name.clone(), BencodeValue::Integer(i64::from(*id))))
+                    .collect(),
+            ),
+        );
+        Ok(PeerMessage::Extended {
+            extension_id: EXTENDED_HANDSHAKE_ID,
+            payload: BencodeValue::Dict(fields).encode(),
+        })
+    }
+
+    pub fn decode_upload_only(message: &PeerMessage) -> Result<bool, Box<dyn Error>> {
+        let PeerMessage::Extended {
+            extension_id,
+            payload,
+        } = message
+        else {
+            return Err("expected extended peer message".into());
+        };
+        if *extension_id != EXTENDED_HANDSHAKE_ID {
+            return Err("extended handshake message id must be 0".into());
+        }
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+            return Err("extended handshake payload must be a dictionary".into());
+        };
+        match fields.remove(b"upload_only".as_slice()) {
+            None | Some(BencodeValue::Integer(0)) => Ok(false),
+            Some(BencodeValue::Integer(1)) => Ok(true),
+            Some(BencodeValue::Integer(_)) => Err("upload_only must be 0 or 1".into()),
+            Some(_) => Err("upload_only must be an integer".into()),
+        }
+    }
+
     pub fn encode_message_with_listen_port(
         &self,
         listen_port: Option<u16>,
@@ -220,6 +259,27 @@ mod tests {
                 metadata_size: None,
             }
         );
+    }
+
+    #[test]
+    fn bep21_upload_only_round_trips_and_rejects_invalid_values() {
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::new(),
+            metadata_size: None,
+        };
+        let message = handshake.encode_upload_only_message().unwrap();
+        assert!(ExtendedHandshake::decode_upload_only(&message).unwrap());
+
+        for payload in [
+            b"d11:upload_onlyi2ee".as_slice(),
+            b"d11:upload_only3:yese".as_slice(),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert!(ExtendedHandshake::decode_upload_only(&message).is_err());
+        }
     }
 
     #[test]

@@ -853,6 +853,7 @@ fn announce_event_code(event: Option<TrackerAnnouncementEvent>) -> u32 {
         Some(TrackerAnnouncementEvent::Completed) => 1,
         Some(TrackerAnnouncementEvent::Started) => 2,
         Some(TrackerAnnouncementEvent::Stopped) => 3,
+        Some(TrackerAnnouncementEvent::Paused) => 0,
     }
 }
 
@@ -1112,6 +1113,10 @@ mod tests {
         assert_eq!(
             announce_event_code(Some(TrackerAnnouncementEvent::Stopped)),
             3
+        );
+        assert_eq!(
+            announce_event_code(Some(TrackerAnnouncementEvent::Paused)),
+            0
         );
     }
 

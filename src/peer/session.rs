@@ -2847,9 +2847,24 @@ where
                     ..
                 }
             ) {
-                let trackers = shared.lock().await.tex_snapshot();
+                let (trackers, partial_seed, allow_pex) = {
+                    let state = shared.lock().await;
+                    (
+                        state.tex_snapshot(),
+                        state.file_manager.file().is_partial_seed(),
+                        !state.file_manager.file().metainfo.private,
+                    )
+                };
                 if let Some(trackers) = trackers {
                     self.advertise_tex(&trackers).await?;
+                }
+                if partial_seed {
+                    let upload_only = ExtendedHandshake {
+                        extensions: local_extension_ids(allow_pex),
+                        metadata_size: None,
+                    }
+                    .encode_upload_only_message()?;
+                    self.send(&upload_only).await?;
                 }
             }
             while let Some(tex) = self.take_received_tex() {
@@ -3168,9 +3183,26 @@ where
                         ..
                     }
                 ) {
-                    let trackers = shared.lock().await.tex_snapshot();
+                    let (trackers, partial_seed) = {
+                        let state = shared.lock().await;
+                        (
+                            state.tex_snapshot(),
+                            state.file_manager.file().is_partial_seed(),
+                        )
+                    };
                     if let Some(trackers) = trackers {
                         self.advertise_tex(&trackers)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if partial_seed {
+                        let upload_only = ExtendedHandshake {
+                            extensions: local_extension_ids(true),
+                            metadata_size: None,
+                        }
+                        .encode_upload_only_message()
+                        .map_err(|error| error.to_string())?;
+                        self.send(&upload_only)
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -7584,6 +7616,39 @@ mod tests {
             },
         );
         assert!(state.take_tex_candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bep21_partial_seed_advertises_upload_only_after_remote_extension_handshake() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.metainfo.info.pieces.push([0; 20]);
+        file.selected_pieces = vec![true, false];
+        file.finished_pieces = vec![true, false];
+        file.verified_pieces = vec![true, false];
+        file.left = 0;
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let runner = session.run_with_shared_state(&shared, None, shutdown);
+        let peer_flow = async {
+            ExtendedHandshake {
+                extensions: BTreeMap::new(),
+                metadata_size: None,
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            let upload_only = PeerMessage::read_from(&mut peer, 1024).await.unwrap();
+            assert!(ExtendedHandshake::decode_upload_only(&upload_only).unwrap());
+            shutdown_sender.send_replace(true);
+        };
+        let (result, ()) = tokio::join!(runner, peer_flow);
+        result.unwrap();
     }
 
     #[tokio::test]

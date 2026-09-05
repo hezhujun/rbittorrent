@@ -1105,6 +1105,15 @@ BEP 24 允许 HTTP Tracker 在成功响应字典中用 `external ip` 返回请�
 - [x] 接入 TrackerManager 生产路径：每次成功 HTTP announce 保留并记录 Tracker 观察到的外部 IP。多 source HTTP 合并只保留一致或唯一的非空观察；不同出口返回冲突地址时降为 `None`，不将单个观察值用于监听、NAT 映射或其他对外通告。UDP 转换明确返回 `None`。
 - [x] 完成 BEP 24 收尾：3 个定向测试覆盖 IPv4/IPv6、字段缺失、错误类型/长度及多 source 一致/冲突合并；完整串行回归为 1098 个 lib、20 个 CLI 与 48 个默认集成测试，共 1166 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。
 
+## 第十五阶段计划：BEP 21 Extension for partial seeds
+
+BEP 21 将“已完成全部选中内容、但有意不下载其余文件”的客户端定义为 partial seed。它通过 BEP 10 扩展握手中的 `upload_only=1` 告知 peer，并要求 HTTP Tracker announce 在该状态下持续使用 `event=paused`，避免将其误计为仍在下载。
+
+- [x] 统一 v1/hybrid 与纯 v2 的 partial-seed 判定：`left == 0`，且 piece 选择中同时存在选中和未选中项；未完成下载、全选、全不选和空选择均不属于 partial seed。
+- [x] 接入 peer wire：在远端确认支持 BEP 10 后，v1、hybrid 和纯 v2 共享 session 都会发送带 `upload_only=1` 的扩展握手更新；解码兼容字段缺失和 `0`，拒绝非 0/1 整数及错误类型。
+- [x] 接入 Tracker 生命周期：partial seed 的初始、tier fallback、周期 refill 和完成态 HTTP announce 均保持 `paused`；显式 `stopped` 仍有更高优先级。BEP 15 UDP announce 没有 paused 事件码，因此使用事件码 0 兼容，不扩造 wire 值。
+- [x] 完成 BEP 21 收尾：5 个定向测试覆盖 partial-seed 边界、HTTP paused、UDP 兼容映射、upload-only codec 与真实共享 session 广告；完整串行回归为 1103 个 lib、20 个 CLI 与 48 个默认集成测试，共 1171 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。当前项目没有 Tracker scrape 客户端，因此规范新增的 scrape `downloaders` 字段留待 scrape 功能接入时实现。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。

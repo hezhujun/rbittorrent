@@ -103,6 +103,10 @@ pub struct V2FileItem {
 }
 
 impl V2FileItem {
+    pub fn is_partial_seed(&self) -> bool {
+        is_partial_seed(self.left, &self.selected_pieces)
+    }
+
     pub fn new(
         metainfo: MetainfoV2,
         info_hash: [u8; 32],
@@ -321,6 +325,10 @@ impl std::ops::DerefMut for V2FileManager {
 }
 
 impl FileItem {
+    pub fn is_partial_seed(&self) -> bool {
+        is_partial_seed(self.left, &self.selected_pieces)
+    }
+
     pub fn get_path(&self) -> Option<PathBuf> {
         self.dir_path.as_deref().map(PathBuf::from)
     }
@@ -370,6 +378,12 @@ impl FileItem {
             self.status.clone()
         };
     }
+}
+
+fn is_partial_seed(left: u64, selected_pieces: &[bool]) -> bool {
+    left == 0
+        && selected_pieces.iter().any(|selected| *selected)
+        && selected_pieces.iter().any(|selected| !selected)
 }
 
 impl FileItem {
@@ -2835,5 +2849,14 @@ mod tests {
                 .to_string(),
             "v2 resume state identity does not match metainfo"
         );
+    }
+
+    #[test]
+    fn bep21_partial_seed_requires_a_complete_nonempty_subset() {
+        assert!(is_partial_seed(0, &[true, false]));
+        assert!(!is_partial_seed(1, &[true, false]));
+        assert!(!is_partial_seed(0, &[true, true]));
+        assert!(!is_partial_seed(0, &[false, false]));
+        assert!(!is_partial_seed(0, &[]));
     }
 }

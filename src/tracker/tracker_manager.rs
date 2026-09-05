@@ -448,12 +448,16 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 if matches!(
                     request.event,
                     None | Some(TrackerAnnouncementEvent::Started)
+                        | Some(TrackerAnnouncementEvent::Paused)
                 ) {
-                    candidate_request.event = if started_trackers.contains(&tracker) {
-                        None
-                    } else {
-                        Some(TrackerAnnouncementEvent::Started)
-                    };
+                    candidate_request.event =
+                        if request.event == Some(TrackerAnnouncementEvent::Paused) {
+                            Some(TrackerAnnouncementEvent::Paused)
+                        } else if started_trackers.contains(&tracker) {
+                            None
+                        } else {
+                            Some(TrackerAnnouncementEvent::Started)
+                        };
                 }
                 let request_result = match source_ips {
                     Some(source_ips) => match tracker_protocol(&tracker)
@@ -498,7 +502,10 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         continue;
                     }
                 };
-                if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
+                if matches!(
+                    candidate_request.event,
+                    Some(TrackerAnnouncementEvent::Started | TrackerAnnouncementEvent::Paused)
+                ) {
                     started_trackers.insert(tracker.clone());
                 }
                 if let Some(external_ip) = success.external_ip {
@@ -525,7 +532,8 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
         sleeper.sleep(next_announce_delay(previous_response)?).await;
         let mut periodic_request = request.clone();
-        periodic_request.event = None;
+        periodic_request.event = (request.event == Some(TrackerAnnouncementEvent::Paused))
+            .then_some(TrackerAnnouncementEvent::Paused);
         self.request(tracker, &periodic_request).await
     }
 
@@ -833,6 +841,27 @@ mod tests {
         assert_eq!(
             tracker_protocol("udp://tracker.example:6969/announce").unwrap(),
             TrackerProtocol::Udp
+        );
+    }
+
+    #[test]
+    fn bep21_partial_seed_http_announce_uses_paused_event() {
+        let mut request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 10,
+            left: 0,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        request.mark_partial_seed(true);
+        let mut url = Url::parse("https://tracker.example/announce").unwrap();
+        request.append_to_url(&mut url).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "event" && value == "paused")
         );
     }
 
