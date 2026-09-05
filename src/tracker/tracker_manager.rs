@@ -84,6 +84,8 @@ fn merge_source_bound_results(
     let mut interval = None;
     let mut peers = Vec::new();
     let mut known_peers = HashSet::new();
+    let mut external_ip = None;
+    let mut conflicting_external_ip = false;
     let mut errors = Vec::new();
     for (source_ip, response) in results {
         match response {
@@ -91,6 +93,13 @@ fn merge_source_bound_results(
                 interval = Some(interval.map_or(success.interval, |current: i64| {
                     current.min(success.interval)
                 }));
+                if let Some(observed) = success.external_ip {
+                    if external_ip.is_some_and(|current| current != observed) {
+                        conflicting_external_ip = true;
+                    } else {
+                        external_ip = Some(observed);
+                    }
+                }
                 peers.extend(
                     success
                         .peers
@@ -109,6 +118,7 @@ fn merge_source_bound_results(
         Some(interval) => Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval,
             peers,
+            external_ip: (!conflicting_external_ip).then_some(external_ip).flatten(),
         })),
         None => Err(if errors.is_empty() {
             empty_error.into()
@@ -490,6 +500,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 };
                 if candidate_request.event == Some(TrackerAnnouncementEvent::Started) {
                     started_trackers.insert(tracker.clone());
+                }
+                if let Some(external_ip) = success.external_ip {
+                    tracing::info!(tracker = %tracker, %external_ip, "tracker observed external IP");
                 }
                 tier.remove(tracker_index);
                 tier.insert(0, tracker.clone());
@@ -1307,6 +1320,7 @@ mod tests {
             response,
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 30,
+                external_ip: None,
                 peers: Vec::new(),
             })
         );
@@ -1376,6 +1390,7 @@ mod tests {
                 source_ip: "192.0.2.1".parse().unwrap(),
                 response: Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                     interval: 1800,
+                    external_ip: None,
                     peers: vec![peer.clone()],
                 })),
             },
@@ -1383,6 +1398,7 @@ mod tests {
                 source_ip: "192.0.2.2".parse().unwrap(),
                 response: Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                     interval: 900,
+                    external_ip: None,
                     peers: vec![peer],
                 })),
             },
@@ -1396,6 +1412,7 @@ mod tests {
             merge_source_bound_udp_results(results).unwrap(),
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 900,
+                external_ip: None,
                 peers: vec![crate::tracker::response::PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),
@@ -1404,6 +1421,47 @@ mod tests {
             })
         );
         assert!(merge_source_bound_udp_results(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn bep24_source_bound_merge_keeps_only_unambiguous_external_ip() {
+        let response = |external_ip| {
+            Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 1800,
+                peers: Vec::new(),
+                external_ip,
+            }))
+        };
+        let first_source = "192.0.2.1".parse().unwrap();
+        let second_source = "192.0.2.2".parse().unwrap();
+        let observed = "203.0.113.7".parse().unwrap();
+
+        let TrackerResponse::Success(agreed) = merge_source_bound_results(
+            [
+                (first_source, response(Some(observed))),
+                (second_source, response(Some(observed))),
+            ],
+            "missing",
+        )
+        .unwrap() else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(agreed.external_ip, Some(observed));
+
+        let TrackerResponse::Success(conflicting) = merge_source_bound_results(
+            [
+                (first_source, response(Some(observed))),
+                (
+                    second_source,
+                    response(Some("198.51.100.9".parse().unwrap())),
+                ),
+            ],
+            "missing",
+        )
+        .unwrap() else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(conflicting.external_ip, None);
     }
 
     #[tokio::test]
@@ -1447,6 +1505,7 @@ mod tests {
             response,
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 900,
+                external_ip: None,
                 peers: vec![crate::tracker::response::PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),
@@ -1550,6 +1609,7 @@ mod tests {
             response,
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 30,
+                external_ip: None,
                 peers: Vec::new(),
             })
         );
@@ -1690,6 +1750,7 @@ mod tests {
                 &request,
                 TrackerResponse::Success(TrackerResponseSuccessInfo {
                     interval: 30,
+                    external_ip: None,
                     peers: Vec::new(),
                 }),
                 &TokioTrackerSleeper,
@@ -1773,6 +1834,7 @@ mod tests {
             response,
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 1800,
+                external_ip: None,
                 peers: Vec::new(),
             })
         );
@@ -2055,6 +2117,7 @@ mod tests {
         let response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 120,
+                external_ip: None,
                 peers: Vec::new(),
             });
 
@@ -2079,6 +2142,7 @@ mod tests {
                 TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                     interval,
                     peers: Vec::new(),
+                    external_ip: None,
                 });
             assert_eq!(
                 next_announce_delay(&invalid).unwrap_err().to_string(),
@@ -2107,6 +2171,7 @@ mod tests {
         let previous =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 15,
+                external_ip: None,
                 peers: Vec::new(),
             });
         let durations = Arc::new(Mutex::new(Vec::new()));
@@ -2232,6 +2297,7 @@ mod tests {
         let initial_response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 15,
+                external_ip: None,
                 peers: Vec::new(),
             });
         let durations = Arc::new(Mutex::new(Vec::new()));
@@ -2282,6 +2348,7 @@ mod tests {
             latest,
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 30,
+                external_ip: None,
                 ..
             })
         ));
@@ -2312,6 +2379,7 @@ mod tests {
         let initial_response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 10,
+                external_ip: None,
                 peers: Vec::new(),
             });
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -2374,6 +2442,7 @@ mod tests {
             latest,
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 30,
+                external_ip: None,
                 ..
             })
         ));
@@ -2406,6 +2475,7 @@ mod tests {
         let initial_response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 10,
+                external_ip: None,
                 peers: vec![crate::tracker::response::PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),
@@ -2485,6 +2555,7 @@ mod tests {
         let initial_response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 10,
+                external_ip: None,
                 peers: Vec::new(),
             });
         let (transfer_stats_sender, transfer_stats_receiver) =
@@ -2555,6 +2626,7 @@ mod tests {
         let initial_response =
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: 10,
+                external_ip: None,
                 peers: Vec::new(),
             });
         let stats_receiver = tokio::sync::watch::channel(TrackerTransferStats {

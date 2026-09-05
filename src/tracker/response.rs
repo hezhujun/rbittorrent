@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::bittorrent_value::BittorrentValue;
 use crate::compact::{COMPACT_IPV6_LEN, decode_ipv4_list, decode_ipv6};
@@ -128,6 +128,8 @@ impl From<PeerInfo> for BittorrentValue {
 pub struct TrackerResponseSuccessInfo {
     pub interval: i64,
     pub peers: Vec<PeerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ip: Option<IpAddr>,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -206,9 +208,14 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
                             port: peer.port,
                         }));
                     }
+                    let external_ip = dict
+                        .remove("external ip")
+                        .map(parse_external_ip)
+                        .transpose()?;
                     Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                         interval,
                         peers,
+                        external_ip,
                     }))
                 }
             }
@@ -220,21 +227,47 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
 impl From<TrackerResponse> for BittorrentValue {
     fn from(tracker_response: TrackerResponse) -> Self {
         match tracker_response {
-            TrackerResponse::Success(info) => BittorrentValue::Dict(BTreeMap::from([
-                (
-                    "interval".to_string(),
-                    BittorrentValue::Integer(info.interval),
-                ),
-                (
-                    "peers".to_string(),
-                    BittorrentValue::List(info.peers.into_iter().map(Into::into).collect()),
-                ),
-            ])),
+            TrackerResponse::Success(info) => {
+                let mut dict = BTreeMap::from([
+                    (
+                        "interval".to_string(),
+                        BittorrentValue::Integer(info.interval),
+                    ),
+                    (
+                        "peers".to_string(),
+                        BittorrentValue::List(info.peers.into_iter().map(Into::into).collect()),
+                    ),
+                ]);
+                if let Some(external_ip) = info.external_ip {
+                    let bytes = match external_ip {
+                        IpAddr::V4(ip) => ip.octets().to_vec(),
+                        IpAddr::V6(ip) => ip.octets().to_vec(),
+                    };
+                    dict.insert("external ip".to_owned(), BittorrentValue::Bytes(bytes));
+                }
+                BittorrentValue::Dict(dict)
+            }
             TrackerResponse::Failed(info) => BittorrentValue::Dict(BTreeMap::from([(
                 "failure reason".to_string(),
                 BittorrentValue::String(info.fail_reason),
             )])),
         }
+    }
+}
+
+fn parse_external_ip(value: BittorrentValue) -> Result<IpAddr, Box<dyn std::error::Error>> {
+    let BittorrentValue::Bytes(bytes) = value else {
+        return Err("external ip must be packed binary bytes".into());
+    };
+    match bytes.as_slice() {
+        [a, b, c, d] => Ok(Ipv4Addr::new(*a, *b, *c, *d).into()),
+        bytes if bytes.len() == 16 => {
+            let octets: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| "external ip must contain 4 or 16 bytes")?;
+            Ok(Ipv6Addr::from(octets).into())
+        }
+        _ => Err("external ip must contain 4 or 16 bytes".into()),
     }
 }
 
@@ -551,6 +584,7 @@ mod tests {
         let success_info = TrackerResponseSuccessInfo {
             interval: 1800,
             peers: vec![peer1, peer2],
+            external_ip: None,
         };
 
         let response = TrackerResponse::Success(success_info);
@@ -730,6 +764,7 @@ mod tests {
         let success_info = TrackerResponseSuccessInfo {
             interval: 1800,
             peers: vec![peer],
+            external_ip: None,
         };
         let response = TrackerResponse::Success(success_info);
 
@@ -737,5 +772,73 @@ mod tests {
         let deserialized: TrackerResponse = serde_json::from_str(&json).unwrap();
 
         assert_eq!(response, deserialized);
+    }
+
+    #[test]
+    fn bep24_tracker_response_parses_packed_ipv4_and_ipv6_external_ip() {
+        for (bytes, expected) in [
+            (
+                Ipv4Addr::new(203, 0, 113, 7).octets().to_vec(),
+                "203.0.113.7".parse::<IpAddr>().unwrap(),
+            ),
+            (
+                "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
+                "2001:db8::7".parse::<IpAddr>().unwrap(),
+            ),
+        ] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                ("interval".to_owned(), BittorrentValue::Integer(1800)),
+                ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+                ("external ip".to_owned(), BittorrentValue::Bytes(bytes)),
+            ]));
+            let TrackerResponse::Success(success) = TrackerResponse::try_from(value).unwrap()
+            else {
+                panic!("expected successful tracker response");
+            };
+            assert_eq!(success.external_ip, Some(expected));
+
+            let BittorrentValue::Dict(encoded) =
+                BittorrentValue::from(TrackerResponse::Success(success))
+            else {
+                panic!("expected tracker response dictionary");
+            };
+            let expected_bytes = match expected {
+                IpAddr::V4(ip) => ip.octets().to_vec(),
+                IpAddr::V6(ip) => ip.octets().to_vec(),
+            };
+            assert_eq!(
+                encoded.get("external ip"),
+                Some(&BittorrentValue::Bytes(expected_bytes))
+            );
+        }
+    }
+
+    #[test]
+    fn bep24_tracker_response_omits_missing_external_ip_and_rejects_invalid_values() {
+        let without_external_ip = BittorrentValue::Dict(BTreeMap::from([
+            ("interval".to_owned(), BittorrentValue::Integer(1800)),
+            ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+        ]));
+        let TrackerResponse::Success(success) =
+            TrackerResponse::try_from(without_external_ip).unwrap()
+        else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(success.external_ip, None);
+
+        for invalid in [
+            BittorrentValue::String("203.0.113.7".to_owned()),
+            BittorrentValue::Bytes(vec![0; 3]),
+            BittorrentValue::Bytes(vec![0; 5]),
+            BittorrentValue::Bytes(vec![0; 15]),
+            BittorrentValue::Bytes(vec![0; 17]),
+        ] {
+            let value = BittorrentValue::Dict(BTreeMap::from([
+                ("interval".to_owned(), BittorrentValue::Integer(1800)),
+                ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+                ("external ip".to_owned(), invalid),
+            ]));
+            assert!(TrackerResponse::try_from(value).is_err());
+        }
     }
 }

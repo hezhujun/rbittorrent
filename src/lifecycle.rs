@@ -1641,6 +1641,7 @@ mod tests {
         };
         let initial = TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval: 30,
+            external_ip: None,
             peers: vec![PeerInfo {
                 peer_id: Some([3; 20]),
                 ip: "not-an-ip".to_string(),
@@ -1823,6 +1824,7 @@ mod tests {
         };
         let initial = TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval: 30,
+            external_ip: None,
             peers: vec![PeerInfo {
                 peer_id: None,
                 ip: old_address.ip().to_string(),

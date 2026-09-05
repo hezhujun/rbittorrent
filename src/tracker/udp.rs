@@ -97,6 +97,7 @@ impl From<UdpAnnounceResponse> for TrackerResponse {
     fn from(response: UdpAnnounceResponse) -> Self {
         Self::Success(TrackerResponseSuccessInfo {
             interval: i64::from(response.interval),
+            external_ip: None,
             peers: response
                 .peers
                 .into_iter()
@@ -1432,6 +1433,7 @@ mod tests {
             results[0].response,
             Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 1800,
+                external_ip: None,
                 peers: vec![PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),
@@ -1742,6 +1744,7 @@ mod tests {
             TrackerResponse::from(udp_response),
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 1800,
+                external_ip: None,
                 peers: vec![PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),
@@ -1857,6 +1860,7 @@ mod tests {
             response,
             TrackerResponse::Success(TrackerResponseSuccessInfo {
                 interval: 1800,
+                external_ip: None,
                 peers: vec![PeerInfo {
                     peer_id: None,
                     ip: "192.0.2.10".to_string(),

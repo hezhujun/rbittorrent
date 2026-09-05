@@ -1097,6 +1097,14 @@ BEP 28 通过 BEP 10 的 `lt_tex` 扩展在同一 swarm 的 peer 间交换已验
 - [x] 完成传播活性与资源边界审计：v1/hybrid 与纯 v2 peer session 每秒检查共享 verified 快照，实际 TEX 发送仍严格服从 120 秒间隔，因此后台 announce 晋升即使发生在空闲连接上也能传播；torrent 级未验证候选池最多保留 4096 个不同 URL，达到上限后仍允许已有候选记录新的 session 来源。
 - [x] 加固后的完整串行回归为 1095 个 lib、20 个 CLI 与 48 个默认集成测试，共 1163 个通过、8 个外部/公网实战 ignored；严格全目标 Clippy、格式与 diff 检查通过。
 
+## 第十四阶段计划：BEP 24 Tracker Returns External IP
+
+BEP 24 允许 HTTP Tracker 在成功响应字典中用 `external ip` 返回请求方公网地址。该值是 4 字节 IPv4 或 16 字节 IPv6 packed binary，不是文本；UDP Tracker announce 响应没有这个扩展字段。
+
+- [x] 为 `TrackerResponseSuccessInfo` 增加可选 `IpAddr`，从 bencode `Bytes` 严格解析 4/16 字节并按原 packed binary 形式编码；字段缺失保持兼容，文本及其他长度明确拒绝，JSON 中缺失字段也按 `None` 加载。
+- [x] 接入 TrackerManager 生产路径：每次成功 HTTP announce 保留并记录 Tracker 观察到的外部 IP。多 source HTTP 合并只保留一致或唯一的非空观察；不同出口返回冲突地址时降为 `None`，不将单个观察值用于监听、NAT 映射或其他对外通告。UDP 转换明确返回 `None`。
+- [x] 完成 BEP 24 收尾：3 个定向测试覆盖 IPv4/IPv6、字段缺失、错误类型/长度及多 source 一致/冲突合并；完整串行回归为 1098 个 lib、20 个 CLI 与 48 个默认集成测试，共 1166 个通过、8 个外部/公网实战 ignored。严格全目标 Clippy、格式与 diff 检查通过。
+
 ## 第三阶段：集中重构与性能优化
 
 协议功能已闭环；本阶段只做可验证的结构整理和有基准依据的性能优化，不改变 wire 行为、恢复格式或 CLI 语义。
