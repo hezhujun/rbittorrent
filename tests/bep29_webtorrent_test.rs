@@ -177,6 +177,7 @@ async fn webtorrent_seeds_complete_file_to_rbittorrent_over_utp() {
         None,
         None,
         None,
+        None,
         file,
         Some(Arc::clone(&shared_state)),
         MAX_PEER_MESSAGE_LENGTH,

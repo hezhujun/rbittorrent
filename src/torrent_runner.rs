@@ -21,7 +21,10 @@ use crate::file_manager::{
     FileDownloadStatus, FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager,
 };
 use crate::http_seed::{download_from_http_seeds, parse_http_seed_urls};
-use crate::lifecycle::{OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle};
+use crate::lifecycle::{
+    OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle,
+    watch_tex_tracker_candidates,
+};
 use crate::lsd::SharedLsdService;
 use crate::magnet::{MagnetDocument, V2MagnetLink};
 use crate::magnet_bootstrap::{MagnetDhtDiscovery, bootstrap_magnet_with_dht};
@@ -1830,29 +1833,48 @@ pub async fn run_torrent_task(
             (result.peer_service, result.outbound_failures)
         }
         None => {
-            let result = run_static_peer_lifecycle(
-                input.runtime_data_manager,
-                input.outbound_connector,
-                input.static_peers,
-                input.listener.listener(),
-                Some(&mut input.routed_inbound),
-                input.info_hash,
-                input.local_peer_id,
-                input.local_dht_port,
-                dht_candidates,
-                lsd_peers,
-                input.verified_metadata,
-                file,
-                Some(Arc::clone(&input.shared_state)),
-                1024 * 1024,
-                Duration::from_secs(15),
-                Duration::from_secs(60),
-                20,
-                40,
-                Duration::from_secs(10),
-                shutdown,
-            )
-            .await?;
+            input.shared_state.lock().await.configure_tex_trackers(
+                file.metainfo.private,
+                input.tracker_tiers.iter().flatten().map(String::as_str),
+            );
+            let (tex_peer_sender, tex_peer_receiver) = tokio::sync::mpsc::channel(1);
+            let tex_worker = watch_tex_tracker_candidates(
+                &input.tracker,
+                Arc::clone(&input.shared_state),
+                tracker_request.clone(),
+                tex_peer_sender,
+                shutdown.subscribe(),
+            );
+            let lifecycle = async {
+                run_static_peer_lifecycle(
+                    input.runtime_data_manager,
+                    input.outbound_connector,
+                    input.static_peers,
+                    input.listener.listener(),
+                    Some(&mut input.routed_inbound),
+                    input.info_hash,
+                    input.local_peer_id,
+                    input.local_dht_port,
+                    dht_candidates,
+                    lsd_peers,
+                    Some(tex_peer_receiver),
+                    input.verified_metadata,
+                    file,
+                    Some(Arc::clone(&input.shared_state)),
+                    1024 * 1024,
+                    Duration::from_secs(15),
+                    Duration::from_secs(60),
+                    20,
+                    40,
+                    Duration::from_secs(10),
+                    shutdown,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            };
+            let (result, tex_result) = tokio::join!(lifecycle, tex_worker);
+            let result = result.map_err(std::io::Error::other)?;
+            tex_result.map_err(std::io::Error::other)?;
             (result.peer_service, result.outbound_failures)
         }
     };

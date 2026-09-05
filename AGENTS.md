@@ -57,7 +57,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 Tracker 健康管理已在 `codex/tracker-health` 完成。注册表用向前兼容字段保存连续传输失败次数与下次重试时间，按 1/5/15/60 分钟退避；成功清零，冷却期跳过，连续失败至少 5 次且超过 30 天未成功才淘汰。本次运行另有内存冷却覆盖尚未入库或刚淘汰的静态候选。明确 `failure reason` 不惩罚端点全局健康，`stopped` 失败也不计入；private torrent 仍完全隔离。
 
-BEP 28 Tracker Exchange 已在 `bep28` 完成。公开 v1、hybrid 与纯 v2 peer 通过 BEP 10 `lt_tex` 交换 verified tracker；binary `tr` 按规范化、排序、拼接后的 SHA-1 计算，相同摘要省略首个全量消息，后续 `added` 至少间隔 120 秒。远端 URL 按 session 维护为未验证候选，每个来源存活期只探测一次，announce 成功后才晋升、传播并写入全局 Tracker 注册表；退出撤销来源。private torrent 完全禁用 TEX。完整默认回归现有 1161 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
+BEP 28 Tracker Exchange 已在 `bep28` 完成。公开 v1、hybrid 与纯 v2 peer 通过 BEP 10 `lt_tex` 交换 verified tracker；binary `tr` 按规范化、排序、拼接后的 SHA-1 计算，相同摘要省略首个全量消息，后续 `added` 至少间隔 120 秒。远端 URL 按 session 维护为未验证候选，每个来源存活期只探测一次，announce 成功后才晋升、传播并写入全局 Tracker 注册表；退出撤销来源。仅靠 DHT/LSD/显式 peer 启动的 trackerless v1/hybrid 静态生命周期也运行同一候选探测，并将成功响应的 peers 回流连接调度。private torrent 完全禁用 TEX。完整默认回归现有 1161 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

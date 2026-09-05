@@ -56,7 +56,7 @@ async fn forward_discovered_peers(
     }
 }
 
-async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
+pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
     tracker_request: TrackerRequestParam,
@@ -102,6 +102,28 @@ async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                     }
                     Err(error) => tracing::debug!(tracker = candidate, %error, "TEX candidate announce failed"),
                 }
+            }
+        }
+    }
+}
+
+async fn forward_peer_batches(
+    mut batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
+    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            batch = batches.recv() => match batch {
+                Some(batch) => peer_batches.send(batch).await
+                    .map_err(|_| "peer batch receiver was dropped".to_owned())?,
+                None => return Ok(()),
             }
         }
     }
@@ -1052,6 +1074,7 @@ pub async fn run_static_peer_lifecycle(
     local_dht_port: Option<u16>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
     discovered_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
+    external_peer_batches: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -1092,7 +1115,7 @@ pub async fn run_static_peer_lifecycle(
         transfer_stats_sender.clone(),
     );
     let static_tracker_tiers = file.metainfo.tracker_tiers();
-    shared_state.lock().await.configure_tex_trackers(
+    shared_state.lock().await.ensure_tex_trackers(
         file.metainfo.private,
         static_tracker_tiers.iter().flatten().map(String::as_str),
     );
@@ -1102,6 +1125,13 @@ pub async fn run_static_peer_lifecycle(
     let discovered_peer_forwarder = discovered_peers.map(|discovered| {
         tokio::spawn(forward_discovered_peers(
             discovered,
+            peer_batch_sender.clone(),
+            shutdown.subscribe(),
+        ))
+    });
+    let external_batch_forwarder = external_peer_batches.map(|batches| {
+        tokio::spawn(forward_peer_batches(
+            batches,
             peer_batch_sender.clone(),
             shutdown.subscribe(),
         ))
@@ -1203,6 +1233,9 @@ pub async fn run_static_peer_lifecycle(
     let _ = shutdown.send(true);
     reconnect.await??;
     if let Some(forwarder) = discovered_peer_forwarder {
+        forwarder.await??;
+    }
+    if let Some(forwarder) = external_batch_forwarder {
         forwarder.await??;
     }
     let outbound_failures = connector.await??;
@@ -2398,6 +2431,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             file,
             None,
             64,
@@ -2540,6 +2574,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 file,
                 None,
                 1024,
@@ -2641,6 +2676,7 @@ mod tests {
                 None,
                 info_hash,
                 local_peer_id,
+                None,
                 None,
                 None,
                 None,

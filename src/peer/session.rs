@@ -662,6 +662,18 @@ impl SharedDownloadState {
         self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
     }
 
+    pub fn ensure_tex_trackers<'a>(
+        &mut self,
+        private: bool,
+        trackers: impl IntoIterator<Item = &'a str>,
+    ) {
+        if private {
+            self.tex_trackers = None;
+        } else if self.tex_trackers.is_none() {
+            self.tex_trackers = Some(TexTrackerState::new(trackers));
+        }
+    }
+
     pub fn tex_verified_trackers(&self) -> Vec<String> {
         self.tex_trackers
             .as_ref()
