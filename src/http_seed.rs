@@ -95,7 +95,7 @@ async fn fetch_piece(
     classify_http_seed_response(status, body, expected_length)
 }
 
-fn verify_http_seed_piece(
+pub(crate) fn verify_http_seed_piece(
     file: &FileItem,
     hybrid_v2: Option<&MetainfoV2>,
     piece_index: u32,

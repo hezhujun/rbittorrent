@@ -40,6 +40,7 @@ use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TokioTrackerSleeper, TrackerHttpClient, TrackerManager};
+use crate::web_seed::{download_from_web_seeds, parse_web_seed_urls};
 
 pub struct TorrentTaskInput {
     pub runtime_data_manager: Arc<RuntimeDataManager>,
@@ -1314,6 +1315,7 @@ async fn prepare_torrent_with_discovery(
         hybrid_v2_metainfo,
         hybrid_v2_info_hash,
         http_seed_urls,
+        web_seed_urls,
     ) = if source.starts_with("magnet:") {
         let (magnet, hybrid_v2_topic) = match MagnetDocument::parse(&source)? {
             MagnetDocument::V1(magnet) => (magnet, None),
@@ -1476,6 +1478,7 @@ async fn prepare_torrent_with_discovery(
             hybrid_v2_metainfo,
             hybrid_v2_info_hash,
             Vec::new(),
+            Vec::new(),
         )
     } else {
         let torrent_path = PathBuf::from(&source);
@@ -1483,6 +1486,7 @@ async fn prepare_torrent_with_discovery(
         let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
         let verified_metadata = encoded[info_start..info_end].to_vec();
         let http_seed_urls = parse_http_seed_urls(&encoded)?;
+        let web_seed_urls = parse_web_seed_urls(&encoded)?;
         let (metainfo, info_hash, hybrid_v2_metainfo, hybrid_v2_info_hash) =
             match MetainfoDocument::parse(&encoded)? {
                 MetainfoDocument::V1 {
@@ -1520,6 +1524,7 @@ async fn prepare_torrent_with_discovery(
             hybrid_v2_metainfo,
             hybrid_v2_info_hash,
             http_seed_urls,
+            web_seed_urls,
         )
     };
 
@@ -1582,6 +1587,16 @@ async fn prepare_torrent_with_discovery(
         )
         .await?;
         tracing::info!(completed, "downloaded pieces from BEP 17 HTTP seeds");
+    }
+    if !web_seed_urls.is_empty() {
+        let completed = download_from_web_seeds(
+            &reqwest::Client::new(),
+            &web_seed_urls,
+            &mut file,
+            hybrid_v2_metainfo.as_ref(),
+        )
+        .await?;
+        tracing::info!(completed, "downloaded pieces from BEP 19 web seeds");
     }
     let file_id = file.id.clone();
     runtime_data_manager.add_file(file).await?;

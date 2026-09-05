@@ -49,7 +49,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第十一阶段 BEP 17 HTTP Seeding 已在 `bep17` 完成。v1/hybrid `.torrent` 顶层 `httpseeds` 解析为经校验的 HTTP(S) URL；请求携带 raw 20-byte info hash 和 piece index，200 body 有严格长度上限，503 正整数秒数最多重试三次。HTTP seed 在 peer session 前预填 selected/unfinished 完整 pieces，v1 走 SHA-1，hybrid 走 SHA-1/SHA-256 双校验，验证成功后才由 `FileManager` 落盘；失败 piece 保留给常规 peer。真实 loopback HTTP server 已贯通元数据、请求、哈希和落盘，完整默认回归现有 1123 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。可选 `ranges` 未使用，客户端始终请求完整 piece。
 
-第十二阶段已从提交 `66ae3d7` 新建 `bep19`，开始实现 BEP 19 WebSeed。首步已解析顶层 `url-list` 的单 URL/列表两种形式，按规范忽略尚不支持的 FTP，并建立单文件目录补 name 与多文件逐段追加 name/path 的 HTTP(S) URL 规则；本步尚未执行 Range 请求或接入生产下载。
+第十二阶段 BEP 19 WebSeed 已在 `bep19` 完成。顶层 `url-list` 兼容单 URL/列表，当前按规范忽略未支持的 FTP；HTTP(S) 单文件目录补 name，多文件逐段追加 name/path。Range 请求只接受起止、声明长度和实际 body 全部匹配的 206；跨文件 piece 按既有映射分段请求，padding 补零，v1/hybrid 哈希成功后才落盘，哈希失败弃用镜像，其他失败保留给 seed/peer 回退。真实 loopback 已验证生产单文件和跨两文件 piece，完整默认回归现有 1131 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。FTP 与长 gap 批量 Range 未实现，当前按 piece/file chunk 请求。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
 

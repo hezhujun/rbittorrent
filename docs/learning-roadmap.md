@@ -1051,8 +1051,8 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 本阶段从 BEP 17 完成提交 `66ae3d7` 新建 `bep19`。BEP 19 使用普通 HTTP/FTP 文件服务器和 byte ranges 提供 torrent 数据，与 BEP 17 的脚本式 `info_hash + piece` 请求不同；当前客户端先实现 HTTP(S)，按规范忽略尚不支持的 FTP。
 
 - [x] 建立顶层 `url-list` 与文件 URL 边界：兼容单 byte string 和 URL 列表，只保留无 fragment、带 host 的 HTTP(S) URL；单文件完整 URL 原样使用，目录 URL 追加 torrent name，多文件追加 torrent name 与逐段编码的文件路径。4 个无网络定向测试覆盖正常和错误输入；本步尚未发起 Range 请求或组装跨文件 piece。
-- [ ] 实现 HTTP Range 响应校验和单文件 piece 下载。
-- [ ] 实现多文件 piece 的分段请求、哈希校验、生产接入与本地实战。
+- [x] 实现严格 HTTP Range 数据边界：请求发送闭区间 `Range: bytes=start-end`，只接受 206，并要求 `Content-Range` 起止精确匹配；声明长度、流式累计长度与目标区间必须一致，错误状态、缺失/越界 header、过长或截断 body 均不进入 piece 校验。真实 loopback server 验证 wire 请求和响应。
+- [x] 完成单文件、多文件与生产接入：piece 通过既有映射拆为文件区间，BEP 47 padding 原位补零且不计网络流量，真实文件逐段请求并按序组装；v1 校验 SHA-1，hybrid 同时校验 SHA-1/SHA-256，哈希失败按规范弃用该 URL，成功后才写盘和更新状态。HTTP/连接失败保留镜像并让其他 seed 或常规 peer 接手。真实多文件实战验证一个 piece 跨两文件的两条 Range 与落盘，生产 prepare 实战贯通 `url-list → Range → hash → left=0`。首次完整回归命中既有 magnet resume 超时，单测和第二轮全量均通过；最终 1064 个 lib、19 个 CLI 与 48 个默认集成测试，共 1131 个通过、8 个外部/公网实战 ignored，严格 Clippy、格式和 diff 检查通过。BEP 19 至此闭环；FTP 与长 gap 批量 Range 属于可选的后续能力，当前以正确性优先按 piece/file chunk 请求。
 
 ## 第三阶段：集中重构与性能优化
 
