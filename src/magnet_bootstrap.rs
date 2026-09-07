@@ -30,6 +30,19 @@ pub struct MagnetDhtDiscovery {
     pub lookup: GetPeersResult,
 }
 
+fn is_usable_metadata_peer(peer: &PeerInfo) -> bool {
+    if peer.port == 0 {
+        return false;
+    }
+    match peer.ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
+        Err(_) => true,
+    }
+}
+
 impl MagnetDhtDiscovery {
     pub fn from_lookup(lookup: GetPeersResult) -> Self {
         let peer_candidates = lookup
@@ -147,6 +160,15 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
     if let Some(discovery) = dht_discovery {
         peer_candidates.extend(discovery.peer_candidates.iter().cloned());
     }
+    let candidate_count_before_filter = peer_candidates.len();
+    peer_candidates.retain(is_usable_metadata_peer);
+    let rejected_candidate_count = candidate_count_before_filter - peer_candidates.len();
+    if rejected_candidate_count > 0 {
+        tracing::debug!(
+            rejected_candidate_count,
+            "ignored non-connectable magnet metadata peer endpoints"
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     peer_candidates.retain(|peer| seen.insert((peer.ip.clone(), peer.port)));
     if let Some(TrackerResponse::Success(success)) = tracker_announce
@@ -194,6 +216,7 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
                 last_successful_at: None,
             }),
     );
+    cached_peers.retain(|cached| is_usable_metadata_peer(&cached.peer));
     if !cached_peers.is_empty() {
         file_manager
             .save_peers(magnet.info_hash, &cached_peers)
@@ -271,6 +294,50 @@ mod tests {
         async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
             Err("tracker should not be called".into())
         }
+    }
+
+    #[test]
+    fn metadata_peer_filter_rejects_non_connectable_ip_endpoints() {
+        for ip in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"] {
+            assert!(
+                !is_usable_metadata_peer(&PeerInfo {
+                    peer_id: None,
+                    ip: ip.to_owned(),
+                    port: 6881,
+                }),
+                "{ip} must not be used as a metadata peer"
+            );
+        }
+        assert!(!is_usable_metadata_peer(&PeerInfo {
+            peer_id: None,
+            ip: "198.51.100.7".to_owned(),
+            port: 0,
+        }));
+    }
+
+    #[test]
+    fn metadata_peer_filter_keeps_unicast_and_hostname_endpoints() {
+        for ip in [
+            "127.0.0.1",
+            "192.0.2.7",
+            "198.51.100.7",
+            "::1",
+            "2001:db8::7",
+        ] {
+            assert!(
+                is_usable_metadata_peer(&PeerInfo {
+                    peer_id: None,
+                    ip: ip.to_owned(),
+                    port: 6881,
+                }),
+                "{ip} must remain usable"
+            );
+        }
+        assert!(is_usable_metadata_peer(&PeerInfo {
+            peer_id: None,
+            ip: "peer.example".to_owned(),
+            port: 6881,
+        }));
     }
 
     #[test]
@@ -536,11 +603,18 @@ mod tests {
             select_only: None,
         };
         let dht_discovery = MagnetDhtDiscovery {
-            peer_candidates: vec![PeerInfo {
-                peer_id: None,
-                ip: address.ip().to_string(),
-                port: address.port(),
-            }],
+            peer_candidates: vec![
+                PeerInfo {
+                    peer_id: None,
+                    ip: "255.255.255.255".to_owned(),
+                    port: 25555,
+                },
+                PeerInfo {
+                    peer_id: None,
+                    ip: address.ip().to_string(),
+                    port: address.port(),
+                },
+            ],
             lookup: GetPeersResult {
                 peers: vec![match address {
                     std::net::SocketAddr::V4(address) => address,
