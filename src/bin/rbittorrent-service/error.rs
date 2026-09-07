@@ -1,0 +1,220 @@
+use axum::{Json, http::StatusCode, response::IntoResponse};
+use rbittorrent::task_manager::{
+    TorrentTaskRemoveError, TorrentTaskRestartError, TorrentTaskStopError,
+};
+use serde::Serialize;
+
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: ErrorDetails,
+}
+
+#[derive(Serialize)]
+struct ErrorDetails {
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    pub(crate) fn invalid_source() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_source",
+            message: "source must not be blank".to_owned(),
+        }
+    }
+
+    pub(crate) fn invalid_torrent_file(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_torrent_file",
+            message,
+        }
+    }
+
+    pub(crate) fn unsupported_media_type(expected: &'static str) -> Self {
+        Self {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: "unsupported_media_type",
+            message: format!("Content-Type must be {expected}"),
+        }
+    }
+
+    pub(crate) fn invalid_host() -> Self {
+        Self {
+            status: StatusCode::MISDIRECTED_REQUEST,
+            code: "invalid_host",
+            message: "Host must identify a loopback address".to_owned(),
+        }
+    }
+
+    pub(crate) fn torrent_start_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "torrent_start_failed",
+            message,
+        }
+    }
+
+    pub(crate) fn managed_source_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "managed_source_failed",
+            message,
+        }
+    }
+
+    pub(crate) fn task_not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "task_not_found",
+            message: "torrent task was not found".to_owned(),
+        }
+    }
+
+    pub(crate) fn from_stop_error(error: TorrentTaskStopError) -> Self {
+        let (status, code) = match &error {
+            TorrentTaskStopError::NotFound => return Self::task_not_found(),
+            TorrentTaskStopError::NotRunning => (StatusCode::CONFLICT, "task_not_running"),
+            TorrentTaskStopError::CheckpointFailed(_)
+            | TorrentTaskStopError::ShutdownReceiverDropped => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "task_stop_failed")
+            }
+        };
+        Self {
+            status,
+            code,
+            message: error.to_string(),
+        }
+    }
+
+    pub(crate) fn stop_all_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "stop_all_failed",
+            message,
+        }
+    }
+
+    pub(crate) fn restart_all_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "restart_all_failed",
+            message,
+        }
+    }
+
+    pub(crate) fn from_remove_error(error: TorrentTaskRemoveError) -> Self {
+        match error {
+            TorrentTaskRemoveError::NotFound => Self::task_not_found(),
+            TorrentTaskRemoveError::Active => Self {
+                status: StatusCode::CONFLICT,
+                code: "task_active",
+                message: error.to_string(),
+            },
+        }
+    }
+
+    pub(crate) fn from_restart_error(error: TorrentTaskRestartError) -> Self {
+        let (status, code) = match &error {
+            TorrentTaskRestartError::NotFound => return Self::task_not_found(),
+            TorrentTaskRestartError::Active => (StatusCode::CONFLICT, "task_active"),
+            TorrentTaskRestartError::SourceUnavailable => {
+                (StatusCode::CONFLICT, "task_source_unavailable")
+            }
+            TorrentTaskRestartError::StartFailed(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "torrent_restart_failed")
+            }
+        };
+        Self {
+            status,
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        (
+            self.status,
+            Json(ErrorResponse {
+                error: ErrorDetails {
+                    code: self.code,
+                    message: self.message,
+                },
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_errors_map_to_stable_http_statuses_and_codes() {
+        let not_found = ApiError::from_stop_error(TorrentTaskStopError::NotFound);
+        assert_eq!(not_found.status, StatusCode::NOT_FOUND);
+        assert_eq!(not_found.code, "task_not_found");
+
+        let not_running = ApiError::from_stop_error(TorrentTaskStopError::NotRunning);
+        assert_eq!(not_running.status, StatusCode::CONFLICT);
+        assert_eq!(not_running.code, "task_not_running");
+
+        let internal = ApiError::from_stop_error(TorrentTaskStopError::ShutdownReceiverDropped);
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.code, "task_stop_failed");
+
+        let batch = ApiError::stop_all_failed("first: checkpoint failed".to_owned());
+        assert_eq!(batch.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(batch.code, "stop_all_failed");
+        assert_eq!(batch.message, "first: checkpoint failed");
+
+        let restart_batch = ApiError::restart_all_failed("first: source missing".to_owned());
+        assert_eq!(restart_batch.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(restart_batch.code, "restart_all_failed");
+        assert_eq!(restart_batch.message, "first: source missing");
+    }
+
+    #[test]
+    fn remove_errors_map_to_stable_http_statuses_and_codes() {
+        let not_found = ApiError::from_remove_error(TorrentTaskRemoveError::NotFound);
+        assert_eq!(not_found.status, StatusCode::NOT_FOUND);
+        assert_eq!(not_found.code, "task_not_found");
+
+        let active = ApiError::from_remove_error(TorrentTaskRemoveError::Active);
+        assert_eq!(active.status, StatusCode::CONFLICT);
+        assert_eq!(active.code, "task_active");
+    }
+
+    #[test]
+    fn restart_errors_map_to_stable_http_statuses_and_codes() {
+        let active = ApiError::from_restart_error(TorrentTaskRestartError::Active);
+        assert_eq!(
+            (active.status, active.code),
+            (StatusCode::CONFLICT, "task_active")
+        );
+
+        let unavailable = ApiError::from_restart_error(TorrentTaskRestartError::SourceUnavailable);
+        assert_eq!(
+            (unavailable.status, unavailable.code),
+            (StatusCode::CONFLICT, "task_source_unavailable")
+        );
+
+        let failed =
+            ApiError::from_restart_error(TorrentTaskRestartError::StartFailed("broken".to_owned()));
+        assert_eq!(
+            (failed.status, failed.code),
+            (StatusCode::UNPROCESSABLE_ENTITY, "torrent_restart_failed")
+        );
+    }
+}

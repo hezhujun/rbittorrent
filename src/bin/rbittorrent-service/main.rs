@@ -1,0 +1,38 @@
+mod app;
+mod config;
+mod error;
+mod managed_sources;
+mod state;
+mod torrents;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = config::parse_arguments(std::env::args().skip(1), &std::env::current_dir()?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let download_directory = config::prepare_download_directory(&config.download_directory).await?;
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let torrent_manager = rbittorrent::task_manager::TorrentTaskManager::new();
+    let state = state::AppState::new(torrent_manager.clone(), download_directory);
+    state.restore_managed_tasks().await?;
+    state.managed_sources.cleanup_orphaned_uploads().await?;
+    axum::serve(listener, app::router(state))
+        .with_graceful_shutdown(shutdown_signal(torrent_manager))
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal(torrent_manager: rbittorrent::task_manager::TorrentTaskManager) {
+    let _ = tokio::signal::ctrl_c().await;
+    for (id, error) in torrent_manager.stop_all().await {
+        eprintln!("failed to stop torrent task {id}: {error}");
+    }
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        torrent_manager.wait_for_all_terminal(),
+    )
+    .await
+    .is_err()
+    {
+        eprintln!("timed out waiting for torrent tasks to stop");
+    }
+}

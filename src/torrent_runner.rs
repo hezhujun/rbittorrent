@@ -131,6 +131,14 @@ pub struct V2TorrentRunResult {
     pub file_manager: V2FileManager,
 }
 
+#[derive(Debug)]
+pub(crate) struct V2SharedRunResult {
+    pub(crate) identity: TorrentIdentity,
+    pub(crate) selected_tracker: String,
+    pub(crate) peer_stats: Vec<(PeerInfo, PeerSessionStats)>,
+    pub(crate) outbound_failures: Vec<OutboundPeerFailure>,
+}
+
 impl PreparedV2Torrent {
     pub fn tracker_request(
         &self,
@@ -188,7 +196,58 @@ pub async fn run_prepared_v2_torrent<C: TrackerHttpClient>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
+    prepared: PreparedV2Torrent,
+    super_seed: bool,
+    tracker: &TrackerManager<C>,
+    dht_runtime: Option<&DhtRuntimeHandle>,
+    routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
+    connector: &OutboundPeerConnector,
+    local_peer_id: [u8; 20],
+    listen_port: u16,
+    tracker_source_ips: &[std::net::IpAddr],
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_message_length: usize,
+) -> Result<V2TorrentRunResult, Box<dyn Error>> {
+    let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
+        prepared.file_manager.checkpoint_copy(),
+    )));
+    let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+    let result = run_prepared_v2_torrent_with_shared_state(
+        prepared,
+        Arc::clone(&shared),
+        shutdown,
+        super_seed,
+        tracker,
+        dht_runtime,
+        routed_inbound,
+        connector,
+        local_peer_id,
+        listen_port,
+        tracker_source_ips,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        max_message_length,
+    )
+    .await?;
+    let shared = Arc::try_unwrap(shared).map_err(|_| "v2 shared download state is still in use")?;
+    let file_manager = shared.into_inner().file_manager;
+    Ok(V2TorrentRunResult {
+        identity: result.identity,
+        selected_tracker: result.selected_tracker,
+        peer_stats: result.peer_stats,
+        outbound_failures: result.outbound_failures,
+        file_manager,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClient>(
     mut prepared: PreparedV2Torrent,
+    shared: Arc<tokio::sync::Mutex<SharedV2DownloadState>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
     super_seed: bool,
     tracker: &TrackerManager<C>,
     dht_runtime: Option<&DhtRuntimeHandle>,
@@ -201,7 +260,13 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     handshake_timeout: Duration,
     message_timeout: Duration,
     max_message_length: usize,
-) -> Result<V2TorrentRunResult, Box<dyn Error>> {
+) -> Result<V2SharedRunResult, Box<dyn Error>> {
+    let TorrentIdentity::V2(prepared_info_hash) = prepared.identity else {
+        return Err("prepared pure v2 torrent has a v1 identity".into());
+    };
+    if shared.lock().await.file_manager.info_hash != prepared_info_hash {
+        return Err("shared v2 state identity does not match prepared torrent".into());
+    }
     if super_seed && prepared.file_manager.left != 0 {
         return Err("super-seed mode requires a complete torrent".into());
     }
@@ -288,9 +353,6 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
         .cloned()
         .chain(started_trackers.iter().cloned())
         .collect::<Vec<_>>();
-    let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
-        prepared.file_manager,
-    )));
     shared
         .lock()
         .await
@@ -358,6 +420,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                     &verified,
                     allow_pex,
                 );
+                let outbound = async move { outbound.await.map_err(|error| error.to_string()) };
                 tokio::pin!(outbound);
                 let routed = if let Some(receiver) = routed_inbound.as_deref_mut() {
                     tokio::select! {
@@ -371,7 +434,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                                 }
                                 Err(error) => outbound_failures.push(OutboundPeerFailure {
                                     peer: peer.clone(),
-                                    error: error.to_string(),
+                                    error,
                                 }),
                             }
                             None
@@ -392,7 +455,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                         }
                         Err(error) => outbound_failures.push(OutboundPeerFailure {
                             peer: peer.clone(),
-                            error: error.to_string(),
+                            error,
                         }),
                     }
                     None
@@ -417,6 +480,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                         allow_pex,
                     )
                     .await
+                    .map_err(|error| error.to_string())
                     {
                         Ok((address, handshake, session)) => {
                             ready_sender
@@ -430,7 +494,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                         }
                         Err(error) => outbound_failures.push(OutboundPeerFailure {
                             peer: inbound_peer,
-                            error: error.to_string(),
+                            error,
                         }),
                     }
                 }
@@ -460,13 +524,13 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                                 };
                                 match prepare_routed_v2_peer_session(
                                     routed, config, listen_port, local_dht_port, &verified, allow_pex,
-                                ).await {
+                                ).await.map_err(|error| error.to_string()) {
                                     Ok((address, handshake, session)) => ready_sender
                                         .send((address, handshake, session)).await
                                         .map_err(|_| "v2 ready session receiver is closed")?,
                                     Err(error) => outbound_failures.push(OutboundPeerFailure {
                                         peer: inbound_peer,
-                                        error: error.to_string(),
+                                        error,
                                     }),
                                 }
                             }
@@ -510,6 +574,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                 match tracker
                     .request_tiers(&mut tiers, &refill_request, &mut tex_started)
                     .await
+                    .map_err(|error| error.to_string())
                 {
                     Ok((_tracker, TrackerResponse::Success(success))) => {
                         shared.lock().await.promote_tex_tracker(&candidate)?;
@@ -594,6 +659,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                                 allow_pex,
                             )
                             .await
+                            .map_err(|error| error.to_string())
                             {
                                 Ok((address, handshake, session)) => {
                                     ready_sender
@@ -607,7 +673,7 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                                 }
                                 Err(error) => outbound_failures.push(OutboundPeerFailure {
                                     peer: inbound_peer,
-                                    error: error.to_string(),
+                                    error,
                                 }),
                             }
                             continue;
@@ -622,12 +688,22 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
     };
 
     let feed_with_shutdown = async {
-        let result = feed_sessions.await;
+        let mut stopped = false;
+        let result = tokio::select! {
+            result = feed_sessions => result,
+            () = wait_for_v2_shutdown(&mut shutdown) => {
+                stopped = true;
+                Ok((None, Vec::new()))
+            }
+        };
         stop_sessions.send_replace(true);
         result
+            .map(|result| (result, stopped))
+            .map_err(|error| error.to_string())
     };
     let (feed_result, session_results) = tokio::join!(feed_with_shutdown, scheduler);
-    let (selected_tracker, mut outbound_failures) = feed_result?;
+    let ((selected_tracker, mut outbound_failures), stopped) =
+        feed_result.map_err(std::io::Error::other)?;
     let session_results = session_results.map_err(std::io::Error::other)?;
     let mut peer_stats = Vec::new();
     for result in session_results {
@@ -641,29 +717,35 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
             Err(error) => outbound_failures.push(OutboundPeerFailure { peer, error }),
         }
     }
-    let shared = Arc::try_unwrap(shared).map_err(|_| "v2 shared download state is still in use")?;
-    let shared = shared.into_inner();
-    let file_manager = shared.file_manager;
-    if file_manager.left > 0 {
+    let (uploaded, downloaded, left, partial_seed) = {
+        let shared = shared.lock().await;
+        (
+            shared.file_manager.uploaded,
+            shared.file_manager.downloaded,
+            shared.file_manager.left,
+            shared.file_manager.file().is_partial_seed(),
+        )
+    };
+    if !stopped && left > 0 {
         return Err(format!(
             "v2 download stopped with {} bytes left after {} peer failures",
-            file_manager.left,
+            left,
             outbound_failures.len()
         )
         .into());
     }
-    if !prepared.tracker_tiers.is_empty() {
+    if !stopped && !prepared.tracker_tiers.is_empty() {
         let mut completed = TrackerRequestParam {
             info_hash: identity.wire_info_hash(),
             peer_id: local_peer_id,
             ip: None,
             port: listen_port,
-            uploaded: file_manager.uploaded,
-            downloaded: file_manager.downloaded,
-            left: file_manager.left,
+            uploaded,
+            downloaded,
+            left,
             event: Some(TrackerAnnouncementEvent::Completed),
         };
-        completed.mark_partial_seed(file_manager.file().is_partial_seed());
+        completed.mark_partial_seed(partial_seed);
         if tracker_source_ips.is_empty() {
             tracker
                 .request_tiers(
@@ -683,13 +765,23 @@ pub async fn run_prepared_v2_torrent_with_super_seed<C: TrackerHttpClient>(
                 .await?;
         }
     }
-    Ok(V2TorrentRunResult {
+    Ok(V2SharedRunResult {
         identity,
         selected_tracker: selected_tracker.unwrap_or_else(|| "DHT".to_owned()),
         peer_stats,
         outbound_failures,
-        file_manager,
     })
+}
+
+async fn wait_for_v2_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 pub async fn discover_v2_peers_with_dht(
@@ -1413,14 +1505,16 @@ async fn prepare_torrent_with_discovery(
                     );
                 }
                 let discovery = MagnetDhtDiscovery::from_lookup(result.discovery);
-                let persistence =
-                    persist_dht_routing_snapshot(&handle, &runtime_data_manager).await;
-                let persistence6 =
-                    persist_dht_routing_snapshot6(&handle, &runtime_data_manager).await;
+                let persistence = persist_dht_routing_snapshot(&handle, &runtime_data_manager)
+                    .await
+                    .map_err(|error| error.to_string());
+                let persistence6 = persist_dht_routing_snapshot6(&handle, &runtime_data_manager)
+                    .await
+                    .map_err(|error| error.to_string());
                 drop(handle);
                 task.await?;
-                persistence?;
-                persistence6?;
+                persistence.map_err(std::io::Error::other)?;
+                persistence6.map_err(std::io::Error::other)?;
                 Some(discovery)
             }
             Some(DhtDiscoverySource::Shared(runtime)) => {
@@ -3188,6 +3282,160 @@ mod tests {
             restored.file_manager.metainfo.piece_layers[&pieces_root],
             piece_hashes
         );
+    }
+
+    #[tokio::test]
+    async fn shared_v2_runner_rejects_mismatched_state_before_networking() {
+        use crate::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
+        use crate::tracker::tracker_manager::TrackerManager;
+
+        let directory = tempfile::tempdir().unwrap();
+        let metainfo = MetainfoV2 {
+            announce: "http://tracker.example/announce".to_owned(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "mismatch".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: 1,
+                    pieces_root: Some([0x33; 32]),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let prepared = PreparedV2Torrent {
+            identity: TorrentIdentity::V2([0x11; 32]),
+            file_manager: V2FileManager::new(
+                V2FileItem::new(metainfo.clone(), [0x11; 32], directory.path().to_path_buf())
+                    .unwrap(),
+            ),
+            tracker_tiers: vec![vec!["http://tracker.example/announce".to_owned()]],
+            verified_metadata: Vec::new(),
+            initial_peers: Vec::new(),
+            started_trackers: HashSet::new(),
+            bootstrap_tracker: None,
+        };
+        let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
+            V2FileManager::new(
+                V2FileItem::new(metainfo, [0x22; 32], directory.path().to_path_buf()).unwrap(),
+            ),
+        )));
+        let tracker = TrackerManager::with_client(V2MockTrackerClient {
+            response: Vec::new(),
+            urls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+
+        let error = run_prepared_v2_torrent_with_shared_state(
+            prepared,
+            shared,
+            shutdown,
+            false,
+            &tracker,
+            None,
+            None,
+            &OutboundPeerConnector::tcp_only(),
+            [0x44; 20],
+            6881,
+            &[],
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "shared v2 state identity does not match prepared torrent"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_v2_runner_shutdown_interrupts_the_inbound_peer_wait() {
+        use crate::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
+        use crate::tracker::response::TrackerResponseSuccessInfo;
+        use crate::tracker::tracker_manager::TrackerManager;
+
+        let directory = tempfile::tempdir().unwrap();
+        let info_hash = [0x31; 32];
+        let metainfo = MetainfoV2 {
+            announce: "http://tracker.example/announce".to_owned(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "shutdown".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: 1,
+                    pieces_root: Some([0x32; 32]),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let file_manager = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, directory.path().to_path_buf()).unwrap(),
+        );
+        let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
+            file_manager.checkpoint_copy(),
+        )));
+        let prepared = PreparedV2Torrent {
+            identity: TorrentIdentity::V2(info_hash),
+            file_manager,
+            tracker_tiers: vec![vec!["http://tracker.example/announce".to_owned()]],
+            verified_metadata: Vec::new(),
+            initial_peers: Vec::new(),
+            started_trackers: HashSet::new(),
+            bootstrap_tracker: Some((
+                "http://tracker.example/announce".to_owned(),
+                TrackerResponse::Success(TrackerResponseSuccessInfo {
+                    interval: 60,
+                    peers: Vec::new(),
+                    external_ip: None,
+                }),
+            )),
+        };
+        let tracker = TrackerManager::with_client(V2MockTrackerClient {
+            response: Vec::new(),
+            urls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let (_inbound_sender, mut inbound) = tokio::sync::mpsc::channel(1);
+        let stop = async move {
+            tokio::task::yield_now().await;
+            shutdown_sender.send_replace(true);
+        };
+        let connector = OutboundPeerConnector::tcp_only();
+        let run = run_prepared_v2_torrent_with_shared_state(
+            prepared,
+            Arc::clone(&shared),
+            shutdown,
+            false,
+            &tracker,
+            None,
+            Some(&mut inbound),
+            &connector,
+            [0x44; 20],
+            6881,
+            &[],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1024,
+        );
+
+        let (result, ()) = tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::join!(run, stop)
+        })
+        .await
+        .expect("shutdown must interrupt the 30 second inbound wait");
+        assert!(result.is_ok());
+        assert_eq!(shared.lock().await.file_manager.left, 1);
     }
 
     #[tokio::test]

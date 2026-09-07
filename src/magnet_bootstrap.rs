@@ -222,7 +222,11 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
             .save_peers(magnet.info_hash, &cached_peers)
             .await?;
     }
-    let raw_info = match file_manager.load_metadata(magnet.info_hash).await? {
+    let cached_metadata = file_manager
+        .load_metadata(magnet.info_hash)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let raw_info = match cached_metadata {
         Some(raw_info) => {
             tracing::info!(
                 info_hash = %hex::encode(magnet.info_hash),

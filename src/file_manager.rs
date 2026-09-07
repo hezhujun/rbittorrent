@@ -168,6 +168,13 @@ impl V2FileManager {
         &self.file
     }
 
+    pub(crate) fn checkpoint_copy(&self) -> Self {
+        Self {
+            file: self.file.clone(),
+            state_path: self.state_path.clone(),
+        }
+    }
+
     pub async fn enable_persistence(
         &mut self,
         state_directory: impl AsRef<Path>,

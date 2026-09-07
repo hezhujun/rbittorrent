@@ -1,0 +1,144 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+pub(crate) const USAGE: &str =
+    "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>]";
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ServiceConfig {
+    pub(crate) listen: SocketAddr,
+    pub(crate) download_directory: PathBuf,
+}
+
+pub(crate) fn parse_arguments(
+    mut arguments: impl Iterator<Item = String>,
+    current_directory: &Path,
+) -> Result<ServiceConfig, String> {
+    let mut listen = "127.0.0.1:3000".parse::<SocketAddr>().unwrap();
+    let mut download_directory = current_directory.join("download");
+    let mut listen_seen = false;
+    let mut download_directory_seen = false;
+
+    while let Some(flag) = arguments.next() {
+        match flag.as_str() {
+            "--listen" if !listen_seen => {
+                listen = arguments
+                    .next()
+                    .ok_or(USAGE)?
+                    .parse()
+                    .map_err(|_| "--listen must be an IP address and port".to_owned())?;
+                if !listen.ip().is_loopback() {
+                    return Err(
+                        "--listen must use a loopback IP until authentication is available"
+                            .to_owned(),
+                    );
+                }
+                listen_seen = true;
+            }
+            "--download-directory" if !download_directory_seen => {
+                download_directory = PathBuf::from(arguments.next().ok_or(USAGE)?);
+                if download_directory.as_os_str().is_empty() {
+                    return Err("--download-directory must not be empty".to_owned());
+                }
+                download_directory_seen = true;
+            }
+            "--listen" => return Err("--listen may only be specified once".to_owned()),
+            "--download-directory" => {
+                return Err("--download-directory may only be specified once".to_owned());
+            }
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+
+    Ok(ServiceConfig {
+        listen,
+        download_directory,
+    })
+}
+
+pub(crate) async fn prepare_download_directory(path: &Path) -> std::io::Result<PathBuf> {
+    tokio::fs::create_dir_all(path).await?;
+    let absolute = tokio::fs::canonicalize(path).await?;
+    if !tokio::fs::metadata(&absolute).await?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download path is not a directory",
+        ));
+    }
+    Ok(absolute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<ServiceConfig, String> {
+        parse_arguments(
+            arguments.iter().map(|value| (*value).to_owned()),
+            Path::new("/work"),
+        )
+    }
+
+    #[test]
+    fn defaults_to_loopback_and_working_directory_download_folder() {
+        assert_eq!(
+            parse(&[]).unwrap(),
+            ServiceConfig {
+                listen: "127.0.0.1:3000".parse().unwrap(),
+                download_directory: PathBuf::from("/work/download"),
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_explicit_loopback_address_and_download_directory() {
+        assert_eq!(
+            parse(&["--listen", "[::1]:4100", "--download-directory", "/data"]).unwrap(),
+            ServiceConfig {
+                listen: "[::1]:4100".parse().unwrap(),
+                download_directory: PathBuf::from("/data"),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_non_loopback_missing_and_duplicate_values() {
+        assert!(
+            parse(&["--listen", "0.0.0.0:3000"])
+                .unwrap_err()
+                .contains("loopback")
+        );
+        assert_eq!(parse(&["--listen"]).unwrap_err(), USAGE);
+        assert!(
+            parse(&["--download-directory", "one", "--download-directory", "two"])
+                .unwrap_err()
+                .contains("only be specified once")
+        );
+        assert!(
+            parse(&["--download-directory", ""])
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+    }
+
+    #[tokio::test]
+    async fn prepares_missing_download_directory_as_an_absolute_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let requested = root.path().join("nested/downloads");
+
+        let prepared = prepare_download_directory(&requested).await.unwrap();
+
+        assert!(prepared.is_absolute());
+        assert!(prepared.is_dir());
+        assert_eq!(prepared, requested.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn rejects_download_path_that_is_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("download");
+        tokio::fs::write(&file, b"not a directory").await.unwrap();
+
+        assert!(prepare_download_directory(&file).await.is_err());
+    }
+}

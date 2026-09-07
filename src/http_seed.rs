@@ -140,7 +140,10 @@ pub async fn download_from_http_seeds(
         for seed_url in seed_urls {
             for attempt in 0..3 {
                 let url = build_http_seed_url(seed_url, info_hash, piece_index_wire)?;
-                match fetch_piece(client, url, expected_length).await {
+                let response = fetch_piece(client, url, expected_length)
+                    .await
+                    .map_err(|error| error.to_string());
+                match response {
                     Ok(HttpSeedResponse::Piece(piece)) => {
                         match verify_http_seed_piece(file, hybrid_v2, piece_index_wire, piece) {
                             Ok(piece) => {

@@ -1,0 +1,444 @@
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+};
+use rbittorrent::task_manager::{
+    TorrentTaskRemoveError, TorrentTaskSnapshot, TorrentTaskSourceType, TorrentTaskStatus,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+#[derive(Deserialize)]
+pub(crate) struct AddTorrentRequest {
+    source: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AddTorrentResponse {
+    id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TorrentSummary {
+    id: String,
+    name: String,
+    status: TorrentStatus,
+    total_bytes: u64,
+    downloaded_bytes: u64,
+    uploaded_bytes: u64,
+    left_bytes: u64,
+    download_bytes_per_second: u64,
+    upload_bytes_per_second: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_retry_at: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TorrentDetail {
+    #[serde(flatten)]
+    summary: TorrentSummary,
+    started_at: u64,
+    download_path: Option<String>,
+    source_type: TorrentTaskSourceType,
+    verified_pieces: usize,
+    selected_pieces: usize,
+}
+
+impl From<TorrentTaskSnapshot> for TorrentDetail {
+    fn from(snapshot: TorrentTaskSnapshot) -> Self {
+        Self {
+            started_at: snapshot.started_at,
+            download_path: snapshot.download_path.clone(),
+            source_type: snapshot.source_type,
+            verified_pieces: snapshot.verified_pieces,
+            selected_pieces: snapshot.selected_pieces,
+            summary: snapshot.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TorrentStatus {
+    ResolvingMetadata,
+    WaitingForRetry,
+    Running,
+    Stopping,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+impl From<TorrentTaskSnapshot> for TorrentSummary {
+    fn from(snapshot: TorrentTaskSnapshot) -> Self {
+        let (status, error, retry_attempt, next_retry_at) = match snapshot.status {
+            TorrentTaskStatus::ResolvingMetadata => {
+                (TorrentStatus::ResolvingMetadata, None, None, None)
+            }
+            TorrentTaskStatus::WaitingForRetry {
+                attempt,
+                next_retry_at,
+                last_error,
+            } => (
+                TorrentStatus::WaitingForRetry,
+                Some(last_error),
+                Some(attempt),
+                Some(next_retry_at),
+            ),
+            TorrentTaskStatus::Running => (TorrentStatus::Running, None, None, None),
+            TorrentTaskStatus::Stopping => (TorrentStatus::Stopping, None, None, None),
+            TorrentTaskStatus::Stopped => (TorrentStatus::Stopped, None, None, None),
+            TorrentTaskStatus::Completed => (TorrentStatus::Completed, None, None, None),
+            TorrentTaskStatus::Failed { error } => (TorrentStatus::Failed, Some(error), None, None),
+        };
+        Self {
+            id: snapshot.id,
+            name: snapshot.name,
+            status,
+            total_bytes: snapshot.total_bytes,
+            downloaded_bytes: snapshot.downloaded_bytes,
+            uploaded_bytes: snapshot.uploaded_bytes,
+            left_bytes: snapshot.left_bytes,
+            download_bytes_per_second: snapshot.download_bytes_per_second,
+            upload_bytes_per_second: snapshot.upload_bytes_per_second,
+            error,
+            retry_attempt,
+            next_retry_at,
+        }
+    }
+}
+
+pub(crate) async fn list_torrents(State(state): State<AppState>) -> Json<Vec<TorrentSummary>> {
+    let torrents = state
+        .torrent_manager
+        .list()
+        .await
+        .into_iter()
+        .map(TorrentSummary::from)
+        .collect();
+    Json(torrents)
+}
+
+pub(crate) async fn get_torrent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TorrentDetail>, ApiError> {
+    let snapshot = state
+        .torrent_manager
+        .get(&id)
+        .await
+        .ok_or_else(ApiError::task_not_found)?;
+    Ok(Json(TorrentDetail::from(snapshot)))
+}
+
+pub(crate) async fn add_torrent(
+    State(state): State<AppState>,
+    Json(request): Json<AddTorrentRequest>,
+) -> Result<(StatusCode, Json<AddTorrentResponse>), ApiError> {
+    if request.source.trim().is_empty() {
+        return Err(ApiError::invalid_source());
+    }
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    let id = state
+        .torrent_manager
+        .add_torrent(request.source, state.download_directory)
+        .await
+        .map_err(ApiError::torrent_start_failed)?;
+    Ok((StatusCode::CREATED, Json(AddTorrentResponse { id })))
+}
+
+pub(crate) async fn upload_torrent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<AddTorrentResponse>), ApiError> {
+    let is_torrent = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case("application/x-bittorrent")
+        });
+    if !is_torrent {
+        return Err(ApiError::unsupported_media_type("application/x-bittorrent"));
+    }
+    if body.is_empty() {
+        return Err(ApiError::invalid_torrent_file(
+            "torrent file must not be empty".to_owned(),
+        ));
+    }
+    let document = rbittorrent::metainfo::MetainfoDocument::parse(&body)
+        .map_err(|error| ApiError::invalid_torrent_file(error.to_string()))?;
+    let is_v2 = matches!(
+        &document,
+        rbittorrent::metainfo::MetainfoDocument::V2 { .. }
+    );
+    let name = match &document {
+        rbittorrent::metainfo::MetainfoDocument::V1 { metainfo, .. } => metainfo.info.name.clone(),
+        rbittorrent::metainfo::MetainfoDocument::V2 { metainfo, .. } => metainfo.info.name.clone(),
+        rbittorrent::metainfo::MetainfoDocument::Hybrid { metainfo_v1, .. } => {
+            metainfo_v1.info.name.clone()
+        }
+    };
+    let persistent_id = document.identity().persistent_id();
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    let uploads = state.download_directory.join(".rbittorrent/uploads");
+    tokio::fs::create_dir_all(&uploads)
+        .await
+        .map_err(|error| ApiError::torrent_start_failed(error.to_string()))?;
+    let file_name = format!("{}.torrent", hex::encode(Sha256::digest(&body)));
+    let path = uploads.join(&file_name);
+    tokio::fs::write(&path, &body)
+        .await
+        .map_err(|error| ApiError::torrent_start_failed(error.to_string()))?;
+    let relative_path = format!("uploads/{file_name}");
+    let previous_source = state
+        .managed_sources
+        .replace(persistent_id.clone(), relative_path.clone())
+        .await
+        .map_err(|error| ApiError::managed_source_failed(error.to_string()))?;
+    let source = path.to_string_lossy().into_owned();
+    let start = state
+        .torrent_manager
+        .add_torrent_file(
+            persistent_id.clone(),
+            name,
+            source,
+            state.download_directory,
+            is_v2,
+        )
+        .await;
+    let id = match start {
+        Ok(id) => id,
+        Err(error) => {
+            state
+                .managed_sources
+                .rollback_replace(&persistent_id, &relative_path, previous_source)
+                .await
+                .map_err(|rollback_error| {
+                    ApiError::managed_source_failed(format!(
+                        "torrent start failed: {error}; managed source rollback failed: {rollback_error}"
+                    ))
+                })?;
+            return Err(ApiError::torrent_start_failed(error));
+        }
+    };
+    Ok((StatusCode::CREATED, Json(AddTorrentResponse { id })))
+}
+
+pub(crate) async fn stop_torrent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    require_json_content_type(&headers)?;
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    state
+        .torrent_manager
+        .stop(&id)
+        .await
+        .map_err(ApiError::from_stop_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn stop_all_torrents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    require_json_content_type(&headers)?;
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    let errors = state.torrent_manager.stop_all().await;
+    if errors.is_empty() {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        let message = errors
+            .into_iter()
+            .map(|(id, error)| format!("{id}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(ApiError::stop_all_failed(message))
+    }
+}
+
+pub(crate) async fn restart_torrent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    require_json_content_type(&headers)?;
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    state
+        .torrent_manager
+        .restart(&id, state.download_directory)
+        .await
+        .map_err(ApiError::from_restart_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn restart_all_torrents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    require_json_content_type(&headers)?;
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    let errors = state
+        .torrent_manager
+        .restart_all(state.download_directory.clone())
+        .await;
+    if errors.is_empty() {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        let message = errors
+            .into_iter()
+            .map(|(id, error)| format!("{id}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(ApiError::restart_all_failed(message))
+    }
+}
+
+fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        Ok(())
+    } else {
+        Err(ApiError::unsupported_media_type("application/json"))
+    }
+}
+
+pub(crate) async fn remove_torrent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _managed_task_guard = state.managed_task_lock.lock().await;
+    let manager_removed = match state.torrent_manager.remove(&id).await {
+        Ok(()) => true,
+        Err(TorrentTaskRemoveError::NotFound) => false,
+        Err(error) => return Err(ApiError::from_remove_error(error)),
+    };
+    let artifacts_removed = state
+        .cleanup_removed_managed_task(&id)
+        .await
+        .map_err(|error| ApiError::managed_source_failed(error.to_string()))?;
+    if manager_removed || artifacts_removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::task_not_found())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_task_uses_stable_status_and_separate_error() {
+        let summary = TorrentSummary::from(TorrentTaskSnapshot {
+            id: "example".to_owned(),
+            name: "example.iso".to_owned(),
+            status: TorrentTaskStatus::Failed {
+                error: "peer connection failed".to_owned(),
+            },
+            total_bytes: 100,
+            downloaded_bytes: 40,
+            uploaded_bytes: 7,
+            left_bytes: 60,
+            download_bytes_per_second: 11,
+            upload_bytes_per_second: 3,
+            started_at: 1_700_000_000,
+            download_path: Some("/downloads/example.iso".to_owned()),
+            source_type: TorrentTaskSourceType::TorrentFile,
+            verified_pieces: 0,
+            selected_pieces: 1,
+        });
+
+        assert_eq!(
+            serde_json::to_value(summary).unwrap(),
+            serde_json::json!({
+                "id": "example",
+                "name": "example.iso",
+                "status": "failed",
+                "totalBytes": 100,
+                "downloadedBytes": 40,
+                "uploadedBytes": 7,
+                "leftBytes": 60,
+                "downloadBytesPerSecond": 11,
+                "uploadBytesPerSecond": 3,
+                "error": "peer connection failed"
+            })
+        );
+    }
+
+    #[test]
+    fn resolving_metadata_task_has_stable_status_without_error() {
+        let summary = TorrentSummary::from(TorrentTaskSnapshot {
+            id: "000102".to_owned(),
+            name: "Learning Torrent".to_owned(),
+            status: TorrentTaskStatus::ResolvingMetadata,
+            total_bytes: 0,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            left_bytes: 0,
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 0,
+            started_at: 1_700_000_000,
+            download_path: None,
+            source_type: TorrentTaskSourceType::Magnet,
+            verified_pieces: 0,
+            selected_pieces: 0,
+        });
+
+        assert_eq!(
+            serde_json::to_value(summary).unwrap()["status"],
+            "resolving_metadata"
+        );
+    }
+
+    #[test]
+    fn waiting_retry_task_exposes_schedule_and_last_error() {
+        let summary = TorrentSummary::from(TorrentTaskSnapshot {
+            id: "000102".to_owned(),
+            name: "Learning Torrent".to_owned(),
+            status: TorrentTaskStatus::WaitingForRetry {
+                attempt: 2,
+                next_retry_at: 1_700_000_060,
+                last_error: "early eof".to_owned(),
+            },
+            total_bytes: 0,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            left_bytes: 0,
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 0,
+            started_at: 1_700_000_000,
+            download_path: None,
+            source_type: TorrentTaskSourceType::Magnet,
+            verified_pieces: 0,
+            selected_pieces: 0,
+        });
+
+        let value = serde_json::to_value(summary).unwrap();
+        assert_eq!(value["status"], "waiting_for_retry");
+        assert_eq!(value["retryAttempt"], 2);
+        assert_eq!(value["nextRetryAt"], 1_700_000_060_u64);
+        assert_eq!(value["error"], "early eof");
+    }
+}

@@ -19,6 +19,8 @@
 7. 协议字段必须区分“原始字节”和“文本”；哈希、peer id、pieces、wire payload 不得经过 UTF-8 或 URL 文本往返。
 8. 每个新 BEP 开始实现前，先从合适的已验证基线新建独立分支；分支使用 `bepNN` 命名（例如 `bep03`、`bep20`），不要直接在其他 BEP 的分支上混入实现。
 
+Magnet metadata peer 在缓存、显式参数、Tracker 与 DHT 来源合并后必须经过统一 endpoint 过滤；零端口、IP 未指定地址、IPv4 广播地址和 IPv4/IPv6 多播地址不得进入连接尝试或写回 peer cache。域名以及公网、局域网、loopback 和 IPv6 单播地址保持可用。
+
 ## 协议资料
 
 - 本地资料目录：`/home/user/Documents/obsidian/BitTorrent/BEPs`
@@ -68,6 +70,62 @@ BEP 22 Local Tracker Discovery 已在 `bep22` 完成。显式 `--local-tracker-d
 BEP 25 Alternate Cache Discovery 已在 `bep25` 完成。启用本地 Tracker发现时，只有 BEP 22 的 SRV 路径全部无结果才逐级查询 `bittorrent-tracker.<domain>` A/AAAA；首个命中主机名转为普通 HTTP Tracker并复用相同 announce 生命周期。客户端外部地址仍要求公网单播，ISP 缓存地址允许位于内网；private、全局注册表、TEX 和 metainfo 隔离规则保持不变。完整默认回归现有 1181 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。
 
 统一调度 inbound 和 outbound session 的入口及结果类型分别命名为 `run_peer_service`、`PeerServiceResult`；`run_inbound_peer_service` 仅保留为面向 inbound/initial sessions 的便捷包装。
+
+程序入口开始拆分为 CLI 与 service 两种形态：现有 CLI 专属模块集中在 `src/bin/rbittorrent/`，可复用的下载、协议、任务管理和持久化代码继续保留在 library crate。`src/bin/rbittorrent-service/` 已提供默认仅监听 `127.0.0.1:3000` 的 Axum 骨架，通过 `AppState` 持有 `TorrentTaskManager`，并提供健康检查、任务列表、单任务详情、使用 service 统一下载目录的任务添加、停止任务以及移除终态任务记录 API；列表和详情复用同一个包含名称、字节统计和速度的 DTO，前端进度必须由 `left` 与 `total` 推导，不能把累计流量 `downloaded` 当作唯一完成字节。移除操作只接受 stopped/completed/failed，并删除 manager 记录、受管 source 映射和 v1/v2 恢复状态；下载得到的内容文件始终保留，running/stopping 必须返回类型化冲突。Manager 记录已消失但同 ID 恢复元数据尚存时，重复 DELETE 必须继续清理并返回成功；完全无记录和元数据才返回 404。后续 API 必须继续复用 manager，不得复制 torrent lifecycle，未加入认证前不得默认监听非 loopback 地址，也不得允许请求直接选择任意服务端下载路径；Web 错误映射必须依赖 manager 的类型化错误，不得匹配错误文案。
+
+前端位于独立的 `web/` 工程，使用 React/TypeScript 与 Vite/Vinext；开发服务器固定在 `127.0.0.1:5173`，并将 `/api` 代理到本地 service 的 `127.0.0.1:3000`。前端测试使用独立 `vitest.config.ts`，避免加载 Cloudflare/Vinext 生产插件；每个小步骤必须同时通过 `npm test`、`npm run lint`、`npm run typecheck`，阶段收尾再执行生产 `npm run build`，不能用运行时测试代替 TypeScript 编译检查。服务器响应必须先做运行时形状校验，连接失败、非 2xx 或错误 payload 都按离线/错误状态处理。Torrent 列表进度使用 `(totalBytes - min(leftBytes, totalBytes)) / totalBytes`，不能使用可能因重试而超过总大小的累计 `downloadedBytes`；零字节任务只有 completed 且 left 为零时显示 100%。添加任务只向 service 发送规范化后的 `source`，下载目录继续由 service 控制；成功后应刷新列表。停止操作只对 running 状态开放，task ID 必须作为单个 URL path segment 编码，成功后刷新列表，失败优先显示 service 的结构化错误消息。stopped/completed/failed 任务提供两次点击确认的 Remove 操作；第二次确认旁必须向普通视觉用户明确说明任务状态会删除而下载内容保留，不能只把该信息放在 `aria-label`。列表仅在存在 running/stopping 任务时以 2 秒间隔轮询，必须在上次请求完成后再安排下一次并在组件卸载时清理；全部终态或空列表停止轮询。单任务详情按用户展开动作懒加载并复用列表基础字段校验，不得在每轮列表刷新时为每项额外发送详情请求；`startedAt` 是 manager 登记任务时记录的 Unix 秒时间戳，`downloadPath` 由任务 `dir_path` 与 torrent name 组合，两者只由详情 DTO 暴露且均为只读。`sourceType` 在 manager 接收原始 source 时分类为 magnet/http/torrent_file；没有原始 source 的低层启动明确使用 unknown。详情的 verified/selected piece 计数只统计用户选中集合；peer 活跃数仍只存在 runner 内部 watch 通道，未建立可靠共享快照前不得复制计数器。ETA 仅由当前 `leftBytes / downloadBytesPerSecond` 向上取整推导，剩余为零显示 Done，速度为零显示未知，不作为持久化状态。全局汇总从同一列表快照派生；任务总数包含所有状态，活动数及总速度只累计 running/stopping，避免终态残留速度污染统计。All/Active/Stopped/Completed/Failed 筛选只改变可见行，不得改变完整列表汇总或基于完整列表的轮询判定；名称/任务 ID 搜索先 trim 并统一小写，再与状态筛选组合，同样只作用于可见数组。可见数组可按 service/name/progress/speed 排序，排序必须复制数组；名称升序，进度和下载速度降序，同值按 ID 保持确定顺序。
+
+状态筛选器显示的数量必须从完整任务快照派生，不受当前筛选、搜索词或排序影响；Active 数量与筛选规则一致，同时包含 running 和 stopping。该显示不得新增一份可漂移的 React 状态。
+
+任务行显示的有效完成字节与进度百分比必须复用同一套 `total - min(left, total)` 计算；`downloadedBytes` 是包含失败重试的累计网络流量，只能作为详情统计，不能作为有效完成量。
+
+任务列表的 `Reset view` 只恢复客户端筛选、搜索和排序默认值，不得触发任务状态变更或额外 API 请求；纯空白搜索仍视为默认状态。
+
+`Remaining bytes` 排序使用 `leftBytes` 降序；与其他非 service 排序相同，主键相等时必须按 task ID 升序，避免轮询刷新造成不确定重排。
+
+顶部 `Remaining` 从完整任务快照累计每项 `min(leftBytes, totalBytes)`，包含终态任务且不受可见列表控制；速度汇总仍只包含 running/stopping，二者不得复用同一状态过滤条件。
+
+顶部 `Overall` 必须按完整快照的字节总量加权，不能平均每项百分比；空列表为 0%，只有非空且全部 completed 的零字节任务集合为 100%。
+
+浏览器文件 input 的 `accept` 只提供选择提示，不是校验边界；选择文件时应立即复用上传前的 `.torrent` 扩展名、非空和 4 MiB 上限校验，非法选择清空 input，真正发请求前仍必须再次校验。
+
+添加表单在空白 source 或没有有效文件时应禁用对应提交按钮；请求期间锁定两条入口，但 source/file 提交模式必须分开表达以显示准确的进行中文案。底层请求函数仍必须自行校验输入。
+
+Service 创建的任务会在 manager 内私下保留原始 source，以支持终态任务在同一进程内 restart；source 不得进入快照或 Web API。Restart 必须复用统一 prepare/start 与已有恢复清单，不能复制下载 lifecycle；活动任务、无 source 的低层任务和重新准备失败分别使用类型化错误。Service 收到 Ctrl-C 后必须先对全部 running 任务复用 Stop 的 checkpoint/shutdown 流程，并在有界时间内等待活动任务进入终态，再允许 Tokio runtime 退出。Service 的监听地址和统一下载目录由独立配置模块解析；未实现认证前，即使显式传参也只接受 IPv4/IPv6 loopback 地址。下载目录必须在 bind 前创建并规范化为绝对目录，路径错误不得延迟到首次添加任务。Web 可通过只读 settings API 展示统一下载根目录，但不得在线修改 service 文件系统配置。浏览器上传的 torrent 必须先受 body 大小限制并完成严格 metainfo 解析，再保存到 service 管理的隐藏目录；后续启动仍调用 manager，不能新增旁路 lifecycle。
+
+批量停止 API 为 `POST /api/v1/torrents/stop`，必须要求 JSON Content-Type，并在共享任务身份锁内调用 Manager `stop_all()`；没有 running 任务时幂等返回 204，任何 checkpoint/shutdown 失败必须带 task ID 聚合为类型化 `stop_all_failed`，不得报告全部成功。
+
+Web `Stop all` 只由完整列表是否包含 running/stopping 决定显示，不得受当前筛选或搜索影响；请求期间禁止重复点击，成功刷新 workspace，失败优先显示 service 的结构化错误。
+
+Manager `restart_all` 只选择 stopped/failed，completed 不批量重新做种；必须在短锁内复制并排序 ID，释放任务 mutex 后才逐项 await 既有 `restart()`。并发导致的 Active 表示任务已被恢复，可忽略；其他错误必须保留 task ID 返回。
+
+批量恢复 API 为 `POST /api/v1/torrents/restart`，必须要求 JSON Content-Type，并在共享 Web 身份变更锁内调用 Manager `restart_all()`；无候选时幂等返回 204，失败按 task ID 聚合为类型化 `restart_all_failed`。
+
+Web 批量恢复按钮命名为 `Restart interrupted`，只由完整列表的 stopped/failed 决定显示，completed 不属于候选；请求期间禁止重复点击，成功刷新 workspace，失败显示结构化 service 错误。
+
+Web 的 Stop all 与 Restart interrupted 必须共享父级 pending 状态；任一批量请求期间同时禁用另一个批量按钮和手动 Refresh，成功或失败都释放该状态。service 共享身份锁仍是最终并发正确性边界。
+
+批量请求 pending 时，任务行的 Stop/Restart/Remove 也必须禁用；Details 是只读请求，可以继续使用。mutation 组件必须通过显式 prop 接收该父级禁用状态。
+
+批量 Stop/Restart 返回错误时仍可能已有部分任务成功；Web 必须保留结构化错误并重新读取列表快照，不能只显示错误或假设零变更。刷新不得通过临时卸载错误所属组件而丢失提示；下一批操作或手动 Refresh 可清除旧错误。
+
+每个任务行必须共享独立 mutation pending：Stop/Restart/Remove 发请求期间禁用同一行的其他写操作，但不阻塞其他任务行和只读 Details。Remove 的首次确认不算在途请求；成功或失败都应先释放 pending 再通知刷新。
+
+任意单项 mutation pending 时必须反向禁用批量 Stop/Restart 和手动 Refresh。不同任务行允许并发，因此父级必须使用不会低于零的在途计数而非 boolean，直到所有行请求完成才解锁全局控件。
+
+Add 或任务 mutation 成功后必须通过刷新令牌/内部 reload 重新读取列表，不能用变化的 React `key` remount `TorrentList`；刷新应保留筛选、搜索、排序、已展开详情及其他仍在途操作的组件状态。
+
+Web 添加任何 source 时，service 必须先登记真实 `resolving_metadata` 任务并立即返回，不能让 HTTP 请求等待文件读取、HTTP 获取或网络元数据解析。magnet 使用 exact topic 中可验证的 info hash 作为稳定 ID；浏览器上传先完成请求体安全校验和 metainfo identity 解析，再以真实 ID 异步启动；尚不知道 identity 的本地路径和 HTTP URL 使用 source SHA-256 派生的 `pending-` ID，后台 prepare 成功后删除请求行并以真实 info-hash 任务替换，失败后原请求行转为 failed 并保留错误。Web 直接轮询 service 快照，不维护会随刷新丢失的客户端 pending 任务。magnet metadata 获取失败进入 `waiting_for_retry`，按 15 秒、1 分钟、5 分钟、15 分钟、30 分钟封顶自动重试，并暴露 attempt、next retry time 和最后错误；本地/HTTP metainfo 错误仍直接 failed。resolving/waiting 必须可被单项或批量 Stop 取消，停止后旧 worker 不得重新激活任务。
+
+待解析任务的持久化格式位于下载目录 `.rbittorrent/pending-tasks.json`，必须通过 `PendingTaskStore` 的同一异步写锁执行 read-modify-write，并使用临时文件加 rename 原子替换。记录包含 ID、临时名称、原始 source、source type、可选 v2 分派、created time，以及 resolving/waiting/stopped/failed 状态；原始 source 可能包含私有 tracker passkey，不得通过 Web API 或日志暴露。损坏 JSON 必须明确报错且不得静默覆盖。
+
+Web 添加任务同时支持文本 source 和本机 `.torrent` 文件；文件上传必须以 `application/x-bittorrent` 发送原始 bytes，前后端共同执行 4 MiB 上限，service 完成媒体类型检查和严格 metainfo 解析后才能写入受管隐藏目录并调用 manager。受管上传源只以 torrent ID 到隐藏目录相对路径的映射持久化，不能把可能含 passkey 的任意 magnet/HTTP URL 写入该注册表；注册表更新必须原子且并发安全。未实现认证与明确来源策略前不得为 loopback API 开放 CORS；所有改变状态的 POST 必须要求非 CORS-safelisted Content-Type，不能接受简单表单请求。所有真实 HTTP 请求的 Host 必须标识 localhost 或 IPv4/IPv6 loopback，防止 DNS rebinding 绕过仅监听本机的假设。
+
+Service 启动只恢复同时存在受管 source、对应 checkpoint 和实际上传文件的任务，状态固定为 stopped 且不得自动联网；受管相对路径必须拒绝绝对路径和目录逃逸。Manager 任务条目用 `V1 | V2` 状态枚举统一两种文件状态；纯 v2 恢复要求 `<id>.v2.json` 已存在，并复用本地 prepare 路径严格解析 source、加载状态及重验磁盘 piece，缺失 checkpoint 只跳过，损坏 checkpoint 明确中止启动。Manager 的 `start_v2_torrent` 已连接本地 prepare、共享 TCP/uTP listener、wire-hash route、共享状态 runner 与 shutdown；任务结束及登记失败都必须注销 route。统一 restart 会按已有任务的 `V1 | V2` 状态选择对应入口，不依赖 source 后缀或重新猜测协议版本。Web `.torrent` 上传在严格解析后按 `MetainfoDocument::V2` 分派到纯 v2 入口，v1/hybrid 保持原入口；媒体类型、4 MiB、Host、受管目录和 source 注册安全边界不变。上传写入受管 source 后若 Manager 同步拒绝启动，只能在注册表当前值仍等于本次写入值时恢复旧映射，不得覆盖并发请求的新值；内容寻址的上传文件此时保留，因为另一并发请求可能已读取或引用同一路径。Service 只在恢复完成且 HTTP 尚未开始监听的启动窗口清理 `uploads/` 中没有注册表引用的顶层普通 `.torrent` 文件；其他扩展名、目录和注册表引用文件一律保留，运行期间不得执行同一扫描以免与在途上传竞态。
+
+Web 与 service 的真实代理闭环使用 `tools/web-service-smoke.sh`。它固定占用 loopback `3000/5173`，使用临时下载目录、仓库 BEP 03 fixture 和 `tools/web-smoke-v2-fixture.mjs` 生成的 canonical pure-v2 fixture，覆盖 SSR 页内导航契约、非法上传 400、v1/v2 有效上传 201、failed 列表、service 重启后 stopped 冷恢复、Remove 204 及两类恢复状态清空。脚本必须在启动前用独占 TCP bind 探针确认两个端口空闲，占用时非零退出且不得请求、终止或复用已有 listener；退出时必须自动停止自己的子进程并删除临时目录。Service 必须先完成 `cargo build` 再直接运行 binary，确保脚本持有的 PID 就是接收 SIGINT 并执行优雅关闭的进程。桌面侧栏只提供已存在 section 的语义化页内链接；每个 `href="#name"` 必须有同名唯一 `id` 目标，键盘 focus 清晰，平滑滚动服从 reduced-motion 设置。760px 以下隐藏桌面 rail 时，必须显示复用相同目标的独立移动导航，不能让窄屏用户失去 section 入口。
+
+真实代理 smoke 还必须在空任务列表验证 collection stop/restart 的 JSON POST 均幂等返回 204，并验证缺少 JSON Content-Type 的批量写请求返回结构化 415；不得只依赖 Axum 内存 Router 测试证明前端代理可达。
 
 ## 完成一个小步骤的标准
 
