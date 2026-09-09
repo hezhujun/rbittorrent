@@ -105,6 +105,14 @@ export function hasLiveTorrents(torrents: TorrentSummary[]): boolean {
   );
 }
 
+export function torrentRefreshDelay(
+  torrents: TorrentSummary[],
+  addSubmissionPending: boolean,
+): number | null {
+  if (addSubmissionPending) return 250;
+  return hasLiveTorrents(torrents) ? 2_000 : null;
+}
+
 export function hasStoppableTorrents(torrents: TorrentSummary[]): boolean {
   return torrents.some(
     ({ status }) =>

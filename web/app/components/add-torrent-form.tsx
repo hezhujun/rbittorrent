@@ -12,8 +12,10 @@ type SubmissionState =
 
 export function AddTorrentForm({
   onAdded,
+  onSubmissionPendingChange,
 }: {
   onAdded: () => void;
+  onSubmissionPendingChange: (pending: boolean) => void;
 }) {
   const [source, setSource] = useState('');
   const [file, setFile] = useState<File>();
@@ -23,6 +25,7 @@ export function AddTorrentForm({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setState({ kind: 'submitting', mode: 'source' });
+    onSubmissionPendingChange(true);
     try {
       const taskId = await addTorrent(source);
       setSource('');
@@ -34,6 +37,8 @@ export function AddTorrentForm({
         kind: 'error',
         message,
       });
+    } finally {
+      onSubmissionPendingChange(false);
     }
   }
 
@@ -43,6 +48,7 @@ export function AddTorrentForm({
       return;
     }
     setState({ kind: 'submitting', mode: 'file' });
+    onSubmissionPendingChange(true);
     try {
       const taskId = await uploadTorrent(file);
       setFile(undefined);
@@ -52,6 +58,8 @@ export function AddTorrentForm({
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not upload torrent';
       setState({ kind: 'error', message });
+    } finally {
+      onSubmissionPendingChange(false);
     }
   }
 

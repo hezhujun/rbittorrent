@@ -9,6 +9,7 @@ import {
   filterTorrents,
   formatEta,
   hasLiveTorrents,
+  torrentRefreshDelay,
   hasStoppableTorrents,
   hasRestartableTorrents,
   hasTorrentViewOverrides,
@@ -196,6 +197,12 @@ describe('torrent presentation', () => {
 });
 
 describe('torrent polling', () => {
+  it('polls quickly while an add request may still be registering its task', () => {
+    expect(torrentRefreshDelay([], true)).toBe(250);
+    expect(torrentRefreshDelay([], false)).toBeNull();
+    expect(torrentRefreshDelay([runningTorrent], false)).toBe(2_000);
+  });
+
   it('continues while metadata is resolving or a task is running or stopping', () => {
     expect(hasLiveTorrents([{ ...runningTorrent, status: 'resolving_metadata' }])).toBe(true);
     expect(hasLiveTorrents([runningTorrent])).toBe(true);

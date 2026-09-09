@@ -11,6 +11,7 @@ import {
   formatByteRate,
   formatEta,
   hasLiveTorrents,
+  torrentRefreshDelay,
   hasStoppableTorrents,
   hasTorrentViewOverrides,
   hasRestartableTorrents,
@@ -35,12 +36,12 @@ type ListState =
   | { kind: 'ready'; torrents: TorrentSummary[] }
   | { kind: 'error' };
 
-const refreshIntervalMs = 2_000;
-
 export function TorrentList({
   externalRefreshKey,
+  addSubmissionPending,
 }: {
   externalRefreshKey: number;
+  addSubmissionPending: boolean;
 }) {
   const [state, setState] = useState<ListState>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
@@ -80,14 +81,16 @@ export function TorrentList({
         const torrents = await fetchTorrents();
         if (!active) return;
         setState({ kind: 'ready', torrents });
-        if (hasLiveTorrents(torrents)) {
-          timer = setTimeout(() => void load(true), refreshIntervalMs);
+        const refreshDelay = torrentRefreshDelay(torrents, addSubmissionPending);
+        if (refreshDelay !== null) {
+          timer = setTimeout(() => void load(true), refreshDelay);
         }
       } catch {
         if (!active) return;
         setState({ kind: 'error' });
-        if (retryAfterError) {
-          timer = setTimeout(() => void load(true), refreshIntervalMs);
+        if (retryAfterError || addSubmissionPending) {
+          const refreshDelay = addSubmissionPending ? 250 : 2_000;
+          timer = setTimeout(() => void load(true), refreshDelay);
         }
       }
     };
@@ -97,7 +100,7 @@ export function TorrentList({
       active = false;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [externalRefreshKey, reloadKey]);
+  }, [externalRefreshKey, reloadKey, addSubmissionPending]);
 
   const overview = state.kind === 'ready' ? summarizeTorrents(state.torrents) : undefined;
   const hasLive = state.kind === 'ready' && hasLiveTorrents(state.torrents);

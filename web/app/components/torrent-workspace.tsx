@@ -6,13 +6,18 @@ import { TorrentList } from './torrent-list';
 
 export function TorrentWorkspace() {
   const [refreshKey, setRefreshKey] = useState(0);
+  const [addSubmissionPending, setAddSubmissionPending] = useState(false);
 
   return (
     <>
       <AddTorrentForm
         onAdded={() => setRefreshKey((key) => key + 1)}
+        onSubmissionPendingChange={setAddSubmissionPending}
       />
-      <TorrentList externalRefreshKey={refreshKey} />
+      <TorrentList
+        externalRefreshKey={refreshKey}
+        addSubmissionPending={addSubmissionPending}
+      />
     </>
   );
 }
