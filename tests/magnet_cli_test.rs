@@ -599,6 +599,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
     let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
     let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let peer_address = peer_listener.local_addr().unwrap();
+    let (first_piece_announced, first_piece_announced_rx) = tokio::sync::oneshot::channel::<()>();
     let peer_task = tokio::spawn({
         let raw_info = raw_info.clone();
         async move {
@@ -690,6 +691,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
                     .unwrap(),
                 PeerMessage::Have { piece_index: 0 }
             );
+            first_piece_announced.send(()).unwrap();
             drop(first_stream);
 
             let (mut second_stream, _) = peer_listener.accept().await.unwrap();
@@ -773,6 +775,10 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
     })
     .await
     .expect("first CLI run did not persist its completed piece");
+    tokio::time::timeout(Duration::from_secs(2), first_piece_announced_rx)
+        .await
+        .expect("first CLI run did not announce its persisted piece")
+        .unwrap();
     first_child.kill().await.unwrap();
     first_child.wait().await.unwrap();
 

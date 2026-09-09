@@ -13,14 +13,144 @@ use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
-use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager, TrackerSleeper};
+use crate::tracker::tracker_manager::{
+    TrackerHttpClient, TrackerManager, TrackerSleeper, redact_tracker_error_text,
+    redact_tracker_url,
+};
 
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
 const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const TEX_CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const TRACKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const MAX_PENDING_OUTBOUND_PEERS: usize = 4096;
+const PENDING_OUTBOUND_PEERS_PER_SESSION: usize = 4;
+
+fn pending_outbound_peer_capacity(max_outbound_sessions: usize) -> usize {
+    max_outbound_sessions
+        .saturating_mul(PENDING_OUTBOUND_PEERS_PER_SESSION)
+        .clamp(1, MAX_PENDING_OUTBOUND_PEERS)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PeerBatchSendStatus {
+    Sent,
+    Shutdown,
+}
+
+async fn send_peer_batch_until_shutdown(
+    peer_batches: &tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    batch: Vec<PeerInfo>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    receiver_closed_error: &'static str,
+) -> Result<PeerBatchSendStatus, String> {
+    loop {
+        if *shutdown.borrow() {
+            return Ok(PeerBatchSendStatus::Shutdown);
+        }
+        let permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(PeerBatchSendStatus::Shutdown);
+                }
+                continue;
+            }
+            permit = peer_batches.reserve() => permit,
+        };
+        match permit {
+            Ok(permit) => {
+                if *shutdown.borrow() {
+                    return Ok(PeerBatchSendStatus::Shutdown);
+                }
+                permit.send(batch);
+                return Ok(PeerBatchSendStatus::Sent);
+            }
+            Err(_) if *shutdown.borrow() => return Ok(PeerBatchSendStatus::Shutdown),
+            Err(_) => return Err(receiver_closed_error.to_owned()),
+        }
+    }
+}
 
 fn tracker_replenishment_enabled(private: bool) -> bool {
     !private
+}
+
+fn clone_tracker_response(response: &TrackerResponse) -> TrackerResponse {
+    match response {
+        TrackerResponse::Success(success) => {
+            TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
+                interval: success.interval,
+                peers: success.peers.clone(),
+                external_ip: success.external_ip,
+            })
+        }
+        TrackerResponse::Failed(failure) => {
+            TrackerResponse::Failed(crate::tracker::response::TrackerResponseFailInfo {
+                fail_reason: failure.fail_reason.clone(),
+            })
+        }
+    }
+}
+
+async fn supervise_periodic_tracker<F, E>(
+    tracker_lifecycle: F,
+    fallback: TrackerResponse,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown_grace: Duration,
+) -> TrackerResponse
+where
+    F: std::future::Future<Output = Result<TrackerResponse, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(tracker_lifecycle);
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            result = &mut tracker_lifecycle => {
+                return match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "periodic tracker lifecycle failed; continuing peer lifecycle without periodic announces"
+                        );
+                        while !*shutdown.borrow() {
+                            if shutdown.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        fallback
+                    }
+                };
+            }
+        }
+    }
+
+    match tokio::time::timeout(shutdown_grace, &mut tracker_lifecycle).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %error,
+                "tracker shutdown announce failed; using previous tracker response"
+            );
+            fallback
+        }
+        Err(_) => {
+            tracing::warn!(
+                grace_millis = shutdown_grace.as_millis(),
+                "tracker shutdown grace expired; stopped announce was abandoned"
+            );
+            fallback
+        }
+    }
 }
 
 async fn forward_discovered_peers(
@@ -38,16 +168,16 @@ async fn forward_discovered_peers(
             }
             peer = discovered.recv() => match peer {
                 Some(peer) => {
-                    tokio::select! {
-                        biased;
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                return Ok(());
-                            }
-                        }
-                        sent = peer_batches.send(vec![peer]) => {
-                            sent.map_err(|_| "peer batch receiver was dropped".to_string())?;
-                        }
+                    if send_peer_batch_until_shutdown(
+                        &peer_batches,
+                        vec![peer],
+                        &mut shutdown,
+                        "peer batch receiver was dropped",
+                    )
+                    .await?
+                        == PeerBatchSendStatus::Shutdown
+                    {
+                        return Ok(());
                     }
                 }
                 None => return Ok(()),
@@ -84,23 +214,41 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                 let mut started = std::collections::HashSet::new();
                 let mut request = tracker_request.clone();
                 request.event = None;
-                let announce = tracker_manager
-                    .request_tiers(&mut tiers, &request, &mut started)
-                    .await
-                    .map_err(|error| error.to_string());
+                let announce = tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    announce = tracker_manager.request_tiers(&mut tiers, &request, &mut started) => {
+                        announce.map_err(|error| error.to_string())
+                    }
+                };
+                let tracker_label = redact_tracker_url(&candidate);
                 match announce {
                     Ok((_tracker, TrackerResponse::Success(success))) => {
                         shared.lock().await.promote_tex_tracker(&candidate)
                             .map_err(|error| error.to_string())?;
-                        if !success.peers.is_empty() {
-                            peer_batches.send(success.peers).await
-                                .map_err(|_| "peer batch receiver was dropped".to_owned())?;
+                        if !success.peers.is_empty()
+                            && send_peer_batch_until_shutdown(
+                                &peer_batches,
+                                success.peers,
+                                &mut shutdown,
+                                "peer batch receiver was dropped",
+                            )
+                            .await?
+                                == PeerBatchSendStatus::Shutdown
+                        {
+                            return Ok(());
                         }
                     }
                     Ok((_tracker, TrackerResponse::Failed(failure))) => {
-                        tracing::debug!(tracker = candidate, reason = failure.fail_reason, "TEX candidate rejected announce");
+                        let reason = redact_tracker_error_text(&failure.fail_reason, &candidate);
+                        tracing::debug!(tracker = %tracker_label, %reason, "TEX candidate rejected announce");
                     }
-                    Err(error) => tracing::debug!(tracker = candidate, %error, "TEX candidate announce failed"),
+                    Err(error) => tracing::debug!(tracker = %tracker_label, %error, "TEX candidate announce failed; candidate remains unverified"),
                 }
             }
         }
@@ -121,8 +269,19 @@ async fn forward_peer_batches(
                 }
             }
             batch = batches.recv() => match batch {
-                Some(batch) => peer_batches.send(batch).await
-                    .map_err(|_| "peer batch receiver was dropped".to_owned())?,
+                Some(batch) => {
+                    if send_peer_batch_until_shutdown(
+                        &peer_batches,
+                        batch,
+                        &mut shutdown,
+                        "peer batch receiver was dropped",
+                    )
+                    .await?
+                        == PeerBatchSendStatus::Shutdown
+                    {
+                        return Ok(());
+                    }
+                }
                 None => return Ok(()),
             }
         }
@@ -162,6 +321,121 @@ pub struct OutboundPeerFailure {
     pub error: String,
 }
 
+type PendingOutboundPeer = (PeerInfo, Option<std::net::SocketAddr>);
+
+struct PendingOutboundPeerBatches {
+    batches: std::collections::VecDeque<std::collections::VecDeque<PendingOutboundPeer>>,
+    endpoints: std::collections::HashSet<(String, u16)>,
+    len: usize,
+    capacity: usize,
+}
+
+struct OutboundConnectingGuard {
+    connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OutboundConnectingGuard {
+    fn new(connecting: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        connecting.store(false, std::sync::atomic::Ordering::Release);
+        Self { connecting }
+    }
+
+    fn set(&self, connecting: bool) {
+        self.connecting
+            .store(connecting, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for OutboundConnectingGuard {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+impl PendingOutboundPeerBatches {
+    fn new(capacity: usize) -> Self {
+        assert!(
+            capacity > 0,
+            "pending outbound peer capacity must be positive"
+        );
+        Self {
+            batches: std::collections::VecDeque::new(),
+            endpoints: std::collections::HashSet::new(),
+            len: 0,
+            capacity,
+        }
+    }
+
+    fn enqueue_batch(&mut self, candidates: Vec<PendingOutboundPeer>) -> usize {
+        let mut batch = std::collections::VecDeque::new();
+        let mut overflow = 0;
+        for candidate in candidates {
+            let endpoint = (candidate.0.ip.clone(), candidate.0.port);
+            if self.endpoints.contains(&endpoint) {
+                continue;
+            }
+            if self.len == self.capacity
+                && batch.is_empty()
+                && self.evict_from_longest_batch().is_some()
+            {
+                overflow += 1;
+            }
+            if self.len == self.capacity {
+                overflow += 1;
+                continue;
+            }
+            self.endpoints.insert(endpoint);
+            self.len += 1;
+            batch.push_back(candidate);
+        }
+        if !batch.is_empty() {
+            self.batches.push_back(batch);
+        }
+        overflow
+    }
+
+    fn evict_from_longest_batch(&mut self) -> Option<PendingOutboundPeer> {
+        let (index, _) = self
+            .batches
+            .iter()
+            .enumerate()
+            .max_by_key(|(_index, batch)| batch.len())?;
+        let candidate = self.batches.get_mut(index)?.pop_back()?;
+        if self.batches[index].is_empty() {
+            self.batches.remove(index);
+        }
+        self.len -= 1;
+        let endpoint = (candidate.0.ip.clone(), candidate.0.port);
+        self.endpoints.remove(&endpoint);
+        Some(candidate)
+    }
+
+    fn pop_next(&mut self) -> Option<PendingOutboundPeer> {
+        while let Some(mut batch) = self.batches.pop_front() {
+            let candidate = batch.pop_front();
+            if !batch.is_empty() {
+                self.batches.push_back(batch);
+            }
+            if let Some(candidate) = candidate {
+                self.len -= 1;
+                let endpoint = (candidate.0.ip.clone(), candidate.0.port);
+                self.endpoints.remove(&endpoint);
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PrivateTrackerScope {
     tracker: String,
@@ -177,20 +451,20 @@ async fn reduce_private_tracker_observations(
     generation: tokio::sync::watch::Sender<u64>,
     peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
+) -> Result<(), String> {
     loop {
         let observation = tokio::select! {
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    return;
+                    return Ok(());
                 }
                 continue;
             }
             observation = observations.recv() => observation,
         };
         let Some((tracker, peers)) = observation else {
-            return;
+            return Ok(());
         };
         let mut next = scope.borrow().clone();
         let switched = next.observe(tracker, &peers);
@@ -198,8 +472,16 @@ async fn reduce_private_tracker_observations(
             generation.send_replace(next.generation);
         }
         scope.send_replace(next);
-        if peer_batches.send(peers).await.is_err() {
-            return;
+        if send_peer_batch_until_shutdown(
+            &peer_batches,
+            peers,
+            &mut shutdown,
+            "outbound peer batch receiver is closed",
+        )
+        .await?
+            == PeerBatchSendStatus::Shutdown
+        {
+            return Ok(());
         }
     }
 }
@@ -232,6 +514,7 @@ impl PrivateTrackerScope {
     }
 }
 
+#[cfg(test)]
 async fn request_tracker_peers_if_below_target<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     tracker_tiers: &mut [Vec<String>],
@@ -241,12 +524,45 @@ async fn request_tracker_peers_if_below_target<C: TrackerHttpClient>(
     active_sessions: usize,
     target_sessions: usize,
 ) -> Result<Option<(String, Vec<PeerInfo>)>, Box<dyn Error>> {
+    request_tracker_peers_if_below_target_with_mode(
+        tracker_manager,
+        tracker_tiers,
+        started_trackers,
+        tracker_request,
+        tracker_source_ips,
+        false,
+        active_sessions,
+        target_sessions,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_tracker_peers_if_below_target_with_mode<C: TrackerHttpClient>(
+    tracker_manager: &TrackerManager<C>,
+    tracker_tiers: &mut [Vec<String>],
+    started_trackers: &mut std::collections::HashSet<String>,
+    tracker_request: &TrackerRequestParam,
+    tracker_source_ips: &[std::net::IpAddr],
+    magnet_tracker_lifecycle: bool,
+    active_sessions: usize,
+    target_sessions: usize,
+) -> Result<Option<(String, Vec<PeerInfo>)>, Box<dyn Error>> {
     if active_sessions >= target_sessions {
         return Ok(None);
     }
     let mut request = tracker_request.clone();
     request.event = None;
-    let (tracker, response) = if tracker_source_ips.is_empty() {
+    let (tracker, response) = if magnet_tracker_lifecycle {
+        request_magnet_tracker_tiers_with_budget(
+            tracker_manager,
+            tracker_tiers,
+            started_trackers,
+            &request,
+            tracker_source_ips,
+        )
+        .await?
+    } else if tracker_source_ips.is_empty() {
         tracker_manager
             .request_tiers(tracker_tiers, &request, started_trackers)
             .await?
@@ -273,13 +589,80 @@ async fn request_tracker_peers_if_below_target<C: TrackerHttpClient>(
     Ok(Some((tracker, peers)))
 }
 
+async fn request_magnet_tracker_tiers_with_budget<C: TrackerHttpClient>(
+    tracker_manager: &TrackerManager<C>,
+    tracker_tiers: &mut [Vec<String>],
+    started_trackers: &mut std::collections::HashSet<String>,
+    tracker_request: &TrackerRequestParam,
+    tracker_source_ips: &[std::net::IpAddr],
+) -> Result<(String, TrackerResponse), String> {
+    let request = async {
+        if tracker_source_ips.is_empty() {
+            tracker_manager
+                .request_magnet_bootstrap_tiers(tracker_tiers, tracker_request, started_trackers)
+                .await
+        } else {
+            tracker_manager
+                .request_magnet_bootstrap_tiers_from_sources(
+                    tracker_tiers,
+                    tracker_source_ips,
+                    tracker_request,
+                    started_trackers,
+                )
+                .await
+        }
+    };
+    match tokio::time::timeout(crate::magnet::MAGNET_TRACKER_BOOTSTRAP_BUDGET, request).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err(format!(
+            "magnet tracker round exceeded its {} second budget",
+            crate::magnet::MAGNET_TRACKER_BOOTSTRAP_BUDGET.as_secs()
+        )),
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
+    tracker_manager: &TrackerManager<C>,
+    tracker_tiers: Vec<Vec<String>>,
+    started_trackers: std::collections::HashSet<String>,
+    tracker_request: TrackerRequestParam,
+    tracker_source_ips: Vec<std::net::IpAddr>,
+    active_sessions: tokio::sync::watch::Receiver<usize>,
+    target_sessions: usize,
+    minimum_interval: Duration,
+    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    private_tracker_observations: Option<
+        tokio::sync::mpsc::UnboundedSender<TrackerPeerObservation>,
+    >,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn Error>> {
+    watch_tracker_peer_replenishment_with_mode(
+        tracker_manager,
+        tracker_tiers,
+        started_trackers,
+        tracker_request,
+        tracker_source_ips,
+        false,
+        active_sessions,
+        target_sessions,
+        minimum_interval,
+        peer_batches,
+        private_tracker_observations,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     mut tracker_tiers: Vec<Vec<String>>,
     mut started_trackers: std::collections::HashSet<String>,
     tracker_request: TrackerRequestParam,
     tracker_source_ips: Vec<std::net::IpAddr>,
+    magnet_tracker_lifecycle: bool,
     mut active_sessions: tokio::sync::watch::Receiver<usize>,
     target_sessions: usize,
     minimum_interval: Duration,
@@ -321,36 +704,59 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
             .is_none_or(|last: tokio::time::Instant| last.elapsed() >= minimum_interval);
         let current_active_sessions = *active_sessions.borrow();
         let peers = if should_check && interval_elapsed {
-            request_tracker_peers_if_below_target(
+            last_request = Some(tokio::time::Instant::now());
+            let request = request_tracker_peers_if_below_target_with_mode(
                 tracker_manager,
                 &mut tracker_tiers,
                 &mut started_trackers,
                 &tracker_request,
                 &tracker_source_ips,
+                magnet_tracker_lifecycle,
                 current_active_sessions,
                 target_sessions,
-            )
-            .await
-            .map_err(|error| std::io::Error::other(error.to_string()))?
+            );
+            let request_result = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                result = request => result,
+            };
+            match request_result {
+                Ok(peers) => peers,
+                Err(error) => {
+                    tracing::warn!(%error, "tracker peer replenishment failed; will retry");
+                    continue;
+                }
+            }
         } else {
             None
         };
         if let Some((tracker, peers)) = peers {
-            last_request = Some(tokio::time::Instant::now());
             if let Some(observations) = &private_tracker_observations {
                 let _ = observations.send((tracker, peers.clone()));
             }
-            if private_tracker_observations.is_none() {
-                peer_batches
-                    .send(peers)
-                    .await
-                    .map_err(|_| "outbound peer batch receiver is closed")?;
+            if private_tracker_observations.is_none()
+                && send_peer_batch_until_shutdown(
+                    &peer_batches,
+                    peers,
+                    &mut shutdown,
+                    "outbound peer batch receiver is closed",
+                )
+                .await?
+                    == PeerBatchSendStatus::Shutdown
+            {
+                return Ok(());
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn connect_tracker_peers(
     file_manager: std::sync::Arc<RuntimeDataManager>,
     connector: OutboundPeerConnector,
@@ -394,21 +800,25 @@ async fn connect_tracker_peers(
         }
     }
     let verified = std::sync::Arc::new(local_verified_pieces);
+    let local_listener = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        local_listen_port,
+    );
     let mut tasks = tokio::task::JoinSet::new();
     while tasks.len() < max_outbound_sessions {
         let Some((peer, address)) = pending.pop_front() else {
             break;
         };
-        spawn_outbound_connect(
+        let _ = spawn_outbound_connect(
             &mut tasks,
             connector.clone(),
             peer,
-            address,
+            Some(address),
             info_hash,
             upgraded_info_hash,
             local_peer_id,
             local_metadata_size,
-            local_listen_port,
+            local_listener,
             local_dht_port,
             allow_pex,
             enable_v2,
@@ -419,7 +829,7 @@ async fn connect_tracker_peers(
             handshake_timeout,
             message_timeout,
             connected.clone(),
-            std::sync::Arc::clone(&session_slots),
+            OutboundSessionPermit::Wait(std::sync::Arc::clone(&session_slots)),
             shutdown.clone(),
         );
     }
@@ -452,16 +862,16 @@ async fn connect_tracker_peers(
             }
         }
         if let Some((peer, address)) = pending.pop_front() {
-            spawn_outbound_connect(
+            let _ = spawn_outbound_connect(
                 &mut tasks,
                 connector.clone(),
                 peer,
-                address,
+                Some(address),
                 info_hash,
                 upgraded_info_hash,
                 local_peer_id,
                 local_metadata_size,
-                local_listen_port,
+                local_listener,
                 local_dht_port,
                 allow_pex,
                 enable_v2,
@@ -472,12 +882,76 @@ async fn connect_tracker_peers(
                 handshake_timeout,
                 message_timeout,
                 connected.clone(),
-                std::sync::Arc::clone(&session_slots),
+                OutboundSessionPermit::Wait(std::sync::Arc::clone(&session_slots)),
                 shutdown.clone(),
             );
         }
     }
     Ok(failures)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_outbound_peer_batch(
+    pending: &mut PendingOutboundPeerBatches,
+    batch: Vec<PeerInfo>,
+    local_listener: std::net::SocketAddr,
+    private_tracker_scope: Option<&tokio::sync::watch::Receiver<PrivateTrackerScope>>,
+    retryable_endpoints: &std::collections::HashSet<(String, u16)>,
+    attempted: &mut std::collections::HashSet<(String, u16)>,
+    connecting_endpoints: &std::collections::HashMap<tokio::task::Id, (String, u16)>,
+) -> Vec<OutboundPeerFailure> {
+    let mut candidates = Vec::new();
+    let mut failures = Vec::new();
+    for peer in batch {
+        if !private_tracker_scope_allows_peer(private_tracker_scope, &peer)
+            || is_local_listener_peer(&peer, local_listener)
+        {
+            continue;
+        }
+        let endpoint = (peer.ip.clone(), peer.port);
+        if connecting_endpoints
+            .values()
+            .any(|connecting| connecting == &endpoint)
+            || !should_attempt_peer(&peer, retryable_endpoints, attempted)
+        {
+            continue;
+        }
+        if peer.ip.is_empty() || peer.ip.contains('\0') {
+            if !retryable_endpoints.contains(&endpoint) {
+                attempted.insert(endpoint);
+            }
+            failures.push(OutboundPeerFailure {
+                peer,
+                error: "invalid peer hostname: empty or contains NUL".to_owned(),
+            });
+            continue;
+        }
+        if !crate::magnet::is_usable_magnet_peer(&peer) {
+            if !retryable_endpoints.contains(&endpoint) {
+                attempted.insert(endpoint);
+            }
+            failures.push(OutboundPeerFailure {
+                peer,
+                error: "unusable peer endpoint".to_owned(),
+            });
+            continue;
+        }
+        let address = peer
+            .ip
+            .parse()
+            .ok()
+            .map(|ip| std::net::SocketAddr::new(ip, endpoint.1));
+        candidates.push((peer, address));
+    }
+    let overflow = pending.enqueue_batch(candidates);
+    if overflow > 0 {
+        tracing::debug!(
+            overflow,
+            pending_limit = pending.capacity,
+            "outbound peer candidates dropped because the pending queue is full"
+        );
+    }
+    failures
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,67 +984,191 @@ async fn connect_peer_batches(
     connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<OutboundPeerFailure>, String> {
+    if max_outbound_sessions == 0 {
+        return Err("outbound connection concurrency limit must be positive".to_owned());
+    }
     let mut attempted = std::collections::HashSet::new();
     let mut failures = Vec::new();
     let mut failure_indices = std::collections::HashMap::new();
+    let mut pending =
+        PendingOutboundPeerBatches::new(pending_outbound_peer_capacity(max_outbound_sessions));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut connecting_endpoints = std::collections::HashMap::new();
+    let connecting = OutboundConnectingGuard::new(connecting);
     loop {
-        let batch = tokio::select! {
-            biased;
+        let busy = !pending.is_empty() || !tasks.is_empty();
+        connecting.set(busy);
+        if *shutdown.borrow() {
+            if let Ok(batch) = peer_batches.try_recv() {
+                let batch_failures = enqueue_outbound_peer_batch(
+                    &mut pending,
+                    batch,
+                    local_listener,
+                    private_tracker_scope.as_ref(),
+                    &retryable_endpoints,
+                    &mut attempted,
+                    &connecting_endpoints,
+                );
+                record_outbound_batch_failures(
+                    &mut failures,
+                    &mut failure_indices,
+                    batch_failures,
+                    true,
+                );
+            }
+            tasks.abort_all();
+            return Ok(failures);
+        }
+        let can_dispatch = !pending.is_empty() && tasks.len() < max_outbound_sessions;
+        tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    tasks.abort_all();
                     return Ok(failures);
                 }
-                continue;
             }
-            batch = peer_batches.recv() => match batch {
-                Some(batch) => batch,
-                None => return Ok(failures),
-            },
-        };
-        let peers = batch
-            .into_iter()
-            .filter(|peer| private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), peer))
-            .filter(|peer| !is_local_listener_peer(peer, local_listener))
-            .filter(|peer| should_attempt_peer(peer, &retryable_endpoints, &mut attempted))
-            .collect();
-        let local_verified_pieces = verified_pieces.snapshot().await;
-        connecting.store(true, std::sync::atomic::Ordering::Release);
-        let batch_result = connect_tracker_peers(
-            std::sync::Arc::clone(&file_manager),
-            connector.clone(),
-            peers,
-            info_hash,
-            upgraded_info_hash,
-            local_peer_id,
-            local_metadata_size,
-            local_listener.port(),
-            local_dht_port,
-            allow_pex,
-            enable_v2,
-            private_tracker_scope.clone(),
-            local_verified_pieces.clone(),
-            max_message_length,
-            connection_timeout,
-            handshake_timeout,
-            message_timeout,
-            max_outbound_sessions,
-            connected.clone(),
-            std::sync::Arc::clone(&session_slots),
-            shutdown.clone(),
-        )
-        .await;
-        connecting.store(false, std::sync::atomic::Ordering::Release);
-        let batch_failures = batch_result?;
-        for failure in batch_failures {
-            let endpoint = (failure.peer.ip.clone(), failure.peer.port);
-            if let Some(index) = failure_indices.get(&endpoint).copied() {
+            batch = peer_batches.recv() => {
+                match batch {
+                    Some(batch) => {
+                        let batch_failures = enqueue_outbound_peer_batch(
+                            &mut pending,
+                            batch,
+                            local_listener,
+                            private_tracker_scope.as_ref(),
+                            &retryable_endpoints,
+                            &mut attempted,
+                            &connecting_endpoints,
+                        );
+                        record_outbound_batch_failures(
+                            &mut failures,
+                            &mut failure_indices,
+                            batch_failures,
+                            *shutdown.borrow(),
+                        );
+                    }
+                    None => {
+                        tasks.abort_all();
+                        if *shutdown.borrow() {
+                            return Ok(failures);
+                        }
+                        return Err(
+                            "outbound peer batch producers closed before shutdown".to_owned()
+                        );
+                    }
+                }
+            }
+            joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                match joined {
+                    Some(Ok((task_id, (peer, result)))) => {
+                        connecting_endpoints.remove(&task_id);
+                        let batch_failures = match result {
+                            Ok(Some(successful_peer)) => {
+                                let successful_at = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_err(|error| error.to_string())?
+                                    .as_secs();
+                                if let Err(error) = file_manager
+                                    .record_successful_peer(info_hash, successful_peer, successful_at)
+                                    .await
+                                {
+                                    return Err(error.to_string());
+                                }
+                                Vec::new()
+                            }
+                            Ok(None) => Vec::new(),
+                            Err(error) => vec![OutboundPeerFailure { peer, error }],
+                        };
+                        record_outbound_batch_failures(
+                            &mut failures,
+                            &mut failure_indices,
+                            batch_failures,
+                            *shutdown.borrow(),
+                        );
+                    }
+                    Some(Err(error)) => {
+                        connecting_endpoints.remove(&error.id());
+                        tracing::error!(%error, "outbound connection task failed");
+                    }
+                    None => {}
+                }
+            }
+            permit = std::sync::Arc::clone(&session_slots).acquire_owned(), if can_dispatch => {
+                let permit = match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return Err("outbound session semaphore is closed".to_owned());
+                    }
+                };
+                let Some((peer, address)) = pending.pop_next() else {
+                    continue;
+                };
+                if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer) {
+                    continue;
+                }
+                let endpoint = (peer.ip.clone(), peer.port);
+                if !retryable_endpoints.contains(&endpoint) {
+                    attempted.insert(endpoint.clone());
+                }
+                let local_verified_pieces = verified_pieces.snapshot().await;
+                let task = spawn_outbound_connect(
+                    &mut tasks,
+                    connector.clone(),
+                    peer,
+                    address,
+                    info_hash,
+                    upgraded_info_hash,
+                    local_peer_id,
+                    local_metadata_size,
+                    local_listener,
+                    local_dht_port,
+                    allow_pex,
+                    enable_v2,
+                    private_tracker_scope.clone(),
+                    std::sync::Arc::new(local_verified_pieces),
+                    max_message_length,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                    connected.clone(),
+                    OutboundSessionPermit::Acquired(permit),
+                    shutdown.clone(),
+                );
+                connecting_endpoints.insert(task.id(), endpoint);
+            }
+        }
+    }
+}
+
+fn record_outbound_batch_failures(
+    failures: &mut Vec<OutboundPeerFailure>,
+    failure_indices: &mut std::collections::HashMap<(String, u16), usize>,
+    batch_failures: Vec<OutboundPeerFailure>,
+    shutting_down: bool,
+) {
+    if shutting_down && !batch_failures.is_empty() {
+        tracing::debug!(
+            failure_count = batch_failures.len(),
+            "outbound peer failures observed during shutdown"
+        );
+    }
+    for failure in batch_failures {
+        let endpoint = (failure.peer.ip.clone(), failure.peer.port);
+        if let Some(index) = failure_indices.get(&endpoint).copied() {
+            tracing::debug!(
+                peer_ip = %failure.peer.ip,
+                peer_port = failure.peer.port,
+                error = %failure.error,
+                "repeated outbound peer failure"
+            );
+            failures[index] = failure;
+        } else {
+            if shutting_down {
                 tracing::debug!(
                     peer_ip = %failure.peer.ip,
                     peer_port = failure.peer.port,
                     error = %failure.error,
-                    "repeated outbound peer failure"
+                    "outbound peer failed while shutting down"
                 );
-                failures[index] = failure;
             } else {
                 tracing::error!(
                     peer_ip = %failure.peer.ip,
@@ -578,9 +1176,9 @@ async fn connect_peer_batches(
                     error = %failure.error,
                     "outbound peer failed"
                 );
-                failure_indices.insert(endpoint, failures.len());
-                failures.push(failure);
             }
+            failure_indices.insert(endpoint, failures.len());
+            failures.push(failure);
         }
     }
 }
@@ -588,10 +1186,10 @@ async fn connect_peer_batches(
 fn should_attempt_peer(
     peer: &PeerInfo,
     retryable_endpoints: &std::collections::HashSet<(String, u16)>,
-    attempted: &mut std::collections::HashSet<(String, u16)>,
+    attempted: &std::collections::HashSet<(String, u16)>,
 ) -> bool {
     let endpoint = (peer.ip.clone(), peer.port);
-    retryable_endpoints.contains(&endpoint) || attempted.insert(endpoint)
+    retryable_endpoints.contains(&endpoint) || !attempted.contains(&endpoint)
 }
 
 async fn watch_static_peer_reconnect(
@@ -618,11 +1216,19 @@ async fn watch_static_peer_reconnect(
             }
             _ = interval.tick() => {
                 let connecting = connecting.load(std::sync::atomic::Ordering::Acquire);
-                if static_peer_reconnect_is_ready(*active_sessions.borrow(), connecting) {
-                    peer_batches
-                        .send(peers.clone())
-                        .await
-                        .map_err(|_| "outbound peer batch receiver is closed".to_string())?;
+                let reconnect_ready =
+                    static_peer_reconnect_is_ready(*active_sessions.borrow(), connecting);
+                if reconnect_ready
+                    && send_peer_batch_until_shutdown(
+                        &peer_batches,
+                        peers.clone(),
+                        &mut shutdown,
+                        "outbound peer batch receiver is closed",
+                    )
+                    .await?
+                        == PeerBatchSendStatus::Shutdown
+                {
+                    return Ok(());
                 }
             }
         }
@@ -634,22 +1240,82 @@ fn static_peer_reconnect_is_ready(active_sessions: usize, connecting: bool) -> b
 }
 
 fn is_local_listener_peer(peer: &PeerInfo, listener: std::net::SocketAddr) -> bool {
-    if peer.port != listener.port() {
-        return false;
-    }
     let Ok(peer_ip) = peer.ip.parse::<std::net::IpAddr>() else {
         return false;
     };
-    if peer_ip == listener.ip() {
+    is_local_listener_address(std::net::SocketAddr::new(peer_ip, peer.port), listener)
+}
+
+fn is_local_listener_address(peer: std::net::SocketAddr, listener: std::net::SocketAddr) -> bool {
+    if peer.port() != listener.port() {
+        return false;
+    }
+    if peer.ip() == listener.ip() {
         return true;
     }
     listener.ip().is_unspecified()
-        && peer_ip.is_loopback()
+        && peer.ip().is_loopback()
         && matches!(
-            (listener.ip(), peer_ip),
+            (listener.ip(), peer.ip()),
             (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
                 | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
         )
+}
+
+fn is_usable_peer_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
+
+async fn connect_peer_endpoint(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    address: Option<std::net::SocketAddr>,
+    local_listener: std::net::SocketAddr,
+    connection_timeout: Duration,
+    info_hash: [u8; 20],
+) -> Result<(std::net::SocketAddr, PeerTransport), String> {
+    match tokio::time::timeout(connection_timeout, async {
+        let addresses = match address {
+            Some(address) => vec![address],
+            None => tokio::net::lookup_host((peer.ip.as_str(), peer.port))
+                .await
+                .map_err(|error| format!("peer hostname resolution failed: {error}"))?
+                .collect(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut last_error = None;
+        for address in addresses {
+            if !seen.insert(address)
+                || !is_usable_peer_ip(address.ip())
+                || is_local_listener_address(address, local_listener)
+            {
+                continue;
+            }
+            match connector
+                .connect_for_torrent(address, connection_timeout, info_hash)
+                .await
+            {
+                Ok(stream) => return Ok((address, stream)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(format!("peer connection failed: {error}")),
+            None => Err("peer endpoint resolved to no usable addresses".to_owned()),
+        }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "peer endpoint resolution or connection timed out after {connection_timeout:?}"
+        )),
+    }
 }
 
 fn private_tracker_scope_allows_peer(
@@ -659,17 +1325,23 @@ fn private_tracker_scope_allows_peer(
     scope.is_none_or(|scope| scope.borrow().peers.contains(&(peer.ip.clone(), peer.port)))
 }
 
+enum OutboundSessionPermit {
+    #[cfg(test)]
+    Wait(std::sync::Arc<tokio::sync::Semaphore>),
+    Acquired(tokio::sync::OwnedSemaphorePermit),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_connect(
     tasks: &mut tokio::task::JoinSet<(PeerInfo, Result<Option<PeerInfo>, String>)>,
     connector: OutboundPeerConnector,
     peer: PeerInfo,
-    address: std::net::SocketAddr,
+    address: Option<std::net::SocketAddr>,
     info_hash: [u8; 20],
     upgraded_info_hash: Option<[u8; 20]>,
     local_peer_id: [u8; 20],
     local_metadata_size: Option<u64>,
-    local_listen_port: u16,
+    local_listener: std::net::SocketAddr,
     local_dht_port: Option<u16>,
     allow_pex: bool,
     enable_v2: bool,
@@ -684,19 +1356,24 @@ fn spawn_outbound_connect(
         Handshake,
         PeerSession<PeerTransport>,
     )>,
-    session_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    session_permit: OutboundSessionPermit,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
+) -> tokio::task::AbortHandle {
     let tracker_generation = private_tracker_scope
         .as_ref()
         .map(|scope| scope.borrow().generation);
     tasks.spawn(async move {
-        let session_permit = tokio::select! {
-            biased;
-            _ = shutdown.changed() => return (peer, Ok(None)),
-            permit = session_slots.acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return (peer, Ok(None)),
+        #[allow(clippy::infallible_destructuring_match)]
+        let session_permit = match session_permit {
+            OutboundSessionPermit::Acquired(permit) => permit,
+            #[cfg(test)]
+            OutboundSessionPermit::Wait(session_slots) => tokio::select! {
+                biased;
+                _ = shutdown.changed() => return (peer, Ok(None)),
+                permit = session_slots.acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return (peer, Ok(None)),
+                },
             },
         };
         let permit = tokio::select! {
@@ -714,18 +1391,24 @@ fn spawn_outbound_connect(
                 if peer.peer_id == Some(local_peer_id) {
                     return Err("peer id matches local peer id".to_string());
                 }
-                let stream = connector
-                    .connect_for_torrent(address, connection_timeout, info_hash)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                crate::peer::session::establish_outbound_peer_session_with_hash_upgrade_policy(
+                let (address, stream) = connect_peer_endpoint(
+                    &connector,
+                    &peer,
+                    address,
+                    local_listener,
+                    connection_timeout,
+                    info_hash,
+                )
+                .await?;
+                let (remote_handshake, session) =
+                    crate::peer::session::establish_outbound_peer_session_with_hash_upgrade_policy(
                     stream,
                     peer.peer_id,
                     info_hash,
                     upgraded_info_hash,
                     local_peer_id,
                     local_metadata_size,
-                    Some(local_listen_port),
+                    Some(local_listener.port()),
                     local_dht_port,
                     allow_pex,
                     enable_v2,
@@ -735,11 +1418,12 @@ fn spawn_outbound_connect(
                     message_timeout,
                 )
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+                Ok((address, remote_handshake, session))
             } => result,
         };
         match result {
-            Ok((remote_handshake, mut session)) => {
+            Ok((address, remote_handshake, mut session)) => {
                 if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer) {
                     return (peer, Ok(None));
                 }
@@ -768,7 +1452,7 @@ fn spawn_outbound_connect(
             }
             Err(error) => (peer, Err(error)),
         }
-    });
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,6 +1466,7 @@ pub async fn run_bep03_lifecycle<C, S>(
     tracker_source_ips: Vec<std::net::IpAddr>,
     tracker_request: &TrackerRequestParam,
     selected_tracker: Option<String>,
+    magnet_tracker_lifecycle: bool,
     initial_tracker_response: TrackerResponse,
     listener: &TcpListener,
     routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
@@ -813,6 +1498,8 @@ where
         TrackerResponse::Success(success) => success.peers.clone(),
         TrackerResponse::Failed(_) => Vec::new(),
     };
+    let deferred_magnet_tracker_bootstrap =
+        magnet_tracker_lifecycle && selected_tracker.is_none() && !tracker_tiers.is_empty();
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     let (
         private_tracker_observations,
@@ -919,68 +1606,149 @@ where
         shutdown.subscribe(),
     ));
     let is_private = file.metainfo.private;
-    let public_replenishment_state = tracker_replenishment_enabled(is_private).then(|| {
-        (
-            tracker_tiers.clone(),
-            started_trackers.clone(),
-            tracker_source_ips.clone(),
-        )
-    });
-    let periodic_tracker_lifecycle = tracker_manager.run_periodic_announces(
-        tracker_tiers,
-        started_trackers,
-        tracker_source_ips,
-        tracker_request,
-        initial_tracker_response,
-        sleeper,
-        transfer_stats_receiver,
-        private_tracker_observations,
-        shutdown.subscribe(),
-    );
+    let tracker_peer_batches = peer_batch_sender.clone();
     let tex_peer_batches = peer_batch_sender.clone();
-    let replenishment = async {
-        if is_private {
-            let mut private_shutdown = shutdown.subscribe();
-            while !*private_shutdown.borrow() {
-                if private_shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        } else {
-            let (replenishment_tiers, replenishment_started, replenishment_source_ips) =
-                public_replenishment_state
-                    .expect("public torrent must retain replenishment tracker state");
-            watch_tracker_peer_replenishment(
-                tracker_manager,
-                replenishment_tiers,
-                replenishment_started,
-                tracker_request.clone(),
-                replenishment_source_ips,
-                active_sessions_receiver,
-                max_outbound_sessions,
-                PEER_REPLENISHMENT_INTERVAL,
-                peer_batch_sender,
-                None,
-                shutdown.subscribe(),
-            )
-            .await
-            .map_err(|error| error.to_string())
-        }
-    };
-    let periodic_tracker = async {
-        periodic_tracker_lifecycle
-            .await
-            .map_err(|error| error.to_string())
-    };
-    let tex_candidates = watch_tex_tracker_candidates(
-        tracker_manager,
-        std::sync::Arc::clone(&shared_state),
-        tracker_request.clone(),
-        tex_peer_batches,
-        shutdown.subscribe(),
-    );
+    let tracker_shared_state = std::sync::Arc::clone(&shared_state);
     let tracker = async {
+        let mut tracker_tiers = tracker_tiers;
+        let mut started_trackers = started_trackers;
+        let mut latest_response = initial_tracker_response;
+        let mut tracker_shutdown = shutdown.subscribe();
+        if deferred_magnet_tracker_bootstrap && !*tracker_shutdown.borrow() {
+            let bootstrap = request_magnet_tracker_tiers_with_budget(
+                tracker_manager,
+                &mut tracker_tiers,
+                &mut started_trackers,
+                tracker_request,
+                &tracker_source_ips,
+            );
+            tokio::pin!(bootstrap);
+            let bootstrap_result = loop {
+                tokio::select! {
+                    biased;
+                    changed = tracker_shutdown.changed() => {
+                        match changed {
+                            Ok(()) if *tracker_shutdown.borrow() => break None,
+                            Ok(()) => continue,
+                            Err(_) => break Some(bootstrap.await),
+                        }
+                    }
+                    result = &mut bootstrap => break Some(result),
+                }
+            };
+            match bootstrap_result {
+                Some(Ok((tracker, mut response))) => {
+                    if let TrackerResponse::Success(success) = &mut response {
+                        let mut peers = success.peers.clone();
+                        peers.extend(
+                            tracker_manager
+                                .announce_discovered_local_trackers(
+                                    success.external_ip,
+                                    tracker_request,
+                                    &tracker_source_ips,
+                                )
+                                .await,
+                        );
+                        if !peers.is_empty()
+                            && send_peer_batch_until_shutdown(
+                                &tracker_peer_batches,
+                                peers,
+                                &mut tracker_shutdown,
+                                "outbound peer batch receiver is closed",
+                            )
+                            .await?
+                                == PeerBatchSendStatus::Shutdown
+                        {
+                            tracing::debug!(
+                                tracker = %redact_tracker_url(&tracker),
+                                "magnet tracker bootstrap peers were discarded during shutdown"
+                            );
+                        }
+                    }
+                    latest_response = response;
+                }
+                Some(Err(error)) => tracing::warn!(
+                    %error,
+                    "deferred magnet tracker bootstrap failed; continuing cached peer lifecycle"
+                ),
+                None => {}
+            }
+        }
+
+        let public_replenishment_state = tracker_replenishment_enabled(is_private).then(|| {
+            (
+                tracker_tiers.clone(),
+                started_trackers.clone(),
+                tracker_source_ips.clone(),
+            )
+        });
+        let tracker_fallback = clone_tracker_response(&latest_response);
+        let periodic_tracker_lifecycle = async {
+            tracker_manager
+                .run_periodic_announces_with_magnet_mode(
+                    tracker_tiers,
+                    started_trackers,
+                    tracker_source_ips,
+                    tracker_request,
+                    latest_response,
+                    magnet_tracker_lifecycle,
+                    sleeper,
+                    transfer_stats_receiver,
+                    private_tracker_observations,
+                    shutdown.subscribe(),
+                )
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let replenishment = async {
+            if is_private {
+                let mut private_shutdown = shutdown.subscribe();
+                while !*private_shutdown.borrow() {
+                    if private_shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            } else {
+                let (replenishment_tiers, replenishment_started, replenishment_source_ips) =
+                    public_replenishment_state
+                        .expect("public torrent must retain replenishment tracker state");
+                watch_tracker_peer_replenishment_with_mode(
+                    tracker_manager,
+                    replenishment_tiers,
+                    replenishment_started,
+                    tracker_request.clone(),
+                    replenishment_source_ips,
+                    magnet_tracker_lifecycle,
+                    active_sessions_receiver,
+                    max_outbound_sessions,
+                    PEER_REPLENISHMENT_INTERVAL,
+                    peer_batch_sender,
+                    None,
+                    shutdown.subscribe(),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            }
+        };
+        let periodic_tracker = async {
+            Ok::<TrackerResponse, String>(
+                supervise_periodic_tracker(
+                    periodic_tracker_lifecycle,
+                    tracker_fallback,
+                    shutdown.subscribe(),
+                    TRACKER_SHUTDOWN_GRACE,
+                )
+                .await,
+            )
+        };
+        let tex_candidates = watch_tex_tracker_candidates(
+            tracker_manager,
+            tracker_shared_state,
+            tracker_request.clone(),
+            tex_peer_batches,
+            shutdown.subscribe(),
+        );
         let (latest, (), ()) = tokio::try_join!(periodic_tracker, replenishment, tex_candidates)?;
         Ok::<TrackerResponse, String>(latest)
     };
@@ -1054,7 +1822,7 @@ where
         forwarder.await??;
     }
     if let Some(reducer) = private_tracker_reducer {
-        reducer.await?;
+        reducer.await??;
     }
     let outbound_failures = connector.await??;
 
@@ -1257,6 +2025,7 @@ mod tests {
     use crate::peer::extension::ExtendedHandshake;
     use crate::peer::message::PeerMessage;
     use crate::peer::pex::{PexContact, PexMessage, UT_PEX_EXTENSION_ID};
+    use crate::peer::tex::TexMessage;
 
     #[test]
     fn private_tracker_scope_accumulates_same_tracker_and_replaces_on_switch() {
@@ -1401,6 +2170,46 @@ mod tests {
         }
     }
 
+    struct GatedTrackerClient {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl TrackerHttpClient for GatedTrackerClient {
+        fn get(
+            &self,
+            _url: Url,
+        ) -> impl std::future::Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(b"d8:intervali30e5:peerslee".to_vec())
+            }
+        }
+    }
+
+    struct FailOnceTrackerClient {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TrackerHttpClient for FailOnceTrackerClient {
+        fn get(
+            &self,
+            _url: Url,
+        ) -> impl std::future::Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    Err(std::io::Error::other("temporary tracker failure").into())
+                } else {
+                    Ok(b"d8:intervali30e5:peerslee".to_vec())
+                }
+            }
+        }
+    }
+
     struct PendingSleeper;
 
     impl TrackerSleeper for PendingSleeper {
@@ -1431,6 +2240,82 @@ mod tests {
     struct SwitchingTrackerClient {
         new_peer_port: u16,
         urls: Arc<Mutex<Vec<Url>>>,
+    }
+
+    struct LateLifecycleTrackerClient {
+        winner_index: usize,
+        peer_address: std::net::SocketAddr,
+        urls: Arc<Mutex<Vec<Url>>>,
+    }
+
+    impl TrackerHttpClient for LateLifecycleTrackerClient {
+        fn get(
+            &self,
+            url: Url,
+        ) -> impl std::future::Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            let tracker_index = url
+                .host_str()
+                .and_then(|host| host.strip_prefix("tracker-"))
+                .and_then(|host| host.strip_suffix(".example"))
+                .and_then(|index| index.parse::<usize>().ok())
+                .expect("test tracker host must contain its index");
+            let event = url
+                .query_pairs()
+                .find(|(key, _)| key == "event")
+                .map(|(_, value)| value.into_owned());
+            let winner_index = self.winner_index;
+            let peer_address = self.peer_address;
+            let urls = Arc::clone(&self.urls);
+            async move {
+                urls.lock().unwrap().push(url);
+                if event.as_deref() == Some("stopped") {
+                    return Ok(b"d8:intervali60e5:peers0:e".to_vec());
+                }
+                if tracker_index == winner_index {
+                    let std::net::IpAddr::V4(ip) = peer_address.ip() else {
+                        panic!("test peer must use IPv4")
+                    };
+                    let mut response = b"d8:intervali60e5:peers6:".to_vec();
+                    response.extend_from_slice(&ip.octets());
+                    response.extend_from_slice(&peer_address.port().to_be_bytes());
+                    response.push(b'e');
+                    return Ok(response);
+                }
+                std::future::pending::<Result<Vec<u8>, Box<dyn Error>>>().await
+            }
+        }
+    }
+
+    async fn serve_idle_lifecycle_peer(
+        listener: TcpListener,
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        connected: Arc<tokio::sync::Notify>,
+    ) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = crate::peer::handshake::Handshake::read_from(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(request.info_hash, info_hash);
+        crate::peer::handshake::Handshake {
+            reserved: [0; 8],
+            info_hash,
+            peer_id,
+        }
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        PeerMessage::Bitfield { bytes: vec![0x80] }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        connected.notify_one();
+        let mut buffer = [0_u8; 64];
+        while tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+            .await
+            .unwrap_or(0)
+            != 0
+        {}
     }
 
     impl TrackerHttpClient for SwitchingTrackerClient {
@@ -1499,18 +2384,12 @@ mod tests {
             std::collections::HashSet::from([(static_peer.ip.clone(), static_peer.port)]);
         let mut attempted = std::collections::HashSet::new();
 
-        assert!(should_attempt_peer(
-            &static_peer,
-            &retryable,
-            &mut attempted
-        ));
-        assert!(should_attempt_peer(
-            &static_peer,
-            &retryable,
-            &mut attempted
-        ));
-        assert!(should_attempt_peer(&pex_peer, &retryable, &mut attempted));
-        assert!(!should_attempt_peer(&pex_peer, &retryable, &mut attempted));
+        assert!(should_attempt_peer(&static_peer, &retryable, &attempted));
+        attempted.insert((static_peer.ip.clone(), static_peer.port));
+        assert!(should_attempt_peer(&static_peer, &retryable, &attempted));
+        assert!(should_attempt_peer(&pex_peer, &retryable, &attempted));
+        attempted.insert((pex_peer.ip.clone(), pex_peer.port));
+        assert!(!should_attempt_peer(&pex_peer, &retryable, &attempted));
     }
 
     #[test]
@@ -1556,6 +2435,66 @@ mod tests {
 
         shutdown.send(true).unwrap();
         watcher.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_batch_send_treats_closed_receiver_as_normal_only_during_shutdown() {
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+        drop(batch_receiver);
+        let (shutdown_sender, mut shutdown) = tokio::sync::watch::channel(false);
+
+        let error = send_peer_batch_until_shutdown(
+            &batch_sender,
+            Vec::new(),
+            &mut shutdown,
+            "peer batch receiver was dropped",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "peer batch receiver was dropped");
+
+        shutdown_sender.send(true).unwrap();
+        assert_eq!(
+            send_peer_batch_until_shutdown(
+                &batch_sender,
+                Vec::new(),
+                &mut shutdown,
+                "peer batch receiver was dropped",
+            )
+            .await
+            .unwrap(),
+            PeerBatchSendStatus::Shutdown
+        );
+    }
+
+    #[tokio::test]
+    async fn static_reconnect_stops_when_shutdown_interrupts_full_batch_channel() {
+        let peer = PeerInfo {
+            peer_id: None,
+            ip: "192.0.2.10".to_string(),
+            port: 6881,
+        };
+        let (_active_sender, active_sessions) = tokio::sync::watch::channel(0_usize);
+        let (batch_sender, _batch_receiver) = tokio::sync::mpsc::channel(1);
+        batch_sender.send(Vec::new()).await.unwrap();
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let watcher = tokio::spawn(watch_static_peer_reconnect(
+            vec![peer],
+            active_sessions,
+            Duration::from_millis(1),
+            batch_sender,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown_receiver,
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        shutdown_sender.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1644,7 +2583,7 @@ mod tests {
             external_ip: None,
             peers: vec![PeerInfo {
                 peer_id: Some([3; 20]),
-                ip: "not-an-ip".to_string(),
+                ip: String::new(),
                 port: 6881,
             }],
         });
@@ -1671,6 +2610,7 @@ mod tests {
             Vec::new(),
             &request,
             Some("http://tracker.example/announce".to_string()),
+            false,
             initial,
             &listener,
             None,
@@ -1710,8 +2650,179 @@ mod tests {
         assert!(
             result.outbound_failures[0]
                 .error
-                .starts_with("invalid peer IP address:")
+                .starts_with("invalid peer hostname:")
         );
+    }
+
+    #[tokio::test]
+    async fn cached_magnet_peers_and_dht_start_before_late_tracker_race_finishes() {
+        let info_hash = [0x41; 20];
+        let local_peer_id = [0x42; 20];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileItem {
+            id: "cached-magnet-race".to_owned(),
+            metainfo: Metainfo {
+                announce: "http://tracker-1.example/announce".to_owned(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "cached.bin".to_owned(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let inbound_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cached_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cached_address = cached_listener.local_addr().unwrap();
+        let dht_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dht_address = dht_listener.local_addr().unwrap();
+        let tracker_peer_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tracker_peer_address = tracker_peer_listener.local_addr().unwrap();
+        let cached_connected = Arc::new(tokio::sync::Notify::new());
+        let dht_connected = Arc::new(tokio::sync::Notify::new());
+        let tracker_connected = Arc::new(tokio::sync::Notify::new());
+        let cached_peer = tokio::spawn(serve_idle_lifecycle_peer(
+            cached_listener,
+            info_hash,
+            [0x43; 20],
+            Arc::clone(&cached_connected),
+        ));
+        let dht_peer = tokio::spawn(serve_idle_lifecycle_peer(
+            dht_listener,
+            info_hash,
+            [0x44; 20],
+            Arc::clone(&dht_connected),
+        ));
+        let tracker_peer = tokio::spawn(serve_idle_lifecycle_peer(
+            tracker_peer_listener,
+            info_hash,
+            [0x45; 20],
+            Arc::clone(&tracker_connected),
+        ));
+        let initial = TrackerResponse::Success(TrackerResponseSuccessInfo {
+            interval: 1,
+            peers: vec![PeerInfo {
+                peer_id: None,
+                ip: cached_address.ip().to_string(),
+                port: cached_address.port(),
+            }],
+            external_ip: None,
+        });
+        let (dht_sender, dht_receiver) = tokio::sync::mpsc::channel(1);
+        dht_sender
+            .send(PeerInfo {
+                peer_id: None,
+                ip: dht_address.ip().to_string(),
+                port: dht_address.port(),
+            })
+            .await
+            .unwrap();
+        drop(dht_sender);
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(LateLifecycleTrackerClient {
+            winner_index: 58,
+            peer_address: tracker_peer_address,
+            urls: Arc::clone(&urls),
+        });
+        let request = TrackerRequestParam {
+            info_hash,
+            peer_id: local_peer_id,
+            ip: None,
+            port: inbound_listener.local_addr().unwrap().port(),
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(crate::tracker::request_param::TrackerAnnouncementEvent::Started),
+        };
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let driver_shutdown = shutdown.clone();
+        let began = tokio::time::Instant::now();
+        let driver = async {
+            cached_connected.notified().await;
+            dht_connected.notified().await;
+            assert!(
+                began.elapsed() < Duration::from_secs(3),
+                "cached and DHT peers must not wait for the first tracker timeout"
+            );
+            tracker_connected.notified().await;
+            assert!(began.elapsed() < Duration::from_secs(12));
+            driver_shutdown.send(true).unwrap();
+        };
+        let lifecycle = run_bep03_lifecycle(
+            Arc::new(RuntimeDataManager::new(
+                temp_dir
+                    .path()
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            )),
+            OutboundPeerConnector::tcp_only(),
+            &manager,
+            &PendingSleeper,
+            (1..=64)
+                .map(|index| vec![format!("http://tracker-{index}.example/announce")])
+                .collect(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+            &request,
+            None,
+            true,
+            initial,
+            &inbound_listener,
+            None,
+            info_hash,
+            local_peer_id,
+            None,
+            None,
+            Some(dht_receiver),
+            None,
+            file,
+            None,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            2,
+            4,
+            Duration::from_secs(1),
+            shutdown,
+        );
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(lifecycle, driver)
+        })
+        .await
+        .expect("cached magnet lifecycle must reach tracker 58");
+        result.unwrap();
+        cached_peer.await.unwrap();
+        dht_peer.await.unwrap();
+        tracker_peer.await.unwrap();
+        let urls = urls.lock().unwrap();
+        assert!(
+            urls.iter()
+                .any(|url| url.host_str() == Some("tracker-58.example"))
+        );
+        assert!(urls.iter().any(|url| {
+            url.host_str() == Some("tracker-58.example")
+                && url
+                    .query_pairs()
+                    .any(|(key, value)| key == "event" && value == "stopped")
+        }));
     }
 
     #[tokio::test]
@@ -1865,6 +2976,7 @@ mod tests {
             Vec::new(),
             &request,
             Some("http://old/announce".to_string()),
+            false,
             initial,
             &inbound_listener,
             None,
@@ -2034,6 +3146,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbound_batch_connector_requires_shutdown_when_all_producers_close() {
+        for shutdown_requested in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let file_manager = Arc::new(RuntimeDataManager::new(
+                temp_dir
+                    .path()
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+            drop(batch_sender);
+            let (connected, _connected_receiver) = tokio::sync::mpsc::channel(1);
+            let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(shutdown_requested);
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                connect_peer_batches(
+                    file_manager,
+                    OutboundPeerConnector::tcp_only(),
+                    batch_receiver,
+                    "127.0.0.1:0".parse().unwrap(),
+                    [1; 20],
+                    None,
+                    [2; 20],
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    VerifiedPiecesSource::Snapshot(Vec::new()),
+                    64,
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    1,
+                    connected,
+                    session_slots,
+                    std::collections::HashSet::new(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    shutdown,
+                ),
+            )
+            .await
+            .unwrap();
+
+            if shutdown_requested {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "outbound peer batch producers closed before shutdown"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn outbound_batch_connector_does_not_retry_address_from_later_batch() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_manager = Arc::new(RuntimeDataManager::new(
@@ -2045,18 +3216,17 @@ mod tests {
         ));
         let peer = PeerInfo {
             peer_id: None,
-            ip: "not-an-ip".to_string(),
+            ip: String::new(),
             port: 6881,
         };
         let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(2);
         batch_sender.send(vec![peer.clone()]).await.unwrap();
         batch_sender.send(vec![peer]).await.unwrap();
-        drop(batch_sender);
         let (connected, _receiver) = tokio::sync::mpsc::channel(1);
         let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
 
-        let failures = connect_peer_batches(
+        let connector = connect_peer_batches(
             file_manager,
             OutboundPeerConnector::tcp_only(),
             batch_receiver,
@@ -2080,12 +3250,22 @@ mod tests {
             std::collections::HashSet::new(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown,
-        )
+        );
+        let shutdown_after_batches = async {
+            while batch_sender.capacity() != batch_sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            shutdown_sender.send(true).unwrap();
+        };
+        let (failures, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(connector, shutdown_after_batches)
+        })
         .await
         .unwrap();
+        let failures = failures.unwrap();
 
         assert_eq!(failures.len(), 1);
-        assert!(failures[0].error.starts_with("invalid peer IP address:"));
+        assert!(failures[0].error.starts_with("invalid peer hostname:"));
     }
 
     #[tokio::test]
@@ -2100,12 +3280,12 @@ mod tests {
         ));
         let static_peer = PeerInfo {
             peer_id: None,
-            ip: "static-invalid".to_string(),
+            ip: String::new(),
             port: 6881,
         };
         let pex_peer = PeerInfo {
             peer_id: None,
-            ip: "pex-invalid".to_string(),
+            ip: "\0".to_string(),
             port: 6882,
         };
         let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(4);
@@ -2113,12 +3293,11 @@ mod tests {
         batch_sender.send(vec![pex_peer.clone()]).await.unwrap();
         batch_sender.send(vec![static_peer.clone()]).await.unwrap();
         batch_sender.send(vec![pex_peer]).await.unwrap();
-        drop(batch_sender);
         let (connected, _receiver) = tokio::sync::mpsc::channel(1);
         let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
 
-        let failures = connect_peer_batches(
+        let connector = connect_peer_batches(
             file_manager,
             OutboundPeerConnector::tcp_only(),
             batch_receiver,
@@ -2142,9 +3321,19 @@ mod tests {
             std::collections::HashSet::from([(static_peer.ip.clone(), static_peer.port)]),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown,
-        )
+        );
+        let shutdown_after_batches = async {
+            while batch_sender.capacity() != batch_sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            shutdown_sender.send(true).unwrap();
+        };
+        let (failures, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(connector, shutdown_after_batches)
+        })
         .await
         .unwrap();
+        let failures = failures.unwrap();
 
         assert_eq!(failures.len(), 2);
         assert_eq!(
@@ -2157,10 +3346,280 @@ mod tests {
         assert_eq!(
             failures
                 .iter()
-                .filter(|failure| failure.peer.ip == "pex-invalid")
+                .filter(|failure| failure.peer.ip == "\0")
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn pending_outbound_batches_are_bounded_deduplicated_and_round_robin() {
+        let candidate = |octet: u8| {
+            let peer = PeerInfo {
+                peer_id: None,
+                ip: format!("192.0.2.{octet}"),
+                port: 6881,
+            };
+            let address = format!("192.0.2.{octet}:6881").parse().unwrap();
+            (peer, Some(address))
+        };
+        let first = candidate(1);
+        let duplicate_first = candidate(1);
+        let second = candidate(2);
+        let third = candidate(3);
+        let overflow = candidate(4);
+        let mut pending = PendingOutboundPeerBatches::new(3);
+
+        assert_eq!(pending_outbound_peer_capacity(1), 4);
+        assert_eq!(pending_outbound_peer_capacity(usize::MAX), 4096);
+
+        assert_eq!(
+            pending.enqueue_batch(vec![first, duplicate_first, second]),
+            0
+        );
+        assert_eq!(pending.enqueue_batch(vec![third, overflow]), 1);
+        assert_eq!(pending.len(), 3);
+
+        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.1");
+        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.3");
+        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.2");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn full_pending_queue_gives_a_new_batch_a_retryable_foothold() {
+        let candidate = |octet: u8| {
+            let peer = PeerInfo {
+                peer_id: None,
+                ip: format!("192.0.2.{octet}"),
+                port: 6881,
+            };
+            let address = format!("192.0.2.{octet}:6881").parse().unwrap();
+            (peer, Some(address))
+        };
+        let mut pending = PendingOutboundPeerBatches::new(1);
+
+        assert_eq!(pending.enqueue_batch(vec![candidate(1)]), 0);
+        assert_eq!(pending.enqueue_batch(vec![candidate(2)]), 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.2");
+
+        assert_eq!(pending.enqueue_batch(vec![candidate(1)]), 0);
+        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.1");
+    }
+
+    #[tokio::test]
+    async fn outbound_batch_connector_resolves_hostname_and_drains_later_batches() {
+        let info_hash = [1; 20];
+        let local_peer_id = [2; 20];
+        let remote_peer_id = [3; 20];
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_address = listener.local_addr().unwrap();
+        let release_peer = Arc::new(tokio::sync::Notify::new());
+        let peer_release = Arc::clone(&release_peer);
+        let mock_peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+            assert_eq!(local_handshake.info_hash, info_hash);
+            Handshake {
+                reserved: [0; 8],
+                info_hash,
+                peer_id: remote_peer_id,
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            peer_release.notified().await;
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_manager = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+        batch_sender
+            .send(vec![
+                PeerInfo {
+                    peer_id: Some(remote_peer_id),
+                    ip: "localhost".to_string(),
+                    port: peer_address.port(),
+                },
+                PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.10".to_string(),
+                    port: 6881,
+                },
+            ])
+            .await
+            .unwrap();
+        let (connected, mut connected_receiver) = tokio::sync::mpsc::channel(1);
+        let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let connecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connector = tokio::spawn(connect_peer_batches(
+            file_manager,
+            OutboundPeerConnector::tcp_only(),
+            batch_receiver,
+            "127.0.0.1:0".parse().unwrap(),
+            info_hash,
+            None,
+            local_peer_id,
+            None,
+            None,
+            false,
+            false,
+            None,
+            VerifiedPiecesSource::Snapshot(Vec::new()),
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1,
+            connected,
+            Arc::clone(&session_slots),
+            std::collections::HashSet::new(),
+            Arc::clone(&connecting),
+            shutdown,
+        ));
+        let (address, _handshake, held_session) =
+            tokio::time::timeout(Duration::from_secs(1), connected_receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(address, peer_address);
+        assert_eq!(session_slots.available_permits(), 0);
+        assert!(connecting.load(std::sync::atomic::Ordering::Acquire));
+
+        batch_sender
+            .send(vec![PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.20".to_string(),
+                port: 6882,
+            }])
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            batch_sender.send(vec![PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.30".to_string(),
+                port: 6883,
+            }]),
+        )
+        .await
+        .expect("connector must keep draining peer batches while all session slots are held")
+        .unwrap();
+
+        shutdown_sender.send(true).unwrap();
+        drop(held_session);
+        release_peer.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), connector)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        mock_peer.await.unwrap();
+        assert!(!connecting.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn outbound_batch_connector_clears_connecting_flag_when_cancelled() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_manager = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+        batch_sender
+            .send(vec![PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.10".to_string(),
+                port: 6881,
+            }])
+            .await
+            .unwrap();
+        let (connected, _connected_receiver) = tokio::sync::mpsc::channel(1);
+        let session_slots = Arc::new(tokio::sync::Semaphore::new(0));
+        let (_shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
+        let connecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connector = tokio::spawn(connect_peer_batches(
+            file_manager,
+            OutboundPeerConnector::tcp_only(),
+            batch_receiver,
+            "127.0.0.1:0".parse().unwrap(),
+            [1; 20],
+            None,
+            [2; 20],
+            None,
+            None,
+            false,
+            false,
+            None,
+            VerifiedPiecesSource::Snapshot(Vec::new()),
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1,
+            connected,
+            session_slots,
+            std::collections::HashSet::new(),
+            Arc::clone(&connecting),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !connecting.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        connector.abort();
+        assert!(connector.await.unwrap_err().is_cancelled());
+        assert!(!connecting.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn outbound_batch_failures_are_retained_without_error_level_shutdown_logging() {
+        let failure = OutboundPeerFailure {
+            peer: PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.1".to_string(),
+                port: 6881,
+            },
+            error: "early eof".to_string(),
+        };
+        let mut failures = Vec::new();
+        let mut failure_indices = std::collections::HashMap::new();
+
+        record_outbound_batch_failures(&mut failures, &mut failure_indices, vec![failure], true);
+
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failure_indices.len(), 1);
+
+        record_outbound_batch_failures(
+            &mut failures,
+            &mut failure_indices,
+            vec![OutboundPeerFailure {
+                peer: PeerInfo {
+                    peer_id: None,
+                    ip: "192.0.2.2".to_string(),
+                    port: 6882,
+                },
+                error: "connection refused".to_string(),
+            }],
+            false,
+        );
+
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failure_indices.len(), 2);
     }
 
     #[tokio::test]
@@ -2313,9 +3772,10 @@ mod tests {
             shutdown_sender.send(true).unwrap();
         };
 
-        let (result, (), ()) = tokio::join!(watcher, reducer, driver);
+        let (result, reducer_result, ()) = tokio::join!(watcher, reducer, driver);
 
         result.unwrap();
+        reducer_result.unwrap();
         assert_eq!(urls.lock().unwrap().len(), 1);
         assert_eq!(private_scope.borrow().generation, 1);
         assert_eq!(
@@ -2375,6 +3835,278 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tracker_replenishment_retries_after_temporary_tracker_failure() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = TrackerManager::with_client(FailOnceTrackerClient {
+            calls: Arc::clone(&calls),
+        });
+        let tracker_url = "http://tracker.example/announce".to_string();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let (_active_sender, active_receiver) = tokio::sync::watch::channel(0_usize);
+        let (batch_sender, mut batch_receiver) = tokio::sync::mpsc::channel(1);
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+
+        let watcher = watch_tracker_peer_replenishment(
+            &manager,
+            vec![vec![tracker_url.clone()]],
+            std::collections::HashSet::from([tracker_url]),
+            request,
+            Vec::new(),
+            active_receiver,
+            2,
+            Duration::from_millis(5),
+            batch_sender,
+            None,
+            shutdown_receiver,
+        );
+        let driver = async {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(100), batch_receiver.recv())
+                    .await
+                    .unwrap(),
+                Some(Vec::new())
+            );
+            shutdown_sender.send(true).unwrap();
+        };
+
+        let (result, ()) = tokio::join!(watcher, driver);
+
+        result.unwrap();
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn tracker_replenishment_cancels_in_flight_request_on_shutdown() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let manager = TrackerManager::with_client(GatedTrackerClient {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let tracker_url = "http://tracker.example/announce".to_string();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let (_active_sender, active_receiver) = tokio::sync::watch::channel(0_usize);
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let watcher = watch_tracker_peer_replenishment(
+            &manager,
+            vec![vec![tracker_url.clone()]],
+            std::collections::HashSet::from([tracker_url]),
+            request,
+            Vec::new(),
+            active_receiver,
+            2,
+            Duration::from_millis(1),
+            batch_sender,
+            None,
+            shutdown_receiver,
+        );
+        let driver = async {
+            started.notified().await;
+            shutdown_sender.send(true).unwrap();
+            drop(batch_receiver);
+            release.notify_waiters();
+        };
+
+        let (result, ()) = tokio::join!(watcher, driver);
+
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracker_replenishment_reports_closed_receiver_without_shutdown() {
+        let manager = TrackerManager::with_client(RecordingStoppedClient {
+            urls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let tracker_url = "http://tracker.example/announce".to_string();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let (_active_sender, active_receiver) = tokio::sync::watch::channel(0_usize);
+        let (batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+        drop(batch_receiver);
+        let (_shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+
+        let error = watch_tracker_peer_replenishment(
+            &manager,
+            vec![vec![tracker_url.clone()]],
+            std::collections::HashSet::from([tracker_url]),
+            request,
+            Vec::new(),
+            active_receiver,
+            2,
+            Duration::from_millis(1),
+            batch_sender,
+            None,
+            shutdown_receiver,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "outbound peer batch receiver is closed");
+    }
+
+    #[tokio::test]
+    async fn periodic_tracker_failure_degrades_until_shutdown() {
+        let fallback = TrackerResponse::Success(TrackerResponseSuccessInfo {
+            interval: 30,
+            peers: Vec::new(),
+            external_ip: None,
+        });
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let supervised = supervise_periodic_tracker(
+            async { Err::<TrackerResponse, _>("temporary tracker failure") },
+            fallback,
+            shutdown_receiver,
+            Duration::from_millis(10),
+        );
+        tokio::pin!(supervised);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut supervised)
+                .await
+                .is_err()
+        );
+        shutdown_sender.send(true).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), &mut supervised)
+                .await
+                .unwrap(),
+            TrackerResponse::Success(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn periodic_tracker_shutdown_grace_bounds_pending_cleanup() {
+        let fallback = TrackerResponse::Success(TrackerResponseSuccessInfo {
+            interval: 30,
+            peers: Vec::new(),
+            external_ip: None,
+        });
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let supervised = supervise_periodic_tracker(
+            std::future::pending::<Result<TrackerResponse, &'static str>>(),
+            fallback,
+            shutdown_receiver,
+            Duration::from_millis(10),
+        );
+        tokio::pin!(supervised);
+        shutdown_sender.send(true).unwrap();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), &mut supervised)
+                .await
+                .unwrap(),
+            TrackerResponse::Success(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tex_candidate_failure_degrades_without_terminating_watcher() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let candidate = "http://tracker.example/private/announce?passkey=secret".to_string();
+        let file = FileItem {
+            id: "tex-failure".to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Downloading,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let mut state = SharedDownloadState::new(file);
+        state.configure_tex_trackers(false, std::iter::empty());
+        state.receive_tex(
+            1,
+            TexMessage {
+                added: vec![candidate],
+            },
+        );
+        let shared = Arc::new(tokio::sync::Mutex::new(state));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = TrackerManager::with_client(FailOnceTrackerClient {
+            calls: Arc::clone(&calls),
+        });
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let (batch_sender, _batch_receiver) = tokio::sync::mpsc::channel(1);
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let watcher = watch_tex_tracker_candidates(
+            &manager,
+            shared,
+            request,
+            batch_sender,
+            shutdown_receiver,
+        );
+        tokio::pin!(watcher);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut watcher)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        shutdown_sender.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut watcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn static_peer_lifecycle_runs_without_tracker() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file = FileItem {
@@ -2425,7 +4157,7 @@ mod tests {
             OutboundPeerConnector::tcp_only(),
             vec![PeerInfo {
                 peer_id: None,
-                ip: "not-an-ip".to_string(),
+                ip: String::new(),
                 port: 6881,
             }],
             &listener,
@@ -2455,7 +4187,7 @@ mod tests {
         assert!(
             result.outbound_failures[0]
                 .error
-                .starts_with("invalid peer IP address:")
+                .starts_with("invalid peer hostname:")
         );
     }
 

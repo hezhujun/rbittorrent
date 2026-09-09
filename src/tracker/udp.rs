@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
@@ -9,7 +10,9 @@ use crate::tracker::response::{
     CompactPeerInfo, PeerInfo, TrackerResponse, TrackerResponseSuccessInfo,
     parse_compact_ipv4_peers,
 };
+use futures_util::future::join_all;
 use tokio::net::{UdpSocket, lookup_host};
+use tokio::sync::Mutex as AsyncMutex;
 use url::{Host, Url};
 
 pub const UDP_TRACKER_PROTOCOL_ID: u64 = 0x0417_2710_1980;
@@ -147,7 +150,7 @@ pub struct SourceBoundUdpTrackerClient {
 
 pub struct SourceBoundUdpTrackerClients {
     key: u32,
-    clients: HashMap<(String, IpAddr), SourceBoundUdpTrackerClient>,
+    clients: HashMap<(String, IpAddr), Arc<AsyncMutex<SourceBoundUdpTrackerClient>>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -246,10 +249,50 @@ impl SourceBoundUdpTrackerClients {
         &mut self,
         tracker: &str,
         source_ip: IpAddr,
-    ) -> &mut SourceBoundUdpTrackerClient {
-        self.clients
-            .entry((tracker.to_string(), source_ip))
-            .or_insert_with(|| SourceBoundUdpTrackerClient::with_key(source_ip, self.key))
+    ) -> Arc<AsyncMutex<SourceBoundUdpTrackerClient>> {
+        Arc::clone(
+            self.clients
+                .entry((tracker.to_string(), source_ip))
+                .or_insert_with(|| {
+                    Arc::new(AsyncMutex::new(SourceBoundUdpTrackerClient::with_key(
+                        source_ip, self.key,
+                    )))
+                }),
+        )
+    }
+
+    pub fn clients_for(
+        &mut self,
+        tracker: &str,
+        source_ips: &[IpAddr],
+    ) -> Vec<(IpAddr, Arc<AsyncMutex<SourceBoundUdpTrackerClient>>)> {
+        let mut seen = HashSet::new();
+        source_ips
+            .iter()
+            .copied()
+            .filter(|source_ip| seen.insert(*source_ip))
+            .map(|source_ip| (source_ip, self.client_for(tracker, source_ip)))
+            .collect()
+    }
+
+    pub async fn request_clients(
+        tracker: &str,
+        clients: Vec<(IpAddr, Arc<AsyncMutex<SourceBoundUdpTrackerClient>>)>,
+        request: &TrackerRequestParam,
+    ) -> Vec<SourceBoundUdpTrackerResult> {
+        join_all(clients.into_iter().map(|(source_ip, client)| async move {
+            let response = client
+                .lock()
+                .await
+                .request(tracker, request)
+                .await
+                .map_err(|error| error.to_string());
+            SourceBoundUdpTrackerResult {
+                source_ip,
+                response,
+            }
+        }))
+        .await
     }
 
     pub async fn request_all(
@@ -258,23 +301,8 @@ impl SourceBoundUdpTrackerClients {
         source_ips: &[IpAddr],
         request: &TrackerRequestParam,
     ) -> Vec<SourceBoundUdpTrackerResult> {
-        let mut seen = HashSet::new();
-        let mut results = Vec::new();
-        for &source_ip in source_ips {
-            if !seen.insert(source_ip) {
-                continue;
-            }
-            let response = self
-                .client_for(tracker, source_ip)
-                .request(tracker, request)
-                .await
-                .map_err(|error| error.to_string());
-            results.push(SourceBoundUdpTrackerResult {
-                source_ip,
-                response,
-            });
-        }
-        results
+        let clients = self.clients_for(tracker, source_ips);
+        Self::request_clients(tracker, clients, request).await
     }
 }
 
@@ -1781,30 +1809,26 @@ mod tests {
         assert_eq!(generator.key(), first);
     }
 
-    #[test]
-    fn source_bound_client_pool_shares_key_but_isolates_clients() {
+    #[tokio::test]
+    async fn source_bound_client_pool_shares_key_but_isolates_clients() {
         let mut clients = SourceBoundUdpTrackerClients::with_key(0x1234_5678);
         let source4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let source6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let tracker_a = "udp://tracker-a.example:6969/announce";
         let tracker_b = "udp://tracker-b.example:6969/announce";
 
-        let first4 = clients.client_for(tracker_a, source4) as *const SourceBoundUdpTrackerClient;
-        let second4 = clients.client_for(tracker_a, source4) as *const SourceBoundUdpTrackerClient;
-        let first6 = clients.client_for(tracker_a, source6) as *const SourceBoundUdpTrackerClient;
-        let other_tracker =
-            clients.client_for(tracker_b, source4) as *const SourceBoundUdpTrackerClient;
+        let first4 = clients.client_for(tracker_a, source4);
+        let second4 = clients.client_for(tracker_a, source4);
+        let first6 = clients.client_for(tracker_a, source6);
+        let other_tracker = clients.client_for(tracker_b, source4);
 
-        assert_eq!(first4, second4);
-        assert_ne!(first4, first6);
-        assert_ne!(first4, other_tracker);
+        assert!(Arc::ptr_eq(&first4, &second4));
+        assert!(!Arc::ptr_eq(&first4, &first6));
+        assert!(!Arc::ptr_eq(&first4, &other_tracker));
         assert_eq!(clients.clients.len(), 3);
-        assert!(
-            clients
-                .clients
-                .values()
-                .all(|client| client.id_generator.key() == 0x1234_5678)
-        );
+        for client in clients.clients.values() {
+            assert_eq!(client.lock().await.id_generator.key(), 0x1234_5678);
+        }
     }
 
     #[tokio::test]

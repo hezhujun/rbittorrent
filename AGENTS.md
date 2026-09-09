@@ -21,6 +21,14 @@
 
 Magnet metadata peer 在缓存、显式参数、Tracker 与 DHT 来源合并后必须经过统一 endpoint 过滤；零端口、IP 未指定地址、IPv4 广播地址和 IPv4/IPv6 多播地址不得进入连接尝试或写回 peer cache。域名以及公网、局域网、loopback 和 IPv6 单播地址保持可用。
 
+Magnet Tracker bootstrap 必须受 20 秒整体预算约束，以原 tier/index 顺序进入最多 16 个并发尝试的滑窗，单 endpoint 网络预算为 3 秒；首个返回可连接 peer 的响应获胜，只在其原 tier 内提升，全部为空时按原始顺序保留最早的真实成功响应。HTTP/UDP Tracker 尝试均包含在整体预算内；HTTP Tracker 同时保留连接、读取、总时限和 256 KiB 流式响应上限。source-bound UDP 客户端池的目录锁只能用于取得 `(tracker, source IP)` 句柄，不得跨 DNS 或网络 `await`，不同 endpoint 必须保持真正并发。所有成功发送 Started 的 endpoint 都必须先登记到统一 session registry，prepare、正常下载和退出清理均从同一 registry 发送 Completed/Stopped。Tracker、magnet、公共列表及 HTTP/Web seed URL 的日志和错误不得暴露 credentials、任何长度的 path passkey、query 或 fragment，只能使用脱敏后的 origin/source 标签。metadata 尚未揭示 private 状态时，只有真正 trackerless 且没有显式或缓存 metadata peer 的 magnet 才可使用 DHT 寻找 metadata；已有 Tracker 或其他 metadata 来源失败不得回退 DHT，以免 private swarm 在确认前泄露。metadata 候选下载最多并发 8 个，并统一复用支持 hostname 的 `OutboundPeerConnector`，从而继承 uTP 优先、TCP 回退和可选 MSE 策略。
+
+公开 magnet 命中 metadata cache 后也必须复用同一有界 Tracker 生命周期，不能退回逐项串行 announce：缓存 peer 与 DHT 转发应立即进入 peer service，Tracker bootstrap 与之并行；pure-v2 已有 metadata/initial peer 时也必须先启动该 peer session，并继续在后台驱动 Tracker Started 与 DHT announce。peer replenishment 只有得到可连接 peer 才算获胜，前置 empty-success 不能截断后部候选；周期 announce 则允许真实 empty-success 作为合法响应，并继续受单 endpoint 与整体预算约束。普通 `.torrent` 与 private torrent 保持 BEP 12 tier 顺序，不启用该 magnet 竞速模式。
+
+CLI 的 source inspection 与 v1/v2 prepare 必须可被 Ctrl-C 或预先发出的 shutdown 打断；shutdown watch sender 被意外释放本身不应伪装成用户取消。prepare 开始后到 runner 成功接管前，调用方必须持有相同 TrackerManager、peer ID 与有界 Stopped cleanup；取消、prepare 错误、注册冲突或启动失败都要清理已经发送的 Started，成功交接后才由 runner 负责最终 announce。peer/discovery batch receiver 在未 shutdown 时关闭必须显式报错，shutdown 期间关闭才是正常收尾；周期 Tracker 或补充发现的临时传输失败应降级并继续既有 peer 生命周期。待连接 peer 队列必须有确定上限、endpoint 去重和溢出处理，不能让 Tracker、DHT、LSD、PEX 或 TEX 持续推高内存。
+
+恢复状态中的 verified piece 只是待验证声明：v1（包括已取消选择的历史 piece）与纯 v2 都必须从实际 payload 重新读取并校验哈希，缺失、短读或不匹配时清除完成位并重算选择进度，累计 `downloaded` 不回退。恢复读取前必须逐级拒绝普通 payload 的父目录或 leaf symlink，并拒绝超过 metainfo 精确长度的文件；BEP 47 只允许 metainfo 声明的 symlink，且必须核对其相对 target。完成布局要安全物化零字节普通文件。没有有效恢复状态时，v1 必须拒绝覆盖既有 payload 或穿越 symlink；fresh v2 只能接管布局完整且全部 piece 哈希正确的既有 payload，否则拒绝。同一进程内所有 v1、hybrid 与纯 v2 FileManager 必须按 canonical 下载根目录和非 padding payload 路径共享原子 reservation，不同 torrent identity 不得写入同一路径；终态任务移除后必须按 owner 释放 pure-v2 reservation。piece 提交顺序固定为 hash 验证、payload flush/`sync_data`、内存 verified、checkpoint；HTTP Seed 与 WebSeed 也必须在每个成功 piece 后立即执行同一 checkpoint，不能等整个 seed 批次结束。checkpoint JSON I/O 不得持有 torrent shared mutex，运行期和停止期的并发快照必须单调合并完成位及累计计数，而恢复重验清位继续使用精确保存。peer cache 的连接成功与 DHT 候选合并必须在同一写锁内完成 load/merge/save，不能由并发 read-modify-write 相互覆盖。原子状态写必须使用同目录唯一临时文件、`create_new`、flush/`sync_data` 和 rename，不能跟随可预测临时 symlink；Unix 上可能保存 passkey/source 的 v1 manifest/sidecar、pending task 与 Tracker registry 的旧文件、新临时文件和成品都必须仅 owner 可读写。
+
 ## 协议资料
 
 - 本地资料目录：`/home/user/Documents/obsidian/BitTorrent/BEPs`
@@ -118,6 +126,10 @@ Add 或任务 mutation 成功后必须通过刷新令牌/内部 reload 重新读
 Web 添加任何 source 时，service 必须先登记真实 `resolving_metadata` 任务并立即返回，不能让 HTTP 请求等待文件读取、HTTP 获取或网络元数据解析。magnet 使用 exact topic 中可验证的 info hash 作为稳定 ID；浏览器上传先完成请求体安全校验和 metainfo identity 解析，再以真实 ID 异步启动；尚不知道 identity 的本地路径和 HTTP URL 使用 source SHA-256 派生的 `pending-` ID，后台 prepare 成功后删除请求行并以真实 info-hash 任务替换，失败后原请求行转为 failed 并保留错误。Web 直接轮询 service 快照，不维护会随刷新丢失的客户端 pending 任务。magnet metadata 获取失败进入 `waiting_for_retry`，按 15 秒、1 分钟、5 分钟、15 分钟、30 分钟封顶自动重试，并暴露 attempt、next retry time 和最后错误；本地/HTTP metainfo 错误仍直接 failed。resolving/waiting 必须可被单项或批量 Stop 取消，停止后旧 worker 不得重新激活任务。
 
 待解析任务的持久化格式位于下载目录 `.rbittorrent/pending-tasks.json`，必须通过 `PendingTaskStore` 的同一异步写锁执行 read-modify-write，并使用临时文件加 rename 原子替换。记录包含 ID、临时名称、原始 source、source type、可选 v2 分派、created time，以及 resolving/waiting/stopped/failed 状态；原始 source 可能包含私有 tracker passkey，不得通过 Web API 或日志暴露。损坏 JSON 必须明确报错且不得静默覆盖。
+
+启用 pending store 的 Manager 必须在返回添加成功前先持久化 resolving 记录；waiting 与永久 failed 转换必须更新同一记录，prepare 成功并由真实任务接管后必须删除 pending 记录。初始写入失败要回滚内存登记，retry 状态写入失败要终止继续重试，不能让内存和磁盘各自声称不同的可恢复状态。
+
+pending stop 必须先将 stopped 状态持久化成功再发送 shutdown，终态 Remove 必须同步删除可能含原始 source 的记录；同 ID 和不同 ID 的 prepare→runner 交接都要复用原 pending shutdown token，确保窗口内的 Stop 能传递到真实任务。watch sender 被任务替换而关闭不等于取消，只有显式 `true` 才能停止 worker。
 
 Web 添加任务同时支持文本 source 和本机 `.torrent` 文件；文件上传必须以 `application/x-bittorrent` 发送原始 bytes，前后端共同执行 4 MiB 上限，service 完成媒体类型检查和严格 metainfo 解析后才能写入受管隐藏目录并调用 manager。受管上传源只以 torrent ID 到隐藏目录相对路径的映射持久化，不能把可能含 passkey 的任意 magnet/HTTP URL 写入该注册表；注册表更新必须原子且并发安全。未实现认证与明确来源策略前不得为 loopback API 开放 CORS；所有改变状态的 POST 必须要求非 CORS-safelisted Content-Type，不能接受简单表单请求。所有真实 HTTP 请求的 Host 必须标识 localhost 或 IPv4/IPv6 loopback，防止 DNS rebinding 绕过仅监听本机的假设。
 

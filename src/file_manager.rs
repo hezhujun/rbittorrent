@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use crate::dht::runtime::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
@@ -14,6 +14,102 @@ use crate::tracker::response::PeerInfo;
 static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PEER_CACHE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
+    tokio::sync::Mutex<HashMap<PathBuf, String>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+async fn write_owner_only_atomic(
+    path: &Path,
+    contents: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = path.parent().ok_or("atomic state path has no parent")?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let (temporary, mut file) = loop {
+        let temporary = directory.join(format!(".{file_name}.{:016x}.tmp", rand::random::<u64>()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&temporary).await {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let error = {
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .await?;
+            }
+            file.write_all(contents).await?;
+            file.flush().await?;
+            file.sync_data().await?;
+            drop(file);
+            tokio::fs::rename(&temporary, path).await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error.to_string(),
+        }
+    };
+    let _ = tokio::fs::remove_file(&temporary).await;
+    Err(std::io::Error::other(error).into())
+}
+
+async fn cleanup_legacy_temporary(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
+            tokio::fs::remove_file(path).await?;
+        }
+        Ok(_) => return Err("legacy temporary state path is not a regular file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+async fn prepare_sensitive_file_for_read(
+    path: &Path,
+    legacy_temporary: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    cleanup_legacy_temporary(legacy_temporary).await?;
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err("sensitive state path is not a regular file".into());
+        }
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    TASK_STATE_WRITE_LOCK.lock().await
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_v2_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    V2_TASK_STATE_WRITE_LOCK.lock().await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PieceFileChunk {
@@ -143,6 +239,7 @@ impl V2FileItem {
 pub struct V2FileManager {
     file: V2FileItem,
     state_path: Option<PathBuf>,
+    restored_from_state: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -161,6 +258,7 @@ impl V2FileManager {
         Self {
             file,
             state_path: None,
+            restored_from_state: false,
         }
     }
 
@@ -172,6 +270,7 @@ impl V2FileManager {
         Self {
             file: self.file.clone(),
             state_path: self.state_path.clone(),
+            restored_from_state: self.restored_from_state,
         }
     }
 
@@ -182,10 +281,12 @@ impl V2FileManager {
         let path = state_directory
             .as_ref()
             .join(format!("{}.v2.json", self.file.id));
+        cleanup_legacy_temporary(&path.with_extension("json.tmp")).await?;
         match tokio::fs::read(&path).await {
             Ok(data) => {
                 let state: V2ResumeState = serde_json::from_slice(&data)?;
                 self.restore_state(state)?;
+                self.restored_from_state = true;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -214,6 +315,16 @@ impl V2FileManager {
     }
 
     pub async fn persist_state(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.persist_completed_state().await
+    }
+
+    pub(crate) async fn release_payload_reservations(
+        &self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        RuntimeDataManager::release_v2_payload_reservations(&self.file).await
+    }
+
+    async fn persist_state_exact(&self) -> Result<(), Box<dyn std::error::Error>> {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
@@ -231,47 +342,169 @@ impl V2FileManager {
             finished_pieces: self.file.finished_pieces.clone(),
             verified_pieces: self.file.verified_pieces.clone(),
         };
-        let temporary = path.with_extension("json.tmp");
-        tokio::fs::write(&temporary, serde_json::to_vec_pretty(&state)?).await?;
-        tokio::fs::rename(temporary, path).await?;
+        write_owner_only_atomic(path, &serde_json::to_vec_pretty(&state)?).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn persist_completed_state(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let _write_guard = V2_TASK_STATE_WRITE_LOCK.lock().await;
+        let directory = path
+            .parent()
+            .ok_or("v2 resume state path has no parent directory")?;
+        tokio::fs::create_dir_all(directory).await?;
+        let mut state = V2ResumeState {
+            info_hash: self.file.info_hash,
+            total_size: self.file.total_size,
+            downloaded: self.file.downloaded,
+            uploaded: self.file.uploaded,
+            selected_pieces: self.file.selected_pieces.clone(),
+            finished_pieces: self.file.finished_pieces.clone(),
+            verified_pieces: self.file.verified_pieces.clone(),
+        };
+        match tokio::fs::read(path).await {
+            Ok(data) => {
+                let persisted: V2ResumeState = serde_json::from_slice(&data)?;
+                Self::merge_completed_resume_state(&mut state, &persisted)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_owner_only_atomic(path, &serde_json::to_vec_pretty(&state)?).await?;
+        Ok(())
+    }
+
+    fn merge_completed_resume_state(
+        snapshot: &mut V2ResumeState,
+        persisted: &V2ResumeState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if snapshot.info_hash != persisted.info_hash || snapshot.total_size != persisted.total_size
+        {
+            return Err(
+                "persisted v2 resume state identity does not match completed snapshot".into(),
+            );
+        }
+        if snapshot.selected_pieces != persisted.selected_pieces {
+            return Err("persisted v2 piece selection does not match completed snapshot".into());
+        }
+        let piece_count = snapshot.selected_pieces.len();
+        if snapshot.finished_pieces.len() != piece_count
+            || snapshot.verified_pieces.len() != piece_count
+            || persisted.finished_pieces.len() != piece_count
+            || persisted.verified_pieces.len() != piece_count
+        {
+            return Err("persisted v2 piece state length does not match completed snapshot".into());
+        }
+        if snapshot.finished_pieces != snapshot.verified_pieces
+            || persisted.finished_pieces != persisted.verified_pieces
+        {
+            return Err("persisted v2 finished and verified piece states differ".into());
+        }
+        for piece_index in 0..piece_count {
+            let completed =
+                snapshot.verified_pieces[piece_index] || persisted.verified_pieces[piece_index];
+            snapshot.finished_pieces[piece_index] = completed;
+            snapshot.verified_pieces[piece_index] = completed;
+        }
+        snapshot.downloaded = snapshot.downloaded.max(persisted.downloaded);
+        snapshot.uploaded = snapshot.uploaded.max(persisted.uploaded);
         Ok(())
     }
 
     pub async fn resume_from_disk(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let verified = FileManager::verify_existing_v2_pieces(
-            &self.file.metainfo,
-            &self.file.download_directory,
-        )
-        .await?;
-        let verified_bytes = verified
-            .iter()
-            .enumerate()
-            .filter(|(_, verified)| **verified)
-            .try_fold(0_u64, |total, (piece_index, _)| {
-                let length = self
-                    .file
-                    .metainfo
-                    .piece_location(piece_index)
-                    .expect("verified piece indices always have a location")
-                    .length;
-                total.checked_add(length)
-            })
-            .ok_or("verified v2 byte count overflow")?;
-        self.file.finished_pieces.clone_from(&verified);
-        self.file.verified_pieces = verified;
-        self.file.left = self.file.total_size.saturating_sub(verified_bytes);
-        self.file.status = if self.file.left == 0 {
-            FileDownloadStatus::Completed
-        } else if verified_bytes > 0 {
-            FileDownloadStatus::Downloading
-        } else {
-            FileDownloadStatus::Init
+        let normalized_payload_paths =
+            RuntimeDataManager::normalized_v2_payload_paths(&self.file).await?;
+        let mut payload_reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        RuntimeDataManager::ensure_payload_reservations_available(
+            &self.file.id,
+            &normalized_payload_paths,
+            &payload_reservations,
+        )?;
+        let newly_reserved = RuntimeDataManager::record_new_payload_reservations(
+            &self.file.id,
+            &normalized_payload_paths,
+            &mut payload_reservations,
+        );
+        drop(payload_reservations);
+
+        let error = {
+            let result: Result<(), Box<dyn std::error::Error>> = async {
+                let unmanaged_payload_exists = if self.restored_from_state {
+                    RuntimeDataManager::prepare_restored_v2_payload_paths(&self.file).await?;
+                    false
+                } else {
+                    FileManager::v2_payload_exists(
+                        &self.file.metainfo,
+                        &self.file.download_directory,
+                    )
+                    .await?
+                };
+                let verified = FileManager::verify_existing_v2_pieces(
+                    &self.file.metainfo,
+                    &self.file.download_directory,
+                )
+                .await?;
+                if unmanaged_payload_exists && verified.iter().any(|verified| !verified) {
+                    return Err("refusing to overwrite an unmanaged v2 payload".into());
+                }
+                let verified_bytes = verified
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, verified)| **verified)
+                    .try_fold(0_u64, |total, (piece_index, _)| {
+                        let length = self
+                            .file
+                            .metainfo
+                            .piece_location(piece_index)
+                            .expect("verified piece indices always have a location")
+                            .length;
+                        total.checked_add(length)
+                    })
+                    .ok_or("verified v2 byte count overflow")?;
+                self.file.finished_pieces.clone_from(&verified);
+                self.file.verified_pieces = verified;
+                self.file.left = self.file.total_size.saturating_sub(verified_bytes);
+                self.file.status = if self.file.left == 0 {
+                    FileDownloadStatus::Completed
+                } else if verified_bytes > 0 {
+                    FileDownloadStatus::Downloading
+                } else {
+                    FileDownloadStatus::Init
+                };
+                if self.file.verified_pieces.iter().all(|verified| *verified) {
+                    FileManager::materialize_v2_empty_files(
+                        &self.file.metainfo,
+                        &self.file.download_directory,
+                    )
+                    .await?;
+                }
+                self.persist_state_exact().await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => error.to_string(),
+            }
         };
-        self.persist_state().await?;
-        Ok(())
+        RuntimeDataManager::rollback_new_payload_reservations(&self.file.id, &newly_reserved).await;
+        Err(std::io::Error::other(error).into())
     }
 
     pub async fn verify_and_write_piece(
+        &mut self,
+        piece_index: usize,
+        piece: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.verify_and_write_piece_without_checkpoint(piece_index, piece)
+            .await?;
+        self.persist_completed_state().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn verify_and_write_piece_without_checkpoint(
         &mut self,
         piece_index: usize,
         piece: &[u8],
@@ -294,6 +527,19 @@ impl V2FileManager {
             piece,
         )
         .await?;
+        let completes_torrent = self
+            .file
+            .verified_pieces
+            .iter()
+            .enumerate()
+            .all(|(index, verified)| index == piece_index || *verified);
+        if completes_torrent {
+            FileManager::materialize_v2_empty_files(
+                &self.file.metainfo,
+                &self.file.download_directory,
+            )
+            .await?;
+        }
         let piece_length = u64::try_from(piece.len())?;
         self.file.downloaded = self
             .file
@@ -312,7 +558,6 @@ impl V2FileManager {
         } else {
             FileDownloadStatus::Downloading
         };
-        self.persist_state().await?;
         Ok(())
     }
 }
@@ -521,6 +766,9 @@ impl RuntimeDataManager {
     }
 
     pub async fn load_data(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let path = Path::new(&self.data_path);
+        prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
         let data = match tokio::fs::read(&self.data_path).await {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -545,14 +793,22 @@ impl RuntimeDataManager {
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
         let data = serde_json::to_vec_pretty(&self.files)?;
-        let temporary_path = path.with_extension("json.tmp");
-        tokio::fs::write(&temporary_path, data).await?;
-        tokio::fs::rename(temporary_path, path).await?;
+        write_owner_only_atomic(path, &data).await?;
         Ok(())
     }
 
     pub async fn save_file_state(&self, file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        self.save_completed_file_state(file).await
+    }
+
+    async fn save_file_state_exact(
+        &self,
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let manifest_path = Path::new(&self.data_path);
+        prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
+            .await?;
         let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -560,21 +816,92 @@ impl RuntimeDataManager {
         };
         files.insert(file.id.clone(), file.clone());
 
-        let manifest_path = Path::new(&self.data_path);
         let state_directory = manifest_path
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        let manifest_temporary = manifest_path.with_extension("json.tmp");
-        tokio::fs::write(&manifest_temporary, serde_json::to_vec_pretty(&files)?).await?;
-        tokio::fs::rename(manifest_temporary, manifest_path).await?;
+        write_owner_only_atomic(manifest_path, &serde_json::to_vec_pretty(&files)?).await?;
 
         let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
         let task_path =
             Path::new(download_directory).join(format!("{}.rbittorrent", file.metainfo.info.name));
-        let task_temporary = task_path.with_extension("rbittorrent.tmp");
-        tokio::fs::write(&task_temporary, serde_json::to_vec_pretty(file)?).await?;
-        tokio::fs::rename(task_temporary, task_path).await?;
+        write_owner_only_atomic(&task_path, &serde_json::to_vec_pretty(file)?).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_completed_file_state(
+        &self,
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let manifest_path = Path::new(&self.data_path);
+        prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
+            .await?;
+        let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut merged = file.clone();
+        if let Some(persisted) = files.get(&file.id) {
+            Self::merge_completed_file_state(&mut merged, persisted)?;
+        } else {
+            Self::validate_completed_file_state(&merged)?;
+        }
+        files.insert(merged.id.clone(), merged.clone());
+
+        let state_directory = manifest_path
+            .parent()
+            .ok_or("file manager data path has no parent directory")?;
+        tokio::fs::create_dir_all(state_directory).await?;
+        write_owner_only_atomic(manifest_path, &serde_json::to_vec_pretty(&files)?).await?;
+
+        let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
+        let task_path = Path::new(download_directory)
+            .join(format!("{}.rbittorrent", merged.metainfo.info.name));
+        write_owner_only_atomic(&task_path, &serde_json::to_vec_pretty(&merged)?).await?;
+        Ok(())
+    }
+
+    fn merge_completed_file_state(
+        snapshot: &mut FileItem,
+        persisted: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if snapshot.id != persisted.id
+            || snapshot.metainfo.info != persisted.metainfo.info
+            || snapshot.dir_path != persisted.dir_path
+            || snapshot.total_size != persisted.total_size
+        {
+            return Err("persisted file identity does not match completed snapshot".into());
+        }
+        if snapshot.selected_pieces != persisted.selected_pieces {
+            return Err("persisted piece selection does not match completed snapshot".into());
+        }
+        Self::validate_completed_file_state(snapshot)?;
+        Self::validate_completed_file_state(persisted)?;
+        for piece_index in 0..snapshot.verified_pieces.len() {
+            let completed =
+                snapshot.verified_pieces[piece_index] || persisted.verified_pieces[piece_index];
+            snapshot.finished_pieces[piece_index] = completed;
+            snapshot.verified_pieces[piece_index] = completed;
+        }
+        snapshot.downloaded = snapshot.downloaded.max(persisted.downloaded);
+        snapshot.uploaded = snapshot.uploaded.max(persisted.uploaded);
+        snapshot.refresh_selection_progress();
+        Ok(())
+    }
+
+    fn validate_completed_file_state(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        let piece_count = file.metainfo.info.pieces.len();
+        if file.selected_pieces.len() != piece_count
+            || file.finished_pieces.len() != piece_count
+            || file.verified_pieces.len() != piece_count
+        {
+            return Err("completed file piece state length does not match metadata".into());
+        }
+        if file.finished_pieces != file.verified_pieces {
+            return Err("completed file finished and verified piece states differ".into());
+        }
         Ok(())
     }
 
@@ -618,16 +945,16 @@ impl RuntimeDataManager {
             .ok_or("DHT routing snapshot path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
 
-        let temporary_path = path.with_extension("routing.tmp");
-        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&snapshot)?).await?;
-        tokio::fs::rename(&temporary_path, &path).await?;
+        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
         Ok(path)
     }
 
     pub async fn load_dht_routing_snapshot(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        let encoded = match tokio::fs::read(self.dht_routing_path()).await {
+        let path = self.dht_routing_path();
+        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
+        let encoded = match tokio::fs::read(path).await {
             Ok(encoded) => encoded,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -667,16 +994,16 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("IPv6 DHT routing snapshot path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        let temporary_path = path.with_extension("routing.tmp");
-        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&snapshot)?).await?;
-        tokio::fs::rename(&temporary_path, &path).await?;
+        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
         Ok(path)
     }
 
     pub async fn load_dht_routing_snapshot6(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        let encoded = match tokio::fs::read(self.dht_routing6_path()).await {
+        let path = self.dht_routing6_path();
+        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
+        let encoded = match tokio::fs::read(path).await {
             Ok(encoded) => encoded,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -709,7 +1036,16 @@ impl RuntimeDataManager {
         &self,
         info_hash: [u8; 20],
     ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
-        let encoded = match tokio::fs::read(self.peers_path(info_hash)).await {
+        self.load_peers_unlocked(info_hash).await
+    }
+
+    async fn load_peers_unlocked(
+        &self,
+        info_hash: [u8; 20],
+    ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
+        let path = self.peers_path(info_hash);
+        cleanup_legacy_temporary(&path.with_extension("peers.tmp")).await?;
+        let encoded = match tokio::fs::read(path).await {
             Ok(encoded) => encoded,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -723,6 +1059,15 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         peers: &[CachedPeer],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        self.save_peers_unlocked(info_hash, peers).await
+    }
+
+    async fn save_peers_unlocked(
+        &self,
+        info_hash: [u8; 20],
+        peers: &[CachedPeer],
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let peers = Self::normalize_cached_peers(peers.to_vec())?;
         let path = self.peers_path(info_hash);
         let state_directory = path
@@ -730,11 +1075,21 @@ impl RuntimeDataManager {
             .ok_or("peer cache path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
 
-        let temporary_path = path.with_extension("peers.tmp");
         let encoded = serde_json::to_vec_pretty(&peers)?;
-        tokio::fs::write(&temporary_path, encoded).await?;
-        tokio::fs::rename(&temporary_path, &path).await?;
+        write_owner_only_atomic(&path, &encoded).await?;
         Ok(path)
+    }
+
+    pub async fn merge_peers(
+        &self,
+        info_hash: [u8; 20],
+        peers: impl IntoIterator<Item = CachedPeer>,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let peers = peers.into_iter().collect::<Vec<_>>();
+        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let mut merged = self.load_peers_unlocked(info_hash).await?;
+        merged.extend(peers);
+        self.save_peers_unlocked(info_hash, &merged).await
     }
 
     pub async fn record_successful_peer(
@@ -743,13 +1098,15 @@ impl RuntimeDataManager {
         peer: PeerInfo,
         successful_at: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut peers = self.load_peers(info_hash).await?;
-        peers.push(CachedPeer {
-            peer,
-            source: PeerSource::SuccessfulConnection,
-            last_successful_at: Some(successful_at),
-        });
-        self.save_peers(info_hash, &peers).await?;
+        self.merge_peers(
+            info_hash,
+            [CachedPeer {
+                peer,
+                source: PeerSource::SuccessfulConnection,
+                last_successful_at: Some(successful_at),
+            }],
+        )
+        .await?;
         Ok(())
     }
 
@@ -787,7 +1144,9 @@ impl RuntimeDataManager {
         &self,
         info_hash: [u8; 20],
     ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-        let metadata = match tokio::fs::read(self.metadata_path(info_hash)).await {
+        let path = self.metadata_path(info_hash);
+        cleanup_legacy_temporary(&path.with_extension("metadata.tmp")).await?;
+        let metadata = match tokio::fs::read(path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -808,9 +1167,7 @@ impl RuntimeDataManager {
             .ok_or("metadata cache path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
 
-        let temporary_path = path.with_extension("metadata.tmp");
-        tokio::fs::write(&temporary_path, metadata).await?;
-        tokio::fs::rename(&temporary_path, &path).await?;
+        write_owner_only_atomic(&path, metadata).await?;
         Ok(path)
     }
 
@@ -828,42 +1185,61 @@ impl RuntimeDataManager {
 
 impl RuntimeDataManager {
     pub async fn add_file(&mut self, mut file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(restored) = self.files.get(&file.id) {
-            Self::validate_restored_file(&file, restored)?;
-            let (changed, updated) = {
-                let restored = self
-                    .files
-                    .get_mut(&file.id)
-                    .ok_or("restored task disappeared during selection merge")?;
-                let changed = Self::merge_piece_selection(restored, &file.selected_pieces)?;
-                (changed, restored.clone())
-            };
-            if changed {
-                self.save_file_state(&updated).await?;
-            }
-            return Ok(());
-        }
-
-        let dir_path = match &file.dir_path {
-            Some(dir_path) => dir_path,
-            None => {
-                return Err("dir path is none".into());
-            }
-        };
-
+        let dir_path = file.dir_path.as_deref().ok_or("dir path is none")?;
         let dir = Path::new(dir_path);
 
-        // 创建下载目录
         if !dir.exists() {
-            tokio::fs::create_dir_all(&dir).await?;
+            tokio::fs::create_dir_all(dir).await?;
         }
-
         if !dir.is_dir() {
             return Err("dir path is not a directory".into());
         }
 
+        let mut payload_reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        let normalized_payload_paths = Self::normalized_payload_paths(&file).await?;
+        Self::ensure_payload_reservations_available(
+            &file.id,
+            &normalized_payload_paths,
+            &payload_reservations,
+        )?;
+
         let download_info_filename = format!("{}.rbittorrent", file.metainfo.info.name);
         let download_info_path = dir.join(&download_info_filename);
+        {
+            let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+            prepare_sensitive_file_for_read(
+                &download_info_path,
+                &download_info_path.with_extension("rbittorrent.tmp"),
+            )
+            .await?;
+        }
+
+        if let Some(restored) = self.files.get(&file.id) {
+            Self::validate_restored_file(&file, restored)?;
+            let mut updated = restored.clone();
+            let selection_changed =
+                Self::merge_piece_selection(&mut updated, &file.selected_pieces)?;
+            Self::validate_restored_payload_paths(&updated).await?;
+            let disk_state_changed = Self::revalidate_restored_pieces(&mut updated).await?;
+            if updated.verified_pieces.iter().all(|verified| *verified) {
+                FileManager::materialize_empty_files(&updated).await?;
+                FileManager::materialize_symlinks(&updated).await?;
+            }
+            let changed = selection_changed || disk_state_changed;
+            Self::record_payload_reservations(
+                &file.id,
+                &normalized_payload_paths,
+                &mut payload_reservations,
+            );
+            drop(payload_reservations);
+            if changed {
+                self.save_file_state_exact(&updated).await?;
+                self.files.insert(updated.id.clone(), updated);
+            }
+            return Ok(());
+        }
+
+        let mut restored_from_sidecar = false;
         if download_info_path.exists() {
             let buffer = tokio::fs::read(&download_info_path).await?;
             let file_item: Result<FileItem, serde_json::Error> = serde_json::from_slice(&buffer);
@@ -875,14 +1251,458 @@ impl RuntimeDataManager {
                     }
                     Self::validate_restored_file(&file, &file_item)?;
                     Self::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
+                    Self::validate_restored_payload_paths(&file_item).await?;
+                    Self::revalidate_restored_pieces(&mut file_item).await?;
+                    if file_item.verified_pieces.iter().all(|verified| *verified) {
+                        FileManager::materialize_empty_files(&file_item).await?;
+                        FileManager::materialize_symlinks(&file_item).await?;
+                    }
                     file = file_item;
+                    restored_from_sidecar = true;
                 }
-                Err(_e) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "invalid resume sidecar {}: {error}",
+                        download_info_path.display()
+                    )
+                    .into());
+                }
             }
         }
 
-        self.files.insert(file.id.clone(), file.clone());
-        self.save_file_state(&file).await?;
+        if !restored_from_sidecar {
+            Self::ensure_fresh_payload_paths_available(&file).await?;
+        }
+        if file.verified_pieces.iter().all(|verified| *verified) {
+            FileManager::materialize_empty_files(&file).await?;
+            FileManager::materialize_symlinks(&file).await?;
+        }
+
+        Self::record_payload_reservations(
+            &file.id,
+            &normalized_payload_paths,
+            &mut payload_reservations,
+        );
+        drop(payload_reservations);
+        // Keep the reservation if persistence fails. The manifest rename may already have
+        // succeeded before a sidecar write fails, so releasing it could let another task
+        // overwrite payload that this identity may already own.
+        self.save_file_state_exact(&file).await?;
+        self.files.insert(file.id.clone(), file);
+        Ok(())
+    }
+
+    async fn normalized_payload_paths(
+        file: &FileItem,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let download_directory = Path::new(file.dir_path.as_deref().ok_or("dir path is none")?);
+        let normalized_download_directory = match tokio::fs::canonicalize(download_directory).await
+        {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::lexically_normalize_absolute_path(download_directory)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let file_count = match &file.metainfo.info.file_info {
+            MetainfoFile::File(_) => 1,
+            MetainfoFile::Directory(directory) => directory.files.len(),
+        };
+        let mut payload_paths = Vec::with_capacity(file_count);
+        for file_index in 0..file_count {
+            let padding = match &file.metainfo.info.file_info {
+                MetainfoFile::File(info) => info.attributes.padding,
+                MetainfoFile::Directory(directory) => {
+                    directory.files[file_index].attributes.padding
+                }
+            };
+            if padding {
+                continue;
+            }
+            let relative_path = file
+                .get_file_relative_path(file_index)
+                .ok_or("file path is none")?;
+            if relative_path.as_os_str().is_empty()
+                || relative_path
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return Err("payload path contains an unsafe component".into());
+            }
+            payload_paths.push(normalized_download_directory.join(relative_path));
+        }
+        payload_paths.sort_unstable();
+        payload_paths.dedup();
+        Ok(payload_paths)
+    }
+
+    async fn normalized_v2_payload_paths(
+        file: &V2FileItem,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let normalized_download_directory =
+            match tokio::fs::canonicalize(&file.download_directory).await {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Self::lexically_normalize_absolute_path(&file.download_directory)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+        let mut payload_paths = file
+            .metainfo
+            .info
+            .files
+            .iter()
+            .map(|entry| v2_file_path(&normalized_download_directory, &entry.path))
+            .collect::<Result<Vec<_>, _>>()?;
+        payload_paths.sort_unstable();
+        payload_paths.dedup();
+        Ok(payload_paths)
+    }
+
+    fn lexically_normalize_absolute_path(
+        path: &Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                    normalized.push(component.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir if normalized.pop() => {}
+                Component::ParentDir => {
+                    return Err("download directory escapes the filesystem root".into());
+                }
+            }
+        }
+        Ok(normalized)
+    }
+
+    fn ensure_payload_reservations_available(
+        file_id: &str,
+        payload_paths: &[PathBuf],
+        reservations: &HashMap<PathBuf, String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for payload_path in payload_paths {
+            if let Some(owner) = reservations.get(payload_path)
+                && owner != file_id
+            {
+                return Err(format!(
+                    "payload ownership conflict: {} is already reserved by task {owner}",
+                    payload_path.display()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn record_payload_reservations(
+        file_id: &str,
+        payload_paths: &[PathBuf],
+        reservations: &mut HashMap<PathBuf, String>,
+    ) {
+        for payload_path in payload_paths {
+            reservations.insert(payload_path.clone(), file_id.to_string());
+        }
+    }
+
+    fn record_new_payload_reservations(
+        file_id: &str,
+        payload_paths: &[PathBuf],
+        reservations: &mut HashMap<PathBuf, String>,
+    ) -> Vec<PathBuf> {
+        let mut newly_reserved = Vec::new();
+        for payload_path in payload_paths {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                reservations.entry(payload_path.clone())
+            {
+                entry.insert(file_id.to_owned());
+                newly_reserved.push(payload_path.clone());
+            }
+        }
+        newly_reserved
+    }
+
+    async fn rollback_new_payload_reservations(file_id: &str, payload_paths: &[PathBuf]) {
+        let mut reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        for payload_path in payload_paths {
+            if reservations.get(payload_path).map(String::as_str) == Some(file_id) {
+                reservations.remove(payload_path);
+            }
+        }
+    }
+
+    async fn release_payload_reservations(
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        for payload_path in Self::normalized_payload_paths(file).await? {
+            if reservations.get(&payload_path).map(String::as_str) == Some(file.id.as_str()) {
+                reservations.remove(&payload_path);
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_v2_payload_reservations(
+        file: &V2FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload_paths = Self::normalized_v2_payload_paths(file).await?;
+        let mut reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        for payload_path in payload_paths {
+            if reservations.get(&payload_path).map(String::as_str) == Some(file.id.as_str()) {
+                reservations.remove(&payload_path);
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_restored_v2_payload_paths(
+        file: &V2FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for entry in &file.metainfo.info.files {
+            let file_path = v2_file_path(&file.download_directory, &entry.path)?;
+            let mut existing_prefix = file.download_directory.clone();
+            for component in entry.path.iter().take(entry.path.len().saturating_sub(1)) {
+                existing_prefix.push(component);
+                match tokio::fs::symlink_metadata(&existing_prefix).await {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "refusing to traverse managed v2 payload symlink {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(format!(
+                            "managed v2 payload parent is not a directory {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            match tokio::fs::symlink_metadata(&file_path).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing to read managed v2 payload symlink {}",
+                        file_path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(format!(
+                        "managed v2 payload path is not a regular file {}",
+                        file_path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if metadata.len() > entry.length => {
+                    return Err(format!(
+                        "managed v2 payload exceeds expected length: {} has {} bytes, expected {}",
+                        file_path.display(),
+                        metadata.len(),
+                        entry.length
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_fresh_payload_paths_available(
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let download_directory = Path::new(file.dir_path.as_deref().ok_or("dir path is none")?);
+        let file_count = match &file.metainfo.info.file_info {
+            MetainfoFile::File(_) => 1,
+            MetainfoFile::Directory(directory) => directory.files.len(),
+        };
+
+        for file_index in 0..file_count {
+            let padding = match &file.metainfo.info.file_info {
+                MetainfoFile::File(info) => info.attributes.padding,
+                MetainfoFile::Directory(directory) => {
+                    directory.files[file_index].attributes.padding
+                }
+            };
+            if padding {
+                continue;
+            }
+            let relative_path = file
+                .get_file_relative_path(file_index)
+                .ok_or("file path is none")?;
+            let mut existing_prefix = download_directory.to_path_buf();
+            if let Some(parent) = relative_path.parent() {
+                for component in parent.components() {
+                    let Component::Normal(component) = component else {
+                        return Err("payload path contains an unsafe component".into());
+                    };
+                    existing_prefix.push(component);
+                    match tokio::fs::symlink_metadata(&existing_prefix).await {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            return Err(format!(
+                                "refusing to traverse unmanaged symlink {}",
+                                existing_prefix.display()
+                            )
+                            .into());
+                        }
+                        Ok(metadata) if !metadata.is_dir() => {
+                            return Err(format!(
+                                "unmanaged payload parent is not a directory {}",
+                                existing_prefix.display()
+                            )
+                            .into());
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+
+            let payload_path = download_directory.join(relative_path);
+            match tokio::fs::symlink_metadata(&payload_path).await {
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to overwrite unmanaged payload path {}",
+                        payload_path.display()
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_restored_payload_paths(
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let download_directory = Path::new(file.dir_path.as_deref().ok_or("dir path is none")?);
+        let file_count = match &file.metainfo.info.file_info {
+            MetainfoFile::File(_) => 1,
+            MetainfoFile::Directory(directory) => directory.files.len(),
+        };
+        for file_index in 0..file_count {
+            let (expected_length, padding, symlink_target) = match &file.metainfo.info.file_info {
+                MetainfoFile::File(info) => (info.length, info.attributes.padding, None),
+                MetainfoFile::Directory(directory) => {
+                    let entry = &directory.files[file_index];
+                    (
+                        entry.length,
+                        entry.attributes.padding,
+                        entry
+                            .attributes
+                            .symlink
+                            .then_some((entry.path.len(), entry.symlink_path.as_ref())),
+                    )
+                }
+            };
+            if padding {
+                continue;
+            }
+            let relative_path = file
+                .get_file_relative_path(file_index)
+                .ok_or("file path is none")?;
+            let mut existing_prefix = download_directory.to_path_buf();
+            if let Some(parent) = relative_path.parent() {
+                for component in parent.components() {
+                    let Component::Normal(component) = component else {
+                        return Err("payload path contains an unsafe component".into());
+                    };
+                    existing_prefix.push(component);
+                    match tokio::fs::symlink_metadata(&existing_prefix).await {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            return Err(format!(
+                                "refusing to traverse managed payload symlink {}",
+                                existing_prefix.display()
+                            )
+                            .into());
+                        }
+                        Ok(metadata) if !metadata.is_dir() => {
+                            return Err(format!(
+                                "managed payload parent is not a directory {}",
+                                existing_prefix.display()
+                            )
+                            .into());
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            let payload_path = download_directory.join(relative_path);
+            if let Some((path_depth, target_path)) = symlink_target {
+                #[cfg(unix)]
+                {
+                    let target_path = target_path.ok_or("symlink path not found")?;
+                    let mut expected_target = PathBuf::new();
+                    for _ in 0..path_depth.saturating_sub(1) {
+                        expected_target.push("..");
+                    }
+                    expected_target.extend(target_path);
+                    match tokio::fs::symlink_metadata(&payload_path).await {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            if tokio::fs::read_link(&payload_path).await? != expected_target {
+                                return Err("existing symlink has a different target".into());
+                            }
+                        }
+                        Ok(_) => {
+                            return Err("refusing to replace an existing symlink path".into());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = (path_depth, target_path, &payload_path);
+                continue;
+            }
+            match tokio::fs::symlink_metadata(&payload_path).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing to read managed payload symlink {}",
+                        payload_path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(format!(
+                        "managed payload path is not a regular file {}",
+                        payload_path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if metadata.len() > expected_length => {
+                    return Err(format!(
+                        "managed payload exceeds expected length: {} has {} bytes, expected {}",
+                        payload_path.display(),
+                        metadata.len(),
+                        expected_length
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     }
 
@@ -904,6 +1724,42 @@ impl RuntimeDataManager {
             file.refresh_selection_progress();
         }
         Ok(changed)
+    }
+
+    async fn revalidate_restored_pieces(
+        file: &mut FileItem,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut changed = false;
+        for piece_index in 0..file.verified_pieces.len() {
+            if !file.verified_pieces[piece_index] {
+                continue;
+            }
+            let expected_hash = &file.metainfo.info.pieces[piece_index];
+            let verified = match FileManager::read_piece_from_file(file, piece_index as u64).await {
+                Ok(piece) => verify_piece_hash(&piece, expected_hash),
+                Err(error) => match error.downcast_ref::<std::io::Error>() {
+                    Some(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        false
+                    }
+                    _ => return Err(error),
+                },
+            };
+            if !verified {
+                file.finished_pieces[piece_index] = false;
+                file.verified_pieces[piece_index] = false;
+                changed = true;
+            }
+        }
+
+        let previous_left = file.left;
+        let previous_status = file.status.clone();
+        file.refresh_selection_progress();
+        Ok(changed || file.left != previous_left || file.status != previous_status)
     }
 
     fn validate_restored_file(
@@ -943,24 +1799,29 @@ impl RuntimeDataManager {
     }
 
     pub async fn remove_file(&mut self, file_id: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.files.remove(file_id);
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-        let path = Path::new(&self.data_path);
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
-            Ok(data) => serde_json::from_slice(&data)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let in_memory_file = self.files.remove(file_id);
+        let persisted_file = {
+            let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+            let path = Path::new(&self.data_path);
+            prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
+            let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
+                Ok(data) => serde_json::from_slice(&data)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                Err(error) => return Err(error.into()),
+            };
+            let persisted_file = files.remove(file_id);
+            if persisted_file.is_some() {
+                let state_directory = path
+                    .parent()
+                    .ok_or("file manager data path has no parent directory")?;
+                tokio::fs::create_dir_all(state_directory).await?;
+                write_owner_only_atomic(path, &serde_json::to_vec_pretty(&files)?).await?;
+            }
+            persisted_file
         };
-        if files.remove(file_id).is_none() {
-            return Ok(());
+        if let Some(file) = persisted_file.or(in_memory_file) {
+            Self::release_payload_reservations(&file).await?;
         }
-        let state_directory = path
-            .parent()
-            .ok_or("file manager data path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        let temporary_path = path.with_extension("json.tmp");
-        tokio::fs::write(&temporary_path, serde_json::to_vec_pretty(&files)?).await?;
-        tokio::fs::rename(temporary_path, path).await?;
         Ok(())
     }
 }
@@ -1114,6 +1975,7 @@ impl FileManager {
                     file.seek(SeekFrom::Start(file_offset)).await?;
                     file.write_all(piece).await?;
                     file.flush().await?;
+                    file.sync_data().await?;
                 } else {
                     return Err("file path is none".into());
                 }
@@ -1150,12 +2012,102 @@ impl FileManager {
                             &piece[piece_offset as usize..(piece_offset + chunk.length) as usize],
                         )
                         .await?;
+                        file.flush().await?;
+                        file.sync_data().await?;
                         piece_offset += chunk.length;
                     } else {
                         return Err("file path is none".into());
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn materialize_empty_files(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        RuntimeDataManager::validate_restored_payload_paths(file).await?;
+        let empty_file_indexes = match &file.metainfo.info.file_info {
+            MetainfoFile::File(info)
+                if info.length == 0 && !info.attributes.padding && !info.attributes.symlink =>
+            {
+                vec![0]
+            }
+            MetainfoFile::File(_) => Vec::new(),
+            MetainfoFile::Directory(directory) => directory
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.length == 0 && !entry.attributes.padding && !entry.attributes.symlink
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        };
+        for file_index in empty_file_indexes {
+            let path = file
+                .get_file_absolute_path(file_index)
+                .ok_or("file path is none")?;
+            Self::materialize_empty_file(&path).await?;
+        }
+        Ok(())
+    }
+
+    async fn materialize_v2_empty_files(
+        metainfo: &MetainfoV2,
+        download_directory: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for entry in metainfo.info.files.iter().filter(|entry| entry.length == 0) {
+            let mut existing_prefix = download_directory.to_path_buf();
+            for component in entry.path.iter().take(entry.path.len().saturating_sub(1)) {
+                existing_prefix.push(component);
+                match tokio::fs::symlink_metadata(&existing_prefix).await {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "refusing to traverse managed v2 payload symlink {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(format!(
+                            "managed v2 payload parent is not a directory {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let path = v2_file_path(download_directory, &entry.path)?;
+            Self::materialize_empty_file(&path).await?;
+        }
+        Ok(())
+    }
+
+    async fn materialize_empty_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        match tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .await
+        {
+            Ok(file) => file.sync_data().await?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = tokio::fs::symlink_metadata(path).await?;
+                if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 0 {
+                    return Err(format!(
+                        "empty payload path is not an empty regular file {}",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -1285,7 +2237,66 @@ impl FileManager {
         file.seek(SeekFrom::Start(location.offset)).await?;
         file.write_all(piece).await?;
         file.flush().await?;
+        file.sync_data().await?;
         Ok(())
+    }
+
+    async fn v2_payload_exists(
+        metainfo: &MetainfoV2,
+        download_directory: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut any_payload_exists = false;
+        let mut first_missing_payload = None;
+        for entry in &metainfo.info.files {
+            let file_path = v2_file_path(download_directory, &entry.path)?;
+            let mut existing_prefix = download_directory.to_path_buf();
+            for component in entry.path.iter().take(entry.path.len().saturating_sub(1)) {
+                existing_prefix.push(component);
+                match tokio::fs::symlink_metadata(&existing_prefix).await {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "refusing to traverse unmanaged symlink {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(format!(
+                            "unmanaged payload parent is not a directory {}",
+                            existing_prefix.display()
+                        )
+                        .into());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            match tokio::fs::symlink_metadata(&file_path).await {
+                Ok(metadata) if metadata.is_file() && metadata.len() == entry.length => {
+                    any_payload_exists = true;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to overwrite unmanaged v2 payload path {}",
+                        file_path.display()
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    first_missing_payload.get_or_insert(file_path);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if any_payload_exists && let Some(path) = first_missing_payload {
+            return Err(format!(
+                "refusing to adopt incomplete unmanaged v2 payload: missing {}",
+                path.display()
+            )
+            .into());
+        }
+        Ok(any_payload_exists)
     }
 
     pub async fn verify_existing_v2_pieces(
@@ -1556,10 +2567,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_manager_refuses_to_overwrite_an_unmanaged_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let payload_path = directory.path().join("collision.bin");
+        tokio::fs::write(&payload_path, b"personal data")
+            .await
+            .unwrap();
+        let current = single_file_item(
+            directory.path(),
+            "collision.bin",
+            5,
+            vec![sha1(b"hello")],
+            5,
+        );
+
+        let error = manager.add_file(current).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "refusing to overwrite unmanaged payload path {}",
+                payload_path.display()
+            )
+        );
+        assert_eq!(
+            tokio::fs::read(&payload_path).await.unwrap(),
+            b"personal data"
+        );
+        assert!(manager.files.is_empty());
+        assert!(!data_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_manager_refuses_an_unmanaged_symlink_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        tokio::fs::symlink(outside.path(), directory.path().join("bundle"))
+            .await
+            .unwrap();
+        let current = multi_file_item(
+            directory.path(),
+            "bundle",
+            5,
+            vec![sha1(b"hello")],
+            vec![("nested/file.bin", 5)],
+        );
+
+        let error = manager.add_file(current).await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to traverse unmanaged symlink")
+        );
+        assert!(!outside.path().join("nested/file.bin").exists());
+        assert!(manager.files.is_empty());
+    }
+
+    #[tokio::test]
     async fn file_manager_accepts_consistent_restored_download_state() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
         let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        tokio::fs::write(directory.path().join("resume.bin"), b"hello")
+            .await
+            .unwrap();
         let current = single_file_item(
             directory.path(),
             "resume.bin",
@@ -1581,6 +2658,453 @@ mod tests {
         manager.files.insert(current.id.clone(), restored);
 
         manager.add_file(current).await.unwrap();
+
+        let restored = &manager.files["test"];
+        assert_eq!(restored.finished_pieces, vec![true, false]);
+        assert_eq!(restored.verified_pieces, vec![true, false]);
+        assert_eq!(restored.downloaded, 5);
+        assert_eq!(restored.left, 3);
+
+        FileManager::verify_and_write_piece(manager.files.get_mut("test").unwrap(), 1, b"xyz")
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(directory.path().join("resume.bin"))
+                .await
+                .unwrap(),
+            b"helloxyz"
+        );
+        assert_eq!(manager.files["test"].status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn file_manager_demotes_missing_short_or_corrupt_restored_single_file_piece() {
+        for (case, disk_bytes) in [
+            ("missing", None),
+            ("short", Some(b"hel".as_slice())),
+            ("corrupt", Some(b"jello".as_slice())),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let data_path = directory.path().join(".rbittorrent/files.json");
+            let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+            if let Some(disk_bytes) = disk_bytes {
+                tokio::fs::write(directory.path().join("resume.bin"), disk_bytes)
+                    .await
+                    .unwrap();
+            }
+            let current =
+                single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+            let mut restored = current.clone();
+            restored.finished_pieces[0] = true;
+            restored.verified_pieces[0] = true;
+            restored.downloaded = 17;
+            restored.left = 0;
+            restored.status = FileDownloadStatus::Completed;
+            manager.files.insert(current.id.clone(), restored);
+
+            manager.add_file(current).await.unwrap();
+
+            let actual = &manager.files["test"];
+            assert_eq!(actual.finished_pieces, vec![false], "{case}");
+            assert_eq!(actual.verified_pieces, vec![false], "{case}");
+            assert_eq!(actual.downloaded, 17, "{case}");
+            assert_eq!(actual.left, 5, "{case}");
+            assert_eq!(actual.status, FileDownloadStatus::Downloading, "{case}");
+
+            let manifest: HashMap<String, FileItem> =
+                serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
+            assert_eq!(manifest["test"].verified_pieces, vec![false], "{case}");
+            let sidecar: FileItem = serde_json::from_slice(
+                &tokio::fs::read(directory.path().join("resume.bin.rbittorrent"))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sidecar.verified_pieces, vec![false], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_manager_rejects_a_restored_payload_with_trailing_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        let payload = b"hello unexpected suffix";
+        tokio::fs::write(directory.path().join("resume.bin"), payload)
+            .await
+            .unwrap();
+        manager.files.insert(current.id.clone(), restored);
+
+        let error = manager.add_file(current).await.unwrap_err();
+
+        assert!(error.to_string().contains("exceeds expected length"));
+        assert_eq!(
+            tokio::fs::read(directory.path().join("resume.bin"))
+                .await
+                .unwrap(),
+            payload
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_manager_refuses_restored_payload_leaf_and_parent_symlinks() {
+        for parent_symlink in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let data_path = directory.path().join(".rbittorrent/files.json");
+            let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+            let (current, outside_payload) = if parent_symlink {
+                tokio::fs::create_dir_all(outside.path().join("nested"))
+                    .await
+                    .unwrap();
+                let outside_payload = outside.path().join("nested/file.bin");
+                tokio::fs::write(&outside_payload, b"hello").await.unwrap();
+                tokio::fs::symlink(outside.path(), directory.path().join("bundle"))
+                    .await
+                    .unwrap();
+                (
+                    multi_file_item(
+                        directory.path(),
+                        "bundle",
+                        5,
+                        vec![sha1(b"hello")],
+                        vec![("nested/file.bin", 5)],
+                    ),
+                    outside_payload,
+                )
+            } else {
+                let outside_payload = outside.path().join("outside.bin");
+                tokio::fs::write(&outside_payload, b"hello").await.unwrap();
+                tokio::fs::symlink(&outside_payload, directory.path().join("resume.bin"))
+                    .await
+                    .unwrap();
+                (
+                    single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5),
+                    outside_payload,
+                )
+            };
+            let mut restored = current.clone();
+            restored.finished_pieces[0] = true;
+            restored.verified_pieces[0] = true;
+            restored.left = 0;
+            restored.status = FileDownloadStatus::Completed;
+            manager.files.insert(current.id.clone(), restored);
+
+            let error = manager.add_file(current).await.unwrap_err();
+
+            assert!(error.to_string().contains("payload symlink"));
+            assert_eq!(tokio::fs::read(outside_payload).await.unwrap(), b"hello");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restored_bep47_symlink_entries_remain_a_protocol_whitelist() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = bep47_symlink_file_item(directory.path());
+        tokio::fs::create_dir_all(directory.path().join("bundle/nested"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/target.bin"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::symlink("../target.bin", directory.path().join("bundle/nested/link"))
+            .await
+            .unwrap();
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+
+        assert_eq!(manager.files["symlink-file"].verified_pieces, vec![true]);
+        assert_eq!(
+            tokio::fs::read_link(directory.path().join("bundle/nested/link"))
+                .await
+                .unwrap(),
+            PathBuf::from("../target.bin")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restored_bep47_symlink_with_a_wrong_target_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = bep47_symlink_file_item(directory.path());
+        tokio::fs::create_dir_all(directory.path().join("bundle/nested"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/target.bin"), b"x")
+            .await
+            .unwrap();
+        let outside_payload = outside.path().join("outside.bin");
+        tokio::fs::write(&outside_payload, b"do not touch")
+            .await
+            .unwrap();
+        tokio::fs::symlink(
+            &outside_payload,
+            directory.path().join("bundle/nested/link"),
+        )
+        .await
+        .unwrap();
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        manager.files.insert(current.id.clone(), restored);
+
+        let error = manager.add_file(current).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "existing symlink has a different target");
+        assert_eq!(
+            tokio::fs::read(outside_payload).await.unwrap(),
+            b"do not touch"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restored_bep47_symlink_refuses_an_external_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = bep47_symlink_file_item(directory.path());
+        tokio::fs::create_dir_all(directory.path().join("bundle"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/target.bin"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::symlink(outside.path(), directory.path().join("bundle/nested"))
+            .await
+            .unwrap();
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        manager.files.insert(current.id.clone(), restored);
+
+        let error = manager.add_file(current).await.unwrap_err();
+
+        assert!(error.to_string().contains("payload symlink"));
+        assert!(!outside.path().join("link").exists());
+    }
+
+    #[tokio::test]
+    async fn restored_complete_v1_layout_materializes_missing_empty_regular_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = multi_file_item(
+            directory.path(),
+            "bundle",
+            5,
+            vec![sha1(b"hello")],
+            vec![("data.bin", 5), ("empty.bin", 0)],
+        );
+        tokio::fs::create_dir_all(directory.path().join("bundle"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/data.bin"), b"hello")
+            .await
+            .unwrap();
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+
+        let metadata = tokio::fs::symlink_metadata(directory.path().join("bundle/empty.bin"))
+            .await
+            .unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn file_manager_demotes_corrupt_restored_piece_across_multiple_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = multi_file_item(
+            directory.path(),
+            "bundle",
+            5,
+            vec![sha1(b"abcde"), sha1(b"fgh")],
+            vec![("a.bin", 3), ("b.bin", 5)],
+        );
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.downloaded = 5;
+        restored.left = 3;
+        restored.status = FileDownloadStatus::Downloading;
+        tokio::fs::create_dir_all(directory.path().join("bundle"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/a.bin"), b"abc")
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("bundle/b.bin"), b"dX")
+            .await
+            .unwrap();
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+
+        let actual = &manager.files["test"];
+        assert_eq!(actual.finished_pieces, vec![false, false]);
+        assert_eq!(actual.verified_pieces, vec![false, false]);
+        assert_eq!(actual.downloaded, 5);
+        assert_eq!(actual.left, 8);
+        assert_eq!(actual.status, FileDownloadStatus::Downloading);
+    }
+
+    #[tokio::test]
+    async fn file_manager_revalidates_unselected_verified_piece_for_safe_uploads() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut current = single_file_item(
+            directory.path(),
+            "unselected.bin",
+            5,
+            vec![sha1(b"hello")],
+            5,
+        );
+        current.selected_pieces = vec![false];
+        current.refresh_selection_progress();
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.downloaded = 5;
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+
+        let actual = &manager.files["test"];
+        assert_eq!(actual.finished_pieces, vec![false]);
+        assert_eq!(actual.verified_pieces, vec![false]);
+        assert_eq!(actual.downloaded, 5);
+        assert_eq!(actual.left, 0);
+        assert_eq!(actual.status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn file_manager_revalidates_piece_with_virtual_padding_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut current = multi_file_item(
+            directory.path(),
+            "padding-bundle",
+            5,
+            vec![sha1(b"abc\0\0"), sha1(b"def")],
+            vec![("a.bin", 3), ("padding", 2), ("b.bin", 3)],
+        );
+        let MetainfoFile::Directory(files) = &mut current.metainfo.info.file_info else {
+            panic!("expected multi-file metainfo")
+        };
+        files.files[1].attributes.padding = true;
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.downloaded = 5;
+        restored.left = 3;
+        restored.status = FileDownloadStatus::Downloading;
+        tokio::fs::create_dir_all(directory.path().join("padding-bundle"))
+            .await
+            .unwrap();
+        tokio::fs::write(directory.path().join("padding-bundle/a.bin"), b"abc")
+            .await
+            .unwrap();
+        manager.files.insert(current.id.clone(), restored);
+
+        manager.add_file(current).await.unwrap();
+
+        let actual = &manager.files["test"];
+        assert_eq!(actual.finished_pieces, vec![true, false]);
+        assert_eq!(actual.verified_pieces, vec![true, false]);
+        assert_eq!(actual.left, 3);
+        assert!(!directory.path().join("padding-bundle/padding").exists());
+    }
+
+    #[tokio::test]
+    async fn file_manager_revalidates_restored_task_sidecar_against_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        let mut restored = current.clone();
+        restored.finished_pieces[0] = true;
+        restored.verified_pieces[0] = true;
+        restored.downloaded = 9;
+        restored.left = 0;
+        restored.status = FileDownloadStatus::Completed;
+        tokio::fs::write(
+            directory.path().join("resume.bin.rbittorrent"),
+            serde_json::to_vec_pretty(&restored).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        manager.add_file(current).await.unwrap();
+
+        let actual = &manager.files["test"];
+        assert_eq!(actual.finished_pieces, vec![false]);
+        assert_eq!(actual.verified_pieces, vec![false]);
+        assert_eq!(actual.downloaded, 9);
+        assert_eq!(actual.left, 5);
+        assert_eq!(actual.status, FileDownloadStatus::Downloading);
+
+        FileManager::verify_and_write_piece(manager.files.get_mut("test").unwrap(), 0, b"hello")
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(directory.path().join("resume.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(manager.files["test"].downloaded, 14);
+        assert_eq!(manager.files["test"].status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn file_manager_rejects_corrupt_task_sidecar_without_overwriting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let current = single_file_item(directory.path(), "resume.bin", 5, vec![sha1(b"hello")], 5);
+        let sidecar_path = directory.path().join("resume.bin.rbittorrent");
+        tokio::fs::write(&sidecar_path, b"not-json").await.unwrap();
+
+        let error = manager.add_file(current).await.unwrap_err().to_string();
+
+        assert!(error.contains("invalid resume sidecar"));
+        assert_eq!(tokio::fs::read(sidecar_path).await.unwrap(), b"not-json");
+        assert!(manager.files.is_empty());
     }
 
     #[tokio::test]
@@ -1601,6 +3125,9 @@ mod tests {
         restored.downloaded = 5;
         restored.left = 0;
         restored.status = FileDownloadStatus::Completed;
+        tokio::fs::write(directory.path().join("resume.bin"), b"hello")
+            .await
+            .unwrap();
         let mut requested = single_file_item(
             directory.path(),
             "resume.bin",
@@ -1725,6 +3252,134 @@ mod tests {
         assert!(!data_path.with_extension("json.tmp").exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v1_resume_state_replaces_permissive_files_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state_directory = directory.path().join(".rbittorrent");
+        tokio::fs::create_dir_all(&state_directory).await.unwrap();
+        let data_path = state_directory.join("files.json");
+        let sidecar_path = directory.path().join("private.bin.rbittorrent");
+        tokio::fs::write(&data_path, b"{}").await.unwrap();
+        tokio::fs::write(&sidecar_path, b"old state").await.unwrap();
+        for path in [&data_path, &sidecar_path] {
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut file =
+            single_file_item(directory.path(), "private.bin", 5, vec![sha1(b"hello")], 5);
+        file.metainfo.announce =
+            "https://tracker.example/private-passkey/announce?token=secret".to_owned();
+
+        manager.save_file_state(&file).await.unwrap();
+
+        for path in [&data_path, &sidecar_path] {
+            let mode = tokio::fs::metadata(path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "unexpected mode for {}", path.display());
+            let persisted = tokio::fs::read_to_string(path).await.unwrap();
+            assert!(persisted.contains("private-passkey"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn loading_legacy_v1_state_hardens_manifest_and_unchanged_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state_directory = directory.path().join(".rbittorrent");
+        tokio::fs::create_dir_all(&state_directory).await.unwrap();
+        let data_path = state_directory.join("files.json");
+        let file = single_file_item(directory.path(), "private.bin", 5, vec![sha1(b"hello")], 5);
+        let sidecar_path = directory.path().join("private.bin.rbittorrent");
+        tokio::fs::write(
+            &data_path,
+            serde_json::to_vec_pretty(&HashMap::from([(file.id.clone(), file.clone())])).unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(&sidecar_path, serde_json::to_vec_pretty(&file).unwrap())
+            .await
+            .unwrap();
+        for path in [&data_path, &sidecar_path] {
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+
+        manager.load_data().await.unwrap();
+        manager.add_file(file).await.unwrap();
+
+        for path in [&data_path, &sidecar_path] {
+            assert_eq!(
+                tokio::fs::metadata(path)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "unexpected mode for {}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_v1_temporary_symlink_is_removed_without_touching_its_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        tokio::fs::create_dir_all(data_path.parent().unwrap())
+            .await
+            .unwrap();
+        let outside = directory.path().join("outside.txt");
+        tokio::fs::write(&outside, b"keep me").await.unwrap();
+        let legacy_temporary = data_path.with_extension("json.tmp");
+        tokio::fs::symlink(&outside, &legacy_temporary)
+            .await
+            .unwrap();
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+
+        manager.load_data().await.unwrap();
+        manager.save_data().await.unwrap();
+
+        assert_eq!(tokio::fs::read(outside).await.unwrap(), b"keep me");
+        assert!(!legacy_temporary.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_v1_manifest_rejects_a_symlinked_final_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        tokio::fs::create_dir_all(data_path.parent().unwrap())
+            .await
+            .unwrap();
+        let outside = directory.path().join("outside.json");
+        tokio::fs::write(&outside, b"{}").await.unwrap();
+        tokio::fs::symlink(&outside, &data_path).await.unwrap();
+        let mut manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+
+        let error = manager.load_data().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "sensitive state path is not a regular file"
+        );
+        assert_eq!(tokio::fs::read(outside).await.unwrap(), b"{}");
+    }
+
     #[tokio::test]
     async fn concurrent_runtime_data_managers_do_not_overwrite_each_others_tasks() {
         let directory = tempfile::tempdir().unwrap();
@@ -1749,6 +3404,385 @@ mod tests {
         assert_eq!(persisted.len(), 2);
         assert_eq!(persisted["first"].metainfo.info.name, "first.bin");
         assert_eq!(persisted["second"].metainfo.info.name, "second.bin");
+    }
+
+    #[tokio::test]
+    async fn concurrent_runtime_data_managers_allow_only_one_payload_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_data_path = directory.path().join(".rbittorrent/first.json");
+        let second_data_path = directory.path().join(".rbittorrent/second.json");
+        let mut first_manager =
+            RuntimeDataManager::new(first_data_path.to_string_lossy().into_owned());
+        let mut second_manager =
+            RuntimeDataManager::new(second_data_path.to_string_lossy().into_owned());
+        let mut first = single_file_item(
+            directory.path(),
+            "collision.bin",
+            5,
+            vec![sha1(b"hello")],
+            5,
+        );
+        first.id = "first-info-hash".to_string();
+        let mut second = single_file_item(
+            &directory.path().join("."),
+            "collision.bin",
+            5,
+            vec![sha1(b"world")],
+            5,
+        );
+        second.id = "second-info-hash".to_string();
+
+        let (first_result, second_result) = tokio::join!(
+            first_manager.add_file(first.clone()),
+            second_manager.add_file(second.clone()),
+        );
+
+        let payload_path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("collision.bin");
+        match (first_result, second_result) {
+            (Ok(()), Err(error)) => {
+                let error = error.to_string();
+                assert!(error.contains("payload ownership conflict"), "{error}");
+                assert!(
+                    error.contains(&payload_path.display().to_string()),
+                    "{error}"
+                );
+                assert!(second_manager.files.is_empty());
+                let retry_error = second_manager
+                    .add_file(second)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    retry_error.contains("payload ownership conflict"),
+                    "{retry_error}"
+                );
+
+                FileManager::verify_and_write_piece(
+                    first_manager.files.get_mut("first-info-hash").unwrap(),
+                    0,
+                    b"hello",
+                )
+                .await
+                .unwrap();
+                assert_eq!(tokio::fs::read(payload_path).await.unwrap(), b"hello");
+            }
+            (Err(error), Ok(())) => {
+                let error = error.to_string();
+                assert!(error.contains("payload ownership conflict"), "{error}");
+                assert!(
+                    error.contains(&payload_path.display().to_string()),
+                    "{error}"
+                );
+                assert!(first_manager.files.is_empty());
+                let retry_error = first_manager.add_file(first).await.unwrap_err().to_string();
+                assert!(
+                    retry_error.contains("payload ownership conflict"),
+                    "{retry_error}"
+                );
+
+                FileManager::verify_and_write_piece(
+                    second_manager.files.get_mut("second-info-hash").unwrap(),
+                    0,
+                    b"world",
+                )
+                .await
+                .unwrap();
+                assert_eq!(tokio::fs::read(payload_path).await.unwrap(), b"world");
+            }
+            _ => panic!("exactly one concurrent payload reservation must succeed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_runtime_data_manager_reuses_same_identity_payload_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let mut first_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut second_manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut file =
+            single_file_item(directory.path(), "restart.bin", 5, vec![sha1(b"hello")], 5);
+        file.id = "same-info-hash".to_string();
+
+        first_manager.add_file(file.clone()).await.unwrap();
+        second_manager.add_file(file).await.unwrap();
+
+        assert!(first_manager.files.contains_key("same-info-hash"));
+        assert!(second_manager.files.contains_key("same-info-hash"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_v2_managers_allow_only_one_payload_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_metainfo = |piece: &[u8]| MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["collision-v2.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut first = V2FileManager::new(
+            V2FileItem::new(
+                make_metainfo(b"hello"),
+                [0x31; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        let mut second = V2FileManager::new(
+            V2FileItem::new(
+                make_metainfo(b"world"),
+                [0x32; 32],
+                directory.path().join("."),
+            )
+            .unwrap(),
+        );
+
+        let (first_result, second_result) =
+            tokio::join!(first.resume_from_disk(), second.resume_from_disk());
+
+        assert_ne!(first_result.is_ok(), second_result.is_ok());
+        let error = if let Err(error) = first_result {
+            error
+        } else {
+            second_result.unwrap_err()
+        };
+        assert!(
+            error.to_string().contains("payload ownership conflict"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_v2_payload_validation_does_not_poison_a_different_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = b"existing";
+        tokio::fs::write(directory.path().join("retry-v2.bin"), payload)
+            .await
+            .unwrap();
+        let make_metainfo = |piece: &[u8]| MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["retry-v2.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut rejected = V2FileManager::new(
+            V2FileItem::new(
+                make_metainfo(b"wrong!!!"),
+                [0x34; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+
+        let error = rejected.resume_from_disk().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "refusing to overwrite an unmanaged v2 payload"
+        );
+
+        let mut accepted = V2FileManager::new(
+            V2FileItem::new(
+                make_metainfo(payload),
+                [0x35; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        accepted.resume_from_disk().await.unwrap();
+        assert_eq!(accepted.verified_pieces, vec![true]);
+        assert_eq!(accepted.left, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_v2_state_persistence_does_not_poison_a_different_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["retry-persist-v2.bin".to_owned()],
+                    length: 8,
+                    pieces_root: calculate_v2_file_root(b"expected"),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let rejected_id = [0x36; 32];
+        let mut rejected = V2FileManager::new(
+            V2FileItem::new(
+                metainfo.clone(),
+                rejected_id,
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        let state_directory = directory.path().join(".rbittorrent");
+        rejected.enable_persistence(&state_directory).await.unwrap();
+        tokio::fs::create_dir_all(
+            state_directory.join(format!("{}.v2.json", hex::encode(rejected_id))),
+        )
+        .await
+        .unwrap();
+
+        rejected.resume_from_disk().await.unwrap_err();
+
+        let mut accepted = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x37; 32], directory.path().to_path_buf()).unwrap(),
+        );
+        accepted.resume_from_disk().await.unwrap();
+        assert_eq!(accepted.verified_pieces, vec![false]);
+        assert_eq!(accepted.left, 8);
+    }
+
+    #[tokio::test]
+    async fn v1_and_v2_managers_cannot_reserve_the_same_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut v1_manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut v1 = single_file_item(
+            directory.path(),
+            "shared-payload.bin",
+            5,
+            vec![sha1(b"hello")],
+            5,
+        );
+        v1.id = "v1-owner".to_owned();
+        v1_manager.add_file(v1).await.unwrap();
+
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["shared-payload.bin".to_owned()],
+                    length: 5,
+                    pieces_root: calculate_v2_file_root(b"world"),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut v2 = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x33; 32], directory.path().to_path_buf()).unwrap(),
+        );
+
+        let error = v2.resume_from_disk().await.unwrap_err();
+        assert!(
+            error.to_string().contains("payload ownership conflict"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_state_save_conservatively_retains_payload_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_data_path = directory.path().join(".rbittorrent/first.json");
+        let second_data_path = directory.path().join(".rbittorrent/second.json");
+        let mut first_manager =
+            RuntimeDataManager::new(first_data_path.to_string_lossy().into_owned());
+        let mut second_manager =
+            RuntimeDataManager::new(second_data_path.to_string_lossy().into_owned());
+        let mut first =
+            single_file_item(directory.path(), "reserved.bin", 5, vec![sha1(b"hello")], 5);
+        first.id = "first-info-hash".to_string();
+        let mut second = first.clone();
+        second.id = "second-info-hash".to_string();
+        tokio::fs::create_dir_all(&first_data_path).await.unwrap();
+
+        first_manager.add_file(first).await.unwrap_err();
+        assert!(first_manager.files.is_empty());
+        let error = second_manager
+            .add_file(second)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("payload ownership conflict"), "{error}");
+        assert!(second_manager.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_file_checkpoint_does_not_regress_when_an_older_snapshot_writes_last() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        let mut older = single_file_item(
+            directory.path(),
+            "pieces.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"world")],
+            10,
+        );
+        older.finished_pieces[0] = true;
+        older.verified_pieces[0] = true;
+        older.downloaded = 7;
+        older.uploaded = 3;
+        older.left = 5;
+        older.status = FileDownloadStatus::Downloading;
+        let mut newer = older.clone();
+        newer.finished_pieces[1] = true;
+        newer.verified_pieces[1] = true;
+        newer.downloaded = 14;
+        newer.uploaded = 9;
+        newer.left = 0;
+        newer.status = FileDownloadStatus::Completed;
+
+        manager.save_file_state(&newer).await.unwrap();
+        manager.save_file_state(&older).await.unwrap();
+
+        let files: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
+        let persisted = &files["test"];
+        assert_eq!(persisted.finished_pieces, vec![true, true]);
+        assert_eq!(persisted.verified_pieces, vec![true, true]);
+        assert_eq!(persisted.downloaded, 14);
+        assert_eq!(persisted.uploaded, 9);
+        assert_eq!(persisted.left, 0);
+        assert_eq!(persisted.status, FileDownloadStatus::Completed);
+
+        let sidecar: FileItem = serde_json::from_slice(
+            &tokio::fs::read(directory.path().join("pieces.bin.rbittorrent"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar, *persisted);
     }
 
     #[tokio::test]
@@ -2218,6 +4252,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_successful_peer_updates_do_not_overwrite_each_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let manager = std::sync::Arc::new(RuntimeDataManager::new(
+            data_path.to_string_lossy().into_owned(),
+        ));
+
+        for iteration in 0_u8..32 {
+            let info_hash = [iteration.saturating_add(100); 20];
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+            let mut updates = Vec::new();
+            for offset in 0_u16..2 {
+                let manager = std::sync::Arc::clone(&manager);
+                let barrier = std::sync::Arc::clone(&barrier);
+                updates.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    manager
+                        .record_successful_peer(
+                            info_hash,
+                            PeerInfo {
+                                peer_id: Some([offset as u8; 20]),
+                                ip: "127.0.0.1".to_owned(),
+                                port: 6881 + offset,
+                            },
+                            u64::from(offset) + 1,
+                        )
+                        .await
+                        .unwrap();
+                }));
+            }
+            barrier.wait().await;
+            for update in updates {
+                update.await.unwrap();
+            }
+
+            let peers = manager.load_peers(info_hash).await.unwrap();
+            assert_eq!(
+                peers
+                    .iter()
+                    .map(|cached| cached.peer.port)
+                    .collect::<HashSet<_>>(),
+                HashSet::from([6881, 6882]),
+                "concurrent peer cache update was lost in iteration {iteration}"
+            );
+        }
+    }
+
     fn single_file_item(
         dir_path: &Path,
         name: &str,
@@ -2249,6 +4331,78 @@ mod tests {
             selected_pieces: vec![true; total_length.div_ceil(piece_length as u64) as usize],
             finished_pieces: vec![false; total_length.div_ceil(piece_length as u64) as usize],
             verified_pieces: vec![false; total_length.div_ceil(piece_length as u64) as usize],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        }
+    }
+
+    fn single_v2_metainfo(path: &[&str], piece: &[u8]) -> MetainfoV2 {
+        MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: path
+                        .iter()
+                        .map(|component| (*component).to_owned())
+                        .collect(),
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        }
+    }
+
+    fn multi_file_item(
+        dir_path: &Path,
+        name: &str,
+        piece_length: i64,
+        pieces: Vec<[u8; 20]>,
+        files: Vec<(&str, u64)>,
+    ) -> FileItem {
+        let total_size = files.iter().map(|(_, length)| *length).sum();
+        let piece_count = pieces.len();
+        FileItem {
+            id: "test".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: name.to_string(),
+                    piece_length,
+                    pieces,
+                    file_info: MetainfoFile::Directory(MetainfoDirectoryInfo {
+                        files: files
+                            .into_iter()
+                            .map(|(path, length)| MetainfoDirectoryFileInfo {
+                                length,
+                                path: vec![path.to_string()],
+                                attributes: Default::default(),
+                                sha1: None,
+                                symlink_path: None,
+                            })
+                            .collect(),
+                    }),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(dir_path.to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size,
+            downloaded: 0,
+            uploaded: 0,
+            left: total_size,
+            selected_pieces: vec![true; piece_count],
+            finished_pieces: vec![false; piece_count],
+            verified_pieces: vec![false; piece_count],
             download_speed: 0,
             upload_speed: 0,
             piece_to_files_map: OnceCell::new(),
@@ -2376,6 +4530,64 @@ mod tests {
             FileManager::read_piece_from_file(&file, 1).await.unwrap(),
             b"xyz"
         );
+    }
+
+    #[tokio::test]
+    async fn single_file_high_piece_write_preserves_unwritten_prefix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece_length = 4096_u64;
+        let piece_index = 2048_usize;
+        let piece_offset = piece_length * piece_index as u64;
+        let mut hashes = vec![[0; 20]; piece_index + 1];
+        hashes[piece_index] = sha1(b"x");
+        let mut file = single_file_item(
+            temp_dir.path(),
+            "sparse.bin",
+            piece_length as i64,
+            hashes,
+            piece_offset + 1,
+        );
+
+        FileManager::verify_and_write_piece(&mut file, piece_index as u64, b"x")
+            .await
+            .unwrap();
+
+        let path = temp_dir.path().join("sparse.bin");
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), piece_offset + 1);
+        let mut persisted = tokio::fs::File::open(path).await.unwrap();
+        let mut prefix = [1_u8; 16];
+        persisted.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, [0; 16]);
+        persisted.seek(SeekFrom::Start(piece_offset)).await.unwrap();
+        let mut last = [0_u8; 1];
+        persisted.read_exact(&mut last).await.unwrap();
+        assert_eq!(last, *b"x");
+    }
+
+    #[tokio::test]
+    async fn multi_file_high_piece_write_does_not_materialize_earlier_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece_length = 4096_u64;
+        let piece_index = 2048_usize;
+        let earlier_length = piece_length * piece_index as u64;
+        let mut hashes = vec![[0; 20]; piece_index + 1];
+        hashes[piece_index] = sha1(b"x");
+        let mut file = multi_file_item(
+            temp_dir.path(),
+            "sparse-bundle",
+            piece_length as i64,
+            hashes,
+            vec![("earlier.bin", earlier_length), ("last.bin", 1)],
+        );
+
+        FileManager::verify_and_write_piece(&mut file, piece_index as u64, b"x")
+            .await
+            .unwrap();
+
+        let root = temp_dir.path().join("sparse-bundle");
+        assert!(!root.join("earlier.bin").exists());
+        assert_eq!(tokio::fs::read(root.join("last.bin")).await.unwrap(), b"x");
     }
 
     #[tokio::test]
@@ -2765,6 +4977,309 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_file_manager_refuses_an_unmanaged_payload_with_a_wrong_hash() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let payload_path = temp_dir.path().join("file.bin");
+        let unmanaged_payload = b"badbadbadbad";
+        tokio::fs::write(&payload_path, unmanaged_payload)
+            .await
+            .unwrap();
+        let expected_piece = b"torrent data";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: expected_piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(expected_piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x48; 32], temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        manager.enable_persistence(&state_directory).await.unwrap();
+
+        let error = manager.resume_from_disk().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "refusing to overwrite an unmanaged v2 payload"
+        );
+        assert_eq!(
+            tokio::fs::read(&payload_path).await.unwrap(),
+            unmanaged_payload
+        );
+        assert!(
+            !state_directory
+                .join(format!("{}.v2.json", hex::encode([0x48; 32])))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_file_manager_adopts_a_complete_verified_unmanaged_payload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"torrent data";
+        let payload_path = temp_dir.path().join("file.bin");
+        let empty_path = temp_dir.path().join("empty.bin");
+        tokio::fs::write(&payload_path, piece).await.unwrap();
+        tokio::fs::write(&empty_path, b"").await.unwrap();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![
+                    MetainfoV2File {
+                        path: vec!["file.bin".to_owned()],
+                        length: piece.len() as u64,
+                        pieces_root: calculate_v2_file_root(piece),
+                    },
+                    MetainfoV2File {
+                        path: vec!["empty.bin".to_owned()],
+                        length: 0,
+                        pieces_root: None,
+                    },
+                ],
+            },
+            piece_layers: Default::default(),
+        };
+        let info_hash = [0x49; 32];
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        manager.enable_persistence(&state_directory).await.unwrap();
+
+        manager.resume_from_disk().await.unwrap();
+
+        assert_eq!(manager.verified_pieces, vec![true]);
+        assert_eq!(manager.downloaded, 0);
+        assert_eq!(manager.left, 0);
+        assert_eq!(manager.status, FileDownloadStatus::Completed);
+        assert!(
+            state_directory
+                .join(format!("{}.v2.json", hex::encode(info_hash)))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_file_manager_refuses_an_incomplete_unmanaged_payload_with_a_missing_empty_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"torrent data";
+        let payload_path = temp_dir.path().join("file.bin");
+        tokio::fs::write(&payload_path, piece).await.unwrap();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![
+                    MetainfoV2File {
+                        path: vec!["file.bin".to_owned()],
+                        length: piece.len() as u64,
+                        pieces_root: calculate_v2_file_root(piece),
+                    },
+                    MetainfoV2File {
+                        path: vec!["missing-empty.bin".to_owned()],
+                        length: 0,
+                        pieces_root: None,
+                    },
+                ],
+            },
+            piece_layers: Default::default(),
+        };
+        let info_hash = [0x4a; 32];
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        manager.enable_persistence(&state_directory).await.unwrap();
+
+        let error = manager.resume_from_disk().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("incomplete unmanaged v2 payload")
+        );
+        assert_eq!(tokio::fs::read(&payload_path).await.unwrap(), piece);
+        assert!(
+            !state_directory
+                .join(format!("{}.v2.json", hex::encode(info_hash)))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_resume_state_allows_repairing_a_managed_payload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"torrent data";
+        let payload_path = temp_dir.path().join("file.bin");
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let info_hash = [0x4b; 32];
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        let mut first = V2FileManager::new(
+            V2FileItem::new(metainfo.clone(), info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        first.enable_persistence(&state_directory).await.unwrap();
+        first.resume_from_disk().await.unwrap();
+        tokio::fs::write(&payload_path, b"wrong bytes!")
+            .await
+            .unwrap();
+
+        let mut restored = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        restored.enable_persistence(&state_directory).await.unwrap();
+        restored.resume_from_disk().await.unwrap();
+        restored.verify_and_write_piece(0, piece).await.unwrap();
+
+        assert_eq!(tokio::fs::read(payload_path).await.unwrap(), piece);
+        assert_eq!(restored.downloaded, piece.len() as u64);
+        assert_eq!(restored.left, 0);
+        assert_eq!(restored.status, FileDownloadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn v2_resume_rejects_a_managed_payload_with_trailing_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"torrent data";
+        let info_hash = [0x71; 32];
+        let metainfo = single_v2_metainfo(&["file.bin"], piece);
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        let mut first = V2FileManager::new(
+            V2FileItem::new(metainfo.clone(), info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        first.enable_persistence(&state_directory).await.unwrap();
+        first.persist_state().await.unwrap();
+        let payload = b"torrent data unexpected suffix";
+        let payload_path = temp_dir.path().join("file.bin");
+        tokio::fs::write(&payload_path, payload).await.unwrap();
+
+        let mut restored = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        restored.enable_persistence(&state_directory).await.unwrap();
+        let error = restored.resume_from_disk().await.unwrap_err();
+
+        assert!(error.to_string().contains("exceeds expected length"));
+        assert_eq!(tokio::fs::read(payload_path).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn completed_v2_resume_materializes_a_missing_empty_regular_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"torrent data";
+        let info_hash = [0x74; 32];
+        let mut metainfo = single_v2_metainfo(&["file.bin"], piece);
+        metainfo.info.files.push(MetainfoV2File {
+            path: vec!["nested".to_owned(), "empty.bin".to_owned()],
+            length: 0,
+            pieces_root: None,
+        });
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        let mut first = V2FileManager::new(
+            V2FileItem::new(metainfo.clone(), info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        first.enable_persistence(&state_directory).await.unwrap();
+        first.resume_from_disk().await.unwrap();
+        first.verify_and_write_piece(0, piece).await.unwrap();
+        let empty_path = temp_dir.path().join("nested/empty.bin");
+        tokio::fs::remove_file(&empty_path).await.unwrap();
+
+        let mut restored = V2FileManager::new(
+            V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+        );
+        restored.enable_persistence(&state_directory).await.unwrap();
+        restored.resume_from_disk().await.unwrap();
+
+        let metadata = tokio::fs::symlink_metadata(empty_path).await.unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 0);
+        assert_eq!(restored.status, FileDownloadStatus::Completed);
+        assert_eq!(restored.left, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_resume_refuses_managed_payload_leaf_and_parent_symlinks() {
+        for parent_symlink in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let piece = b"torrent data";
+            let info_hash = if parent_symlink {
+                [0x72; 32]
+            } else {
+                [0x73; 32]
+            };
+            let path = if parent_symlink {
+                vec!["nested", "file.bin"]
+            } else {
+                vec!["file.bin"]
+            };
+            let metainfo = single_v2_metainfo(&path, piece);
+            let state_directory = temp_dir.path().join(".rbittorrent");
+            let mut first = V2FileManager::new(
+                V2FileItem::new(metainfo.clone(), info_hash, temp_dir.path().to_path_buf())
+                    .unwrap(),
+            );
+            first.enable_persistence(&state_directory).await.unwrap();
+            first.persist_state().await.unwrap();
+            let outside_payload = outside.path().join("outside.bin");
+            tokio::fs::write(&outside_payload, piece).await.unwrap();
+            if parent_symlink {
+                tokio::fs::symlink(outside.path(), temp_dir.path().join("nested"))
+                    .await
+                    .unwrap();
+            } else {
+                tokio::fs::symlink(&outside_payload, temp_dir.path().join("file.bin"))
+                    .await
+                    .unwrap();
+            }
+
+            let mut restored = V2FileManager::new(
+                V2FileItem::new(metainfo, info_hash, temp_dir.path().to_path_buf()).unwrap(),
+            );
+            restored.enable_persistence(&state_directory).await.unwrap();
+            let error = restored.resume_from_disk().await.unwrap_err();
+
+            assert!(error.to_string().contains("v2 payload symlink"));
+            assert_eq!(tokio::fs::read(outside_payload).await.unwrap(), piece);
+        }
+    }
+
+    #[tokio::test]
     async fn v2_resume_state_is_atomic_and_disk_verification_remains_authoritative() {
         let temp_dir = tempfile::tempdir().unwrap();
         let piece = b"persistent v2";
@@ -2806,6 +5321,62 @@ mod tests {
         assert_eq!(restored.downloaded, piece.len() as u64);
         assert_eq!(restored.verified_pieces, vec![true]);
         assert_eq!(restored.left, 0);
+    }
+
+    #[tokio::test]
+    async fn completed_v2_checkpoint_does_not_regress_when_an_older_snapshot_writes_last() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let pieces = [b"first".as_slice(), b"second".as_slice()];
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, piece)| MetainfoV2File {
+                        path: vec![format!("{index}.bin")],
+                        length: piece.len() as u64,
+                        pieces_root: calculate_v2_file_root(piece),
+                    })
+                    .collect(),
+            },
+            piece_layers: Default::default(),
+        };
+        let state_directory = temp_dir.path().join(".rbittorrent");
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x50; 32], temp_dir.path().to_path_buf()).unwrap(),
+        );
+        manager.enable_persistence(&state_directory).await.unwrap();
+        manager.finished_pieces[0] = true;
+        manager.verified_pieces[0] = true;
+        manager.downloaded = 8;
+        manager.uploaded = 2;
+        manager.left = pieces[1].len() as u64;
+        manager.status = FileDownloadStatus::Downloading;
+        let older = manager.checkpoint_copy();
+        manager.finished_pieces[1] = true;
+        manager.verified_pieces[1] = true;
+        manager.downloaded = 17;
+        manager.uploaded = 6;
+        manager.left = 0;
+        manager.status = FileDownloadStatus::Completed;
+        let newer = manager.checkpoint_copy();
+
+        newer.persist_state().await.unwrap();
+        older.persist_state().await.unwrap();
+
+        let path = state_directory.join(format!("{}.v2.json", hex::encode([0x50; 32])));
+        let persisted: V2ResumeState =
+            serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+        assert_eq!(persisted.finished_pieces, vec![true, true]);
+        assert_eq!(persisted.verified_pieces, vec![true, true]);
+        assert_eq!(persisted.downloaded, 17);
+        assert_eq!(persisted.uploaded, 6);
     }
 
     #[tokio::test]

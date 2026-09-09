@@ -212,27 +212,79 @@ impl OutboundPeerConnector {
         timeout: Duration,
         info_hash: [u8; 20],
     ) -> std::io::Result<PeerTransport> {
-        if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
-            return self.connect(remote, timeout).await;
+        let result = if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
+            self.connect(remote, timeout).await
+        } else {
+            let encrypted: std::io::Result<PeerTransport> = async {
+                let stream = connect_tcp_stream(remote, timeout).await?;
+                let stream = tokio::time::timeout(timeout, initiate_mse(stream, info_hash))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "MSE handshake timed out")
+                    })??;
+                Ok(PeerTransport::MseTcp(Box::new(stream)))
+            }
+            .await;
+            match encrypted {
+                Ok(stream) => Ok(stream),
+                Err(mse_error) => self.connect(remote, timeout).await.map_err(|fallback_error| {
+                    std::io::Error::other(format!(
+                        "MSE TCP connect failed: {mse_error}; plaintext fallback failed: {fallback_error}"
+                    ))
+                }),
+            }
+        };
+        if let Ok(transport) = &result {
+            tracing::debug!(
+                peer = %remote,
+                transport = %transport.kind(),
+                "outbound peer transport connected"
+            );
         }
-        let encrypted: std::io::Result<PeerTransport> = async {
-            let stream = connect_tcp_stream(remote, timeout).await?;
-            let stream = tokio::time::timeout(timeout, initiate_mse(stream, info_hash))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "MSE handshake timed out")
-                })??;
-            Ok(PeerTransport::MseTcp(Box::new(stream)))
+        result
+    }
+
+    pub async fn connect_host_for_torrent(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        info_hash: [u8; 20],
+    ) -> std::io::Result<(SocketAddr, PeerTransport)> {
+        if host.is_empty() || host.contains('\0') || port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "peer hostname must be non-empty without NUL and port must be non-zero",
+            ));
         }
-        .await;
-        match encrypted {
-            Ok(stream) => Ok(stream),
-            Err(mse_error) => self.connect(remote, timeout).await.map_err(|fallback_error| {
-                std::io::Error::other(format!(
-                    "MSE TCP connect failed: {mse_error}; plaintext fallback failed: {fallback_error}"
-                ))
-            }),
-        }
+        tokio::time::timeout(timeout, async {
+            let addresses = tokio::net::lookup_host((host, port)).await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut last_error = None;
+            for remote in addresses {
+                if !seen.insert(remote) || !is_usable_outbound_ip(remote.ip()) {
+                    continue;
+                }
+                match self.connect_for_torrent(remote, timeout, info_hash).await {
+                    Ok(stream) => return Ok((remote, stream)),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            match last_error {
+                Some(error) => Err(error),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "peer hostname resolved to no usable addresses",
+                )),
+            }
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "peer hostname resolution or connection timed out",
+            )
+        })?
     }
 
     async fn connect_utp(
@@ -252,6 +304,15 @@ impl OutboundPeerConnector {
                 })?
                 .map_err(std::io::Error::other)?;
         Ok(PeerTransport::Utp(stream))
+    }
+}
+
+fn is_usable_outbound_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
     }
 }
 
@@ -275,6 +336,33 @@ pub enum PeerTransport {
     Tcp(TcpStream),
     MseTcp(Box<MseEncryptedStream<TcpStream>>),
     Utp(UtpStream),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerTransportKind {
+    Tcp,
+    MseTcp,
+    Utp,
+}
+
+impl std::fmt::Display for PeerTransportKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::MseTcp => "mse-tcp",
+            Self::Utp => "utp",
+        })
+    }
+}
+
+impl PeerTransport {
+    pub fn kind(&self) -> PeerTransportKind {
+        match self {
+            Self::Tcp(_) => PeerTransportKind::Tcp,
+            Self::MseTcp(_) => PeerTransportKind::MseTcp,
+            Self::Utp(_) => PeerTransportKind::Utp,
+        }
+    }
 }
 
 impl From<TcpStream> for PeerTransport {
@@ -386,6 +474,7 @@ mod tests {
             .connect_for_torrent(address, Duration::from_secs(2), info_hash)
             .await
             .unwrap();
+        assert_eq!(stream.kind(), PeerTransportKind::MseTcp);
         assert!(matches!(stream, PeerTransport::MseTcp(_)));
         stream.write_all(b"hello").await.unwrap();
         let mut response = [0; 5];
@@ -415,8 +504,28 @@ mod tests {
             .connect_for_torrent(address, Duration::from_secs(2), info_hash)
             .await
             .unwrap();
+        assert_eq!(stream.kind(), PeerTransportKind::Tcp);
         assert!(matches!(stream, PeerTransport::Tcp(_)));
         stream.write_all(b"plain").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connector_resolves_hostname_within_connection_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_stream, remote) = listener.accept().await.unwrap();
+            assert!(remote.ip().is_loopback());
+        });
+
+        let (remote, stream) = OutboundPeerConnector::tcp_only()
+            .connect_host_for_torrent("localhost", port, Duration::from_secs(1), [0x43; 20])
+            .await
+            .unwrap();
+
+        assert!(remote.ip().is_loopback());
+        assert_eq!(stream.kind(), PeerTransportKind::Tcp);
         server.await.unwrap();
     }
 }

@@ -9,13 +9,16 @@ use crate::bittorrent_value::BittorrentValue;
 use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::PeerInfo;
-use crate::tracker::response::TrackerResponse;
-use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
+use crate::tracker::response::{TrackerResponse, TrackerResponseSuccessInfo};
+use crate::tracker::tracker_manager::{
+    TrackerHttpClient, TrackerManager, redact_tracker_url, tracker_protocol,
+};
 
 const BITTORRENT_V1_TOPIC_PREFIX: &str = "urn:btih:";
 const BITTORRENT_V2_TOPIC_PREFIX: &str = "urn:btmh:";
 const SHA256_MULTIHASH_HEX_PREFIX: &str = "1220";
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+pub const MAGNET_TRACKER_BOOTSTRAP_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct MagnetLink {
@@ -61,7 +64,45 @@ pub struct MagnetTrackerAnnounce {
     pub response: TrackerResponse,
 }
 
+pub(crate) fn is_usable_magnet_peer(peer: &PeerInfo) -> bool {
+    if peer.port == 0 {
+        return false;
+    }
+    match peer.ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
+        Err(_) => true,
+    }
+}
+
+fn recover_started_announce_after_budget(
+    tracker_tiers: Vec<Vec<String>>,
+    started_trackers: HashSet<String>,
+) -> Option<MagnetTrackerAnnounce> {
+    let selected_tracker = tracker_tiers
+        .iter()
+        .flatten()
+        .find(|tracker| started_trackers.contains(*tracker))?
+        .clone();
+    Some(MagnetTrackerAnnounce {
+        tracker_tiers,
+        started_trackers,
+        selected_tracker,
+        response: TrackerResponse::Success(TrackerResponseSuccessInfo {
+            interval: 1,
+            peers: Vec::new(),
+            external_ip: None,
+        }),
+    })
+}
+
 impl MagnetLink {
+    pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
+        supported_tracker_tiers(&self.trackers)
+    }
+
     pub fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
         let url = Url::parse(value)?;
         if url.scheme() != "magnet" {
@@ -133,14 +174,13 @@ impl MagnetLink {
             BencodeValue::decode(raw_info)?,
         ))?;
         let info = MetainfoContent::try_from(info)?;
-        let announce = self.trackers.first().cloned().unwrap_or_default();
-        let announce_list = (self.trackers.len() > 1).then(|| {
-            self.trackers
-                .iter()
-                .cloned()
-                .map(|tracker| vec![tracker])
-                .collect()
-        });
+        let tracker_tiers = self.tracker_tiers();
+        let announce = tracker_tiers
+            .first()
+            .and_then(|tier| tier.first())
+            .cloned()
+            .unwrap_or_default();
+        let announce_list = (tracker_tiers.len() > 1).then_some(tracker_tiers);
         Ok(Metainfo {
             announce,
             announce_list,
@@ -205,7 +245,10 @@ impl MagnetLink {
             port: peer.port,
         });
 
-        for candidate in explicit_peers.chain(tracker_peers.iter().cloned()) {
+        for candidate in explicit_peers
+            .chain(tracker_peers.iter().cloned())
+            .filter(is_usable_magnet_peer)
+        {
             let key = (candidate.ip.clone(), candidate.port);
             if let Some(index) = positions.get(&key).copied() {
                 if candidates[index].peer_id.is_none() {
@@ -225,12 +268,7 @@ impl MagnetLink {
         peer_id: [u8; 20],
         port: u16,
     ) -> Result<MagnetTrackerAnnounce, Box<dyn Error>> {
-        let mut tracker_tiers = self
-            .trackers
-            .iter()
-            .cloned()
-            .map(|tracker| vec![tracker])
-            .collect::<Vec<_>>();
+        let mut tracker_tiers = self.tracker_tiers();
         let mut started_trackers = HashSet::new();
         let request = TrackerRequestParam {
             info_hash: self.info_hash,
@@ -242,19 +280,46 @@ impl MagnetLink {
             left: 1,
             event: Some(TrackerAnnouncementEvent::Started),
         };
-        let (selected_tracker, response) = tracker_manager
-            .request_tiers(&mut tracker_tiers, &request, &mut started_trackers)
-            .await?;
-        Ok(MagnetTrackerAnnounce {
-            tracker_tiers,
-            started_trackers,
-            selected_tracker,
-            response,
-        })
+        let result = {
+            let bootstrap = tracker_manager.request_magnet_bootstrap_tiers(
+                &mut tracker_tiers,
+                &request,
+                &mut started_trackers,
+            );
+            tokio::pin!(bootstrap);
+            let deadline = tokio::time::sleep(MAGNET_TRACKER_BOOTSTRAP_BUDGET);
+            tokio::pin!(deadline);
+            tokio::select! {
+                biased;
+                result = &mut bootstrap => Some(result),
+                _ = &mut deadline => None,
+            }
+        };
+        match result {
+            Some(Ok((selected_tracker, response))) => Ok(MagnetTrackerAnnounce {
+                tracker_tiers,
+                started_trackers,
+                selected_tracker,
+                response,
+            }),
+            Some(Err(error)) => Err(error),
+            None => recover_started_announce_after_budget(tracker_tiers, started_trackers)
+                .ok_or_else(|| {
+                    format!(
+                        "magnet tracker bootstrap exceeded its {} second budget",
+                        MAGNET_TRACKER_BOOTSTRAP_BUDGET.as_secs()
+                    )
+                    .into()
+                }),
+        }
     }
 }
 
 impl V2MagnetLink {
+    pub fn tracker_tiers(&self) -> Vec<Vec<String>> {
+        supported_tracker_tiers(&self.trackers)
+    }
+
     pub fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
         let url = Url::parse(value)?;
         if url.scheme() != "magnet" {
@@ -320,6 +385,7 @@ impl V2MagnetLink {
                 port: peer.port,
             })
             .chain(discovered.iter().cloned())
+            .filter(is_usable_magnet_peer)
         {
             if seen.insert((peer.ip.clone(), peer.port)) {
                 candidates.push(peer);
@@ -334,12 +400,7 @@ impl V2MagnetLink {
         peer_id: [u8; 20],
         port: u16,
     ) -> Result<MagnetTrackerAnnounce, Box<dyn Error>> {
-        let mut tracker_tiers = self
-            .trackers
-            .iter()
-            .cloned()
-            .map(|tracker| vec![tracker])
-            .collect::<Vec<_>>();
+        let mut tracker_tiers = self.tracker_tiers();
         let mut started_trackers = HashSet::new();
         let request = TrackerRequestParam {
             info_hash: self.wire_info_hash(),
@@ -351,16 +412,56 @@ impl V2MagnetLink {
             left: 1,
             event: Some(TrackerAnnouncementEvent::Started),
         };
-        let (selected_tracker, response) = tracker_manager
-            .request_tiers(&mut tracker_tiers, &request, &mut started_trackers)
-            .await?;
-        Ok(MagnetTrackerAnnounce {
-            tracker_tiers,
-            started_trackers,
-            selected_tracker,
-            response,
-        })
+        let result = {
+            let bootstrap = tracker_manager.request_magnet_bootstrap_tiers(
+                &mut tracker_tiers,
+                &request,
+                &mut started_trackers,
+            );
+            tokio::pin!(bootstrap);
+            let deadline = tokio::time::sleep(MAGNET_TRACKER_BOOTSTRAP_BUDGET);
+            tokio::pin!(deadline);
+            tokio::select! {
+                biased;
+                result = &mut bootstrap => Some(result),
+                _ = &mut deadline => None,
+            }
+        };
+        match result {
+            Some(Ok((selected_tracker, response))) => Ok(MagnetTrackerAnnounce {
+                tracker_tiers,
+                started_trackers,
+                selected_tracker,
+                response,
+            }),
+            Some(Err(error)) => Err(error),
+            None => recover_started_announce_after_budget(tracker_tiers, started_trackers)
+                .ok_or_else(|| {
+                    format!(
+                        "magnet tracker bootstrap exceeded its {} second budget",
+                        MAGNET_TRACKER_BOOTSTRAP_BUDGET.as_secs()
+                    )
+                    .into()
+                }),
+        }
     }
+}
+
+fn supported_tracker_tiers(trackers: &[String]) -> Vec<Vec<String>> {
+    trackers
+        .iter()
+        .filter_map(|tracker| match tracker_protocol(tracker) {
+            Ok(_) => Some(vec![tracker.clone()]),
+            Err(error) => {
+                tracing::debug!(
+                    tracker = %redact_tracker_url(tracker),
+                    %error,
+                    "ignored unsupported magnet tracker"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 impl MagnetDocument {
@@ -880,9 +981,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn magnet_tracker_tiers_skip_unsupported_schemes_without_reordering_supported_entries() {
+        let magnet = MagnetLink {
+            info_hash: [1; 20],
+            display_name: None,
+            trackers: vec![
+                "https://tracker.example/private/announce?token=secret".to_owned(),
+                "wss://tracker.example/socket?passkey=secret".to_owned(),
+                "udp://tracker.example:6969/announce".to_owned(),
+            ],
+            peers: Vec::new(),
+            select_only: None,
+        };
+
+        assert_eq!(
+            magnet.tracker_tiers(),
+            [
+                vec!["https://tracker.example/private/announce?token=secret".to_owned()],
+                vec!["udp://tracker.example:6969/announce".to_owned()],
+            ]
+        );
+    }
+
     struct RecordingTrackerClient {
         urls: Arc<Mutex<Vec<Url>>>,
         response: Vec<u8>,
+    }
+
+    struct EmptyThenPendingTrackerClient {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    struct PendingTrackerClient {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct DeadlineWinnerTrackerClient;
+
+    impl TrackerHttpClient for EmptyThenPendingTrackerClient {
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            if self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                Ok(b"d8:intervali60e5:peers0:e".to_vec())
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    impl TrackerHttpClient for PendingTrackerClient {
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    impl TrackerHttpClient for DeadlineWinnerTrackerClient {
+        fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            let tracker_index = url
+                .host_str()
+                .and_then(|host| host.strip_prefix("tracker-"))
+                .and_then(|host| host.strip_suffix(".example"))
+                .and_then(|index| index.parse::<usize>().ok())
+                .expect("test tracker host must contain its index");
+            async move {
+                if tracker_index == 97 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    return Ok([
+                        b"d8:intervali60e5:peers6:".as_slice(),
+                        &[192, 0, 2, 97, 0x1a, 0xe1],
+                        b"e",
+                    ]
+                    .concat());
+                }
+                std::future::pending().await
+            }
+        }
     }
 
     impl TrackerHttpClient for RecordingTrackerClient {
@@ -965,6 +1143,98 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn magnet_tracker_endpoint_budget_preserves_original_empty_success() {
+        let manager = TrackerManager::with_client(EmptyThenPendingTrackerClient {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let first = "http://empty.example/announce".to_owned();
+        let magnet = MagnetLink {
+            info_hash: [0; 20],
+            display_name: None,
+            trackers: vec![first.clone(), "http://pending.example/announce".to_owned()],
+            peers: Vec::new(),
+            select_only: None,
+        };
+
+        let announce = magnet
+            .announce_trackers(&manager, [0; 20], 6881)
+            .await
+            .unwrap();
+
+        assert_eq!(announce.selected_tracker, first);
+        assert!(announce.started_trackers.contains(&first));
+        let TrackerResponse::Success(response) = announce.response else {
+            panic!("empty tracker success should survive endpoint timeouts")
+        };
+        assert!(response.peers.is_empty());
+        assert_eq!(response.interval, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn magnet_tracker_bootstrap_keeps_twenty_second_total_budget() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = TrackerManager::with_client(PendingTrackerClient {
+            calls: Arc::clone(&calls),
+        });
+        let magnet = MagnetLink {
+            info_hash: [0; 20],
+            display_name: None,
+            trackers: (1..=128)
+                .map(|index| format!("http://tracker-{index}.example/announce"))
+                .collect(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+        let began = tokio::time::Instant::now();
+
+        let error = magnet
+            .announce_trackers(&manager, [0; 20], 6881)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(began.elapsed(), MAGNET_TRACKER_BOOTSTRAP_BUDGET);
+        assert_eq!(
+            error,
+            "magnet tracker bootstrap exceeded its 20 second budget"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 96,
+            "the bounded window should keep advancing through late candidates"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn magnet_tracker_result_ready_at_total_deadline_wins_biased_select() {
+        let manager = TrackerManager::with_client(DeadlineWinnerTrackerClient);
+        let magnet = MagnetLink {
+            info_hash: [0; 20],
+            display_name: None,
+            trackers: (1..=112)
+                .map(|index| format!("http://tracker-{index}.example/announce"))
+                .collect(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+        let began = tokio::time::Instant::now();
+
+        let announce = magnet
+            .announce_trackers(&manager, [0; 20], 6881)
+            .await
+            .unwrap();
+
+        assert_eq!(began.elapsed(), MAGNET_TRACKER_BOOTSTRAP_BUDGET);
+        assert_eq!(
+            announce.selected_tracker,
+            "http://tracker-97.example/announce"
+        );
+        let TrackerResponse::Success(success) = announce.response else {
+            panic!("deadline winner must return a successful response")
+        };
+        assert_eq!(success.peers.len(), 1);
+    }
+
     #[test]
     fn v2_magnet_parses_sha256_multihash_and_exposes_truncated_wire_hash() {
         let digest = core::array::from_fn::<_, 32, _>(|index| index as u8);
@@ -982,6 +1252,52 @@ mod tests {
         assert_eq!(magnet.trackers, vec!["http://tracker.example/announce"]);
         assert_eq!(magnet.peers[0].host, "192.0.2.1");
         assert_eq!(magnet.peers[0].port, 6881);
+    }
+
+    #[test]
+    fn v2_magnet_peer_candidates_drop_non_connectable_endpoints() {
+        let magnet = V2MagnetLink {
+            info_hash: [1; 32],
+            display_name: None,
+            trackers: Vec::new(),
+            peers: vec![
+                MagnetPeer {
+                    host: "0.0.0.0".to_owned(),
+                    port: 6881,
+                },
+                MagnetPeer {
+                    host: "peer.example".to_owned(),
+                    port: 6881,
+                },
+            ],
+        };
+
+        assert_eq!(
+            magnet.peer_candidates(&[
+                PeerInfo {
+                    peer_id: None,
+                    ip: "ff02::1".to_owned(),
+                    port: 6881,
+                },
+                PeerInfo {
+                    peer_id: Some([7; 20]),
+                    ip: "127.0.0.1".to_owned(),
+                    port: 6882,
+                },
+            ]),
+            [
+                PeerInfo {
+                    peer_id: None,
+                    ip: "peer.example".to_owned(),
+                    port: 6881,
+                },
+                PeerInfo {
+                    peer_id: Some([7; 20]),
+                    ip: "127.0.0.1".to_owned(),
+                    port: 6882,
+                },
+            ]
+        );
     }
 
     #[test]

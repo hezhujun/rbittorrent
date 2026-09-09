@@ -57,14 +57,16 @@ impl Default for ReqwestPublicTrackerListClient {
 
 impl PublicTrackerListClient for ReqwestPublicTrackerListClient {
     async fn get_limited(&self, url: Url, max_bytes: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-        let response = self.client.get(url).send().await?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() || response.url().scheme() != "https" {
-            return Err(format!(
-                "public tracker list request returned {} from {}",
-                response.status(),
-                response.url()
-            )
-            .into());
+            return Err(
+                format!("public tracker list request returned {}", response.status()).into(),
+            );
         }
         if response
             .content_length()
@@ -74,7 +76,11 @@ impl PublicTrackerListClient for ReqwestPublicTrackerListClient {
         }
         let mut response = response;
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             if body.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(PublicTrackerListError::ListTooLarge.into());
             }
@@ -291,6 +297,29 @@ mod tests {
             client.urls.lock().unwrap().as_slice(),
             [Url::parse("https://lists.example/best.txt").unwrap()]
         );
+    }
+
+    #[tokio::test]
+    async fn reqwest_transport_errors_do_not_expose_the_source_url_query() {
+        let client = ReqwestPublicTrackerListClient::default();
+        let secret = "public-list-passkey";
+        let url = Url::parse(&format!("ftp://lists.example/best.txt?passkey={secret}")).unwrap();
+
+        let error = client
+            .get_limited(url.clone(), MAX_PUBLIC_TRACKER_LIST_BYTES)
+            .await
+            .unwrap_err();
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+
+        for rendered in [display, debug] {
+            assert!(!rendered.contains(secret), "leaked secret in {rendered}");
+            assert!(!rendered.contains("passkey"), "leaked query in {rendered}");
+            assert!(
+                !rendered.contains(url.as_str()),
+                "leaked source URL in {rendered}"
+            );
+        }
     }
 
     #[test]

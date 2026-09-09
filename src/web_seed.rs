@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::error::Error;
 
 use crate::bencode::BencodeValue;
-use crate::file_manager::{FileItem, FileManager};
+use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
 use crate::http_seed::verify_http_seed_piece;
+use crate::logging::redact_url_origin;
 use crate::metainfo::{MetainfoFile, MetainfoV2};
 
 pub fn parse_web_seed_urls(encoded_metainfo: &[u8]) -> Result<Vec<String>, Box<dyn Error>> {
@@ -114,7 +115,8 @@ async fn fetch_web_seed_range(
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(format!(
             "web seed returned status {}, expected 206",
@@ -139,7 +141,11 @@ async fn fetch_web_seed_range(
     let expected_length = usize::try_from(length)?;
     let mut response = response;
     let mut body = Vec::with_capacity(expected_length);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if body.len().saturating_add(chunk.len()) > expected_length {
             return Err("web seed response exceeds the requested range".into());
         }
@@ -203,6 +209,33 @@ pub async fn download_from_web_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
+    download_from_web_seeds_inner(client, seed_urls, file, hybrid_v2, None).await
+}
+
+pub(crate) async fn download_from_web_seeds_with_checkpoint(
+    client: &reqwest::Client,
+    seed_urls: &[String],
+    file: &mut FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+    runtime_data_manager: &RuntimeDataManager,
+) -> Result<usize, Box<dyn Error>> {
+    download_from_web_seeds_inner(
+        client,
+        seed_urls,
+        file,
+        hybrid_v2,
+        Some(runtime_data_manager),
+    )
+    .await
+}
+
+async fn download_from_web_seeds_inner(
+    client: &reqwest::Client,
+    seed_urls: &[String],
+    file: &mut FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+    runtime_data_manager: Option<&RuntimeDataManager>,
+) -> Result<usize, Box<dyn Error>> {
     let mut discarded = HashSet::new();
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
@@ -223,7 +256,7 @@ pub async fn download_from_web_seeds(
             {
                 Ok(piece) => piece,
                 Err(error) => {
-                    tracing::debug!(%error, seed = %seed_url, piece_index, "web seed range request failed");
+                    tracing::debug!(%error, seed = %redact_url_origin(seed_url), piece_index, "web seed range request failed");
                     continue;
                 }
             };
@@ -232,7 +265,7 @@ pub async fn download_from_web_seeds(
                 Ok(piece) => piece,
                 Err(error) => {
                     discarded.insert(seed_url.clone());
-                    tracing::warn!(%error, seed = %seed_url, piece_index, "discarding web seed after piece hash failure");
+                    tracing::warn!(%error, seed = %redact_url_origin(seed_url), piece_index, "discarding web seed after piece hash failure");
                     continue;
                 }
             };
@@ -243,6 +276,9 @@ pub async fn download_from_web_seeds(
                 downloaded_bytes,
             )
             .await?;
+            if let Some(runtime_data_manager) = runtime_data_manager {
+                runtime_data_manager.save_file_state(file).await?;
+            }
             completed += 1;
             break;
         }
@@ -255,6 +291,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::bittorrent_value::BittorrentValue;
+    use crate::file_manager::{FileDownloadStatus, RuntimeDataManager};
+    use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFileInfo};
+    use once_cell::sync::OnceCell;
+    use sha1::{Digest, Sha1};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -347,6 +387,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn transport_errors_do_not_expose_web_seed_credentials_or_query() {
+        let secret = "signed-web-seed-token";
+        let url = url::Url::parse(&format!(
+            "ftp://user:password@seed.example/file?passkey={secret}"
+        ))
+        .unwrap();
+
+        let error = fetch_web_seed_range(&reqwest::Client::new(), url, 0, 1)
+            .await
+            .unwrap_err();
+        let rendered = format!("{error:?}");
+
+        assert!(!rendered.contains(secret), "leaked token in {rendered}");
+        assert!(
+            !rendered.contains("password"),
+            "leaked password in {rendered}"
+        );
+        assert!(!rendered.contains("passkey"), "leaked query in {rendered}");
+    }
+
     #[test]
     fn content_range_requires_exact_valid_byte_interval() {
         assert_eq!(parse_content_range("bytes 10-19/100").unwrap(), (10, 19));
@@ -388,5 +449,108 @@ mod tests {
         .unwrap();
         server.await.unwrap();
         assert_eq!(body, b"cdef");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_is_saved_before_the_next_web_seed_piece_can_block() {
+        let pieces = [b"first".as_slice(), b"later".as_slice()];
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let second_request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_second_request = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let second_request_seen = std::sync::Arc::clone(&second_request_seen);
+            let release_second_request = std::sync::Arc::clone(&release_second_request);
+            tokio::spawn(async move {
+                for (piece_index, piece) in pieces.into_iter().enumerate() {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = vec![0; 4096];
+                    let length = stream.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..length]).to_ascii_lowercase();
+                    let start = piece_index * piece.len();
+                    let end = start + piece.len() - 1;
+                    assert!(request.contains(&format!("range: bytes={start}-{end}\r\n")));
+                    if piece_index == 1 {
+                        second_request_seen.notify_one();
+                        release_second_request.notified().await;
+                    }
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/10\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                piece.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = stream.write_all(piece).await;
+                }
+            })
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoContent {
+                name: "checkpoint-web-seed.bin".to_owned(),
+                piece_length: pieces[0].len() as i64,
+                pieces: pieces
+                    .iter()
+                    .map(|piece| Sha1::digest(piece).into())
+                    .collect(),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(
+                    pieces.iter().map(|piece| piece.len() as u64).sum(),
+                )),
+            },
+        };
+        let mut file = FileItem {
+            id: "checkpoint-web-seed".to_owned(),
+            metainfo,
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 10,
+            downloaded: 0,
+            uploaded: 0,
+            left: 10,
+            selected_pieces: vec![true; 2],
+            finished_pieces: vec![false; 2],
+            verified_pieces: vec![false; 2],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let state_path = temp_dir.path().join(".rbittorrent/files.json");
+        let runtime_data_manager =
+            RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let seed_urls = [format!("http://{address}/file")];
+
+        let mut download = Box::pin(download_from_web_seeds_with_checkpoint(
+            &client,
+            &seed_urls,
+            &mut file,
+            None,
+            &runtime_data_manager,
+        ));
+        tokio::select! {
+            () = second_request_seen.notified() => {}
+            result = &mut download => panic!("second piece unexpectedly finished: {result:?}"),
+        }
+        drop(download);
+
+        let mut restored = RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        restored.load_data().await.unwrap();
+        let restored = restored.files.get("checkpoint-web-seed").unwrap();
+        assert_eq!(restored.finished_pieces, vec![true, false]);
+        assert_eq!(restored.verified_pieces, vec![true, false]);
+        assert_eq!(restored.left, 5);
+
+        release_second_request.notify_one();
+        server.await.unwrap();
     }
 }

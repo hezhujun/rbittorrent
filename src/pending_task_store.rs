@@ -3,9 +3,94 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::task_manager::TorrentTaskSourceType;
+
+async fn prepare_sensitive_file_for_read(
+    path: &Path,
+    legacy_temporary: &Path,
+) -> std::io::Result<()> {
+    match tokio::fs::symlink_metadata(legacy_temporary).await {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
+            tokio::fs::remove_file(legacy_temporary).await?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy pending task temporary path is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "pending task store is not a regular file",
+            ));
+        }
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+async fn write_owner_only_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pending task path has no parent",
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".{file_name}.{:016x}.tmp", rand::random::<u64>()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&temporary).await {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let result = async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
+        file.write_all(contents).await?;
+        file.flush().await?;
+        file.sync_data().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    result
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
@@ -70,6 +155,7 @@ impl PendingTaskStore {
     }
 
     async fn load_unlocked(&self) -> std::io::Result<BTreeMap<String, SavedPendingTask>> {
+        prepare_sensitive_file_for_read(&self.path, &self.path.with_extension("json.tmp")).await?;
         let encoded = match tokio::fs::read(&self.path).await {
             Ok(encoded) => encoded,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -86,13 +172,11 @@ impl PendingTaskStore {
     ) -> std::io::Result<()> {
         let parent = self.path.parent().expect("pending task path has a parent");
         tokio::fs::create_dir_all(parent).await?;
-        let temporary = self.path.with_extension("json.tmp");
-        tokio::fs::write(
-            &temporary,
-            serde_json::to_vec_pretty(tasks).map_err(std::io::Error::other)?,
+        write_owner_only_atomic(
+            &self.path,
+            &serde_json::to_vec_pretty(tasks).map_err(std::io::Error::other)?,
         )
-        .await?;
-        tokio::fs::rename(temporary, &self.path).await
+        .await
     }
 }
 
@@ -130,6 +214,24 @@ mod tests {
         assert!(store.load().await.unwrap().is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_sources_are_persisted_owner_readable_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = PendingTaskStore::new(directory.path());
+        store.upsert(saved_task("private-source")).await.unwrap();
+
+        let mode = tokio::fs::metadata(&store.path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[tokio::test]
     async fn pending_store_rejects_corrupt_json_without_overwriting_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -164,5 +266,77 @@ mod tests {
         assert_eq!(saved.len(), 2);
         assert!(saved.contains_key("task-a"));
         assert!(saved.contains_key("task-b"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn loading_a_legacy_pending_store_hardens_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = PendingTaskStore::new(directory.path());
+        tokio::fs::create_dir_all(store.path.parent().unwrap())
+            .await
+            .unwrap();
+        let mut tasks = BTreeMap::new();
+        tasks.insert("legacy".to_owned(), saved_task("legacy"));
+        tokio::fs::write(&store.path, serde_json::to_vec_pretty(&tasks).unwrap())
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+
+        assert_eq!(store.load().await.unwrap(), tasks);
+        assert_eq!(
+            tokio::fs::metadata(&store.path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_store_never_follows_a_legacy_temporary_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PendingTaskStore::new(directory.path());
+        tokio::fs::create_dir_all(store.path.parent().unwrap())
+            .await
+            .unwrap();
+        let outside = directory.path().join("outside.txt");
+        tokio::fs::write(&outside, b"keep me").await.unwrap();
+        let legacy_temporary = store.path.with_extension("json.tmp");
+        tokio::fs::symlink(&outside, &legacy_temporary)
+            .await
+            .unwrap();
+
+        store.upsert(saved_task("safe")).await.unwrap();
+
+        assert_eq!(tokio::fs::read(&outside).await.unwrap(), b"keep me");
+        assert!(!legacy_temporary.exists());
+        assert!(store.load().await.unwrap().contains_key("safe"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_store_rejects_a_symlinked_final_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PendingTaskStore::new(directory.path());
+        tokio::fs::create_dir_all(store.path.parent().unwrap())
+            .await
+            .unwrap();
+        let outside = directory.path().join("outside.json");
+        tokio::fs::write(&outside, b"{}").await.unwrap();
+        tokio::fs::symlink(&outside, &store.path).await.unwrap();
+
+        assert_eq!(
+            store.load().await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(tokio::fs::read(outside).await.unwrap(), b"{}");
     }
 }

@@ -83,7 +83,8 @@ impl ApiError {
         let (status, code) = match &error {
             TorrentTaskStopError::NotFound => return Self::task_not_found(),
             TorrentTaskStopError::NotRunning => (StatusCode::CONFLICT, "task_not_running"),
-            TorrentTaskStopError::CheckpointFailed(_)
+            TorrentTaskStopError::PendingStatePersistenceFailed(_)
+            | TorrentTaskStopError::CheckpointFailed(_)
             | TorrentTaskStopError::ShutdownReceiverDropped => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "task_stop_failed")
             }
@@ -117,6 +118,12 @@ impl ApiError {
             TorrentTaskRemoveError::Active => Self {
                 status: StatusCode::CONFLICT,
                 code: "task_active",
+                message: error.to_string(),
+            },
+            TorrentTaskRemoveError::PendingStatePersistenceFailed(_)
+            | TorrentTaskRemoveError::PayloadReservationReleaseFailed(_) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "task_remove_failed",
                 message: error.to_string(),
             },
         }
@@ -174,6 +181,12 @@ mod tests {
         assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(internal.code, "task_stop_failed");
 
+        let persistence = ApiError::from_stop_error(
+            TorrentTaskStopError::PendingStatePersistenceFailed("disk full".to_owned()),
+        );
+        assert_eq!(persistence.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(persistence.code, "task_stop_failed");
+
         let batch = ApiError::stop_all_failed("first: checkpoint failed".to_owned());
         assert_eq!(batch.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(batch.code, "stop_all_failed");
@@ -194,6 +207,18 @@ mod tests {
         let active = ApiError::from_remove_error(TorrentTaskRemoveError::Active);
         assert_eq!(active.status, StatusCode::CONFLICT);
         assert_eq!(active.code, "task_active");
+
+        let persistence = ApiError::from_remove_error(
+            TorrentTaskRemoveError::PendingStatePersistenceFailed("disk full".to_owned()),
+        );
+        assert_eq!(persistence.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(persistence.code, "task_remove_failed");
+
+        let reservation = ApiError::from_remove_error(
+            TorrentTaskRemoveError::PayloadReservationReleaseFailed("permission denied".to_owned()),
+        );
+        assert_eq!(reservation.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reservation.code, "task_remove_failed");
     }
 
     #[test]

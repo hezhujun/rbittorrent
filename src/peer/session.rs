@@ -493,6 +493,60 @@ struct DownloadProgress {
     eta_seconds: Option<u64>,
 }
 
+#[derive(Default)]
+struct DownloadProgressSampler {
+    previous_downloaded: Option<u64>,
+    previous_uploaded: Option<u64>,
+}
+
+impl DownloadProgressSampler {
+    fn sample(&mut self, file: &FileItem) -> DownloadProgress {
+        let current_downloaded = file.selected_verified_bytes();
+        let current_uploaded = file.uploaded;
+        let progress = DownloadProgress::from_file(
+            file,
+            self.previous_downloaded.unwrap_or(current_downloaded),
+            self.previous_uploaded.unwrap_or(current_uploaded),
+        );
+        self.previous_downloaded = Some(progress.downloaded);
+        self.previous_uploaded = Some(progress.uploaded);
+        progress
+    }
+}
+
+async fn send_pex_peer_batch_until_shutdown(
+    peer_batches: &tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    peers: Vec<PeerInfo>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, String> {
+    loop {
+        if *shutdown.borrow() {
+            return Ok(false);
+        }
+        let permit = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            permit = peer_batches.reserve() => permit,
+        };
+        match permit {
+            Ok(permit) => {
+                if *shutdown.borrow() {
+                    return Ok(false);
+                }
+                permit.send(peers);
+                return Ok(true);
+            }
+            Err(_) if *shutdown.borrow() => return Ok(false),
+            Err(_) => return Err("PEX peer batch receiver is closed".to_owned()),
+        }
+    }
+}
+
 impl DownloadProgress {
     fn from_file(file: &FileItem, previous_downloaded: u64, previous_uploaded: u64) -> Self {
         let selected_downloaded = file.selected_verified_bytes();
@@ -534,8 +588,7 @@ async fn report_download_progress(
     shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut previous_downloaded = 0;
-    let mut previous_uploaded = 0;
+    let mut sampler = DownloadProgressSampler::default();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
@@ -555,14 +608,8 @@ async fn report_download_progress(
             _ = interval.tick() => {
                 let progress = {
                     let shared = shared.lock().await;
-                    DownloadProgress::from_file(
-                        &shared.file_manager,
-                        previous_downloaded,
-                        previous_uploaded,
-                    )
+                    sampler.sample(&shared.file_manager)
                 };
-                previous_downloaded = progress.downloaded;
-                previous_uploaded = progress.uploaded;
                 let eta = progress
                     .eta_seconds
                     .map(|seconds| format!("{seconds}s"))
@@ -2386,6 +2433,23 @@ where
         &mut self,
         file: &mut V2FileManager,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        self.persist_completed_v2_piece_with_checkpoint(file, true)
+            .await
+    }
+
+    async fn persist_completed_v2_piece_without_checkpoint(
+        &mut self,
+        file: &mut V2FileManager,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        self.persist_completed_v2_piece_with_checkpoint(file, false)
+            .await
+    }
+
+    async fn persist_completed_v2_piece_with_checkpoint(
+        &mut self,
+        file: &mut V2FileManager,
+        checkpoint: bool,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
         let Some((piece_index, piece, received_bytes)) = self.completed_piece.take() else {
             return Ok(None);
         };
@@ -2393,10 +2457,14 @@ where
             self.completed_piece = Some((piece_index, piece, received_bytes));
             return Err("v2 received byte count does not match assembled piece".into());
         }
-        if let Err(error) = file
-            .verify_and_write_piece(usize::try_from(piece_index)?, &piece)
-            .await
-        {
+        let result = if checkpoint {
+            file.verify_and_write_piece(usize::try_from(piece_index)?, &piece)
+                .await
+        } else {
+            file.verify_and_write_piece_without_checkpoint(usize::try_from(piece_index)?, &piece)
+                .await
+        };
+        if let Err(error) = result {
             self.completed_piece = Some((piece_index, piece, received_bytes));
             return Err(error);
         }
@@ -2893,11 +2961,12 @@ where
             let pex_peers = self.take_received_pex_peers();
             if !pex_peers.is_empty()
                 && let Some(peer_batches) = peer_batches
+                && !send_pex_peer_batch_until_shutdown(peer_batches, pex_peers, &mut shutdown)
+                    .await?
             {
-                peer_batches
-                    .send(pex_peers)
-                    .await
-                    .map_err(|_| "PEX peer batch receiver is closed")?;
+                let mut shared = shared.lock().await;
+                self.release_current_claim(&mut shared.claims)?;
+                return Ok(stats);
             }
             let verified_metadata = {
                 let shared = shared.lock().await;
@@ -2906,7 +2975,7 @@ where
             self.respond_to_metadata_request(&message, verified_metadata.as_deref())
                 .await?;
 
-            let (downloaded, uploaded, transfer_stats) = {
+            let (downloaded, uploaded, transfer_stats, checkpoint) = {
                 let mut shared = shared.lock().await;
                 if let Some(piece_index) = self.rejected_piece.take() {
                     shared
@@ -2983,9 +3052,13 @@ where
                     }
                 };
                 upload_slots.set_mode(upload_slot_mode(file_manager.left));
-                if downloaded && let Some(runtime_data_manager) = runtime_data_manager {
-                    runtime_data_manager.save_file_state(file_manager).await?;
-                }
+                let checkpoint = downloaded
+                    .then(|| {
+                        runtime_data_manager.as_ref().map(|manager| {
+                            (std::sync::Arc::clone(manager), file_manager.file().clone())
+                        })
+                    })
+                    .flatten();
                 let transfer_stats = (downloaded || uploaded)
                     .then(|| {
                         transfer_stats.as_ref().map(|sender| {
@@ -3000,8 +3073,13 @@ where
                         })
                     })
                     .flatten();
-                (downloaded, uploaded, transfer_stats)
+                (downloaded, uploaded, transfer_stats, checkpoint)
             };
+            if let Some((runtime_data_manager, file)) = checkpoint {
+                runtime_data_manager
+                    .save_completed_file_state(&file)
+                    .await?;
+            }
             if let Some((sender, stats)) = transfer_stats {
                 let _ = sender.send(stats);
             }
@@ -3216,85 +3294,106 @@ where
                         .map_err(|error| error.to_string())?;
                 }
 
-                let mut shared = shared.lock().await;
-                if let Some(piece_index) = self.rejected_piece.take() {
-                    shared
-                        .claims
-                        .release(usize::try_from(piece_index).map_err(|error| error.to_string())?)
+                let (downloaded_piece_index, checkpoint, torrent_completed, super_seed) = {
+                    let mut shared = shared.lock().await;
+                    if let Some(piece_index) = self.rejected_piece.take() {
+                        shared
+                            .claims
+                            .release(
+                                usize::try_from(piece_index).map_err(|error| error.to_string())?,
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if matches!(
+                        message,
+                        PeerMessage::Interested | PeerMessage::NotInterested
+                    ) {
+                        let interested = self.state.peer_interested;
+                        shared
+                            .upload_slots
+                            .update_interest(availability_id, interested)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if self.accepted_piece_block
+                        && let PeerMessage::Piece { block, .. } = &message
+                    {
+                        shared
+                            .upload_slots
+                            .record_downloaded_bytes(
+                                availability_id,
+                                u64::try_from(block.len()).map_err(|error| error.to_string())?,
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if self.accepted_piece_block {
+                        shared
+                            .upload_slots
+                            .update_snubbed(availability_id, false)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if matches!(
+                        message,
+                        PeerMessage::Bitfield { .. }
+                            | PeerMessage::Have { .. }
+                            | PeerMessage::HaveAll
+                            | PeerMessage::HaveNone
+                            | PeerMessage::RejectRequest { .. }
+                    ) {
+                        let availability = self.peer_piece_availability.as_ref().ok_or_else(|| {
+                            "peer piece availability is not configured".to_owned()
+                        })?;
+                        shared
+                            .update_peer_availability(availability_id, availability)
+                            .map_err(|error| error.to_string())?;
+                        shared
+                            .update_super_seed_peer(availability_id, availability)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if self.completed_piece.as_ref().is_some_and(
+                        |(piece_index, _piece, _received_bytes)| {
+                            usize::try_from(*piece_index).ok().is_some_and(|index| {
+                                shared
+                                    .file_manager
+                                    .finished_pieces
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(false)
+                            })
+                        },
+                    ) {
+                        self.completed_piece = None;
+                    }
+                    let downloaded_piece_index = self
+                        .persist_completed_v2_piece_without_checkpoint(&mut shared.file_manager)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if let Some(piece_index) = downloaded_piece_index {
+                        let piece_index_usize =
+                            usize::try_from(piece_index).map_err(|error| error.to_string())?;
+                        shared
+                            .claims
+                            .complete(piece_index_usize)
+                            .map_err(|error| error.to_string())?;
+                        shared.publish_completed_piece(piece_index);
+                    }
+                    let checkpoint = downloaded_piece_index
+                        .map(|_| shared.file_manager.checkpoint_copy());
+                    let mode = upload_slot_mode(shared.file_manager.left);
+                    shared.upload_slots.set_mode(mode);
+                    (
+                        downloaded_piece_index,
+                        checkpoint,
+                        shared.file_manager.left == 0,
+                        shared.is_super_seed(),
+                    )
+                };
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint
+                        .persist_completed_state()
+                        .await
                         .map_err(|error| error.to_string())?;
                 }
-                if matches!(
-                    message,
-                    PeerMessage::Interested | PeerMessage::NotInterested
-                ) {
-                    let interested = self.state.peer_interested;
-                    shared
-                        .upload_slots
-                        .update_interest(availability_id, interested)
-                        .map_err(|error| error.to_string())?;
-                }
-                if self.accepted_piece_block
-                    && let PeerMessage::Piece { block, .. } = &message
-                {
-                    shared
-                        .upload_slots
-                        .record_downloaded_bytes(
-                            availability_id,
-                            u64::try_from(block.len()).map_err(|error| error.to_string())?,
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                if self.accepted_piece_block {
-                    shared
-                        .upload_slots
-                        .update_snubbed(availability_id, false)
-                        .map_err(|error| error.to_string())?;
-                }
-                if matches!(
-                    message,
-                    PeerMessage::Bitfield { .. }
-                        | PeerMessage::Have { .. }
-                        | PeerMessage::HaveAll
-                        | PeerMessage::HaveNone
-                        | PeerMessage::RejectRequest { .. }
-                ) {
-                    let availability = self
-                        .peer_piece_availability
-                        .as_ref()
-                        .ok_or_else(|| "peer piece availability is not configured".to_owned())?;
-                    shared
-                        .update_peer_availability(availability_id, availability)
-                        .map_err(|error| error.to_string())?;
-                    shared
-                        .update_super_seed_peer(availability_id, availability)
-                        .map_err(|error| error.to_string())?;
-                }
-                if self.completed_piece.as_ref().is_some_and(
-                    |(piece_index, _piece, _received_bytes)| {
-                        usize::try_from(*piece_index).ok().is_some_and(|index| {
-                            shared
-                                .file_manager
-                                .finished_pieces
-                                .get(index)
-                                .copied()
-                                .unwrap_or(false)
-                        })
-                    },
-                ) {
-                    self.completed_piece = None;
-                }
-                if let Some(piece_index) = self
-                    .persist_completed_v2_piece(&mut shared.file_manager)
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
-                    let piece_index_usize =
-                        usize::try_from(piece_index).map_err(|error| error.to_string())?;
-                    shared
-                        .claims
-                        .complete(piece_index_usize)
-                        .map_err(|error| error.to_string())?;
-                    shared.publish_completed_piece(piece_index);
+                if let Some(piece_index) = downloaded_piece_index {
                     self.send(&PeerMessage::Have { piece_index })
                         .await
                         .map_err(|error| error.to_string())?;
@@ -3303,10 +3402,8 @@ where
                         .checked_add(1)
                         .ok_or_else(|| "downloaded piece count overflow".to_owned())?;
                 }
-                let mode = upload_slot_mode(shared.file_manager.left);
-                shared.upload_slots.set_mode(mode);
-                if shared.file_manager.left == 0 {
-                    if shared.is_super_seed() {
+                if torrent_completed {
+                    if super_seed {
                         continue;
                     }
                     break Ok(stats);
@@ -3320,6 +3417,7 @@ where
                     continue;
                 }
                 if self.can_request_piece() && self.active_download.is_none() {
+                    let mut shared = shared.lock().await;
                     let SharedV2DownloadState {
                         file_manager,
                         claims,
@@ -3681,7 +3779,33 @@ pub async fn download_metadata_from_peer(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    download_metadata_from_peer_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peer,
+        info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_metadata_from_peer_with_connector(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (_remote, mut stream) = connector
+        .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, info_hash)
+        .await?;
     let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
@@ -3728,7 +3852,35 @@ pub async fn download_hybrid_metadata_from_peer(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    download_hybrid_metadata_from_peer_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peer,
+        v1_info_hash,
+        v2_wire_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_metadata_from_peer_with_connector(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (_remote, mut stream) = connector
+        .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, v1_info_hash)
+        .await?;
     let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
@@ -3772,7 +3924,8 @@ pub async fn download_v2_metadata_from_peer(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    Ok(download_v2_metadata_and_piece_layers_from_peer(
+    download_v2_metadata_from_peer_with_connector(
+        &OutboundPeerConnector::tcp_only(),
         peer,
         full_info_hash,
         local_peer_id,
@@ -3781,8 +3934,34 @@ pub async fn download_v2_metadata_from_peer(
         handshake_timeout,
         message_timeout,
     )
-    .await?
-    .raw_info)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_from_peer_with_connector(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(
+        download_v2_metadata_and_piece_layers_from_peer_with_connector(
+            connector,
+            peer,
+            full_info_hash,
+            local_peer_id,
+            max_message_length,
+            connection_timeout,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await?
+        .raw_info,
+    )
 }
 
 #[derive(Debug)]
@@ -3802,8 +3981,34 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<V2MetadataDownload, Box<dyn Error>> {
+    download_v2_metadata_and_piece_layers_from_peer_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peer,
+        full_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_and_piece_layers_from_peer_with_connector(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<V2MetadataDownload, Box<dyn Error>> {
     let wire_info_hash = Metainfo::truncate_v2_info_hash(full_info_hash);
-    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    let (_remote, mut stream) = connector
+        .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, wire_info_hash)
+        .await?;
     let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
@@ -3860,7 +4065,35 @@ pub async fn download_hybrid_piece_layers_from_peer(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
-    let mut stream = connect_to_peer(peer, connection_timeout).await?;
+    download_hybrid_piece_layers_from_peer_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peer,
+        v2_wire_info_hash,
+        local_peer_id,
+        skeleton,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_piece_layers_from_peer_with_connector(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    skeleton: &MetainfoV2Skeleton,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
+    let (_remote, mut stream) = connector
+        .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, v2_wire_info_hash)
+        .await?;
     let (remote_handshake, state) = exchange_handshake_and_initial_messages(
         &mut stream,
         PeerHandshakeConfig {
@@ -3898,29 +4131,160 @@ pub async fn download_hybrid_piece_layers_from_candidates(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
-    let mut failures = Vec::new();
-    for peer in peers {
-        match download_hybrid_piece_layers_from_peer(
-            peer,
-            v2_wire_info_hash,
-            local_peer_id,
-            skeleton,
-            max_message_length,
-            connection_timeout,
-            handshake_timeout,
-            message_timeout,
-        )
-        .await
-        {
-            Ok(layers) => return Ok(layers),
-            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
+    download_hybrid_piece_layers_from_candidates_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peers,
+        v2_wire_info_hash,
+        local_peer_id,
+        skeleton,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+const MAX_CONCURRENT_CANDIDATE_DOWNLOADS: usize = 8;
+const MAX_CANDIDATE_FAILURE_SUMMARY_ENTRIES: usize = 8;
+const MAX_CANDIDATE_ENDPOINT_SUMMARY_CHARS: usize = 96;
+const MAX_CANDIDATE_ERROR_SUMMARY_CHARS: usize = 256;
+
+type CandidateDownloadFuture<T> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'static>>;
+
+#[derive(Default)]
+struct CandidateFailureSummary {
+    entries: Vec<String>,
+    omitted: usize,
+}
+
+impl CandidateFailureSummary {
+    fn push(&mut self, peer: &PeerInfo, error: &str) {
+        let endpoint = format!("{}:{}", peer.ip, peer.port);
+        self.push_entry(format!(
+            "{}: {}",
+            truncate_candidate_summary(&endpoint, MAX_CANDIDATE_ENDPOINT_SUMMARY_CHARS),
+            truncate_candidate_summary(error, MAX_CANDIDATE_ERROR_SUMMARY_CHARS)
+        ));
+    }
+
+    fn push_task_error(&mut self, error: &tokio::task::JoinError) {
+        self.push_entry(format!(
+            "candidate task failed: {}",
+            truncate_candidate_summary(&error.to_string(), MAX_CANDIDATE_ERROR_SUMMARY_CHARS)
+        ));
+    }
+
+    fn push_entry(&mut self, entry: String) {
+        if self.entries.len() < MAX_CANDIDATE_FAILURE_SUMMARY_ENTRIES {
+            self.entries.push(entry);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
         }
     }
-    Err(format!(
-        "all hybrid piece-layer peers failed: {}",
-        failures.join("; ")
+
+    fn render(&self, prefix: &str) -> String {
+        let entries = self.entries.join("; ");
+        match (entries.is_empty(), self.omitted) {
+            (true, 0) => prefix.to_owned(),
+            (true, omitted) => format!("{prefix}: {omitted} omitted"),
+            (false, 0) => format!("{prefix}: {entries}"),
+            (false, omitted) => format!("{prefix}: {entries}; {omitted} omitted"),
+        }
+    }
+}
+
+fn truncate_candidate_summary(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let mut summary: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+async fn download_first_valid_candidate<T, F>(
+    peers: &[PeerInfo],
+    empty_error: &'static str,
+    all_failed_prefix: &'static str,
+    mut download: F,
+) -> Result<T, Box<dyn Error>>
+where
+    T: Send + 'static,
+    F: FnMut(PeerInfo) -> CandidateDownloadFuture<T>,
+{
+    if peers.is_empty() {
+        return Err(empty_error.into());
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut next_peer = 0;
+    while next_peer < peers.len() && tasks.len() < MAX_CONCURRENT_CANDIDATE_DOWNLOADS {
+        let peer = peers[next_peer].clone();
+        let future = download(peer.clone());
+        tasks.spawn(async move { (peer, future.await) });
+        next_peer += 1;
+    }
+
+    let mut failures = CandidateFailureSummary::default();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((_peer, Ok(downloaded))) => {
+                tasks.abort_all();
+                return Ok(downloaded);
+            }
+            Ok((peer, Err(error))) => failures.push(&peer, &error),
+            Err(error) => failures.push_task_error(&error),
+        }
+        if next_peer < peers.len() {
+            let peer = peers[next_peer].clone();
+            let future = download(peer.clone());
+            tasks.spawn(async move { (peer, future.await) });
+            next_peer += 1;
+        }
+    }
+    Err(failures.render(all_failed_prefix).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_piece_layers_from_candidates_with_connector(
+    connector: &OutboundPeerConnector,
+    peers: &[PeerInfo],
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    skeleton: &MetainfoV2Skeleton,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<BTreeMap<[u8; 32], Vec<[u8; 32]>>, Box<dyn Error>> {
+    let connector = connector.clone();
+    let skeleton = std::sync::Arc::new(skeleton.clone());
+    download_first_valid_candidate(
+        peers,
+        "all hybrid piece-layer peers failed: ",
+        "all hybrid piece-layer peers failed",
+        move |peer| {
+            let connector = connector.clone();
+            let skeleton = std::sync::Arc::clone(&skeleton);
+            Box::pin(async move {
+                download_hybrid_piece_layers_from_peer_with_connector(
+                    &connector,
+                    &peer,
+                    v2_wire_info_hash,
+                    local_peer_id,
+                    &skeleton,
+                    max_message_length,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        },
     )
-    .into())
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3933,27 +4297,54 @@ pub async fn download_metadata_from_candidates(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    if peers.is_empty() {
-        return Err("no metadata peer candidates".into());
-    }
-    let mut failures = Vec::new();
-    for peer in peers {
-        match download_metadata_from_peer(
-            peer,
-            info_hash,
-            local_peer_id,
-            max_message_length,
-            connection_timeout,
-            handshake_timeout,
-            message_timeout,
-        )
-        .await
-        {
-            Ok(metadata) => return Ok(metadata),
-            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
-        }
-    }
-    Err(format!("all metadata peers failed: {}", failures.join("; ")).into())
+    download_metadata_from_candidates_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peers,
+        info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_metadata_from_candidates_with_connector(
+    connector: &OutboundPeerConnector,
+    peers: &[PeerInfo],
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let connector = connector.clone();
+    download_first_valid_candidate(
+        peers,
+        "no metadata peer candidates",
+        "all metadata peers failed",
+        move |peer| {
+            let connector = connector.clone();
+            Box::pin(async move {
+                download_metadata_from_peer_with_connector(
+                    &connector,
+                    &peer,
+                    info_hash,
+                    local_peer_id,
+                    max_message_length,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3967,28 +4358,117 @@ pub async fn download_hybrid_metadata_from_candidates(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    if peers.is_empty() {
-        return Err("no metadata peer candidates".into());
-    }
-    let mut failures = Vec::new();
-    for peer in peers {
-        match download_hybrid_metadata_from_peer(
-            peer,
-            v1_info_hash,
-            v2_wire_info_hash,
-            local_peer_id,
-            max_message_length,
-            connection_timeout,
-            handshake_timeout,
-            message_timeout,
-        )
-        .await
-        {
-            Ok(metadata) => return Ok(metadata),
-            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
-        }
-    }
-    Err(format!("all metadata peers failed: {}", failures.join("; ")).into())
+    download_hybrid_metadata_from_candidates_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peers,
+        v1_info_hash,
+        v2_wire_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_hybrid_metadata_from_candidates_with_connector(
+    connector: &OutboundPeerConnector,
+    peers: &[PeerInfo],
+    v1_info_hash: [u8; 20],
+    v2_wire_info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let connector = connector.clone();
+    download_first_valid_candidate(
+        peers,
+        "no metadata peer candidates",
+        "all metadata peers failed",
+        move |peer| {
+            let connector = connector.clone();
+            Box::pin(async move {
+                download_hybrid_metadata_from_peer_with_connector(
+                    &connector,
+                    &peer,
+                    v1_info_hash,
+                    v2_wire_info_hash,
+                    local_peer_id,
+                    max_message_length,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_and_piece_layers_from_candidates(
+    peers: &[PeerInfo],
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<V2MetadataDownload, Box<dyn Error>> {
+    download_v2_metadata_and_piece_layers_from_candidates_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peers,
+        full_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_and_piece_layers_from_candidates_with_connector(
+    connector: &OutboundPeerConnector,
+    peers: &[PeerInfo],
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<V2MetadataDownload, Box<dyn Error>> {
+    let connector = connector.clone();
+    download_first_valid_candidate(
+        peers,
+        "no v2 metadata peer candidates",
+        "all v2 metadata peers failed",
+        move |peer| {
+            let connector = connector.clone();
+            Box::pin(async move {
+                download_v2_metadata_and_piece_layers_from_peer_with_connector(
+                    &connector,
+                    &peer,
+                    full_info_hash,
+                    local_peer_id,
+                    max_message_length,
+                    connection_timeout,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4001,13 +4481,34 @@ pub async fn download_v2_metadata_from_candidates(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    if peers.is_empty() {
-        return Err("no v2 metadata peer candidates".into());
-    }
-    let mut failures = Vec::new();
-    for peer in peers {
-        match download_v2_metadata_from_peer(
-            peer,
+    download_v2_metadata_from_candidates_with_connector(
+        &OutboundPeerConnector::tcp_only(),
+        peers,
+        full_info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_v2_metadata_from_candidates_with_connector(
+    connector: &OutboundPeerConnector,
+    peers: &[PeerInfo],
+    full_info_hash: [u8; 32],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(
+        download_v2_metadata_and_piece_layers_from_candidates_with_connector(
+            connector,
+            peers,
             full_info_hash,
             local_peer_id,
             max_message_length,
@@ -4015,13 +4516,9 @@ pub async fn download_v2_metadata_from_candidates(
             handshake_timeout,
             message_timeout,
         )
-        .await
-        {
-            Ok(metadata) => return Ok(metadata),
-            Err(error) => failures.push(format!("{}:{}: {error}", peer.ip, peer.port)),
-        }
-    }
-    Err(format!("all v2 metadata peers failed: {}", failures.join("; ")).into())
+        .await?
+        .raw_info,
+    )
 }
 
 // Mirror the lower-level inbound handshake inputs while supplying the default
@@ -5704,7 +6201,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_manager::{FileDownloadStatus, V2FileItem, V2FileManager};
+    use crate::file_manager::{
+        FileDownloadStatus, V2FileItem, V2FileManager, lock_task_state_writes_for_test,
+        lock_v2_task_state_writes_for_test,
+    };
     use crate::metainfo::{
         Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo, MetainfoV2, MetainfoV2Content,
         MetainfoV2File, MetainfoV2Skeleton, calculate_v2_file_root, calculate_v2_piece_hash,
@@ -6153,6 +6653,60 @@ mod tests {
     }
 
     #[test]
+    fn download_progress_sampler_baselines_restored_counters_before_reporting_rate() {
+        let mut file = FileItem {
+            id: "restored-progress".to_string(),
+            metainfo: Metainfo {
+                announce: "http://tracker.example/announce".to_string(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 500,
+                    pieces: vec![[1; 20], [2; 20], [3; 20]],
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1_500)),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: None,
+            status: FileDownloadStatus::Downloading,
+            total_size: 1_500,
+            downloaded: 500,
+            uploaded: 80,
+            left: 1_000,
+            selected_pieces: vec![true, true, true],
+            finished_pieces: vec![true, false, false],
+            verified_pieces: vec![true, false, false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let mut sampler = DownloadProgressSampler::default();
+
+        let first = sampler.sample(&file);
+
+        assert_eq!(first.downloaded, 500);
+        assert_eq!(first.uploaded, 80);
+        assert_eq!(first.download_bytes_per_second, 0);
+        assert_eq!(first.upload_bytes_per_second, 0);
+        assert_eq!(first.eta_seconds, None);
+
+        file.downloaded = 1_000;
+        file.uploaded = 110;
+        file.left = 500;
+        file.finished_pieces[1] = true;
+        file.verified_pieces[1] = true;
+
+        let second = sampler.sample(&file);
+
+        assert_eq!(second.downloaded, 1_000);
+        assert_eq!(second.download_bytes_per_second, 500);
+        assert_eq!(second.upload_bytes_per_second, 30);
+        assert_eq!(second.eta_seconds, Some(1));
+    }
+
+    #[test]
     fn download_progress_ignores_unselected_verified_pieces() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut file = upload_file_item(temp_dir.path(), true);
@@ -6173,6 +6727,25 @@ mod tests {
         assert_eq!(progress.verified_pieces, 0);
         assert_eq!(progress.total_pieces, 1);
         assert_eq!(progress.eta_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn pex_peer_batch_close_is_normal_only_after_shutdown() {
+        let (peer_batches, batches) = tokio::sync::mpsc::channel(1);
+        drop(batches);
+        let (shutdown_sender, mut shutdown) = tokio::sync::watch::channel(false);
+
+        let error = send_pex_peer_batch_until_shutdown(&peer_batches, Vec::new(), &mut shutdown)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "PEX peer batch receiver is closed");
+
+        shutdown_sender.send(true).unwrap();
+        assert!(
+            !send_pex_peer_batch_until_shutdown(&peer_batches, Vec::new(), &mut shutdown,)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -8604,6 +9177,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connector_metadata_candidates_do_not_wait_for_hanging_first_peer() {
+        let hanging_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let hanging_address = hanging_listener.local_addr().unwrap();
+        let working_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let working_address = working_listener.local_addr().unwrap();
+        let metadata = b"d4:name5:hello7:privatei0ee".to_vec();
+        let info_hash = Sha1::digest(&metadata).into();
+
+        let hanging_task = tokio::spawn(async move {
+            let (mut stream, _) = hanging_listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+        let working_task = tokio::spawn({
+            let metadata = metadata.clone();
+            async move {
+                let (mut stream, _) = working_listener.accept().await.unwrap();
+                Handshake::read_from(&mut stream).await.unwrap();
+                let mut handshake = Handshake {
+                    reserved: [0; 8],
+                    info_hash,
+                    peer_id: [4; 20],
+                };
+                handshake.enable_extension_protocol();
+                handshake.write_to(&mut stream).await.unwrap();
+                PeerMessage::read_from(&mut stream, 256).await.unwrap();
+                ExtendedHandshake {
+                    extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 5)]),
+                    metadata_size: Some(metadata.len() as u64),
+                }
+                .encode_message()
+                .unwrap()
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+                PeerMessage::read_from(&mut stream, 256).await.unwrap();
+                MetadataMessage::Data {
+                    piece: 0,
+                    total_size: metadata.len() as u64,
+                    block: metadata,
+                }
+                .encode(UT_METADATA_EXTENSION_ID)
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            }
+        });
+        let peers = vec![
+            PeerInfo {
+                peer_id: None,
+                ip: hanging_address.ip().to_string(),
+                port: hanging_address.port(),
+            },
+            PeerInfo {
+                peer_id: Some([4; 20]),
+                ip: "localhost".to_owned(),
+                port: working_address.port(),
+            },
+        ];
+        let connector = OutboundPeerConnector::tcp_only();
+
+        let downloaded = tokio::time::timeout(
+            Duration::from_secs(1),
+            download_metadata_from_candidates_with_connector(
+                &connector,
+                &peers,
+                info_hash,
+                LOCAL_PEER_ID,
+                256,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("working peer must not wait for the first peer's handshake timeout")
+        .unwrap();
+
+        assert_eq!(downloaded, metadata);
+        tokio::time::timeout(Duration::from_secs(1), hanging_task)
+            .await
+            .expect("winning candidate must cancel the hanging peer task")
+            .unwrap();
+        working_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn metadata_peer_candidates_require_at_least_one_peer() {
         assert_eq!(
             download_metadata_from_candidates(
@@ -8619,6 +9280,93 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "no metadata peer candidates"
+        );
+    }
+
+    #[test]
+    fn candidate_failure_summary_is_bounded() {
+        let mut summary = CandidateFailureSummary::default();
+        for index in 0..12 {
+            summary.push(
+                &PeerInfo {
+                    peer_id: None,
+                    ip: "x".repeat(300),
+                    port: 6_880 + index,
+                },
+                &"failure".repeat(100),
+            );
+        }
+
+        assert_eq!(summary.entries.len(), MAX_CANDIDATE_FAILURE_SUMMARY_ENTRIES);
+        assert_eq!(summary.omitted, 4);
+        assert!(
+            summary
+                .entries
+                .iter()
+                .all(|entry| entry.chars().count() <= 390)
+        );
+        assert!(
+            summary
+                .render("all candidates failed")
+                .contains("4 omitted")
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_scheduler_starts_at_most_eight_downloads() {
+        let peers: Vec<_> = (0..10)
+            .map(|index| PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_owned(),
+                port: 6_880 + index,
+            })
+            .collect();
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut download = Box::pin(download_first_valid_candidate::<(), _>(
+            &peers,
+            "no candidates",
+            "all candidates failed",
+            {
+                let release = Arc::clone(&release);
+                move |peer| {
+                    let started = started.clone();
+                    let release = Arc::clone(&release);
+                    Box::pin(async move {
+                        started.send(peer.port).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        Err("expected failure".to_owned())
+                    })
+                }
+            },
+        ));
+
+        for _ in 0..MAX_CONCURRENT_CANDIDATE_DOWNLOADS {
+            tokio::select! {
+                start = starts.recv() => assert!(start.is_some()),
+                result = &mut download => panic!("candidate scheduler ended early: {result:?}"),
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), starts.recv())
+                .await
+                .is_err()
+        );
+
+        release.add_permits(MAX_CONCURRENT_CANDIDATE_DOWNLOADS);
+        for _ in MAX_CONCURRENT_CANDIDATE_DOWNLOADS..peers.len() {
+            tokio::select! {
+                start = starts.recv() => assert!(start.is_some()),
+                result = &mut download => panic!("candidate scheduler ended early: {result:?}"),
+            }
+        }
+        release.add_permits(peers.len() - MAX_CONCURRENT_CANDIDATE_DOWNLOADS);
+        assert!(
+            download
+                .await
+                .unwrap_err()
+                .to_string()
+                .starts_with("all candidates failed:")
         );
     }
 
@@ -9899,7 +10647,12 @@ mod tests {
             piece_layers: Default::default(),
         };
         let file = V2FileItem::new(metainfo, [0x4b; 32], temp_dir.path().to_path_buf()).unwrap();
-        let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(V2FileManager::new(file)));
+        let mut file_manager = V2FileManager::new(file);
+        file_manager
+            .enable_persistence(temp_dir.path().join(".rbittorrent"))
+            .await
+            .unwrap();
+        let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(file_manager));
         let (first_stream, mut first_peer) = tokio::io::duplex(128);
         let (second_stream, mut second_peer) = tokio::io::duplex(128);
         let mut first = PeerSession::new(
@@ -9924,6 +10677,7 @@ mod tests {
                 .unwrap();
         }
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;
         let first_run = first.run_with_shared_v2_state(&shared, shutdown.clone(), 0);
         let second_run = second.run_with_shared_v2_state(&shared, shutdown, 1);
         let peers = async {
@@ -9960,16 +10714,23 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                PeerMessage::read_from(&mut first_peer, 128).await.unwrap(),
-                PeerMessage::Have { piece_index: 0 }
-            );
-            assert_eq!(
-                PeerMessage::read_from(&mut second_peer, 128).await.unwrap(),
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    PeerMessage::read_from(&mut second_peer, 128),
+                )
+                .await
+                .expect("endgame loser must be cancelled before checkpoint I/O completes")
+                .unwrap(),
                 PeerMessage::Cancel {
                     piece_index: 0,
                     begin: 0,
                     length: piece.len() as u32,
                 }
+            );
+            drop(checkpoint_guard);
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 128).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
             );
             PeerMessage::Piece {
                 piece_index: 0,
@@ -11969,6 +12730,195 @@ mod tests {
         assert_eq!(restored.verified_pieces, vec![true]);
         assert_eq!(restored.downloaded, 5);
         assert_eq!(restored.left, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_v1_state_is_unlocked_while_completed_piece_checkpoint_waits() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(temp_dir.path(), false);
+        file.status = FileDownloadStatus::Downloading;
+        file.downloaded = 0;
+        file.left = 5;
+        let runtime_data_manager = std::sync::Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let mut state = SharedDownloadState::new(file);
+        state.runtime_data_manager = Some(runtime_data_manager);
+        let mut completed = state.completed_pieces.subscribe();
+        let shared = tokio::sync::Mutex::new(state);
+        let (client, mut mock_peer) = tokio::io::duplex(1024);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            256,
+            Duration::from_secs(1),
+        );
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        {
+            let mut state = shared.lock().await;
+            let SharedDownloadState {
+                file_manager,
+                claims,
+                ..
+            } = &mut *state;
+            assert_eq!(
+                session
+                    .start_next_claimed_piece(file_manager, claims)
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+        }
+        assert!(matches!(
+            PeerMessage::read_from(&mut mock_peer, 256).await.unwrap(),
+            PeerMessage::Request { piece_index: 0, .. }
+        ));
+        let checkpoint_guard = lock_task_state_writes_for_test().await;
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let runner = session.run_with_shared_state(&shared, None, shutdown);
+        let peer_and_probe = async {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), completed.recv())
+                    .await
+                    .expect("piece completion must reach the checkpoint boundary")
+                    .unwrap(),
+                0
+            );
+            let state = tokio::time::timeout(Duration::from_millis(100), shared.lock())
+                .await
+                .expect("checkpoint I/O must not hold the shared download state");
+            assert_eq!(state.file_manager.verified_pieces, vec![true]);
+            drop(state);
+            drop(checkpoint_guard);
+            loop {
+                if PeerMessage::read_from(&mut mock_peer, 256).await.unwrap()
+                    == (PeerMessage::Have { piece_index: 0 })
+                {
+                    break;
+                }
+            }
+            drop(mock_peer);
+        };
+
+        let (result, ()) = tokio::join!(runner, peer_and_probe);
+        assert_eq!(result.unwrap().downloaded_pieces, 1);
+    }
+
+    #[tokio::test]
+    async fn shared_v2_state_is_unlocked_while_completed_piece_checkpoint_waits() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let piece = b"v2 piece";
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "display".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["file.bin".to_owned()],
+                    length: piece.len() as u64,
+                    pieces_root: calculate_v2_file_root(piece),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut file_manager = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x5a; 32], temp_dir.path().to_path_buf()).unwrap(),
+        );
+        file_manager
+            .enable_persistence(temp_dir.path().join(".rbittorrent"))
+            .await
+            .unwrap();
+        let state = SharedV2DownloadState::new(file_manager);
+        let mut completed = state.subscribe_completed_pieces();
+        let shared = tokio::sync::Mutex::new(state);
+        let (client, mut mock_peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+        session.configure_piece_availability(1).unwrap();
+        session
+            .peer_piece_availability
+            .as_mut()
+            .unwrap()
+            .apply_bitfield(&[0b1000_0000])
+            .unwrap();
+        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let runner = session.run_with_shared_v2_state(&shared, shutdown, 0);
+        let peer_and_probe = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 256).await.unwrap(),
+                PeerMessage::Interested
+            );
+            PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut mock_peer, 256).await.unwrap(),
+                PeerMessage::Request { piece_index: 0, .. }
+            ));
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: piece.to_vec(),
+            }
+            .write_to(&mut mock_peer)
+            .await
+            .unwrap();
+
+            let state = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Ok(state) = shared.try_lock()
+                        && state.file_manager.verified_pieces == [true]
+                    {
+                        break state;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("checkpoint I/O must not hold the shared v2 download state");
+            drop(state);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), completed.recv())
+                    .await
+                    .expect("endgame completion must be published before checkpoint I/O")
+                    .unwrap(),
+                0
+            );
+            drop(checkpoint_guard);
+            assert_eq!(
+                PeerMessage::read_from(&mut mock_peer, 256).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
+            drop(mock_peer);
+        };
+
+        let (result, ()) = tokio::join!(runner, peer_and_probe);
+        assert_eq!(result.unwrap().downloaded_pieces, 1);
     }
 
     #[tokio::test]

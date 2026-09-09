@@ -1,5 +1,6 @@
 use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
 use rbittorrent::logging;
+use rbittorrent::torrent_runner::{redact_source_error_text, redact_source_for_log};
 use rbittorrent::tracker::public_list::{
     ReqwestPublicTrackerListClient, download_public_tracker_list,
 };
@@ -12,6 +13,32 @@ use crate::port_mapping::PortMappingOptions;
 use crate::source::{CliSource, classify};
 use crate::v1_cli::run_v1_cli;
 use crate::v2_cli::run_v2_cli;
+
+pub(crate) async fn run_until_shutdown<F>(
+    future: F,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    if *shutdown.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = async {
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+                if shutdown.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => None,
+        result = future => Some(result),
+    }
+}
 
 pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::create_dir_all(&arguments.download_directory).await?;
@@ -41,22 +68,24 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
         {
             Ok(trackers) => {
                 tracing::info!(
-                    source,
+                    source = %redact_source_for_log(source),
                     trackers = trackers.len(),
                     "public tracker list loaded"
                 );
                 trackers
             }
             Err(error) => {
-                tracing::warn!(source, %error, "public tracker list unavailable; continuing without it");
+                let error = redact_source_error_text(&error.to_string(), source);
+                tracing::warn!(source = %redact_source_for_log(source), %error, "public tracker list unavailable; continuing without it");
                 Vec::new()
             }
         },
         None => Vec::new(),
     };
     public_trackers.extend(external_trackers);
+    let source = arguments.source;
     let result = run_download(
-        arguments.source,
+        source.clone(),
         arguments.download_directory,
         DhtOptions {
             seeds6: arguments.dht_seeds6,
@@ -81,6 +110,7 @@ pub(crate) async fn run(arguments: CliArguments) -> Result<(), Box<dyn std::erro
     )
     .await;
     if let Err(error) = &result {
+        let error = redact_source_error_text(&error.to_string(), &source);
         tracing::error!(%error, "download stopped with fatal error");
     }
     result
@@ -105,7 +135,7 @@ async fn run_download(
     dht: DhtOptions,
     network: PeerNetworkOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("source: {source}");
+    println!("source: {}", redact_source_for_log(&source));
     println!("download directory: {}", download_directory.display());
 
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -117,7 +147,12 @@ async fn run_download(
     });
 
     println!("download started; press Ctrl-C to stop");
-    let source_kind = classify(&source).await?;
+    let Some(source_kind) = run_until_shutdown(classify(&source), shutdown.subscribe()).await
+    else {
+        println!("stopped during source inspection");
+        return Ok(());
+    };
+    let source_kind = source_kind?;
     if let CliSource::V2Torrent | CliSource::V2Magnet(_) = &source_kind {
         let v2_magnet = match &source_kind {
             CliSource::V2Magnet(magnet) => Some(magnet),
@@ -154,5 +189,15 @@ mod tests {
             resolve_bootstrap_hosts(true, Vec::new()),
             default_dht_bootstrap_hosts()
         );
+    }
+
+    #[tokio::test]
+    async fn preparation_wait_is_cancelled_by_shutdown() {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        shutdown.send(true).unwrap();
+
+        let result = run_until_shutdown(std::future::pending::<()>(), receiver).await;
+
+        assert_eq!(result, None);
     }
 }

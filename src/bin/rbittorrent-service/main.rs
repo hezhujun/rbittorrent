@@ -11,7 +11,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let download_directory = config::prepare_download_directory(&config.download_directory).await?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let torrent_manager = rbittorrent::task_manager::TorrentTaskManager::new();
+    let torrent_manager =
+        rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(&download_directory);
     let state = state::AppState::new(torrent_manager.clone(), download_directory);
     state.restore_managed_tasks().await?;
     state.managed_sources.cleanup_orphaned_uploads().await?;

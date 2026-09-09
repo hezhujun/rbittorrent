@@ -3,7 +3,8 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use crate::bencode::BencodeValue;
-use crate::file_manager::{FileItem, FileManager};
+use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
+use crate::logging::redact_url_origin;
 use crate::metainfo::MetainfoV2;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::message::PeerMessage;
@@ -76,7 +77,11 @@ async fn fetch_piece(
     url: url::Url,
     expected_length: usize,
 ) -> Result<HttpSeedResponse, Box<dyn Error>> {
-    let response = client.get(url).send().await?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if response.content_length().is_some_and(|length| {
         usize::try_from(length).map_or(true, |length| length > expected_length.max(32))
     }) {
@@ -86,7 +91,11 @@ async fn fetch_piece(
     let mut response = response;
     let mut body = Vec::new();
     let limit = if status == 503 { 32 } else { expected_length };
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if body.len().saturating_add(chunk.len()) > limit {
             return Err("HTTP seed response exceeds its expected body limit".into());
         }
@@ -123,6 +132,36 @@ pub async fn download_from_http_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
+    download_from_http_seeds_inner(client, seed_urls, info_hash, file, hybrid_v2, None).await
+}
+
+pub(crate) async fn download_from_http_seeds_with_checkpoint(
+    client: &reqwest::Client,
+    seed_urls: &[String],
+    info_hash: [u8; 20],
+    file: &mut FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+    runtime_data_manager: &RuntimeDataManager,
+) -> Result<usize, Box<dyn Error>> {
+    download_from_http_seeds_inner(
+        client,
+        seed_urls,
+        info_hash,
+        file,
+        hybrid_v2,
+        Some(runtime_data_manager),
+    )
+    .await
+}
+
+async fn download_from_http_seeds_inner(
+    client: &reqwest::Client,
+    seed_urls: &[String],
+    info_hash: [u8; 20],
+    file: &mut FileItem,
+    hybrid_v2: Option<&MetainfoV2>,
+    runtime_data_manager: Option<&RuntimeDataManager>,
+) -> Result<usize, Box<dyn Error>> {
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
         if !file.selected_pieces[piece_index] || file.finished_pieces[piece_index] {
@@ -151,7 +190,7 @@ pub async fn download_from_http_seeds(
                                 break;
                             }
                             Err(error) => {
-                                tracing::debug!(%error, seed = %seed_url, piece_index, "HTTP seed returned an invalid piece")
+                                tracing::debug!(%error, seed = %redact_url_origin(seed_url), piece_index, "HTTP seed returned an invalid piece")
                             }
                         }
                     }
@@ -160,7 +199,7 @@ pub async fn download_from_http_seeds(
                     }
                     Ok(HttpSeedResponse::RetryAfter(_)) => break,
                     Err(error) => {
-                        tracing::debug!(%error, seed = %seed_url, piece_index, "HTTP seed request failed");
+                        tracing::debug!(%error, seed = %redact_url_origin(seed_url), piece_index, "HTTP seed request failed");
                         break;
                     }
                 }
@@ -173,6 +212,9 @@ pub async fn download_from_http_seeds(
             continue;
         };
         FileManager::verify_and_write_piece(file, u64::from(piece_index_wire), &piece).await?;
+        if let Some(runtime_data_manager) = runtime_data_manager {
+            runtime_data_manager.save_file_state(file).await?;
+        }
         completed += 1;
     }
     Ok(completed)
@@ -281,6 +323,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn transport_errors_do_not_expose_http_seed_credentials_or_query() {
+        let secret = "signed-http-seed-token";
+        let url = url::Url::parse(&format!(
+            "ftp://user:password@seed.example/file?passkey={secret}"
+        ))
+        .unwrap();
+
+        let error = fetch_piece(&reqwest::Client::new(), url, 1)
+            .await
+            .unwrap_err();
+        let rendered = format!("{error:?}");
+
+        assert!(!rendered.contains(secret), "leaked token in {rendered}");
+        assert!(
+            !rendered.contains("password"),
+            "leaked password in {rendered}"
+        );
+        assert!(!rendered.contains("passkey"), "leaked query in {rendered}");
+    }
+
     #[test]
     fn response_accepts_exact_piece_and_server_retry_delay() {
         assert_eq!(
@@ -379,5 +442,108 @@ mod tests {
         );
         assert_eq!(file.left, 0);
         assert_eq!(file.verified_pieces, vec![true]);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_is_saved_before_the_next_http_seed_piece_can_block() {
+        let pieces = [b"first".as_slice(), b"later".as_slice()];
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let second_request_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_second_request = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let second_request_seen = std::sync::Arc::clone(&second_request_seen);
+            let release_second_request = std::sync::Arc::clone(&release_second_request);
+            tokio::spawn(async move {
+                for (piece_index, piece) in pieces.into_iter().enumerate() {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = vec![0; 4096];
+                    let length = stream.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..length]);
+                    assert!(request.contains(&format!("piece={piece_index}")));
+                    if piece_index == 1 {
+                        second_request_seen.notify_one();
+                        release_second_request.notified().await;
+                    }
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                piece.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = stream.write_all(piece).await;
+                }
+            })
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let metainfo = Metainfo {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoContent {
+                name: "checkpoint-http-seed.bin".to_owned(),
+                piece_length: pieces[0].len() as i64,
+                pieces: pieces
+                    .iter()
+                    .map(|piece| Sha1::digest(piece).into())
+                    .collect(),
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(
+                    pieces.iter().map(|piece| piece.len() as u64).sum(),
+                )),
+            },
+        };
+        let mut file = FileItem {
+            id: "checkpoint-http-seed".to_owned(),
+            metainfo,
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 10,
+            downloaded: 0,
+            uploaded: 0,
+            left: 10,
+            selected_pieces: vec![true; 2],
+            finished_pieces: vec![false; 2],
+            verified_pieces: vec![false; 2],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let state_path = temp_dir.path().join(".rbittorrent/files.json");
+        let runtime_data_manager =
+            crate::file_manager::RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let seed_urls = [format!("http://{address}/seed")];
+
+        let mut download = Box::pin(download_from_http_seeds_with_checkpoint(
+            &client,
+            &seed_urls,
+            [0x71; 20],
+            &mut file,
+            None,
+            &runtime_data_manager,
+        ));
+        tokio::select! {
+            () = second_request_seen.notified() => {}
+            result = &mut download => panic!("second piece unexpectedly finished: {result:?}"),
+        }
+        drop(download);
+
+        let mut restored =
+            crate::file_manager::RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        restored.load_data().await.unwrap();
+        let restored = restored.files.get("checkpoint-http-seed").unwrap();
+        assert_eq!(restored.finished_pieces, vec![true, false]);
+        assert_eq!(restored.verified_pieces, vec![true, false]);
+        assert_eq!(restored.left, 5);
+
+        release_second_request.notify_one();
+        server.await.unwrap();
     }
 }

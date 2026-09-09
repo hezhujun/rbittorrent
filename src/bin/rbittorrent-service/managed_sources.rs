@@ -2,7 +2,63 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+async fn cleanup_legacy_temporary(path: &Path) -> std::io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
+            tokio::fs::remove_file(path).await?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy managed source temporary path is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+async fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed source registry path has no parent",
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("registry");
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".{file_name}.{:016x}.tmp", rand::random::<u64>()));
+        match tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .await
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = async {
+        file.write_all(contents).await?;
+        file.flush().await?;
+        file.sync_data().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    result
+}
 
 #[derive(Clone)]
 pub(crate) struct ManagedSourceRegistry {
@@ -83,9 +139,7 @@ impl ManagedSourceRegistry {
         let encoded = serde_json::to_vec_pretty(sources).map_err(std::io::Error::other)?;
         let parent = self.path.parent().expect("registry path has a parent");
         tokio::fs::create_dir_all(parent).await?;
-        let temporary = self.path.with_extension("json.tmp");
-        tokio::fs::write(&temporary, encoded).await?;
-        tokio::fs::rename(temporary, &self.path).await
+        write_atomic(&self.path, &encoded).await
     }
 
     pub(crate) async fn load(&self) -> std::io::Result<BTreeMap<String, String>> {
@@ -150,6 +204,7 @@ impl ManagedSourceRegistry {
     }
 
     async fn load_unlocked(&self) -> std::io::Result<BTreeMap<String, String>> {
+        cleanup_legacy_temporary(&self.path.with_extension("json.tmp")).await?;
         match tokio::fs::read(&self.path).await {
             Ok(encoded) => serde_json::from_slice(&encoded).map_err(std::io::Error::other),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -183,6 +238,34 @@ mod tests {
                 ("a".to_owned(), "uploads/a.torrent".to_owned()),
                 ("b".to_owned(), "uploads/b.torrent".to_owned()),
             ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_source_registry_never_follows_a_legacy_temporary_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = ManagedSourceRegistry::new(root.path());
+        tokio::fs::create_dir_all(registry.path.parent().unwrap())
+            .await
+            .unwrap();
+        let outside = root.path().join("outside.txt");
+        tokio::fs::write(&outside, b"keep me").await.unwrap();
+        let legacy_temporary = registry.path.with_extension("json.tmp");
+        tokio::fs::symlink(&outside, &legacy_temporary)
+            .await
+            .unwrap();
+
+        registry
+            .record("a".to_owned(), "uploads/a.torrent".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(tokio::fs::read(outside).await.unwrap(), b"keep me");
+        assert!(!legacy_temporary.exists());
+        assert_eq!(
+            registry.load().await.unwrap().get("a").map(String::as_str),
+            Some("uploads/a.torrent")
         );
     }
 

@@ -4,11 +4,13 @@ use std::time::Duration;
 use crate::dht::lookup::GetPeersResult;
 use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{CachedPeer, PeerSource, RuntimeDataManager};
-use crate::magnet::{MagnetLink, MagnetTrackerAnnounce};
+use crate::magnet::{MagnetLink, MagnetTrackerAnnounce, is_usable_magnet_peer};
 use crate::metainfo::Metainfo;
 use crate::peer::session::{
-    download_hybrid_metadata_from_candidates, download_metadata_from_candidates,
+    download_hybrid_metadata_from_candidates_with_connector,
+    download_metadata_from_candidates_with_connector,
 };
+use crate::peer::transport::OutboundPeerConnector;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
 
@@ -30,17 +32,99 @@ pub struct MagnetDhtDiscovery {
     pub lookup: GetPeersResult,
 }
 
-fn is_usable_metadata_peer(peer: &PeerInfo) -> bool {
-    if peer.port == 0 {
-        return false;
+fn retain_unique_usable_metadata_peers(peers: &mut Vec<PeerInfo>) {
+    let candidate_count_before_filter = peers.len();
+    peers.retain(is_usable_magnet_peer);
+    let rejected_candidate_count = candidate_count_before_filter - peers.len();
+    if rejected_candidate_count > 0 {
+        tracing::debug!(
+            rejected_candidate_count,
+            "ignored non-connectable magnet metadata peer endpoints"
+        );
     }
-    match peer.ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
-        }
-        Ok(std::net::IpAddr::V6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
-        Err(_) => true,
+    let mut seen = std::collections::HashSet::new();
+    peers.retain(|peer| seen.insert((peer.ip.clone(), peer.port)));
+}
+
+async fn load_cached_peer_state(
+    magnet: &MagnetLink,
+    file_manager: &RuntimeDataManager,
+) -> Result<(Vec<CachedPeer>, Vec<PeerInfo>), Box<dyn Error>> {
+    let mut cached_peers = file_manager.load_peers(magnet.info_hash).await?;
+    let original_cached_count = cached_peers.len();
+    cached_peers.retain(|cached| is_usable_magnet_peer(&cached.peer));
+    let mut persisted_endpoints = std::collections::HashSet::new();
+    cached_peers
+        .retain(|cached| persisted_endpoints.insert((cached.peer.ip.clone(), cached.peer.port)));
+    if cached_peers.len() != original_cached_count {
+        file_manager
+            .save_peers(magnet.info_hash, &cached_peers)
+            .await?;
     }
+    let mut cached_candidates = cached_peers
+        .iter()
+        .map(|cached| {
+            let mut candidate = cached.peer.clone();
+            // A peer ID observed by an earlier connection is useful history, but it is
+            // not an identity promise for a future process at the same endpoint.
+            candidate.peer_id = None;
+            candidate
+        })
+        .collect::<Vec<_>>();
+    retain_unique_usable_metadata_peers(&mut cached_candidates);
+    Ok((cached_peers, cached_candidates))
+}
+
+fn tracker_failure_has_fallback(
+    magnet: &MagnetLink,
+    cached_candidates: &[PeerInfo],
+    dht_discovery: Option<&MagnetDhtDiscovery>,
+    dht_candidates_are_privacy_safe: bool,
+) -> bool {
+    !magnet.peers.is_empty()
+        || !cached_candidates.is_empty()
+        || (dht_candidates_are_privacy_safe
+            && dht_discovery.is_some_and(|discovery| {
+                discovery.peer_candidates.iter().any(is_usable_magnet_peer)
+            }))
+}
+
+pub async fn load_cached_magnet_bootstrap(
+    magnet: &MagnetLink,
+    file_manager: &RuntimeDataManager,
+) -> Result<Option<MagnetBootstrapResult>, Box<dyn Error>> {
+    let Some(raw_info) = file_manager
+        .load_metadata(magnet.info_hash)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let metainfo = magnet.metainfo_from_metadata(&raw_info)?;
+    let (_, mut peer_candidates) = load_cached_peer_state(magnet, file_manager).await?;
+    peer_candidates.extend(magnet.peer_candidates(&[]));
+    retain_unique_usable_metadata_peers(&mut peer_candidates);
+    tracing::info!(
+        info_hash = %hex::encode(magnet.info_hash),
+        "using cached magnet metadata before network discovery"
+    );
+    Ok(Some(MagnetBootstrapResult {
+        metainfo,
+        raw_info,
+        peer_candidates,
+        tracker_announce: None,
+    }))
+}
+
+/// Compatibility helper for callers that may only bypass tracker gating after
+/// proving cached metadata is public.
+pub async fn bootstrap_cached_public_magnet(
+    magnet: &MagnetLink,
+    file_manager: &RuntimeDataManager,
+) -> Result<Option<MagnetBootstrapResult>, Box<dyn Error>> {
+    Ok(load_cached_magnet_bootstrap(magnet, file_manager)
+        .await?
+        .filter(|bootstrap| !bootstrap.metainfo.private))
 }
 
 impl MagnetDhtDiscovery {
@@ -91,10 +175,40 @@ pub async fn bootstrap_magnet<C: TrackerHttpClient>(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
-    bootstrap_magnet_with_dht(
+    let connector = OutboundPeerConnector::tcp_only();
+    bootstrap_magnet_with_connector(
         magnet,
         tracker_manager,
         file_manager,
+        &connector,
+        local_peer_id,
+        listener_port,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bootstrap_magnet_with_connector<C: TrackerHttpClient>(
+    magnet: &MagnetLink,
+    tracker_manager: &TrackerManager<C>,
+    file_manager: &RuntimeDataManager,
+    connector: &OutboundPeerConnector,
+    local_peer_id: [u8; 20],
+    listener_port: u16,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
+    bootstrap_magnet_with_dht_and_connector(
+        magnet,
+        tracker_manager,
+        file_manager,
+        connector,
         None,
         None,
         local_peer_id,
@@ -121,22 +235,63 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
-    let mut cached_peers = file_manager.load_peers(magnet.info_hash).await?;
-    let explicit_endpoints: std::collections::HashSet<_> = magnet
-        .peers
-        .iter()
-        .map(|peer| (peer.host.as_str(), peer.port))
-        .collect();
-    for cached in &mut cached_peers {
-        if explicit_endpoints.contains(&(cached.peer.ip.as_str(), cached.peer.port)) {
-            cached.peer.peer_id = None;
+    let connector = OutboundPeerConnector::tcp_only();
+    bootstrap_magnet_with_dht_and_connector(
+        magnet,
+        tracker_manager,
+        file_manager,
+        &connector,
+        dht_discovery,
+        hybrid_v2_wire_info_hash,
+        local_peer_id,
+        listener_port,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bootstrap_magnet_with_dht_and_connector<C: TrackerHttpClient>(
+    magnet: &MagnetLink,
+    tracker_manager: &TrackerManager<C>,
+    file_manager: &RuntimeDataManager,
+    connector: &OutboundPeerConnector,
+    dht_discovery: Option<&MagnetDhtDiscovery>,
+    hybrid_v2_wire_info_hash: Option<[u8; 20]>,
+    local_peer_id: [u8; 20],
+    listener_port: u16,
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+) -> Result<MagnetBootstrapResult, Box<dyn Error>> {
+    // Check metadata before any tracker request. The torrent runner also uses the
+    // public-cache helper before starting DHT, while private metadata deliberately
+    // stays on the tracker-gated path below.
+    let cached_metadata = file_manager
+        .load_metadata(magnet.info_hash)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let (mut cached_peers, cached_candidates) =
+        load_cached_peer_state(magnet, file_manager).await?;
+    let cached_metainfo = cached_metadata
+        .as_deref()
+        .map(|raw_info| magnet.metainfo_from_metadata(raw_info))
+        .transpose()?;
+    let dht_can_supply_candidates = match cached_metainfo.as_ref() {
+        Some(metainfo) => !metainfo.private,
+        None => {
+            magnet.trackers.is_empty() && magnet.peers.is_empty() && cached_candidates.is_empty()
         }
-    }
-    let cached_candidates: Vec<PeerInfo> = cached_peers
-        .iter()
-        .map(|cached| cached.peer.clone())
-        .collect();
-    let mut tracker_announce = if magnet.trackers.is_empty() {
+    };
+    // Before the signed metadata reveals BEP 27's `private` flag, DHT is safe
+    // only when it is literally the magnet's sole metadata source. Callers may
+    // pass an already-computed DHT result, so enforce the boundary here too.
+    let dht_discovery = dht_discovery.filter(|_| dht_can_supply_candidates);
+    let mut tracker_announce = if magnet.tracker_tiers().is_empty() {
         None
     } else {
         match magnet
@@ -144,39 +299,31 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
             .await
         {
             Ok(announce) => Some(announce),
-            Err(error) if !magnet.peers.is_empty() || !cached_candidates.is_empty() => {
+            Err(error)
+                if tracker_failure_has_fallback(
+                    magnet,
+                    &cached_candidates,
+                    dht_discovery,
+                    dht_can_supply_candidates,
+                ) =>
+            {
                 tracing::warn!(%error, "magnet tracker announce failed; trying cached or explicit peers");
                 None
             }
             Err(error) => return Err(error),
         }
     };
-    let tracker_peers = match tracker_announce.as_ref().map(|announce| &announce.response) {
+    let mut tracker_peers = match tracker_announce.as_ref().map(|announce| &announce.response) {
         Some(TrackerResponse::Success(success)) => success.peers.clone(),
         _ => Vec::new(),
     };
+    retain_unique_usable_metadata_peers(&mut tracker_peers);
     let mut peer_candidates = cached_candidates;
     peer_candidates.extend(magnet.peer_candidates(&tracker_peers));
     if let Some(discovery) = dht_discovery {
         peer_candidates.extend(discovery.peer_candidates.iter().cloned());
     }
-    let candidate_count_before_filter = peer_candidates.len();
-    peer_candidates.retain(is_usable_metadata_peer);
-    let rejected_candidate_count = candidate_count_before_filter - peer_candidates.len();
-    if rejected_candidate_count > 0 {
-        tracing::debug!(
-            rejected_candidate_count,
-            "ignored non-connectable magnet metadata peer endpoints"
-        );
-    }
-    let mut seen = std::collections::HashSet::new();
-    peer_candidates.retain(|peer| seen.insert((peer.ip.clone(), peer.port)));
-    if let Some(TrackerResponse::Success(success)) = tracker_announce
-        .as_mut()
-        .map(|announce| &mut announce.response)
-    {
-        success.peers = peer_candidates.clone();
-    }
+    retain_unique_usable_metadata_peers(&mut peer_candidates);
     cached_peers.extend(
         tracker_peers
             .iter()
@@ -216,16 +363,10 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
                 last_successful_at: None,
             }),
     );
-    cached_peers.retain(|cached| is_usable_metadata_peer(&cached.peer));
-    if !cached_peers.is_empty() {
-        file_manager
-            .save_peers(magnet.info_hash, &cached_peers)
-            .await?;
-    }
-    let cached_metadata = file_manager
-        .load_metadata(magnet.info_hash)
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    cached_peers.retain(|cached| is_usable_magnet_peer(&cached.peer));
+    file_manager
+        .save_peers(magnet.info_hash, &cached_peers)
+        .await?;
     let raw_info = match cached_metadata {
         Some(raw_info) => {
             tracing::info!(
@@ -237,7 +378,8 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
         None => {
             let raw_info = match hybrid_v2_wire_info_hash {
                 Some(v2_wire_info_hash) => {
-                    download_hybrid_metadata_from_candidates(
+                    download_hybrid_metadata_from_candidates_with_connector(
+                        connector,
                         &peer_candidates,
                         magnet.info_hash,
                         v2_wire_info_hash,
@@ -250,7 +392,8 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
                     .await?
                 }
                 None => {
-                    download_metadata_from_candidates(
+                    download_metadata_from_candidates_with_connector(
+                        connector,
                         &peer_candidates,
                         magnet.info_hash,
                         local_peer_id,
@@ -268,7 +411,36 @@ pub async fn bootstrap_magnet_with_dht<C: TrackerHttpClient>(
             raw_info
         }
     };
-    let metainfo = magnet.metainfo_from_metadata(&raw_info)?;
+    let metainfo = match cached_metainfo {
+        Some(metainfo) => metainfo,
+        None => magnet.metainfo_from_metadata(&raw_info)?,
+    };
+    if metainfo.private {
+        peer_candidates.clone_from(&tracker_peers);
+        cached_peers = tracker_peers
+            .iter()
+            .filter(|peer| peer.ip.parse::<std::net::IpAddr>().is_ok())
+            .cloned()
+            .map(|peer| CachedPeer {
+                peer,
+                source: PeerSource::Tracker,
+                last_successful_at: None,
+            })
+            .collect();
+        file_manager
+            .save_peers(magnet.info_hash, &cached_peers)
+            .await?;
+    }
+    if let Some(TrackerResponse::Success(success)) = tracker_announce
+        .as_mut()
+        .map(|announce| &mut announce.response)
+    {
+        success.peers = if metainfo.private {
+            tracker_peers
+        } else {
+            peer_candidates.clone()
+        };
+    }
 
     Ok(MagnetBootstrapResult {
         metainfo,
@@ -287,11 +459,6 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::peer::extension::ExtendedHandshake;
-    use crate::peer::handshake::Handshake;
-    use crate::peer::message::PeerMessage;
-    use crate::peer::metadata::{MetadataMessage, UT_METADATA_EXTENSION_ID};
-
     struct UnusedTrackerClient;
 
     impl TrackerHttpClient for UnusedTrackerClient {
@@ -300,11 +467,33 @@ mod tests {
         }
     }
 
+    struct FailingRecordingTrackerClient {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TrackerHttpClient for FailingRecordingTrackerClient {
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("tracker transport timed out".into())
+        }
+    }
+
+    struct StaticTrackerClient {
+        response: Vec<u8>,
+    }
+
+    impl TrackerHttpClient for StaticTrackerClient {
+        async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+            Ok(self.response.clone())
+        }
+    }
+
     #[test]
     fn metadata_peer_filter_rejects_non_connectable_ip_endpoints() {
         for ip in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"] {
             assert!(
-                !is_usable_metadata_peer(&PeerInfo {
+                !is_usable_magnet_peer(&PeerInfo {
                     peer_id: None,
                     ip: ip.to_owned(),
                     port: 6881,
@@ -312,7 +501,7 @@ mod tests {
                 "{ip} must not be used as a metadata peer"
             );
         }
-        assert!(!is_usable_metadata_peer(&PeerInfo {
+        assert!(!is_usable_magnet_peer(&PeerInfo {
             peer_id: None,
             ip: "198.51.100.7".to_owned(),
             port: 0,
@@ -329,7 +518,7 @@ mod tests {
             "2001:db8::7",
         ] {
             assert!(
-                is_usable_metadata_peer(&PeerInfo {
+                is_usable_magnet_peer(&PeerInfo {
                     peer_id: None,
                     ip: ip.to_owned(),
                     port: 6881,
@@ -337,7 +526,7 @@ mod tests {
                 "{ip} must remain usable"
             );
         }
-        assert!(is_usable_metadata_peer(&PeerInfo {
+        assert!(is_usable_magnet_peer(&PeerInfo {
             peer_id: None,
             ip: "peer.example".to_owned(),
             port: 6881,
@@ -545,7 +734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn magnet_bootstrap_uses_dht_peer_and_builds_metainfo() {
+    async fn tracker_failure_cannot_fall_back_to_dht_before_metadata_privacy_is_known() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
@@ -565,44 +754,10 @@ mod tests {
         ]))
         .encode();
         let info_hash = Sha1::digest(&raw_info).into();
-        let peer_task = tokio::spawn({
-            let raw_info = raw_info.clone();
-            async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                Handshake::read_from(&mut stream).await.unwrap();
-                let mut handshake = Handshake {
-                    reserved: [0; 8],
-                    info_hash,
-                    peer_id: [4; 20],
-                };
-                handshake.enable_extension_protocol();
-                handshake.write_to(&mut stream).await.unwrap();
-                PeerMessage::read_from(&mut stream, 512).await.unwrap();
-                ExtendedHandshake {
-                    extensions: std::collections::BTreeMap::from([(b"ut_metadata".to_vec(), 5)]),
-                    metadata_size: Some(raw_info.len() as u64),
-                }
-                .encode_message()
-                .unwrap()
-                .write_to(&mut stream)
-                .await
-                .unwrap();
-                PeerMessage::read_from(&mut stream, 512).await.unwrap();
-                MetadataMessage::Data {
-                    piece: 0,
-                    total_size: raw_info.len() as u64,
-                    block: raw_info,
-                }
-                .encode(UT_METADATA_EXTENSION_ID)
-                .write_to(&mut stream)
-                .await
-                .unwrap();
-            }
-        });
         let magnet = MagnetLink {
             info_hash,
             display_name: None,
-            trackers: Vec::new(),
+            trackers: vec!["http://tracker.example/announce".to_owned()],
             peers: Vec::new(),
             select_only: None,
         };
@@ -641,10 +796,134 @@ mod tests {
                 .into_owned(),
         );
 
+        let tracker_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let result = bootstrap_magnet_with_dht(
             &magnet,
-            &TrackerManager::with_client(UnusedTrackerClient),
+            &TrackerManager::with_client(FailingRecordingTrackerClient {
+                calls: std::sync::Arc::clone(&tracker_calls),
+            }),
             &file_manager,
+            Some(&dht_discovery),
+            None,
+            [3; 20],
+            6881,
+            512,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(tracker_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(result.is_err());
+        assert_eq!(file_manager.load_metadata(info_hash).await.unwrap(), None);
+        assert!(file_manager.load_peers(info_hash).await.unwrap().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the precomputed DHT candidate must not be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_bootstrap_retains_only_tracker_peers_after_metadata_is_known() {
+        let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BencodeValue::Integer(3)),
+            (
+                b"name".to_vec(),
+                crate::bencode::BencodeValue::String(b"private.txt".to_vec()),
+            ),
+            (
+                b"piece length".to_vec(),
+                crate::bencode::BencodeValue::Integer(3),
+            ),
+            (
+                b"pieces".to_vec(),
+                crate::bencode::BencodeValue::String(vec![7; 20]),
+            ),
+            (
+                b"private".to_vec(),
+                crate::bencode::BencodeValue::Integer(1),
+            ),
+        ]))
+        .encode();
+        let info_hash = Sha1::digest(&raw_info).into();
+        let cache_directory = tempfile::tempdir().unwrap();
+        let file_manager = RuntimeDataManager::new(
+            cache_directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        file_manager
+            .save_metadata(info_hash, &raw_info)
+            .await
+            .unwrap();
+        let cached_peer = PeerInfo {
+            peer_id: Some([2; 20]),
+            ip: "198.51.100.2".to_owned(),
+            port: 7002,
+        };
+        file_manager
+            .save_peers(
+                info_hash,
+                &[CachedPeer {
+                    peer: cached_peer,
+                    source: PeerSource::SuccessfulConnection,
+                    last_successful_at: Some(10),
+                }],
+            )
+            .await
+            .unwrap();
+        let tracker_peer = PeerInfo {
+            peer_id: None,
+            ip: "127.0.0.1".to_owned(),
+            port: 7001,
+        };
+        let tracker_port = tracker_peer.port.to_be_bytes();
+        let tracker_response = [
+            b"d8:intervali60e5:peers6:".as_slice(),
+            &[127, 0, 0, 1, tracker_port[0], tracker_port[1]],
+            b"e",
+        ]
+        .concat();
+        let magnet = MagnetLink {
+            info_hash,
+            display_name: None,
+            trackers: vec!["http://tracker.example/announce".to_owned()],
+            peers: vec![crate::magnet::MagnetPeer {
+                host: "198.51.100.3".to_owned(),
+                port: 7003,
+            }],
+            select_only: None,
+        };
+        let dht_discovery = MagnetDhtDiscovery {
+            peer_candidates: vec![PeerInfo {
+                peer_id: None,
+                ip: "198.51.100.4".to_owned(),
+                port: 7004,
+            }],
+            lookup: GetPeersResult {
+                peers: Vec::new(),
+                peers6: Vec::new(),
+                tokens: Vec::new(),
+                tokens6: Vec::new(),
+                closest_nodes: Vec::new(),
+                closest_nodes6: Vec::new(),
+                queried_nodes: 1,
+            },
+        };
+        let connector = OutboundPeerConnector::tcp_only();
+
+        let result = bootstrap_magnet_with_dht_and_connector(
+            &magnet,
+            &TrackerManager::with_client(StaticTrackerClient {
+                response: tracker_response,
+            }),
+            &file_manager,
+            &connector,
             Some(&dht_discovery),
             None,
             [3; 20],
@@ -657,27 +936,26 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.metainfo.info.name, "hello.txt");
-        assert_eq!(result.raw_info, raw_info);
+        assert!(result.metainfo.private);
         assert_eq!(
-            file_manager.load_metadata(info_hash).await.unwrap(),
-            Some(raw_info)
+            result.peer_candidates.as_slice(),
+            std::slice::from_ref(&tracker_peer)
         );
-        assert_eq!(result.peer_candidates.len(), 1);
-        assert!(result.tracker_announce.is_none());
+        let TrackerResponse::Success(response) = result.tracker_announce.unwrap().response else {
+            panic!("private bootstrap must keep its successful tracker response")
+        };
+        assert_eq!(
+            response.peers.as_slice(),
+            std::slice::from_ref(&tracker_peer)
+        );
         assert_eq!(
             file_manager.load_peers(info_hash).await.unwrap(),
-            vec![CachedPeer {
-                peer: PeerInfo {
-                    peer_id: None,
-                    ip: address.ip().to_string(),
-                    port: address.port(),
-                },
-                source: PeerSource::Dht,
+            [CachedPeer {
+                peer: tracker_peer,
+                source: PeerSource::Tracker,
                 last_successful_at: None,
             }]
         );
-        peer_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -762,6 +1040,168 @@ mod tests {
             }]
         );
         assert!(result.tracker_announce.is_none());
+        assert_eq!(
+            file_manager.load_peers(info_hash).await.unwrap()[0]
+                .peer
+                .peer_id,
+            Some([8; 20]),
+            "using a cached endpoint must not erase its persisted peer id"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_bootstrap_removes_non_connectable_endpoints_from_peer_cache() {
+        let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BencodeValue::Integer(3)),
+            (
+                b"name".to_vec(),
+                crate::bencode::BencodeValue::String(b"cached.txt".to_vec()),
+            ),
+            (
+                b"piece length".to_vec(),
+                crate::bencode::BencodeValue::Integer(3),
+            ),
+            (
+                b"pieces".to_vec(),
+                crate::bencode::BencodeValue::String(vec![7; 20]),
+            ),
+        ]))
+        .encode();
+        let info_hash = Sha1::digest(&raw_info).into();
+        let cache_directory = tempfile::tempdir().unwrap();
+        let file_manager = RuntimeDataManager::new(
+            cache_directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        file_manager
+            .save_metadata(info_hash, &raw_info)
+            .await
+            .unwrap();
+        file_manager
+            .save_peers(
+                info_hash,
+                &[CachedPeer {
+                    peer: PeerInfo {
+                        peer_id: Some([8; 20]),
+                        ip: "255.255.255.255".to_owned(),
+                        port: 6881,
+                    },
+                    source: PeerSource::Dht,
+                    last_successful_at: Some(10),
+                }],
+            )
+            .await
+            .unwrap();
+        let magnet = MagnetLink {
+            info_hash,
+            display_name: None,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            select_only: None,
+        };
+
+        let bootstrap = load_cached_magnet_bootstrap(&magnet, &file_manager)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(bootstrap.peer_candidates.is_empty());
+        assert!(file_manager.load_peers(info_hash).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_private_metadata_is_visible_before_discovery_policy() {
+        let raw_info = crate::bencode::BencodeValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BencodeValue::Integer(3)),
+            (
+                b"name".to_vec(),
+                crate::bencode::BencodeValue::String(b"private.txt".to_vec()),
+            ),
+            (
+                b"piece length".to_vec(),
+                crate::bencode::BencodeValue::Integer(3),
+            ),
+            (
+                b"pieces".to_vec(),
+                crate::bencode::BencodeValue::String(vec![7; 20]),
+            ),
+            (
+                b"private".to_vec(),
+                crate::bencode::BencodeValue::Integer(1),
+            ),
+        ]))
+        .encode();
+        let info_hash = Sha1::digest(&raw_info).into();
+        let cache_directory = tempfile::tempdir().unwrap();
+        let file_manager = RuntimeDataManager::new(
+            cache_directory
+                .path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        file_manager
+            .save_metadata(info_hash, &raw_info)
+            .await
+            .unwrap();
+        let magnet = MagnetLink {
+            info_hash,
+            display_name: None,
+            trackers: vec!["http://tracker.example/announce".to_owned()],
+            peers: Vec::new(),
+            select_only: None,
+        };
+
+        let cached = load_cached_magnet_bootstrap(&magnet, &file_manager)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(cached.metainfo.private);
+        assert!(
+            bootstrap_cached_public_magnet(&magnet, &file_manager)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tracker_failure_uses_dht_fallback_only_after_privacy_is_known_public() {
+        let magnet = MagnetLink {
+            info_hash: [1; 20],
+            display_name: None,
+            trackers: vec!["http://offline.example/announce".to_owned()],
+            peers: Vec::new(),
+            select_only: None,
+        };
+        let dht = MagnetDhtDiscovery {
+            peer_candidates: vec![PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".to_owned(),
+                port: 6881,
+            }],
+            lookup: GetPeersResult {
+                peers: Vec::new(),
+                peers6: Vec::new(),
+                tokens: Vec::new(),
+                tokens6: Vec::new(),
+                closest_nodes: Vec::new(),
+                closest_nodes6: Vec::new(),
+                queried_nodes: 1,
+            },
+        };
+
+        assert!(!tracker_failure_has_fallback(
+            &magnet,
+            &[],
+            Some(&dht),
+            false,
+        ));
+        assert!(tracker_failure_has_fallback(&magnet, &[], Some(&dht), true,));
     }
 
     #[tokio::test]
