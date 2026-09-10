@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
 use crate::torrents::{
@@ -24,12 +24,19 @@ struct HealthResponse {
 #[serde(rename_all = "camelCase")]
 struct SettingsResponse {
     download_directory: String,
+    public_trackers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSettingsRequest {
+    public_trackers: Vec<String>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
-        .route("/api/v1/settings", get(settings))
+        .route("/api/v1/settings", get(settings).put(update_settings))
         .route("/api/v1/torrents", get(list_torrents).post(add_torrent))
         .route(
             "/api/v1/torrents/stop",
@@ -90,7 +97,22 @@ async fn health() -> Json<HealthResponse> {
 async fn settings(State(state): State<AppState>) -> Json<SettingsResponse> {
     Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
+        public_trackers: state.torrent_manager.public_trackers().await,
     })
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Result<Json<SettingsResponse>, crate::error::ApiError> {
+    let trackers = state
+        .save_public_trackers(request.public_trackers)
+        .await
+        .map_err(|error| crate::error::ApiError::invalid_settings(error.to_string()))?;
+    Ok(Json(SettingsResponse {
+        download_directory: state.download_directory.to_string_lossy().into_owned(),
+        public_trackers: trackers,
+    }))
 }
 
 #[cfg(test)]
@@ -219,8 +241,77 @@ mod tests {
             serde_json::json!({
                 "downloadDirectory": std::env::temp_dir()
                     .join("rbittorrent-service-tests")
-                    .to_string_lossy()
+                    .to_string_lossy(),
+                "publicTrackers": []
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn public_tracker_settings_are_persisted_and_restored() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            directory.path().to_owned(),
+        );
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            state.torrent_manager.public_trackers().await,
+            vec![
+                "https://tracker.example/announce",
+                "udp://tracker.example:6969/announce"
+            ]
+        );
+
+        let restarted = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            directory.path().to_owned(),
+        );
+        restarted.load_public_trackers().await.unwrap();
+        assert_eq!(
+            restarted.torrent_manager.public_trackers().await,
+            vec![
+                "https://tracker.example/announce",
+                "udp://tracker.example:6969/announce"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_public_tracker_settings_return_structured_error() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"publicTrackers":["file:///tmp/not-a-tracker"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            "invalid_settings"
         );
     }
 
@@ -851,7 +942,15 @@ mod tests {
                 "downloadPath": "/downloads/active.bin",
                 "sourceType": "unknown",
                 "verifiedPieces": 0,
-                "selectedPieces": 1
+                "selectedPieces": 1,
+                "connectedPeers": 0,
+                "pieceSize": 1,
+                "fileCount": 1,
+                "private": false,
+                "protocol": "v1",
+                "trackers": [],
+                "peers": [],
+                "files": [{"path": "active.bin", "size": 1}]
             })
         );
     }

@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod error;
 mod managed_sources;
+mod public_trackers;
 mod state;
 mod torrents;
 
@@ -14,7 +15,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let torrent_manager =
         rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(&download_directory);
     let state = state::AppState::new(torrent_manager.clone(), download_directory);
+    state.load_public_trackers().await?;
     state.restore_managed_tasks().await?;
+    torrent_manager
+        .restore_pending_tasks()
+        .await
+        .map_err(std::io::Error::other)?;
     state.managed_sources.cleanup_orphaned_uploads().await?;
     axum::serve(listener, app::router(state))
         .with_graceful_shutdown(shutdown_signal(torrent_manager))

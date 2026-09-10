@@ -451,6 +451,9 @@ pub struct SharedDownloadState {
     verified_metadata: Option<std::sync::Arc<[u8]>>,
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
+    active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
+    active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
+    transfer_rates: TransferRateSampler,
     upload_slots: UploadSlotRegistry,
     super_seed: Option<SuperSeedRegistry>,
     tex_trackers: Option<TexTrackerState>,
@@ -465,6 +468,56 @@ pub struct SharedV2DownloadState {
     upload_slots: UploadSlotRegistry,
     super_seed: Option<SuperSeedRegistry>,
     tex_trackers: Option<TexTrackerState>,
+    active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
+    active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
+    transfer_rates: TransferRateSampler,
+}
+
+struct TransferRateSampler {
+    sampled_at: tokio::time::Instant,
+    downloaded: u64,
+    uploaded: u64,
+    download_bytes_per_second: u64,
+    upload_bytes_per_second: u64,
+}
+
+impl TransferRateSampler {
+    fn new(downloaded: u64, uploaded: u64, download_rate: u64, upload_rate: u64) -> Self {
+        Self {
+            sampled_at: tokio::time::Instant::now(),
+            downloaded,
+            uploaded,
+            download_bytes_per_second: download_rate,
+            upload_bytes_per_second: upload_rate,
+        }
+    }
+
+    fn sample(&mut self, downloaded: u64, uploaded: u64) -> (u64, u64) {
+        self.sample_at(downloaded, uploaded, tokio::time::Instant::now())
+    }
+
+    fn sample_at(
+        &mut self,
+        downloaded: u64,
+        uploaded: u64,
+        now: tokio::time::Instant,
+    ) -> (u64, u64) {
+        let elapsed_millis = now.duration_since(self.sampled_at).as_millis();
+        if elapsed_millis >= 500 {
+            self.download_bytes_per_second =
+                rate_per_second(downloaded.saturating_sub(self.downloaded), elapsed_millis);
+            self.upload_bytes_per_second =
+                rate_per_second(uploaded.saturating_sub(self.uploaded), elapsed_millis);
+            self.sampled_at = now;
+            self.downloaded = downloaded;
+            self.uploaded = uploaded;
+        }
+        (self.download_bytes_per_second, self.upload_bytes_per_second)
+    }
+}
+
+fn rate_per_second(bytes: u64, elapsed_millis: u128) -> u64 {
+    u64::try_from(u128::from(bytes).saturating_mul(1_000) / elapsed_millis).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
@@ -648,6 +701,13 @@ impl SharedDownloadState {
     }
 
     pub fn from_file_manager(file_manager: FileManager) -> Self {
+        let file = file_manager.file();
+        let transfer_rates = TransferRateSampler::new(
+            file.downloaded,
+            file.uploaded,
+            file.download_speed,
+            file.upload_speed,
+        );
         let upload_slots = new_upload_slot_registry(file_manager.left);
         let claims = PieceClaims::new(&file_manager.finished_pieces);
         let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
@@ -663,10 +723,35 @@ impl SharedDownloadState {
             verified_metadata: None,
             runtime_data_manager: None,
             transfer_stats: None,
+            active_sessions: None,
+            active_peers: BTreeMap::new(),
+            transfer_rates,
             upload_slots,
             super_seed: None,
             tex_trackers: None,
         }
+    }
+
+    pub fn configure_active_sessions(
+        &mut self,
+        active_sessions: tokio::sync::watch::Receiver<usize>,
+    ) {
+        self.active_sessions = Some(active_sessions);
+    }
+
+    pub fn active_peer_count(&self) -> usize {
+        self.active_sessions
+            .as_ref()
+            .map_or(0, |count| *count.borrow())
+    }
+
+    pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
+        self.active_peers.values().copied().collect()
+    }
+
+    pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
+        let file = self.file_manager.file();
+        self.transfer_rates.sample(file.downloaded, file.uploaded)
     }
 
     pub fn with_hybrid_v2_metainfo(mut self, metainfo: MetainfoV2) -> Result<Self, Box<dyn Error>> {
@@ -841,6 +926,12 @@ impl SharedDownloadState {
         runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
         transfer_stats: tokio::sync::watch::Sender<TrackerTransferStats>,
     ) -> Self {
+        let transfer_rates = TransferRateSampler::new(
+            file.downloaded,
+            file.uploaded,
+            file.download_speed,
+            file.upload_speed,
+        );
         let upload_slots = new_upload_slot_registry(file.left);
         let claims = PieceClaims::new(&file.finished_pieces);
         let piece_availability = PieceAvailabilityCounts::new(file.finished_pieces.len());
@@ -859,12 +950,17 @@ impl SharedDownloadState {
             upload_slots,
             super_seed: None,
             tex_trackers: None,
+            active_sessions: None,
+            active_peers: BTreeMap::new(),
+            transfer_rates,
         }
     }
 }
 
 impl SharedV2DownloadState {
     pub fn new(file_manager: V2FileManager) -> Self {
+        let transfer_rates =
+            TransferRateSampler::new(file_manager.downloaded, file_manager.uploaded, 0, 0);
         let upload_slots = new_upload_slot_registry(file_manager.left);
         let claims = PieceClaims::new(&file_manager.finished_pieces);
         let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
@@ -878,7 +974,32 @@ impl SharedV2DownloadState {
             upload_slots,
             super_seed: None,
             tex_trackers: None,
+            active_sessions: None,
+            active_peers: BTreeMap::new(),
+            transfer_rates,
         }
+    }
+
+    pub fn configure_active_sessions(
+        &mut self,
+        active_sessions: tokio::sync::watch::Receiver<usize>,
+    ) {
+        self.active_sessions = Some(active_sessions);
+    }
+
+    pub fn active_peer_count(&self) -> usize {
+        self.active_sessions
+            .as_ref()
+            .map_or(0, |count| *count.borrow())
+    }
+
+    pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
+        self.active_peers.values().copied().collect()
+    }
+
+    pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
+        self.transfer_rates
+            .sample(self.file_manager.downloaded, self.file_manager.uploaded)
     }
 
     pub fn configure_tex_trackers<'a>(
@@ -887,6 +1008,12 @@ impl SharedV2DownloadState {
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
         self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
+    }
+
+    pub fn tex_verified_trackers(&self) -> Vec<String> {
+        self.tex_trackers
+            .as_ref()
+            .map_or_else(Vec::new, TexTrackerState::verified_trackers)
     }
 
     fn tex_snapshot(&self) -> Option<Vec<String>> {
@@ -2291,6 +2418,9 @@ where
             verified_metadata: _,
             runtime_data_manager: _,
             transfer_stats: _,
+            active_sessions: _,
+            active_peers: _,
+            transfer_rates: _,
             upload_slots: _,
             super_seed: _,
             tex_trackers: _,
@@ -2338,6 +2468,9 @@ where
                 upload_slots: _,
                 super_seed: _,
                 tex_trackers: _,
+                active_sessions: _,
+                active_peers: _,
+                transfer_rates: _,
             } = &mut *shared;
             self.start_next_v2_claimed_piece_with_counts(
                 file_manager,
@@ -3032,6 +3165,9 @@ where
                     upload_slots,
                     super_seed: _,
                     tex_trackers: _,
+                    active_sessions: _,
+                    active_peers: _,
+                    transfer_rates: _,
                 } = &mut *shared;
                 let (downloaded, uploaded) = match self
                     .process_received_with_claims_and_v2(
@@ -3427,6 +3563,9 @@ where
                         upload_slots: _,
                         super_seed: _,
                         tex_trackers: _,
+                        active_sessions: _,
+                        active_peers: _,
+                        transfer_rates: _,
                     } = &mut *shared;
                     self.start_next_v2_claimed_piece_with_counts(
                         file_manager,
@@ -4986,6 +5125,11 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
+                shared
+                    .lock()
+                    .await
+                    .active_peers
+                    .insert(availability_id, (remote_address, handshake.peer_id));
                 let session_shutdown = shutdown.clone();
                 let peer_batches = peer_batches.clone();
                 let dht_candidates = dht_candidates.clone();
@@ -5039,6 +5183,7 @@ where
                         .unregister_super_seed_peer(availability_id);
                     shared.lock().await.upload_slots.unregister(availability_id);
                     shared.lock().await.remove_tex_session(availability_id);
+                    shared.lock().await.active_peers.remove(&availability_id);
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
                     } else if let Some(address) = session.pex_address(remote_address) {
@@ -5130,6 +5275,11 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
+                shared
+                    .lock()
+                    .await
+                    .active_peers
+                    .insert(availability_id, (remote_address, handshake.peer_id));
                 let session_shutdown = shutdown.clone();
                 tasks.spawn(async move {
                     let result = session
@@ -5137,6 +5287,7 @@ where
                         .await
                         .map_err(|error| error.to_string());
                     shared.lock().await.remove_tex_session(availability_id);
+                    shared.lock().await.active_peers.remove(&availability_id);
                     PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
@@ -6704,6 +6855,26 @@ mod tests {
         assert_eq!(second.download_bytes_per_second, 500);
         assert_eq!(second.upload_bytes_per_second, 30);
         assert_eq!(second.eta_seconds, Some(1));
+    }
+
+    #[test]
+    fn transfer_rate_sampler_uses_elapsed_time_and_ignores_too_frequent_reads() {
+        let started_at = tokio::time::Instant::now();
+        let mut sampler = TransferRateSampler::new(100, 20, 0, 0);
+        sampler.sampled_at = started_at;
+
+        assert_eq!(
+            sampler.sample_at(200, 30, started_at + Duration::from_millis(250)),
+            (0, 0)
+        );
+        assert_eq!(
+            sampler.sample_at(1_100, 220, started_at + Duration::from_secs(2)),
+            (500, 100)
+        );
+        assert_eq!(
+            sampler.sample_at(1_350, 270, started_at + Duration::from_millis(2_250)),
+            (500, 100)
+        );
     }
 
     #[test]
@@ -12659,6 +12830,9 @@ mod tests {
             verified_metadata: None,
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
+            active_sessions: None,
+            active_peers: BTreeMap::new(),
+            transfer_rates: TransferRateSampler::new(0, 0, 0, 0),
             upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
             super_seed: None,
             tex_trackers: None,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::managed_sources::ManagedSourceRegistry;
+use crate::public_trackers::PublicTrackerSettings;
 use rbittorrent::{
     file_manager::{FileManager, RuntimeDataManager},
     metainfo::MetainfoDocument,
@@ -17,17 +18,38 @@ pub(crate) struct AppState {
     pub(crate) download_directory: PathBuf,
     pub(crate) managed_sources: ManagedSourceRegistry,
     pub(crate) managed_task_lock: Arc<Mutex<()>>,
+    pub(crate) public_trackers: PublicTrackerSettings,
 }
 
 impl AppState {
     pub(crate) fn new(torrent_manager: TorrentTaskManager, download_directory: PathBuf) -> Self {
         let managed_sources = ManagedSourceRegistry::new(&download_directory);
+        let public_trackers = PublicTrackerSettings::new(&download_directory);
         Self {
             torrent_manager,
             download_directory,
             managed_sources,
             managed_task_lock: Arc::default(),
+            public_trackers,
         }
+    }
+
+    pub(crate) async fn load_public_trackers(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.torrent_manager
+            .set_public_trackers(self.public_trackers.load().await?)
+            .await;
+        Ok(())
+    }
+
+    pub(crate) async fn save_public_trackers(
+        &self,
+        trackers: Vec<String>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let trackers = self.public_trackers.save(trackers).await?;
+        self.torrent_manager
+            .set_public_trackers(trackers.clone())
+            .await;
+        Ok(trackers)
     }
 
     pub(crate) async fn cleanup_removed_managed_task(

@@ -1554,15 +1554,14 @@ where
             Some(std::sync::Arc::clone(&download_state_manager)),
             transfer_stats_sender.clone(),
         );
-        let metainfo_tiers = file.metainfo.tracker_tiers();
-        let verified_trackers = metainfo_tiers
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .chain(started_trackers.iter().map(String::as_str));
+        let verified_trackers = started_trackers.iter().map(String::as_str);
         shared.configure_tex_trackers(file.metainfo.private, verified_trackers);
     }
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
+    shared_state
+        .lock()
+        .await
+        .configure_active_sessions(active_sessions_receiver.clone());
     peer_batch_sender.send(tracker_peers).await?;
     let discovered_peer_forwarder = discovered_peers.map(|discovered| {
         tokio::spawn(forward_discovered_peers(
@@ -1885,12 +1884,15 @@ pub async fn run_static_peer_lifecycle(
         Some(std::sync::Arc::clone(&download_state_manager)),
         transfer_stats_sender.clone(),
     );
-    let static_tracker_tiers = file.metainfo.tracker_tiers();
-    shared_state.lock().await.ensure_tex_trackers(
-        file.metainfo.private,
-        static_tracker_tiers.iter().flatten().map(String::as_str),
-    );
+    shared_state
+        .lock()
+        .await
+        .ensure_tex_trackers(file.metainfo.private, std::iter::empty());
     let (active_sessions_sender, active_sessions_receiver) = tokio::sync::watch::channel(0_usize);
+    shared_state
+        .lock()
+        .await
+        .configure_active_sessions(active_sessions_receiver.clone());
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(peers.clone()).await?;
     let discovered_peer_forwarder = discovered_peers.map(|discovered| {

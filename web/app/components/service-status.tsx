@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { checkServiceHealth, type ServiceHealth } from '../lib/health';
-import { fetchServiceSettings } from '../lib/settings';
+import { fetchServiceSettings, updateServiceSettings } from '../lib/settings';
 
 const statusCopy = {
   checking: ['Checking local service', 'Connecting to rbittorrent', 'Waiting for a response from the Rust service.'],
@@ -13,13 +13,18 @@ const statusCopy = {
 export function ServiceStatus() {
   const [status, setStatus] = useState<ServiceHealth>('checking');
   const [downloadDirectory, setDownloadDirectory] = useState<string>();
+  const [publicTrackers, setPublicTrackers] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [settingsMessage, setSettingsMessage] = useState<string>();
   const refresh = useCallback(async () => {
     setStatus('checking');
     setDownloadDirectory(undefined);
     const nextStatus = await checkServiceHealth();
     setStatus(nextStatus);
     if (nextStatus === 'online') {
-      setDownloadDirectory((await fetchServiceSettings().catch(() => undefined))?.downloadDirectory);
+      const settings = await fetchServiceSettings().catch(() => undefined);
+      setDownloadDirectory(settings?.downloadDirectory);
+      setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
     }
   }, []);
 
@@ -30,7 +35,10 @@ export function ServiceStatus() {
       setStatus(result);
       if (result === 'online') {
         const settings = await fetchServiceSettings().catch(() => undefined);
-        if (active) setDownloadDirectory(settings?.downloadDirectory);
+        if (active) {
+          setDownloadDirectory(settings?.downloadDirectory);
+          setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+        }
       }
     });
     return () => {
@@ -47,7 +55,20 @@ export function ServiceStatus() {
         <h1>{title}</h1>
         <p className="status-card__detail">{detail}</p>
         {status === 'online' && downloadDirectory && (
-          <p className="status-card__directory"><span>Downloads</span><code>{downloadDirectory}</code></p>
+          <><p className="status-card__directory"><span>Downloads</span><code>{downloadDirectory}</code></p>
+          <form className="tracker-settings" onSubmit={async (event) => {
+            event.preventDefault(); setSaving(true); setSettingsMessage(undefined);
+            try {
+              const updated = await updateServiceSettings(publicTrackers.split('\n'));
+              setPublicTrackers(updated.publicTrackers.join('\n'));
+              setSettingsMessage(`Saved ${updated.publicTrackers.length} public trackers. New and restarted public tasks will use them.`);
+            } catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings'); }
+            finally { setSaving(false); }
+          }}>
+            <label><span>Public trackers · one URL per line</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
+            <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save trackers'}</button>
+            {settingsMessage && <small role="status">{settingsMessage}</small>}
+          </form></>
         )}
       </div>
       <div className="status-card__meta">

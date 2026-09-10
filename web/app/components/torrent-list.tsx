@@ -17,12 +17,16 @@ import {
   hasRestartableTorrents,
   summarizeTorrents,
   sortTorrents,
+  torrentListLoaded,
+  torrentListRefreshing,
+  torrentListUnavailable,
   torrentCompletedBytes,
   torrentProgress,
   type TorrentDetail,
   type TorrentFilter,
   type TorrentSummary,
   type TorrentSort,
+  type TorrentListState,
 } from '../lib/torrents';
 import { StopTorrentButton } from './stop-torrent-button';
 import { StopAllTorrentsButton } from './stop-all-torrents-button';
@@ -31,11 +35,6 @@ import { RemoveTorrentButton } from './remove-torrent-button';
 import { RestartTorrentButton } from './restart-torrent-button';
 import { updatePendingActionCount } from '../lib/pending-actions';
 
-type ListState =
-  | { kind: 'loading' }
-  | { kind: 'ready'; torrents: TorrentSummary[] }
-  | { kind: 'error' };
-
 export function TorrentList({
   externalRefreshKey,
   addSubmissionPending,
@@ -43,7 +42,7 @@ export function TorrentList({
   externalRefreshKey: number;
   addSubmissionPending: boolean;
 }) {
-  const [state, setState] = useState<ListState>({ kind: 'loading' });
+  const [state, setState] = useState<TorrentListState>({ connection: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
   const [filter, setFilter] = useState<TorrentFilter>('all');
   const [query, setQuery] = useState('');
@@ -54,7 +53,7 @@ export function TorrentList({
 
   function refresh() {
     setBatchActionError(undefined);
-    setState({ kind: 'loading' });
+    setState(torrentListRefreshing);
     setReloadKey((key) => key + 1);
   }
 
@@ -76,46 +75,47 @@ export function TorrentList({
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const load = async (retryAfterError: boolean) => {
+    const load = async () => {
       try {
         const torrents = await fetchTorrents();
         if (!active) return;
-        setState({ kind: 'ready', torrents });
+        setState(torrentListLoaded(torrents));
         const refreshDelay = torrentRefreshDelay(torrents, addSubmissionPending);
         if (refreshDelay !== null) {
-          timer = setTimeout(() => void load(true), refreshDelay);
+          timer = setTimeout(() => void load(), refreshDelay);
         }
       } catch {
         if (!active) return;
-        setState({ kind: 'error' });
-        if (retryAfterError || addSubmissionPending) {
-          const refreshDelay = addSubmissionPending ? 250 : 2_000;
-          timer = setTimeout(() => void load(true), refreshDelay);
-        }
+        setState(torrentListUnavailable);
+        const refreshDelay = addSubmissionPending ? 250 : 2_000;
+        timer = setTimeout(() => void load(), refreshDelay);
       }
     };
 
-    void load(false);
+    void load();
     return () => {
       active = false;
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [externalRefreshKey, reloadKey, addSubmissionPending]);
 
-  const overview = state.kind === 'ready' ? summarizeTorrents(state.torrents) : undefined;
-  const hasLive = state.kind === 'ready' && hasLiveTorrents(state.torrents);
+  const torrents = state.torrents;
+  const overview = torrents ? summarizeTorrents(torrents) : undefined;
+  const hasLive = torrents !== undefined && hasLiveTorrents(torrents);
   const hasStoppable =
-    state.kind === 'ready' && hasStoppableTorrents(state.torrents);
+    torrents !== undefined && hasStoppableTorrents(torrents);
   const hasRestartable =
-    state.kind === 'ready' && hasRestartableTorrents(state.torrents);
+    torrents !== undefined && hasRestartableTorrents(torrents);
   const filterCounts =
-    state.kind === 'ready' ? countTorrentsByFilter(state.torrents) : undefined;
+    torrents ? countTorrentsByFilter(torrents) : undefined;
   const viewHasOverrides = hasTorrentViewOverrides(filter, query, sort);
   const visibleTorrents =
-    state.kind === 'ready'
-      ? sortTorrents(filterTorrents(state.torrents, filter, query), sort)
+    torrents
+      ? sortTorrents(filterTorrents(torrents, filter, query), sort)
       : [];
-  const globalControlsDisabled = batchActionPending || pendingRowMutationCount > 0;
+  const serviceOffline = state.connection === 'offline';
+  const globalControlsDisabled =
+    serviceOffline || batchActionPending || pendingRowMutationCount > 0;
 
   return (
     <section id="torrents" className="transfers" aria-labelledby="transfers-title" aria-live="polite">
@@ -125,7 +125,7 @@ export function TorrentList({
           <h2 id="transfers-title">Active transfers</h2>
         </div>
         <div className="transfers__tools">
-          {hasLive && <span>Live · 2s</span>}
+          {hasLive && !serviceOffline && <span>Live · 2s</span>}
           {hasStoppable && (
             <StopAllTorrentsButton
               disabled={globalControlsDisabled}
@@ -145,7 +145,11 @@ export function TorrentList({
           <button
             type="button"
             onClick={refresh}
-            disabled={state.kind === 'loading' || globalControlsDisabled}
+            disabled={
+              state.connection === 'loading' ||
+              batchActionPending ||
+              pendingRowMutationCount > 0
+            }
           >
             Refresh
           </button>
@@ -155,6 +159,12 @@ export function TorrentList({
       {batchActionError && (
         <p className="transfers__batch-error" role="alert">
           {batchActionError} Task statuses were refreshed because some changes may have succeeded.
+        </p>
+      )}
+
+      {serviceOffline && torrents !== undefined && (
+        <p className="transfers__offline" role="status">
+          Service offline · showing the last successful snapshot. Task actions are disabled.
         </p>
       )}
 
@@ -222,27 +232,27 @@ export function TorrentList({
         </>
       )}
 
-      {state.kind === 'loading' && <p className="transfers__notice">Reading torrent tasks…</p>}
-      {state.kind === 'error' && (
+      {state.connection === 'loading' && torrents === undefined && <p className="transfers__notice">Reading torrent tasks…</p>}
+      {state.connection === 'offline' && torrents === undefined && (
         <div className="transfers__notice transfers__notice--error">
           <strong>Could not read torrent tasks.</strong>
           <span>Check that the local Rust service is running, then retry.</span>
         </div>
       )}
-      {state.kind === 'ready' && state.torrents.length === 0 && (
+      {torrents !== undefined && torrents.length === 0 && (
         <div className="transfers__notice">
           <strong>No torrents yet.</strong>
           <span>Tasks started by the CLI or API will appear here.</span>
         </div>
       )}
-      {state.kind === 'ready' && state.torrents.length > 0 && (
+      {torrents !== undefined && torrents.length > 0 && (
         visibleTorrents.length > 0 ? (
           <div className="torrent-list">
             {visibleTorrents.map((torrent) => (
               <TorrentRow
                 key={torrent.id}
                 torrent={torrent}
-                mutationsDisabled={batchActionPending}
+                mutationsDisabled={serviceOffline || batchActionPending}
                 onMutationPendingChange={(pending) =>
                   setPendingRowMutationCount((count) =>
                     updatePendingActionCount(count, pending),
@@ -322,10 +332,11 @@ function TorrentRow({
           <span style={{ width: `${progress}%` }} />
         </div>
         <span className="torrent-row__progress-bytes">
-          {formatBytes(completedBytes)} / {formatBytes(torrent.totalBytes)}
+          {torrent.verifiedPieces} / {torrent.selectedPieces} pieces · {formatBytes(completedBytes)} / {formatBytes(torrent.totalBytes)}
         </span>
       </div>
       <dl className="torrent-row__rates">
+        <div><dt>Connected</dt><dd>{torrent.connectedPeers}</dd></div>
         <div><dt>Down</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
         <div><dt>Up</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
         <div><dt>ETA</dt><dd>{['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) ? '—' : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond))}</dd></div>
@@ -384,18 +395,49 @@ function TorrentRow({
 }
 
 function TorrentDetailPanel({ torrent }: { torrent: TorrentDetail }) {
+  const [tab, setTab] = useState<'general' | 'trackers' | 'peers' | 'content'>('general');
+  const completedBytes = torrentCompletedBytes(torrent);
+  const eta = ['resolving_metadata', 'waiting_for_retry'].includes(torrent.status)
+    ? '—'
+    : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond));
   return (
-    <dl className="torrent-detail">
+    <div className="torrent-detail-shell">
+      <div className="torrent-detail-tabs" role="tablist" aria-label="Torrent details">
+        {(['general', 'trackers', 'peers', 'content'] as const).map((item) => (
+          <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item[0].toUpperCase() + item.slice(1)}</button>
+        ))}
+      </div>
+      {tab === 'general' && <dl className="torrent-detail">
+      <div><dt>Status</dt><dd>{torrent.status.replaceAll('_', ' ')}</dd></div>
+      <div><dt>Progress</dt><dd>{torrentProgress(torrent)}%</dd></div>
+      <div><dt>Connected peers</dt><dd>{torrent.connectedPeers}</dd></div>
+      <div><dt>Protocol</dt><dd>{torrent.protocol}</dd></div>
+      <div><dt>Private</dt><dd>{torrent.private ? 'Yes' : 'No'}</dd></div>
+      <div><dt>Files</dt><dd>{torrent.fileCount}</dd></div>
+      <div><dt>Piece size</dt><dd>{formatBytes(torrent.pieceSize)}</dd></div>
+      <div><dt>ETA</dt><dd>{eta}</dd></div>
       <div><dt>Total size</dt><dd>{formatBytes(torrent.totalBytes)}</dd></div>
+      <div><dt>Completed</dt><dd>{formatBytes(completedBytes)}</dd></div>
       <div><dt>Remaining</dt><dd>{formatBytes(torrent.leftBytes)}</dd></div>
+      <div><dt>Download speed</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
+      <div><dt>Upload speed</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
       <div><dt>Downloaded traffic</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
       <div><dt>Uploaded traffic</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
       <div><dt>Started</dt><dd>{new Date(torrent.startedAt * 1_000).toLocaleString()}</dd></div>
       <div><dt>Source type</dt><dd>{formatSourceType(torrent.sourceType)}</dd></div>
       <div><dt>Verified pieces</dt><dd>{torrent.verifiedPieces} / {torrent.selectedPieces}</dd></div>
       <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath}</dd></div>
-    </dl>
+      </dl>}
+      {tab === 'trackers' && <DetailTable headers={['Tracker', 'Status']} rows={torrent.trackers.map((tracker) => [tracker.url, tracker.status === 'working' ? 'Working' : 'Not contacted'])} empty="No trackers" />}
+      {tab === 'peers' && <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((peer) => [peer.address, peer.peerId])} empty="No connected peers" />}
+      {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty="Metadata is not available" />}
+    </div>
   );
+}
+
+function DetailTable({ headers, rows, empty }: { headers: string[]; rows: string[][]; empty: string }) {
+  if (rows.length === 0) return <p className="torrent-detail-empty">{empty}</p>;
+  return <div className="torrent-detail-table-wrap"><table className="torrent-detail-table"><thead><tr>{headers.map((header) => <th key={header}>{header}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${row[0]}-${index}`}>{row.map((cell, cellIndex) => <td key={headers[cellIndex]}>{cell}</td>)}</tr>)}</tbody></table></div>;
 }
 
 function formatSourceType(sourceType: TorrentDetail['sourceType']): string {

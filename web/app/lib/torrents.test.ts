@@ -15,6 +15,9 @@ import {
   hasTorrentViewOverrides,
   summarizeTorrents,
   sortTorrents,
+  torrentListLoaded,
+  torrentListRefreshing,
+  torrentListUnavailable,
   torrentCompletedBytes,
   torrentProgress,
   type TorrentSummary,
@@ -30,7 +33,32 @@ const runningTorrent: TorrentSummary = {
   leftBytes: 550,
   downloadBytesPerSecond: 1_500_000,
   uploadBytesPerSecond: 0,
+  verifiedPieces: 4,
+  selectedPieces: 10,
+  connectedPeers: 3,
 };
+
+describe('torrent list snapshot state', () => {
+  it('retains the last successful snapshot when the service becomes unavailable', () => {
+    const ready = torrentListLoaded([runningTorrent]);
+    expect(torrentListUnavailable(ready)).toEqual({
+      connection: 'offline', torrents: [runningTorrent],
+    });
+  });
+
+  it('does not invent a snapshot before the first successful response', () => {
+    expect(torrentListUnavailable({ connection: 'loading' })).toEqual({
+      connection: 'offline', torrents: undefined,
+    });
+  });
+
+  it('keeps the snapshot visible during a manual refresh', () => {
+    const ready = torrentListLoaded([runningTorrent]);
+    expect(torrentListRefreshing(ready)).toEqual({
+      connection: 'loading', torrents: [runningTorrent],
+    });
+  });
+});
 
 describe('fetchTorrents', () => {
   it('returns validated torrent summaries', async () => {
@@ -57,6 +85,17 @@ describe('fetchTorrents', () => {
     await expect(fetchTorrents(fetcher)).rejects.toThrow('Invalid torrent list response');
   });
 
+  it('rejects impossible piece progress in a list response', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify([{ ...runningTorrent, verifiedPieces: 11, selectedPieces: 10 }]),
+        { status: 200 },
+      ),
+    );
+
+    await expect(fetchTorrents(fetcher)).rejects.toThrow('Invalid torrent list response');
+  });
+
   it('rejects non-success responses', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response('unavailable', { status: 503 }));
 
@@ -71,6 +110,13 @@ describe('fetchTorrent', () => {
       startedAt: 1_700_000_000,
       downloadPath: '/downloads/ubuntu-24.04.iso',
       sourceType: 'magnet',
+      pieceSize: 256 * 1024,
+      fileCount: 1,
+      private: false,
+      protocol: 'v1',
+      trackers: [{ url: 'https://tracker.example', status: 'working' }],
+      peers: [{ address: '127.0.0.1:6881', peerId: '00'.repeat(20) }],
+      files: [{ path: 'ubuntu.iso', size: 1_000 }],
       verifiedPieces: 4,
       selectedPieces: 10,
     };

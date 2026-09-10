@@ -20,6 +20,9 @@ export type TorrentSummary = {
   leftBytes: number;
   downloadBytesPerSecond: number;
   uploadBytesPerSecond: number;
+  verifiedPieces: number;
+  selectedPieces: number;
+  connectedPeers: number;
   error?: string;
   retryAttempt?: number;
   nextRetryAt?: number;
@@ -29,8 +32,13 @@ export type TorrentDetail = TorrentSummary & {
   startedAt: number;
   downloadPath: string;
   sourceType: 'magnet' | 'http' | 'torrent_file' | 'unknown';
-  verifiedPieces: number;
-  selectedPieces: number;
+  pieceSize: number;
+  fileCount: number;
+  private: boolean;
+  protocol: 'v1' | 'v2' | 'hybrid' | 'unknown';
+  trackers: { url: string; status: 'working' | 'not_contacted' }[];
+  peers: { address: string; peerId: string }[];
+  files: { path: string; size: number }[];
 };
 
 export type TorrentOverview = {
@@ -45,6 +53,23 @@ export type TorrentOverview = {
 export type TorrentFilter = 'all' | 'active' | 'stopped' | 'completed' | 'failed';
 export type TorrentFilterCounts = Record<TorrentFilter, number>;
 export type TorrentSort = 'service' | 'name' | 'progress' | 'speed' | 'remaining';
+
+export type TorrentListState = {
+  connection: 'loading' | 'online' | 'offline';
+  torrents?: TorrentSummary[];
+};
+
+export function torrentListLoaded(torrents: TorrentSummary[]): TorrentListState {
+  return { connection: 'online', torrents };
+}
+
+export function torrentListUnavailable(previous: TorrentListState): TorrentListState {
+  return { connection: 'offline', torrents: previous.torrents };
+}
+
+export function torrentListRefreshing(previous: TorrentListState): TorrentListState {
+  return { connection: 'loading', torrents: previous.torrents };
+}
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -284,6 +309,16 @@ function isTorrentSummary(value: unknown): value is TorrentSummary {
   if (typeof value.id !== 'string' || typeof value.name !== 'string') return false;
   if (!torrentStatuses.includes(value.status as TorrentStatus)) return false;
   if (!byteFields.every((field) => isNonNegativeNumber(value[field]))) return false;
+  if (
+    !Number.isSafeInteger(value.verifiedPieces) ||
+    (value.verifiedPieces as number) < 0 ||
+    !Number.isSafeInteger(value.selectedPieces) ||
+    (value.selectedPieces as number) < 0 ||
+    (value.verifiedPieces as number) > (value.selectedPieces as number)
+  ) return false;
+  if (!Number.isSafeInteger(value.connectedPeers) || (value.connectedPeers as number) < 0) {
+    return false;
+  }
   if (value.error !== undefined && typeof value.error !== 'string') return false;
   if (value.retryAttempt !== undefined && !isNonNegativeNumber(value.retryAttempt)) return false;
   return value.nextRetryAt === undefined || isNonNegativeNumber(value.nextRetryAt);
@@ -298,11 +333,14 @@ function isTorrentDetail(value: unknown): value is TorrentDetail {
     typeof detail.downloadPath === 'string' &&
     detail.downloadPath.length > 0 &&
     ['magnet', 'http', 'torrent_file', 'unknown'].includes(detail.sourceType as string) &&
-    Number.isSafeInteger(detail.verifiedPieces) &&
-    (detail.verifiedPieces as number) >= 0 &&
-    Number.isSafeInteger(detail.selectedPieces) &&
-    (detail.selectedPieces as number) >= 0 &&
-    (detail.verifiedPieces as number) <= (detail.selectedPieces as number)
+    isNonNegativeNumber(detail.pieceSize) &&
+    Number.isSafeInteger(detail.fileCount) &&
+    (detail.fileCount as number) >= 0 &&
+    typeof detail.private === 'boolean' &&
+    ['v1', 'v2', 'hybrid', 'unknown'].includes(detail.protocol as string) &&
+    Array.isArray(detail.trackers) && detail.trackers.every((item) => isRecord(item) && typeof item.url === 'string' && ['working', 'not_contacted'].includes(item.status as string)) &&
+    Array.isArray(detail.peers) && detail.peers.every((item) => isRecord(item) && typeof item.address === 'string' && typeof item.peerId === 'string') &&
+    Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size))
   );
 }
 

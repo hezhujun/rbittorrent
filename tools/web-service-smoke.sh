@@ -102,6 +102,22 @@ for section in overview torrents service-settings; do
     fail "navigation target is missing: $section"
 done
 
+status=$(curl --silent --show-error --output "$response_body" --write-out '%{http_code}' \
+  --max-time 10 --request PUT --header 'Content-Type: application/json' \
+  --data '{"publicTrackers":[" https://tracker.example/announce ","udp://tracker.example:6969/announce","https://tracker.example/announce"]}' \
+  http://127.0.0.1:5173/api/v1/settings)
+[ "$status" = 200 ] || fail "public tracker settings update returned HTTP $status"
+grep -F '"publicTrackers":["https://tracker.example/announce","udp://tracker.example:6969/announce"]' "$response_body" >/dev/null || \
+  fail 'public tracker settings were not normalized'
+
+stop_service
+start_service
+curl --fail --silent --show-error --max-time 5 \
+  http://127.0.0.1:5173/api/v1/settings >"$response_body" || \
+  fail 'restored settings request failed'
+grep -F '"publicTrackers":["https://tracker.example/announce","udp://tracker.example:6969/announce"]' "$response_body" >/dev/null || \
+  fail 'public tracker settings were not restored after service restart'
+
 for batch_action in stop restart; do
   status=$(curl --silent --show-error --output "$response_body" --write-out '%{http_code}' \
     --max-time 10 --request POST --header 'Content-Type: application/json' \

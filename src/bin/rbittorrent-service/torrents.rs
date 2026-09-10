@@ -5,7 +5,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use rbittorrent::task_manager::{
-    TorrentTaskRemoveError, TorrentTaskSnapshot, TorrentTaskSourceType, TorrentTaskStatus,
+    TorrentFileSnapshot, TorrentPeerSnapshot, TorrentTaskRemoveError, TorrentTaskSnapshot,
+    TorrentTaskSourceType, TorrentTaskStatus, TorrentTrackerSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,9 @@ pub(crate) struct TorrentSummary {
     left_bytes: u64,
     download_bytes_per_second: u64,
     upload_bytes_per_second: u64,
+    verified_pieces: usize,
+    selected_pieces: usize,
+    connected_peers: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,8 +56,13 @@ pub(crate) struct TorrentDetail {
     started_at: u64,
     download_path: Option<String>,
     source_type: TorrentTaskSourceType,
-    verified_pieces: usize,
-    selected_pieces: usize,
+    piece_size: u64,
+    file_count: usize,
+    private: bool,
+    protocol: &'static str,
+    trackers: Vec<TorrentTrackerSnapshot>,
+    peers: Vec<TorrentPeerSnapshot>,
+    files: Vec<TorrentFileSnapshot>,
 }
 
 impl From<TorrentTaskSnapshot> for TorrentDetail {
@@ -62,8 +71,13 @@ impl From<TorrentTaskSnapshot> for TorrentDetail {
             started_at: snapshot.started_at,
             download_path: snapshot.download_path.clone(),
             source_type: snapshot.source_type,
-            verified_pieces: snapshot.verified_pieces,
-            selected_pieces: snapshot.selected_pieces,
+            piece_size: snapshot.piece_size,
+            file_count: snapshot.file_count,
+            private: snapshot.private,
+            protocol: snapshot.protocol,
+            trackers: snapshot.trackers.clone(),
+            peers: snapshot.peers.clone(),
+            files: snapshot.files.clone(),
             summary: snapshot.into(),
         }
     }
@@ -113,6 +127,9 @@ impl From<TorrentTaskSnapshot> for TorrentSummary {
             left_bytes: snapshot.left_bytes,
             download_bytes_per_second: snapshot.download_bytes_per_second,
             upload_bytes_per_second: snapshot.upload_bytes_per_second,
+            verified_pieces: snapshot.verified_pieces,
+            selected_pieces: snapshot.selected_pieces,
+            connected_peers: snapshot.connected_peers,
             error,
             retry_attempt,
             next_retry_at,
@@ -350,6 +367,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_snapshot_uses_camel_case_api_fields() {
+        let value = serde_json::to_value(TorrentPeerSnapshot {
+            address: "127.0.0.1:6881".to_owned(),
+            peer_id: "00".repeat(20),
+        })
+        .unwrap();
+        assert!(value.get("peerId").is_some());
+        assert!(value.get("peer_id").is_none());
+    }
+
+    #[test]
     fn failed_task_uses_stable_status_and_separate_error() {
         let summary = TorrentSummary::from(TorrentTaskSnapshot {
             id: "example".to_owned(),
@@ -368,6 +396,14 @@ mod tests {
             source_type: TorrentTaskSourceType::TorrentFile,
             verified_pieces: 0,
             selected_pieces: 1,
+            connected_peers: 2,
+            piece_size: 16,
+            file_count: 1,
+            private: false,
+            protocol: "v1",
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
         });
 
         assert_eq!(
@@ -382,6 +418,9 @@ mod tests {
                 "leftBytes": 60,
                 "downloadBytesPerSecond": 11,
                 "uploadBytesPerSecond": 3,
+                "verifiedPieces": 0,
+                "selectedPieces": 1,
+                "connectedPeers": 2,
                 "error": "peer connection failed"
             })
         );
@@ -404,6 +443,14 @@ mod tests {
             source_type: TorrentTaskSourceType::Magnet,
             verified_pieces: 0,
             selected_pieces: 0,
+            connected_peers: 0,
+            piece_size: 0,
+            file_count: 0,
+            private: false,
+            protocol: "unknown",
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
         });
 
         assert_eq!(
@@ -433,6 +480,14 @@ mod tests {
             source_type: TorrentTaskSourceType::Magnet,
             verified_pieces: 0,
             selected_pieces: 0,
+            connected_peers: 0,
+            piece_size: 0,
+            file_count: 0,
+            private: false,
+            protocol: "unknown",
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
         });
 
         let value = serde_json::to_value(summary).unwrap();

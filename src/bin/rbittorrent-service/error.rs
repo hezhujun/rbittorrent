@@ -23,6 +23,13 @@ struct ErrorDetails {
 }
 
 impl ApiError {
+    pub(crate) fn invalid_settings(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_settings",
+            message,
+        }
+    }
     pub(crate) fn invalid_source() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,

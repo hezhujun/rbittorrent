@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{FileManager, V2FileManager};
@@ -147,6 +147,35 @@ pub struct TorrentTaskSnapshot {
     pub source_type: TorrentTaskSourceType,
     pub verified_pieces: usize,
     pub selected_pieces: usize,
+    pub connected_peers: usize,
+    pub piece_size: u64,
+    pub file_count: usize,
+    pub private: bool,
+    pub protocol: &'static str,
+    pub trackers: Vec<TorrentTrackerSnapshot>,
+    pub peers: Vec<TorrentPeerSnapshot>,
+    pub files: Vec<TorrentFileSnapshot>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentPeerSnapshot {
+    pub address: String,
+    pub peer_id: String,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentTrackerSnapshot {
+    pub url: String,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentFileSnapshot {
+    pub path: String,
+    pub size: u64,
 }
 
 struct TorrentTaskEntry {
@@ -180,6 +209,7 @@ pub struct TorrentTaskManager {
     lsd_service: Arc<Mutex<Option<SharedLsdService>>>,
     utp_service: Arc<Mutex<Option<SharedUtpService>>>,
     pending_store: Option<PendingTaskStore>,
+    public_trackers: Arc<RwLock<Vec<String>>>,
 }
 
 impl TorrentTaskManager {
@@ -194,6 +224,75 @@ impl TorrentTaskManager {
         }
     }
 
+    pub async fn set_public_trackers(&self, trackers: Vec<String>) {
+        *self.public_trackers.write().await = trackers;
+    }
+
+    pub async fn public_trackers(&self) -> Vec<String> {
+        self.public_trackers.read().await.clone()
+    }
+
+    pub async fn restore_pending_tasks(&self) -> Result<usize, String> {
+        let Some(store) = &self.pending_store else {
+            return Ok(0);
+        };
+        let saved_tasks = store.load().await.map_err(|error| error.to_string())?;
+        let mut restored = 0;
+        for (key, mut saved) in saved_tasks {
+            if key != saved.id
+                || saved.id.is_empty()
+                || saved.name.is_empty()
+                || saved.source.is_empty()
+            {
+                return Err("invalid persisted pending torrent task".to_owned());
+            }
+            if self.tasks.lock().await.contains_key(&saved.id) {
+                store
+                    .remove(&saved.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
+            let status = match &saved.state {
+                SavedPendingTaskStatus::Failed { error } => TorrentTaskStatus::Failed {
+                    error: error.clone(),
+                },
+                SavedPendingTaskStatus::ResolvingMetadata
+                | SavedPendingTaskStatus::WaitingForRetry { .. }
+                | SavedPendingTaskStatus::Stopped => TorrentTaskStatus::Stopped,
+            };
+            if !matches!(
+                saved.state,
+                SavedPendingTaskStatus::Failed { .. } | SavedPendingTaskStatus::Stopped
+            ) {
+                saved.state = SavedPendingTaskStatus::Stopped;
+                store
+                    .upsert(saved.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            let (shutdown, shutdown_receiver) = watch::channel(false);
+            self.tasks.lock().await.insert(
+                saved.id.clone(),
+                TorrentTaskEntry {
+                    status,
+                    terminal_failure_after_shutdown: None,
+                    shutdown,
+                    _shutdown_receiver: shutdown_receiver,
+                    state: TorrentTaskState::PendingMetadata {
+                        name: saved.name,
+                        is_v2: saved.is_v2,
+                    },
+                    started_at: saved.created_at,
+                    source_type: saved.source_type,
+                    source: Some(saved.source),
+                },
+            );
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
     pub fn with_dht_runtime(dht_runtime: DhtRuntimeHandle) -> Self {
         Self {
             tasks: Arc::default(),
@@ -202,6 +301,7 @@ impl TorrentTaskManager {
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
             pending_store: None,
+            public_trackers: Arc::default(),
         }
     }
 
@@ -213,6 +313,7 @@ impl TorrentTaskManager {
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
             pending_store: None,
+            public_trackers: Arc::default(),
         }
     }
 
@@ -425,9 +526,14 @@ impl TorrentTaskManager {
         download_directory: PathBuf,
         shutdown: watch::Sender<bool>,
     ) -> Result<String, String> {
-        let prepared = prepare_v2_torrent_file(&source, &download_directory)
+        let mut prepared = prepare_v2_torrent_file(&source, &download_directory)
             .await
             .map_err(|error| error.to_string())?;
+        prepend_public_tracker_tier(
+            &mut prepared.tracker_tiers,
+            &self.public_trackers().await,
+            prepared.file_manager.metainfo.private,
+        );
         let id = prepared.file_manager.file().id.clone();
         let file_manager = prepared.file_manager.checkpoint_copy();
         let identity = prepared.identity;
@@ -628,7 +734,7 @@ impl TorrentTaskManager {
         let peer_listener = self.peer_listener().await?;
         let lsd_service = self.lsd_service(&peer_listener).await?;
         let utp_service = self.utp_service(&peer_listener).await?;
-        let prepared = prepare_torrent_with_dht_handle_and_services_using_tracker(
+        let mut prepared = prepare_torrent_with_dht_handle_and_services_using_tracker(
             source.clone(),
             download_directory,
             self.dht_runtime.clone(),
@@ -640,6 +746,20 @@ impl TorrentTaskManager {
         )
         .await
         .map_err(|error| error.to_string())?;
+        let private = prepared
+            .input
+            .shared_state
+            .lock()
+            .await
+            .file_manager
+            .file()
+            .metainfo
+            .private;
+        prepend_public_tracker_tier(
+            &mut prepared.input.tracker_tiers,
+            &self.public_trackers().await,
+            private,
+        );
         self.start_prepared_with_shutdown(
             prepared,
             shutdown,
@@ -1484,9 +1604,18 @@ async fn task_snapshot(
             source_type,
             verified_pieces: 0,
             selected_pieces: 0,
+            connected_peers: 0,
+            piece_size: 0,
+            file_count: 0,
+            private: false,
+            protocol: "unknown",
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
         },
         TorrentTaskState::V1(shared_state) => {
-            let shared_state = shared_state.lock().await;
+            let mut shared_state = shared_state.lock().await;
+            let (download_rate, upload_rate) = shared_state.sample_transfer_rates();
             let file = shared_state.file_manager.file();
             let name = file.metainfo.info.name.clone();
             let download_path = file.dir_path.as_deref().map(|directory| {
@@ -1495,25 +1624,77 @@ async fn task_snapshot(
                     .to_string_lossy()
                     .into_owned()
             });
-            task_snapshot_from_parts(
+            let mut snapshot = task_snapshot_from_parts(
                 id,
-                name,
+                name.clone(),
                 status,
                 file.total_size,
                 file.downloaded,
                 file.uploaded,
                 file.left,
-                file.download_speed,
-                file.upload_speed,
+                download_rate,
+                upload_rate,
                 started_at,
                 download_path,
                 source_type,
                 &file.selected_pieces,
                 &file.verified_pieces,
-            )
+                shared_state.active_peer_count(),
+                file.metainfo.info.piece_length as u64,
+                match &file.metainfo.info.file_info {
+                    crate::metainfo::MetainfoFile::File(_) => 1,
+                    crate::metainfo::MetainfoFile::Directory(directory) => directory.files.len(),
+                },
+                file.metainfo.private,
+                if shared_state.hybrid_v2_metainfo().is_some() {
+                    "hybrid"
+                } else {
+                    "v1"
+                },
+            );
+            let verified_trackers = shared_state.tex_verified_trackers();
+            snapshot.trackers = file
+                .metainfo
+                .tracker_tiers()
+                .into_iter()
+                .flatten()
+                .map(|url| TorrentTrackerSnapshot {
+                    status: if verified_trackers.contains(&url) {
+                        "working"
+                    } else {
+                        "not_contacted"
+                    },
+                    url: crate::tracker::tracker_manager::redact_tracker_url(&url),
+                })
+                .collect();
+            append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
+            snapshot.peers = shared_state
+                .active_peers()
+                .into_iter()
+                .map(|(address, peer_id)| TorrentPeerSnapshot {
+                    address: address.to_string(),
+                    peer_id: hex::encode(peer_id),
+                })
+                .collect();
+            snapshot.files = match &file.metainfo.info.file_info {
+                crate::metainfo::MetainfoFile::File(info) => vec![TorrentFileSnapshot {
+                    path: name,
+                    size: info.length,
+                }],
+                crate::metainfo::MetainfoFile::Directory(directory) => directory
+                    .files
+                    .iter()
+                    .map(|item| TorrentFileSnapshot {
+                        path: item.path.join("/"),
+                        size: item.length,
+                    })
+                    .collect(),
+            };
+            snapshot
         }
         TorrentTaskState::V2(shared_state) => {
-            let shared_state = shared_state.lock().await;
+            let mut shared_state = shared_state.lock().await;
+            let (download_rate, upload_rate) = shared_state.sample_transfer_rates();
             let file = shared_state.file_manager.file();
             let name = file.metainfo.info.name.clone();
             let download_path = Some(
@@ -1522,7 +1703,7 @@ async fn task_snapshot(
                     .to_string_lossy()
                     .into_owned(),
             );
-            task_snapshot_from_parts(
+            let mut snapshot = task_snapshot_from_parts(
                 id,
                 name,
                 status,
@@ -1530,14 +1711,54 @@ async fn task_snapshot(
                 file.downloaded,
                 file.uploaded,
                 file.left,
-                0,
-                0,
+                download_rate,
+                upload_rate,
                 started_at,
                 download_path,
                 source_type,
                 &file.selected_pieces,
                 &file.verified_pieces,
-            )
+                shared_state.active_peer_count(),
+                file.metainfo.info.piece_length,
+                file.metainfo.info.files.len(),
+                file.metainfo.private,
+                "v2",
+            );
+            let verified_trackers = shared_state.tex_verified_trackers();
+            snapshot.trackers = file
+                .metainfo
+                .tracker_tiers()
+                .into_iter()
+                .flatten()
+                .map(|url| TorrentTrackerSnapshot {
+                    status: if verified_trackers.contains(&url) {
+                        "working"
+                    } else {
+                        "not_contacted"
+                    },
+                    url: crate::tracker::tracker_manager::redact_tracker_url(&url),
+                })
+                .collect();
+            append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
+            snapshot.peers = shared_state
+                .active_peers()
+                .into_iter()
+                .map(|(address, peer_id)| TorrentPeerSnapshot {
+                    address: address.to_string(),
+                    peer_id: hex::encode(peer_id),
+                })
+                .collect();
+            snapshot.files = file
+                .metainfo
+                .info
+                .files
+                .iter()
+                .map(|item| TorrentFileSnapshot {
+                    path: item.path.join("/"),
+                    size: item.length,
+                })
+                .collect();
+            snapshot
         }
     }
 }
@@ -1558,6 +1779,11 @@ fn task_snapshot_from_parts(
     source_type: TorrentTaskSourceType,
     selected: &[bool],
     verified: &[bool],
+    connected_peers: usize,
+    piece_size: u64,
+    file_count: usize,
+    private: bool,
+    protocol: &'static str,
 ) -> TorrentTaskSnapshot {
     let selected_pieces = selected.iter().filter(|selected| **selected).count();
     let verified_pieces = selected
@@ -1580,6 +1806,51 @@ fn task_snapshot_from_parts(
         source_type,
         verified_pieces,
         selected_pieces,
+        connected_peers,
+        piece_size,
+        file_count,
+        private,
+        protocol,
+        trackers: Vec::new(),
+        peers: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+fn prepend_public_tracker_tier(
+    tracker_tiers: &mut Vec<Vec<String>>,
+    public_trackers: &[String],
+    private: bool,
+) -> usize {
+    if private {
+        return 0;
+    }
+    let existing = tracker_tiers
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let public_tier = public_trackers
+        .iter()
+        .filter(|tracker| !existing.contains(tracker.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let added = public_tier.len();
+    if !public_tier.is_empty() {
+        tracker_tiers.insert(0, public_tier);
+    }
+    added
+}
+
+fn append_runtime_trackers(trackers: &mut Vec<TorrentTrackerSnapshot>, verified: &[String]) {
+    for tracker in verified {
+        let url = crate::tracker::tracker_manager::redact_tracker_url(tracker);
+        if !trackers.iter().any(|existing| existing.url == url) {
+            trackers.push(TorrentTrackerSnapshot {
+                url,
+                status: "working",
+            });
+        }
     }
 }
 
@@ -1666,6 +1937,31 @@ fn classify_source(source: &str) -> TorrentTaskSourceType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_public_trackers_precede_original_tiers_and_skip_private_torrents() {
+        let mut public = vec![vec!["https://origin.example/announce".to_owned()]];
+        assert_eq!(
+            prepend_public_tracker_tier(
+                &mut public,
+                &["udp://public.example:80/announce".to_owned()],
+                false
+            ),
+            1
+        );
+        assert_eq!(public[0], ["udp://public.example:80/announce"]);
+
+        let mut private = vec![vec!["https://private.example/announce".to_owned()]];
+        assert_eq!(
+            prepend_public_tracker_tier(
+                &mut private,
+                &["udp://public.example:80/announce".to_owned()],
+                true
+            ),
+            0
+        );
+        assert_eq!(private.len(), 1);
+    }
     use crate::bencode::BencodeValue;
     use crate::file_manager::{FileDownloadStatus, FileItem, V2FileItem};
     use crate::metainfo::{
@@ -2076,6 +2372,16 @@ mod tests {
             .await
             .unwrap();
 
+        let (active_sessions, active_session_count) = watch::channel(0_usize);
+        manager
+            .shared_state("sample")
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .configure_active_sessions(active_session_count);
+        active_sessions.send_replace(3);
+
         let snapshot = manager.get("sample").await.unwrap();
         assert_eq!(snapshot.name, "sample.bin");
         assert_eq!(snapshot.total_bytes, 100);
@@ -2097,6 +2403,11 @@ mod tests {
         assert_eq!(snapshot.source_type, TorrentTaskSourceType::Unknown);
         assert_eq!(snapshot.verified_pieces, 1);
         assert_eq!(snapshot.selected_pieces, 2);
+        assert_eq!(snapshot.connected_peers, 3);
+        assert_eq!(snapshot.piece_size, 1);
+        assert_eq!(snapshot.file_count, 1);
+        assert!(!snapshot.private);
+        assert_eq!(snapshot.protocol, "v1");
     }
 
     #[tokio::test]
@@ -3444,6 +3755,63 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn cold_start_restores_pending_tasks_without_starting_network_work() {
+        let directory = tempdir().unwrap();
+        let store = PendingTaskStore::new(directory.path());
+        for (id, state) in [
+            ("resolving", SavedPendingTaskStatus::ResolvingMetadata),
+            (
+                "waiting",
+                SavedPendingTaskStatus::WaitingForRetry {
+                    attempt: 2,
+                    next_retry_at: 99,
+                    last_error: "early eof".to_owned(),
+                },
+            ),
+            (
+                "failed",
+                SavedPendingTaskStatus::Failed {
+                    error: "invalid metainfo".to_owned(),
+                },
+            ),
+        ] {
+            store
+                .upsert(SavedPendingTask {
+                    id: id.to_owned(),
+                    name: format!("{id}.torrent"),
+                    source: format!("/tmp/{id}.torrent"),
+                    source_type: TorrentTaskSourceType::TorrentFile,
+                    is_v2: None,
+                    created_at: 42,
+                    state,
+                })
+                .await
+                .unwrap();
+        }
+
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        assert_eq!(manager.restore_pending_tasks().await.unwrap(), 3);
+        assert_eq!(
+            manager.get("resolving").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        assert_eq!(
+            manager.get("waiting").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        assert_eq!(
+            manager.get("failed").await.unwrap().status,
+            TorrentTaskStatus::Failed {
+                error: "invalid metainfo".to_owned()
+            }
+        );
+        assert_eq!(manager.get("resolving").await.unwrap().started_at, 42);
+        let saved = store.load().await.unwrap();
+        assert_eq!(saved["resolving"].state, SavedPendingTaskStatus::Stopped);
+        assert_eq!(saved["waiting"].state, SavedPendingTaskStatus::Stopped);
     }
 
     #[tokio::test]

@@ -636,6 +636,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     let mut immediate_feed_error = None;
     let (ready_sender, ready_receiver) = tokio::sync::mpsc::channel(20);
     let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
+    shared
+        .lock()
+        .await
+        .configure_active_sessions(active_session_count.clone());
     let (stop_sessions, session_shutdown) = tokio::sync::watch::channel(false);
     let scheduler = run_v2_peer_sessions(
         ready_receiver,
@@ -1030,13 +1034,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     peers.retain(|peer| seen_peers.insert((peer.ip.clone(), peer.port)));
     let mut peers = VecDeque::from(peers);
     let mut outbound_failures = immediate_outbound_failures;
-    let metainfo_tracker_tiers = prepared.file_manager.metainfo.tracker_tiers();
-    let tex_trackers = metainfo_tracker_tiers
-        .iter()
-        .flatten()
-        .cloned()
-        .chain(started_trackers.iter().cloned())
-        .collect::<Vec<_>>();
+    let tex_trackers = started_trackers.iter().cloned().collect::<Vec<_>>();
     shared
         .lock()
         .await
@@ -3366,14 +3364,11 @@ pub async fn run_torrent_task(
             (result.peer_service, result.outbound_failures)
         }
         None => {
-            input.shared_state.lock().await.configure_tex_trackers(
-                file.metainfo.private,
-                file.metainfo
-                    .tracker_tiers()
-                    .iter()
-                    .flatten()
-                    .map(String::as_str),
-            );
+            input
+                .shared_state
+                .lock()
+                .await
+                .configure_tex_trackers(file.metainfo.private, std::iter::empty());
             let (tex_peer_sender, tex_peer_receiver) = tokio::sync::mpsc::channel(1);
             let tex_worker = watch_tex_tracker_candidates(
                 &input.tracker,

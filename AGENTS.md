@@ -83,9 +83,15 @@ BEP 25 Alternate Cache Discovery 已在 `bep25` 完成。启用本地 Tracker发
 
 前端位于独立的 `web/` 工程，使用 React/TypeScript 与 Vite/Vinext；开发服务器固定在 `127.0.0.1:5173`，并将 `/api` 代理到本地 service 的 `127.0.0.1:3000`。前端测试使用独立 `vitest.config.ts`，避免加载 Cloudflare/Vinext 生产插件；每个小步骤必须同时通过 `npm test`、`npm run lint`、`npm run typecheck`，阶段收尾再执行生产 `npm run build`，不能用运行时测试代替 TypeScript 编译检查。服务器响应必须先做运行时形状校验，连接失败、非 2xx 或错误 payload 都按离线/错误状态处理。Torrent 列表进度使用 `(totalBytes - min(leftBytes, totalBytes)) / totalBytes`，不能使用可能因重试而超过总大小的累计 `downloadedBytes`；零字节任务只有 completed 且 left 为零时显示 100%。添加任务只向 service 发送规范化后的 `source`，下载目录继续由 service 控制；成功后应刷新列表。停止操作只对 running 状态开放，task ID 必须作为单个 URL path segment 编码，成功后刷新列表，失败优先显示 service 的结构化错误消息。stopped/completed/failed 任务提供两次点击确认的 Remove 操作；第二次确认旁必须向普通视觉用户明确说明任务状态会删除而下载内容保留，不能只把该信息放在 `aria-label`。列表仅在存在 running/stopping 任务时以 2 秒间隔轮询，必须在上次请求完成后再安排下一次并在组件卸载时清理；全部终态或空列表停止轮询。单任务详情按用户展开动作懒加载并复用列表基础字段校验，不得在每轮列表刷新时为每项额外发送详情请求；`startedAt` 是 manager 登记任务时记录的 Unix 秒时间戳，`downloadPath` 由任务 `dir_path` 与 torrent name 组合，两者只由详情 DTO 暴露且均为只读。`sourceType` 在 manager 接收原始 source 时分类为 magnet/http/torrent_file；没有原始 source 的低层启动明确使用 unknown。详情的 verified/selected piece 计数只统计用户选中集合；peer 活跃数仍只存在 runner 内部 watch 通道，未建立可靠共享快照前不得复制计数器。ETA 仅由当前 `leftBytes / downloadBytesPerSecond` 向上取整推导，剩余为零显示 Done，速度为零显示未知，不作为持久化状态。全局汇总从同一列表快照派生；任务总数包含所有状态，活动数及总速度只累计 running/stopping，避免终态残留速度污染统计。All/Active/Stopped/Completed/Failed 筛选只改变可见行，不得改变完整列表汇总或基于完整列表的轮询判定；名称/任务 ID 搜索先 trim 并统一小写，再与状态筛选组合，同样只作用于可见数组。可见数组可按 service/name/progress/speed 排序，排序必须复制数组；名称升序，进度和下载速度降序，同值按 ID 保持确定顺序。
 
+Torrent 列表必须保留最后一次成功的 service 快照；后续轮询失败只切换为明确的离线/陈旧状态，不得清空已显示任务。离线期间禁用所有任务 mutation，继续定时重连，恢复后的首次成功响应自动替换旧快照。
+
+Web 的 peer 数只表示已完成握手且当前仍存活的 session，不得伪装为 Tracker swarm 总量。Tracker 只有本次 torrent 生命周期真实 announce 成功后才显示 working，不能仅因 URL 出现在 metainfo 中就标记成功。v1、hybrid 与 pure-v2 的 Web 瞬时速度统一从共享累计传输计数按真实采样间隔计算；高频详情读取不得把已有速率重置为零。
+
+Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换最多 256 个经过校验、去重的 HTTP(S)/UDP endpoint。Manager 在每次新准备或 Restart 后读取当前设置，为每个公开 torrent 注入最高优先级公共 tier，确保任务主动使用公共 Tracker寻找 peer；公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更不热改已经运行的 tracker lifecycle。
+
 状态筛选器显示的数量必须从完整任务快照派生，不受当前筛选、搜索词或排序影响；Active 数量与筛选规则一致，同时包含 running 和 stopping。该显示不得新增一份可漂移的 React 状态。
 
-任务行显示的有效完成字节与进度百分比必须复用同一套 `total - min(left, total)` 计算；`downloadedBytes` 是包含失败重试的累计网络流量，只能作为详情统计，不能作为有效完成量。
+任务行显示的有效完成字节与进度百分比必须复用同一套 `total - min(left, total)` 计算；`downloadedBytes` 是包含失败重试的累计网络流量，只能作为详情统计，不能作为有效完成量。列表 DTO 同时携带只统计用户选中集合的 `verifiedPieces/selectedPieces`，任务行直接显示该计数，让不足 1% 的大 torrent 也能呈现 piece 级推进。
 
 任务列表的 `Reset view` 只恢复客户端筛选、搜索和排序默认值，不得触发任务状态变更或额外 API 请求；纯空白搜索仍视为默认状态。
 
