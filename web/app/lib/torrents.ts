@@ -23,6 +23,7 @@ export type TorrentSummary = {
   verifiedPieces: number;
   selectedPieces: number;
   connectedPeers: number;
+  stopReason?: 'user_stopped' | 'service_shutdown';
   error?: string;
   retryAttempt?: number;
   nextRetryAt?: number;
@@ -319,6 +320,7 @@ function isTorrentSummary(value: unknown): value is TorrentSummary {
   if (!Number.isSafeInteger(value.connectedPeers) || (value.connectedPeers as number) < 0) {
     return false;
   }
+  if (value.stopReason !== undefined && !['user_stopped', 'service_shutdown'].includes(value.stopReason as string)) return false;
   if (value.error !== undefined && typeof value.error !== 'string') return false;
   if (value.retryAttempt !== undefined && !isNonNegativeNumber(value.retryAttempt)) return false;
   return value.nextRetryAt === undefined || isNonNegativeNumber(value.nextRetryAt);

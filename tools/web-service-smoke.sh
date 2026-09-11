@@ -104,11 +104,13 @@ done
 
 status=$(curl --silent --show-error --output "$response_body" --write-out '%{http_code}' \
   --max-time 10 --request PUT --header 'Content-Type: application/json' \
-  --data '{"publicTrackers":[" https://tracker.example/announce ","udp://tracker.example:6969/announce","https://tracker.example/announce"]}' \
+  --data '{"publicTrackers":[" https://tracker.example/announce ","udp://tracker.example:6969/announce","https://tracker.example/announce"],"autoResumeInterrupted":true}' \
   http://127.0.0.1:5173/api/v1/settings)
 [ "$status" = 200 ] || fail "public tracker settings update returned HTTP $status"
 grep -F '"publicTrackers":["https://tracker.example/announce","udp://tracker.example:6969/announce"]' "$response_body" >/dev/null || \
   fail 'public tracker settings were not normalized'
+grep -F '"autoResumeInterrupted":true' "$response_body" >/dev/null || \
+  fail 'automatic interrupted task recovery was not enabled'
 
 stop_service
 start_service
@@ -117,6 +119,8 @@ curl --fail --silent --show-error --max-time 5 \
   fail 'restored settings request failed'
 grep -F '"publicTrackers":["https://tracker.example/announce","udp://tracker.example:6969/announce"]' "$response_body" >/dev/null || \
   fail 'public tracker settings were not restored after service restart'
+grep -F '"autoResumeInterrupted":true' "$response_body" >/dev/null || \
+  fail 'automatic interrupted task recovery setting was not restored'
 
 for batch_action in stop restart; do
   status=$(curl --silent --show-error --output "$response_body" --write-out '%{http_code}' \

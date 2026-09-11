@@ -14,6 +14,7 @@ export function ServiceStatus() {
   const [status, setStatus] = useState<ServiceHealth>('checking');
   const [downloadDirectory, setDownloadDirectory] = useState<string>();
   const [publicTrackers, setPublicTrackers] = useState('');
+  const [autoResumeInterrupted, setAutoResumeInterrupted] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState<string>();
   const refresh = useCallback(async () => {
@@ -25,6 +26,7 @@ export function ServiceStatus() {
       const settings = await fetchServiceSettings().catch(() => undefined);
       setDownloadDirectory(settings?.downloadDirectory);
       setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+      setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
     }
   }, []);
 
@@ -38,6 +40,7 @@ export function ServiceStatus() {
         if (active) {
           setDownloadDirectory(settings?.downloadDirectory);
           setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+          setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
         }
       }
     });
@@ -59,14 +62,16 @@ export function ServiceStatus() {
           <form className="tracker-settings" onSubmit={async (event) => {
             event.preventDefault(); setSaving(true); setSettingsMessage(undefined);
             try {
-              const updated = await updateServiceSettings(publicTrackers.split('\n'));
+              const updated = await updateServiceSettings(publicTrackers.split('\n'), autoResumeInterrupted);
               setPublicTrackers(updated.publicTrackers.join('\n'));
-              setSettingsMessage(`Saved ${updated.publicTrackers.length} public trackers. New and restarted public tasks will use them.`);
+              setAutoResumeInterrupted(updated.autoResumeInterrupted);
+              setSettingsMessage(`Settings saved. ${updated.autoResumeInterrupted ? 'Interrupted tasks will resume when the service starts.' : 'Interrupted tasks will remain stopped.'}`);
             } catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings'); }
             finally { setSaving(false); }
           }}>
             <label><span>Public trackers · one URL per line</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
-            <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save trackers'}</button>
+            <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>Resume tasks interrupted by service shutdown</span></label>
+            <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
             {settingsMessage && <small role="status">{settingsMessage}</small>}
           </form></>
         )}

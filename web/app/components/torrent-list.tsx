@@ -325,6 +325,9 @@ function TorrentRow({
         </span>
         <h3>{torrent.name}</h3>
         <code>{torrent.id}</code>
+        {torrent.status === 'stopped' && torrent.stopReason && (
+          <small>{torrent.stopReason === 'service_shutdown' ? 'Interrupted by service shutdown' : 'Stopped by user'}</small>
+        )}
       </div>
       <div className="torrent-row__progress">
         <div><span>Progress</span><strong>{progress}%</strong></div>
@@ -409,6 +412,7 @@ function TorrentDetailPanel({ torrent }: { torrent: TorrentDetail }) {
       </div>
       {tab === 'general' && <dl className="torrent-detail">
       <div><dt>Status</dt><dd>{torrent.status.replaceAll('_', ' ')}</dd></div>
+      {torrent.stopReason && <div><dt>Stop reason</dt><dd>{torrent.stopReason === 'service_shutdown' ? 'Service shutdown' : 'User stopped'}</dd></div>}
       <div><dt>Progress</dt><dd>{torrentProgress(torrent)}%</dd></div>
       <div><dt>Connected peers</dt><dd>{torrent.connectedPeers}</dd></div>
       <div><dt>Protocol</dt><dd>{torrent.protocol}</dd></div>

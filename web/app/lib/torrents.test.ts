@@ -85,6 +85,19 @@ describe('fetchTorrents', () => {
     await expect(fetchTorrents(fetcher)).rejects.toThrow('Invalid torrent list response');
   });
 
+  it('accepts known stop reasons and rejects unknown values', async () => {
+    const stopped = { ...runningTorrent, status: 'stopped', stopReason: 'service_shutdown' };
+    const validFetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([stopped]), { status: 200 }),
+    );
+    await expect(fetchTorrents(validFetcher)).resolves.toEqual([stopped]);
+
+    const invalidFetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([{ ...stopped, stopReason: 'crashed' }]), { status: 200 }),
+    );
+    await expect(fetchTorrents(invalidFetcher)).rejects.toThrow('Invalid torrent list response');
+  });
+
   it('rejects impossible piece progress in a list response', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(

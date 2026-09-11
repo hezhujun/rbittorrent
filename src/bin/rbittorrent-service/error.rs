@@ -91,6 +91,7 @@ impl ApiError {
             TorrentTaskStopError::NotFound => return Self::task_not_found(),
             TorrentTaskStopError::NotRunning => (StatusCode::CONFLICT, "task_not_running"),
             TorrentTaskStopError::PendingStatePersistenceFailed(_)
+            | TorrentTaskStopError::StopReasonPersistenceFailed(_)
             | TorrentTaskStopError::CheckpointFailed(_)
             | TorrentTaskStopError::ShutdownReceiverDropped => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "task_stop_failed")
@@ -128,6 +129,7 @@ impl ApiError {
                 message: error.to_string(),
             },
             TorrentTaskRemoveError::PendingStatePersistenceFailed(_)
+            | TorrentTaskRemoveError::StopReasonPersistenceFailed(_)
             | TorrentTaskRemoveError::PayloadReservationReleaseFailed(_) => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "task_remove_failed",

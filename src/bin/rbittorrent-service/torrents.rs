@@ -8,6 +8,7 @@ use rbittorrent::task_manager::{
     TorrentFileSnapshot, TorrentPeerSnapshot, TorrentTaskRemoveError, TorrentTaskSnapshot,
     TorrentTaskSourceType, TorrentTaskStatus, TorrentTrackerSnapshot,
 };
+use rbittorrent::task_stop_store::TorrentTaskStopReason;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -40,6 +41,8 @@ pub(crate) struct TorrentSummary {
     verified_pieces: usize,
     selected_pieces: usize,
     connected_peers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<TorrentTaskStopReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +133,7 @@ impl From<TorrentTaskSnapshot> for TorrentSummary {
             verified_pieces: snapshot.verified_pieces,
             selected_pieces: snapshot.selected_pieces,
             connected_peers: snapshot.connected_peers,
+            stop_reason: snapshot.stop_reason,
             error,
             retry_attempt,
             next_retry_at,
@@ -397,6 +401,7 @@ mod tests {
             verified_pieces: 0,
             selected_pieces: 1,
             connected_peers: 2,
+            stop_reason: None,
             piece_size: 16,
             file_count: 1,
             private: false,
@@ -444,6 +449,7 @@ mod tests {
             verified_pieces: 0,
             selected_pieces: 0,
             connected_peers: 0,
+            stop_reason: None,
             piece_size: 0,
             file_count: 0,
             private: false,
@@ -457,6 +463,42 @@ mod tests {
             serde_json::to_value(summary).unwrap()["status"],
             "resolving_metadata"
         );
+    }
+
+    #[test]
+    fn stopped_task_exposes_its_persisted_reason() {
+        let mut snapshot = TorrentTaskSnapshot {
+            id: "example".to_owned(),
+            name: "example.iso".to_owned(),
+            status: TorrentTaskStatus::Stopped,
+            total_bytes: 1,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            left_bytes: 1,
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 0,
+            started_at: 1,
+            download_path: Some("/downloads/example.iso".to_owned()),
+            source_type: TorrentTaskSourceType::TorrentFile,
+            verified_pieces: 0,
+            selected_pieces: 1,
+            connected_peers: 0,
+            stop_reason: Some(TorrentTaskStopReason::ServiceShutdown),
+            piece_size: 1,
+            file_count: 1,
+            private: false,
+            protocol: "v1",
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
+        };
+
+        let summary = serde_json::to_value(TorrentSummary::from(snapshot.clone())).unwrap();
+        assert_eq!(summary["stopReason"], "service_shutdown");
+
+        snapshot.stop_reason = Some(TorrentTaskStopReason::UserStopped);
+        let summary = serde_json::to_value(TorrentSummary::from(snapshot)).unwrap();
+        assert_eq!(summary["stopReason"], "user_stopped");
     }
 
     #[test]
@@ -481,6 +523,7 @@ mod tests {
             verified_pieces: 0,
             selected_pieces: 0,
             connected_peers: 0,
+            stop_reason: None,
             piece_size: 0,
             file_count: 0,
             private: false,

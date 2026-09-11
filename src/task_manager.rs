@@ -14,6 +14,7 @@ use crate::magnet::MagnetDocument;
 use crate::peer::session::{SharedDownloadState, SharedV2DownloadState};
 use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use crate::pending_task_store::{PendingTaskStore, SavedPendingTask, SavedPendingTaskStatus};
+use crate::task_stop_store::{TaskStopReasonStore, TorrentTaskStopReason};
 use crate::torrent_runner::{
     PreparedTorrent, TrackerPreparationCleanup, create_peer_id,
     prepare_torrent_with_dht_handle_and_services_using_tracker, prepare_v2_torrent_file,
@@ -53,6 +54,7 @@ pub enum TorrentTaskStopError {
     NotFound,
     NotRunning,
     PendingStatePersistenceFailed(String),
+    StopReasonPersistenceFailed(String),
     CheckpointFailed(String),
     ShutdownReceiverDropped,
 }
@@ -67,6 +69,9 @@ impl std::fmt::Display for TorrentTaskStopError {
                     formatter,
                     "failed to persist pending torrent state: {error}"
                 )
+            }
+            Self::StopReasonPersistenceFailed(error) => {
+                write!(formatter, "failed to persist torrent stop reason: {error}")
             }
             Self::CheckpointFailed(error) => {
                 write!(formatter, "failed to checkpoint torrent state: {error}")
@@ -85,6 +90,7 @@ pub enum TorrentTaskRemoveError {
     NotFound,
     Active,
     PendingStatePersistenceFailed(String),
+    StopReasonPersistenceFailed(String),
     PayloadReservationReleaseFailed(String),
 }
 
@@ -98,6 +104,9 @@ impl std::fmt::Display for TorrentTaskRemoveError {
                     formatter,
                     "failed to remove persisted pending torrent state: {error}"
                 )
+            }
+            Self::StopReasonPersistenceFailed(error) => {
+                write!(formatter, "failed to remove persisted stop reason: {error}")
             }
             Self::PayloadReservationReleaseFailed(error) => {
                 write!(formatter, "failed to release payload reservation: {error}")
@@ -148,6 +157,7 @@ pub struct TorrentTaskSnapshot {
     pub verified_pieces: usize,
     pub selected_pieces: usize,
     pub connected_peers: usize,
+    pub stop_reason: Option<TorrentTaskStopReason>,
     pub piece_size: u64,
     pub file_count: usize,
     pub private: bool,
@@ -187,6 +197,7 @@ struct TorrentTaskEntry {
     started_at: u64,
     source_type: TorrentTaskSourceType,
     source: Option<String>,
+    stop_reason: Option<TorrentTaskStopReason>,
 }
 
 #[derive(Clone)]
@@ -209,6 +220,7 @@ pub struct TorrentTaskManager {
     lsd_service: Arc<Mutex<Option<SharedLsdService>>>,
     utp_service: Arc<Mutex<Option<SharedUtpService>>>,
     pending_store: Option<PendingTaskStore>,
+    stop_reason_store: Option<TaskStopReasonStore>,
     public_trackers: Arc<RwLock<Vec<String>>>,
 }
 
@@ -220,6 +232,7 @@ impl TorrentTaskManager {
     pub fn with_pending_task_store(download_directory: &std::path::Path) -> Self {
         Self {
             pending_store: Some(PendingTaskStore::new(download_directory)),
+            stop_reason_store: Some(TaskStopReasonStore::new(download_directory)),
             ..Self::default()
         }
     }
@@ -272,6 +285,14 @@ impl TorrentTaskManager {
                     .map_err(|error| error.to_string())?;
             }
             let (shutdown, shutdown_receiver) = watch::channel(false);
+            let stop_reason = if let Some(store) = &self.stop_reason_store {
+                store
+                    .get(&saved.id)
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
             self.tasks.lock().await.insert(
                 saved.id.clone(),
                 TorrentTaskEntry {
@@ -286,6 +307,7 @@ impl TorrentTaskManager {
                     started_at: saved.created_at,
                     source_type: saved.source_type,
                     source: Some(saved.source),
+                    stop_reason,
                 },
             );
             restored += 1;
@@ -301,6 +323,7 @@ impl TorrentTaskManager {
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
             pending_store: None,
+            stop_reason_store: None,
             public_trackers: Arc::default(),
         }
     }
@@ -313,6 +336,7 @@ impl TorrentTaskManager {
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
             pending_store: None,
+            stop_reason_store: None,
             public_trackers: Arc::default(),
         }
     }
@@ -326,6 +350,11 @@ impl TorrentTaskManager {
         if file_manager.file().id != id {
             return Err("restored torrent task id does not match file state".to_owned());
         }
+        let stop_reason = if let Some(store) = &self.stop_reason_store {
+            store.get(&id).await.map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let mut tasks = self.tasks.lock().await;
         if tasks.contains_key(&id) {
@@ -344,6 +373,7 @@ impl TorrentTaskManager {
                 started_at: unix_timestamp_now(),
                 source_type: TorrentTaskSourceType::TorrentFile,
                 source: Some(source),
+                stop_reason,
             },
         );
         Ok(())
@@ -358,6 +388,11 @@ impl TorrentTaskManager {
         if file_manager.file().id != id {
             return Err("restored torrent task id does not match file state".to_owned());
         }
+        let stop_reason = if let Some(store) = &self.stop_reason_store {
+            store.get(&id).await.map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let mut tasks = self.tasks.lock().await;
         if tasks.contains_key(&id) {
@@ -376,6 +411,7 @@ impl TorrentTaskManager {
                 started_at: unix_timestamp_now(),
                 source_type: TorrentTaskSourceType::TorrentFile,
                 source: Some(source),
+                stop_reason,
             },
         );
         Ok(())
@@ -482,6 +518,7 @@ impl TorrentTaskManager {
                     started_at: unix_timestamp_now(),
                     source_type,
                     source,
+                    stop_reason: None,
                 },
             );
         }
@@ -907,6 +944,7 @@ impl TorrentTaskManager {
                     started_at: created_at,
                     source_type,
                     source: Some(source.clone()),
+                    stop_reason: None,
                 },
             );
         }
@@ -1232,6 +1270,7 @@ impl TorrentTaskManager {
                     started_at: unix_timestamp_now(),
                     source_type,
                     source,
+                    stop_reason: None,
                 },
             );
         }
@@ -1261,6 +1300,15 @@ impl TorrentTaskManager {
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), TorrentTaskStopError> {
+        self.stop_with_reason(id, TorrentTaskStopReason::UserStopped)
+            .await
+    }
+
+    async fn stop_with_reason(
+        &self,
+        id: &str,
+        reason: TorrentTaskStopReason,
+    ) -> Result<(), TorrentTaskStopError> {
         let (shutdown, checkpoint) = {
             let mut tasks = self.tasks.lock().await;
             let entry = tasks.get_mut(id).ok_or(TorrentTaskStopError::NotFound)?;
@@ -1279,7 +1327,13 @@ impl TorrentTaskManager {
                         TorrentTaskStopError::PendingStatePersistenceFailed(error.to_string())
                     })?;
                 }
+                if let Some(store) = &self.stop_reason_store {
+                    store.set(id, reason).await.map_err(|error| {
+                        TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string())
+                    })?;
+                }
                 entry.status = TorrentTaskStatus::Stopped;
+                entry.stop_reason = Some(reason);
                 let shutdown = entry.shutdown.clone();
                 drop(tasks);
                 return shutdown
@@ -1300,7 +1354,13 @@ impl TorrentTaskManager {
                     TorrentTaskCheckpoint::V2(Arc::clone(shared_state))
                 }
             };
+            if let Some(store) = &self.stop_reason_store {
+                store.set(id, reason).await.map_err(|error| {
+                    TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string())
+                })?;
+            }
             entry.status = TorrentTaskStatus::Stopping;
+            entry.stop_reason = Some(reason);
             (entry.shutdown.clone(), checkpoint)
         };
         let persistence_result = match checkpoint {
@@ -1335,6 +1395,19 @@ impl TorrentTaskManager {
     }
 
     pub async fn stop_all(&self) -> Vec<(String, TorrentTaskStopError)> {
+        self.stop_all_with_reason(TorrentTaskStopReason::UserStopped)
+            .await
+    }
+
+    pub async fn stop_all_for_service_shutdown(&self) -> Vec<(String, TorrentTaskStopError)> {
+        self.stop_all_with_reason(TorrentTaskStopReason::ServiceShutdown)
+            .await
+    }
+
+    async fn stop_all_with_reason(
+        &self,
+        reason: TorrentTaskStopReason,
+    ) -> Vec<(String, TorrentTaskStopError)> {
         let mut ids = {
             let tasks = self.tasks.lock().await;
             tasks
@@ -1353,13 +1426,21 @@ impl TorrentTaskManager {
         ids.sort();
         let mut errors = Vec::new();
         for id in ids {
-            if let Err(error) = self.stop(&id).await
+            if let Err(error) = self.stop_with_reason(&id, reason).await
                 && error != TorrentTaskStopError::NotRunning
             {
                 errors.push((id, error));
             }
         }
         errors
+    }
+
+    pub async fn stop_reason(&self, id: &str) -> Option<TorrentTaskStopReason> {
+        self.tasks
+            .lock()
+            .await
+            .get(id)
+            .and_then(|entry| entry.stop_reason)
     }
 
     pub async fn wait_for_all_terminal(&self) {
@@ -1396,6 +1477,11 @@ impl TorrentTaskManager {
         if let Some(store) = &self.pending_store {
             store.remove(id).await.map_err(|error| {
                 TorrentTaskRemoveError::PendingStatePersistenceFailed(error.to_string())
+            })?;
+        }
+        if let Some(store) = &self.stop_reason_store {
+            store.remove(id).await.map_err(|error| {
+                TorrentTaskRemoveError::StopReasonPersistenceFailed(error.to_string())
             })?;
         }
         if let TorrentTaskState::V2(shared_state) = &entry.state {
@@ -1456,7 +1542,18 @@ impl TorrentTaskManager {
             None => self.start_torrent(source, download_directory).await,
         };
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if let Some(store) = &self.stop_reason_store {
+                    store
+                        .remove(id)
+                        .await
+                        .map_err(|error| TorrentTaskRestartError::StartFailed(error.to_string()))?;
+                }
+                if let Some(entry) = self.tasks.lock().await.get_mut(id) {
+                    entry.stop_reason = None;
+                }
+                Ok(())
+            }
             Err(error) => {
                 if let Some(entry) = removed_pending {
                     self.tasks
@@ -1499,8 +1596,35 @@ impl TorrentTaskManager {
         errors
     }
 
+    pub async fn restart_interrupted(
+        &self,
+        download_directory: PathBuf,
+    ) -> Vec<(String, TorrentTaskRestartError)> {
+        let mut ids = {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.status == TorrentTaskStatus::Stopped
+                        && entry.stop_reason == Some(TorrentTaskStopReason::ServiceShutdown)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        ids.sort();
+        let mut errors = Vec::new();
+        for id in ids {
+            if let Err(error) = self.restart(&id, download_directory.clone()).await
+                && error != TorrentTaskRestartError::Active
+            {
+                errors.push((id, error));
+            }
+        }
+        errors
+    }
+
     pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
-        let (status, state, started_at, source_type) = {
+        let (status, state, started_at, source_type, stop_reason) = {
             let tasks = self.tasks.lock().await;
             let entry = tasks.get(id)?;
             (
@@ -1508,9 +1632,20 @@ impl TorrentTaskManager {
                 entry.state.clone(),
                 entry.started_at,
                 entry.source_type,
+                entry.stop_reason,
             )
         };
-        Some(task_snapshot(id.to_owned(), status, state, started_at, source_type).await)
+        Some(
+            task_snapshot(
+                id.to_owned(),
+                status,
+                state,
+                started_at,
+                source_type,
+                stop_reason,
+            )
+            .await,
+        )
     }
 
     pub async fn shared_state(&self, id: &str) -> Option<Arc<Mutex<SharedDownloadState>>> {
@@ -1549,14 +1684,16 @@ impl TorrentTaskManager {
                         entry.state.clone(),
                         entry.started_at,
                         entry.source_type,
+                        entry.stop_reason,
                     )
                 })
                 .collect::<Vec<_>>()
         };
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let mut snapshots = Vec::with_capacity(entries.len());
-        for (id, status, state, started_at, source_type) in entries {
-            snapshots.push(task_snapshot(id, status, state, started_at, source_type).await);
+        for (id, status, state, started_at, source_type, stop_reason) in entries {
+            snapshots
+                .push(task_snapshot(id, status, state, started_at, source_type, stop_reason).await);
         }
         snapshots
     }
@@ -1587,6 +1724,7 @@ async fn task_snapshot(
     state: TorrentTaskState,
     started_at: u64,
     source_type: TorrentTaskSourceType,
+    stop_reason: Option<TorrentTaskStopReason>,
 ) -> TorrentTaskSnapshot {
     match state {
         TorrentTaskState::PendingMetadata { name, .. } => TorrentTaskSnapshot {
@@ -1605,6 +1743,7 @@ async fn task_snapshot(
             verified_pieces: 0,
             selected_pieces: 0,
             connected_peers: 0,
+            stop_reason,
             piece_size: 0,
             file_count: 0,
             private: false,
@@ -1640,6 +1779,7 @@ async fn task_snapshot(
                 &file.selected_pieces,
                 &file.verified_pieces,
                 shared_state.active_peer_count(),
+                stop_reason,
                 file.metainfo.info.piece_length as u64,
                 match &file.metainfo.info.file_info {
                     crate::metainfo::MetainfoFile::File(_) => 1,
@@ -1719,6 +1859,7 @@ async fn task_snapshot(
                 &file.selected_pieces,
                 &file.verified_pieces,
                 shared_state.active_peer_count(),
+                stop_reason,
                 file.metainfo.info.piece_length,
                 file.metainfo.info.files.len(),
                 file.metainfo.private,
@@ -1780,6 +1921,7 @@ fn task_snapshot_from_parts(
     selected: &[bool],
     verified: &[bool],
     connected_peers: usize,
+    stop_reason: Option<TorrentTaskStopReason>,
     piece_size: u64,
     file_count: usize,
     private: bool,
@@ -1807,6 +1949,7 @@ fn task_snapshot_from_parts(
         verified_pieces,
         selected_pieces,
         connected_peers,
+        stop_reason,
         piece_size,
         file_count,
         private,
@@ -2556,6 +2699,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_interrupted_selects_only_service_shutdown_tasks() {
+        let manager = TorrentTaskManager::new();
+        let directory = tempdir().unwrap();
+        for id in ["user", "shutdown", "unknown"] {
+            manager
+                .restore_stopped(
+                    id.to_owned(),
+                    file_manager(id),
+                    directory
+                        .path()
+                        .join(format!("missing-{id}.torrent"))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let mut tasks = manager.tasks.lock().await;
+            tasks.get_mut("user").unwrap().stop_reason = Some(TorrentTaskStopReason::UserStopped);
+            tasks.get_mut("shutdown").unwrap().stop_reason =
+                Some(TorrentTaskStopReason::ServiceShutdown);
+        }
+
+        let errors = manager
+            .restart_interrupted(directory.path().to_path_buf())
+            .await;
+
+        assert_eq!(
+            errors.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["shutdown"]
+        );
+        assert_eq!(
+            manager.get("user").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        assert_eq!(
+            manager.get("unknown").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_start_restarts_a_pending_task_interrupted_by_service_shutdown() {
+        let directory = tempdir().unwrap();
+        let source = "/missing/interrupted.torrent".to_owned();
+        let (id, name, source_type) = pending_source_identity(&source).unwrap();
+        let first = TorrentTaskManager::with_pending_task_store(directory.path());
+        first
+            .add_pending_with(
+                id.clone(),
+                name,
+                source_type,
+                None,
+                source,
+                None,
+                |_, _, _| async { std::future::pending().await },
+            )
+            .await
+            .unwrap();
+        assert!(first.stop_all_for_service_shutdown().await.is_empty());
+        assert_eq!(
+            first.stop_reason(&id).await,
+            Some(TorrentTaskStopReason::ServiceShutdown)
+        );
+        drop(first);
+
+        let restarted = TorrentTaskManager::with_pending_task_store(directory.path());
+        assert_eq!(restarted.restore_pending_tasks().await.unwrap(), 1);
+        assert!(
+            restarted
+                .restart_interrupted(directory.path().to_path_buf())
+                .await
+                .is_empty()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if matches!(
+                    restarted.get(&id).await.map(|snapshot| snapshot.status),
+                    Some(TorrentTaskStatus::Failed { .. })
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(restarted.stop_reason(&id).await, None);
+    }
+
+    #[tokio::test]
     async fn restored_task_is_visible_as_stopped_with_a_managed_source_type() {
         let manager = TorrentTaskManager::new();
         manager
@@ -2805,6 +3040,78 @@ mod tests {
                 .await
                 .iter()
                 .all(|task| task.status == TorrentTaskStatus::Stopped)
+        );
+        assert_eq!(
+            manager.stop_reason("first").await,
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+    }
+
+    #[tokio::test]
+    async fn service_shutdown_records_a_distinct_stop_reason() {
+        let manager = TorrentTaskManager::new();
+        manager
+            .start(
+                "task".to_owned(),
+                file_manager("task"),
+                |_, shutdown| async move {
+                    let mut shutdown = shutdown.subscribe();
+                    if !*shutdown.borrow() {
+                        shutdown
+                            .changed()
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        manager.wait_for_all_terminal().await;
+        assert_eq!(
+            manager.stop_reason("task").await,
+            Some(TorrentTaskStopReason::ServiceShutdown)
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_v1_and_v2_tasks_recover_persisted_stop_reasons() {
+        let directory = tempdir().unwrap();
+        let store = TaskStopReasonStore::new(directory.path());
+        store
+            .set("v1", TorrentTaskStopReason::UserStopped)
+            .await
+            .unwrap();
+        let v2 = v2_file_manager(directory.path().to_path_buf());
+        let v2_id = v2.file().id.clone();
+        store
+            .set(&v2_id, TorrentTaskStopReason::ServiceShutdown)
+            .await
+            .unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+
+        manager
+            .restore_stopped(
+                "v1".to_owned(),
+                file_manager("v1"),
+                "/tmp/v1.torrent".to_owned(),
+            )
+            .await
+            .unwrap();
+        manager
+            .restore_v2_stopped(v2_id.clone(), v2, "/tmp/v2.torrent".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            manager.stop_reason("v1").await,
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+        assert_eq!(
+            manager.stop_reason(&v2_id).await,
+            Some(TorrentTaskStopReason::ServiceShutdown)
         );
     }
 
@@ -3531,6 +3838,17 @@ mod tests {
         assert_eq!(
             store.load().await.unwrap()[&id].state,
             SavedPendingTaskStatus::Stopped
+        );
+        assert_eq!(
+            manager.stop_reason(&id).await,
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+
+        let restored = TorrentTaskManager::with_pending_task_store(directory.path());
+        assert_eq!(restored.restore_pending_tasks().await.unwrap(), 1);
+        assert_eq!(
+            restored.stop_reason(&id).await,
+            Some(TorrentTaskStopReason::UserStopped)
         );
     }
 

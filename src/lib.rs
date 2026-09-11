@@ -15,6 +15,7 @@ pub mod nat;
 pub mod peer;
 pub mod pending_task_store;
 pub mod task_manager;
+pub mod task_stop_store;
 pub mod torrent_runner;
 pub mod tracker;
 pub mod utp;

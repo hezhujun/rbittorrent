@@ -5,9 +5,15 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-#[derive(Deserialize, Serialize)]
-struct SavedPublicTrackers {
-    trackers: Vec<String>,
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) struct ServiceSettings {
+    pub(crate) trackers: Vec<String>,
+    #[serde(default = "default_auto_resume_interrupted")]
+    pub(crate) auto_resume_interrupted: bool,
+}
+
+fn default_auto_resume_interrupted() -> bool {
+    true
 }
 
 #[derive(Clone)]
@@ -24,22 +30,32 @@ impl PublicTrackerSettings {
         }
     }
 
-    pub(crate) async fn load(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    pub(crate) async fn load(&self) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
         let _guard = self.lock.lock().await;
         let bytes = match tokio::fs::read(&self.path).await {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ServiceSettings {
+                    trackers: Vec::new(),
+                    auto_resume_interrupted: true,
+                });
+            }
             Err(error) => return Err(error.into()),
         };
-        let saved: SavedPublicTrackers = serde_json::from_slice(&bytes)?;
-        normalize(saved.trackers)
+        let mut saved: ServiceSettings = serde_json::from_slice(&bytes)?;
+        saved.trackers = normalize(saved.trackers)?;
+        Ok(saved)
     }
 
     pub(crate) async fn save(
         &self,
         trackers: Vec<String>,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let trackers = normalize(trackers)?;
+        auto_resume_interrupted: bool,
+    ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
+        let settings = ServiceSettings {
+            trackers: normalize(trackers)?,
+            auto_resume_interrupted,
+        };
         let _guard = self.lock.lock().await;
         let parent = self.path.parent().unwrap();
         tokio::fs::create_dir_all(parent).await?;
@@ -53,10 +69,8 @@ impl PublicTrackerSettings {
         options.mode(0o600);
         let mut file = options.open(&temporary).await?;
         let result = async {
-            file.write_all(&serde_json::to_vec_pretty(&SavedPublicTrackers {
-                trackers: trackers.clone(),
-            })?)
-            .await?;
+            file.write_all(&serde_json::to_vec_pretty(&settings)?)
+                .await?;
             file.flush().await?;
             file.sync_data().await?;
             drop(file);
@@ -67,7 +81,7 @@ impl PublicTrackerSettings {
             let _ = tokio::fs::remove_file(&temporary).await;
         }
         result?;
-        Ok(trackers)
+        Ok(settings)
     }
 }
 
@@ -102,7 +116,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let settings = PublicTrackerSettings::new(root.path());
 
-        assert!(settings.load().await.unwrap().is_empty());
+        assert_eq!(
+            settings.load().await.unwrap(),
+            ServiceSettings {
+                trackers: Vec::new(),
+                auto_resume_interrupted: true
+            }
+        );
     }
 
     #[tokio::test]
@@ -111,22 +131,26 @@ mod tests {
         let settings = PublicTrackerSettings::new(root.path());
 
         let saved = settings
-            .save(vec![
-                " https://tracker.example/announce ".to_owned(),
-                String::new(),
-                "udp://tracker.example:6969/announce".to_owned(),
-                "https://tracker.example/announce".to_owned(),
-            ])
+            .save(
+                vec![
+                    " https://tracker.example/announce ".to_owned(),
+                    String::new(),
+                    "udp://tracker.example:6969/announce".to_owned(),
+                    "https://tracker.example/announce".to_owned(),
+                ],
+                false,
+            )
             .await
             .unwrap();
 
         assert_eq!(
-            saved,
+            saved.trackers,
             vec![
                 "https://tracker.example/announce",
                 "udp://tracker.example:6969/announce"
             ]
         );
+        assert!(!saved.auto_resume_interrupted);
         assert_eq!(settings.load().await.unwrap(), saved);
 
         #[cfg(unix)]
@@ -147,19 +171,36 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let settings = PublicTrackerSettings::new(root.path());
         settings
-            .save(vec!["https://tracker.example/announce".to_owned()])
+            .save(vec!["https://tracker.example/announce".to_owned()], true)
             .await
             .unwrap();
 
         assert!(
             settings
-                .save(vec!["file:///tmp/not-a-tracker".to_owned()])
+                .save(vec!["file:///tmp/not-a-tracker".to_owned()], false)
                 .await
                 .is_err()
         );
         assert_eq!(
-            settings.load().await.unwrap(),
+            settings.load().await.unwrap().trackers,
             vec!["https://tracker.example/announce"]
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_tracker_file_defaults_auto_resume_to_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = PublicTrackerSettings::new(root.path());
+        tokio::fs::create_dir_all(settings.path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &settings.path,
+            br#"{"trackers":["https://tracker.example/announce"]}"#,
+        )
+        .await
+        .unwrap();
+
+        assert!(settings.load().await.unwrap().auto_resume_interrupted);
     }
 }

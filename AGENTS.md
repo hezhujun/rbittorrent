@@ -89,6 +89,8 @@ Web 的 peer 数只表示已完成握手且当前仍存活的 session，不得�
 
 Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换最多 256 个经过校验、去重的 HTTP(S)/UDP endpoint。Manager 在每次新准备或 Restart 后读取当前设置，为每个公开 torrent 注入最高优先级公共 tier，确保任务主动使用公共 Tracker寻找 peer；公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更不热改已经运行的 tracker lifecycle。
 
+任务停止原因由 Manager 区分为 `user_stopped` 与 `service_shutdown`，并以 owner-only 原子文件保存到统一下载根目录 `.rbittorrent/task-stop-reasons.json`。Web 的单项/批量 Stop 使用前者，service Ctrl-C graceful shutdown 使用后者；v1、v2 和 pending 任务冷启动恢复时必须重新关联原因，成功 Restart 或 Remove 后清除旧记录。默认启用的 `autoResumeInterrupted` 设置使 service 在完整恢复快照后只 Restart `stopped + service_shutdown` 任务；用户停止、未知旧记录、failed 和 completed 不得自动启动。
+
 状态筛选器显示的数量必须从完整任务快照派生，不受当前筛选、搜索词或排序影响；Active 数量与筛选规则一致，同时包含 running 和 stopping。该显示不得新增一份可漂移的 React 状态。
 
 任务行显示的有效完成字节与进度百分比必须复用同一套 `total - min(left, total)` 计算；`downloadedBytes` 是包含失败重试的累计网络流量，只能作为详情统计，不能作为有效完成量。列表 DTO 同时携带只统计用户选中集合的 `verifiedPieces/selectedPieces`，任务行直接显示该计数，让不足 1% 的大 torrent 也能呈现 piece 级推进。

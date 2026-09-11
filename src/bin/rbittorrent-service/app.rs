@@ -25,12 +25,14 @@ struct HealthResponse {
 struct SettingsResponse {
     download_directory: String,
     public_trackers: Vec<String>,
+    auto_resume_interrupted: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateSettingsRequest {
     public_trackers: Vec<String>,
+    auto_resume_interrupted: bool,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -98,6 +100,7 @@ async fn settings(State(state): State<AppState>) -> Json<SettingsResponse> {
     Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
         public_trackers: state.torrent_manager.public_trackers().await,
+        auto_resume_interrupted: *state.auto_resume_interrupted.read().await,
     })
 }
 
@@ -105,13 +108,14 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponse>, crate::error::ApiError> {
-    let trackers = state
-        .save_public_trackers(request.public_trackers)
+    let settings = state
+        .save_settings(request.public_trackers, request.auto_resume_interrupted)
         .await
         .map_err(|error| crate::error::ApiError::invalid_settings(error.to_string()))?;
     Ok(Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
-        public_trackers: trackers,
+        public_trackers: settings.trackers,
+        auto_resume_interrupted: settings.auto_resume_interrupted,
     }))
 }
 
@@ -242,7 +246,8 @@ mod tests {
                 "downloadDirectory": std::env::temp_dir()
                     .join("rbittorrent-service-tests")
                     .to_string_lossy(),
-                "publicTrackers": []
+                "publicTrackers": [],
+                "autoResumeInterrupted": true
             })
         );
     }
@@ -261,7 +266,7 @@ mod tests {
                     .uri("/api/v1/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"]}"#,
+                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"],"autoResumeInterrupted":false}"#,
                     ))
                     .unwrap(),
             )
@@ -281,7 +286,7 @@ mod tests {
             rbittorrent::task_manager::TorrentTaskManager::new(),
             directory.path().to_owned(),
         );
-        restarted.load_public_trackers().await.unwrap();
+        let restored_settings = restarted.load_settings().await.unwrap();
         assert_eq!(
             restarted.torrent_manager.public_trackers().await,
             vec![
@@ -289,6 +294,8 @@ mod tests {
                 "udp://tracker.example:6969/announce"
             ]
         );
+        assert!(!restored_settings.auto_resume_interrupted);
+        assert!(!*restarted.auto_resume_interrupted.read().await);
     }
 
     #[tokio::test]
@@ -300,7 +307,7 @@ mod tests {
                     .uri("/api/v1/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"publicTrackers":["file:///tmp/not-a-tracker"]}"#,
+                        r#"{"publicTrackers":["file:///tmp/not-a-tracker"],"autoResumeInterrupted":true}"#,
                     ))
                     .unwrap(),
             )

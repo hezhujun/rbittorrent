@@ -42,6 +42,7 @@ button,a { font:inherit; }
 .status-card__directory { display:grid; gap:4px; margin:12px 0 0; color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.08em; }
 .status-card__directory code { color:var(--ink); font-size:12px; font-weight:500; text-transform:none; letter-spacing:0; overflow-wrap:anywhere; }
 .tracker-settings { display:grid; gap:8px; margin-top:14px; }.tracker-settings label { display:grid; gap:6px; color:var(--muted); font-size:10px; }.tracker-settings textarea { width:100%; padding:9px; border:1px solid var(--line); border-radius:9px; color:var(--ink); background:rgba(12,17,16,.8); font:10px ui-monospace,SFMono-Regular,Menlo,monospace; resize:vertical; }.tracker-settings small { color:var(--muted); font-size:9px; }
+.tracker-settings .tracker-settings__toggle { display:flex; align-items:center; gap:8px; }.tracker-settings__toggle input { margin:0; accent-color:var(--accent); }
 .status-card__meta { display:flex; align-items:center; gap:12px; }
 .status-pill { display:flex; align-items:center; gap:7px; padding:8px 11px; border:1px solid var(--line); border-radius:999px; color:#c4c9c6; font:10px ui-monospace,SFMono-Regular,Menlo,monospace; text-transform:uppercase; }
 .status-pill i { width:6px; height:6px; border-radius:50%; background:var(--muted); }

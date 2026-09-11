@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::managed_sources::ManagedSourceRegistry;
-use crate::public_trackers::PublicTrackerSettings;
+use crate::public_trackers::{PublicTrackerSettings, ServiceSettings};
 use rbittorrent::{
     file_manager::{FileManager, RuntimeDataManager},
     metainfo::MetainfoDocument,
@@ -19,6 +19,7 @@ pub(crate) struct AppState {
     pub(crate) managed_sources: ManagedSourceRegistry,
     pub(crate) managed_task_lock: Arc<Mutex<()>>,
     pub(crate) public_trackers: PublicTrackerSettings,
+    pub(crate) auto_resume_interrupted: Arc<RwLock<bool>>,
 }
 
 impl AppState {
@@ -31,25 +32,35 @@ impl AppState {
             managed_sources,
             managed_task_lock: Arc::default(),
             public_trackers,
+            auto_resume_interrupted: Arc::new(RwLock::new(true)),
         }
     }
 
-    pub(crate) async fn load_public_trackers(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) async fn load_settings(
+        &self,
+    ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
+        let settings = self.public_trackers.load().await?;
         self.torrent_manager
-            .set_public_trackers(self.public_trackers.load().await?)
+            .set_public_trackers(settings.trackers.clone())
             .await;
-        Ok(())
+        *self.auto_resume_interrupted.write().await = settings.auto_resume_interrupted;
+        Ok(settings)
     }
 
-    pub(crate) async fn save_public_trackers(
+    pub(crate) async fn save_settings(
         &self,
         trackers: Vec<String>,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let trackers = self.public_trackers.save(trackers).await?;
+        auto_resume_interrupted: bool,
+    ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
+        let settings = self
+            .public_trackers
+            .save(trackers, auto_resume_interrupted)
+            .await?;
         self.torrent_manager
-            .set_public_trackers(trackers.clone())
+            .set_public_trackers(settings.trackers.clone())
             .await;
-        Ok(trackers)
+        *self.auto_resume_interrupted.write().await = settings.auto_resume_interrupted;
+        Ok(settings)
     }
 
     pub(crate) async fn cleanup_removed_managed_task(

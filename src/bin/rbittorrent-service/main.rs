@@ -15,12 +15,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let torrent_manager =
         rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(&download_directory);
     let state = state::AppState::new(torrent_manager.clone(), download_directory);
-    state.load_public_trackers().await?;
+    let settings = state.load_settings().await?;
     state.restore_managed_tasks().await?;
     torrent_manager
         .restore_pending_tasks()
         .await
         .map_err(std::io::Error::other)?;
+    if settings.auto_resume_interrupted {
+        for (id, error) in torrent_manager
+            .restart_interrupted(state.download_directory.clone())
+            .await
+        {
+            eprintln!("failed to restore interrupted torrent task {id}: {error}");
+        }
+    }
     state.managed_sources.cleanup_orphaned_uploads().await?;
     axum::serve(listener, app::router(state))
         .with_graceful_shutdown(shutdown_signal(torrent_manager))
@@ -30,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal(torrent_manager: rbittorrent::task_manager::TorrentTaskManager) {
     let _ = tokio::signal::ctrl_c().await;
-    for (id, error) in torrent_manager.stop_all().await {
+    for (id, error) in torrent_manager.stop_all_for_service_shutdown().await {
         eprintln!("failed to stop torrent task {id}: {error}");
     }
     if tokio::time::timeout(
