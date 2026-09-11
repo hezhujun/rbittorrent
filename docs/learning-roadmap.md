@@ -1277,3 +1277,5 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 建立 piece 组装 release 基准并消除完成时的第二次全 piece copy：`PieceAssembler` 预分配精确长度的连续缓冲，首次收到 block 时按 `begin` 直接写入，重复 block 仍幂等忽略；完成后 `take_assembled_piece` 将所有权移交给哈希/落盘路径。1 MiB 中位由旧实现约 59.62 µs / 16.38 GiB/s 降至 34.64 µs / 28.19 GiB/s，4 MiB 由约 444.79 µs / 8.78 GiB/s 降至 143.59 µs / 27.21 GiB/s。正常、重复、未完成和只能 take 一次均有回归覆盖。
 - [x] 完成 peer 读取缓冲分析：Tokio `read_buf` 面对空 `Vec` 会从小容量逐步扩容，而生产流量最常见帧是 `4-byte length + 9-byte Piece header + 16 KiB block`。`PeerSession` 现在一次预留 16,397 bytes，但以 `max_message_length + 4` 为上限；小消息限制不会过度分配，大 bitfield/扩展帧仍按需增长。容量边界有直接单测，wire 解析与限制语义不变。
 - [x] 完成本轮性能分析收尾：四组 Criterion 基准统一复跑，MSE、Piece codec、v1/v2 哈希和 piece 组装均有可重复护栏；BEP 03 真实 loopback 下载及 50 个 v2 定向测试通过。完整串行回归为 981 个 lib、18 个 CLI 和 45 个默认集成测试，共 1044 个通过、8 个外部实战 ignored。首轮中 magnet resume 用例超时，单独复跑和第二轮完整回归均通过，与本轮数据路径改动无稳定关联。性能事项至此闭环；多 peer 并行、rarest-first 和 endgame 作为会改变调度行为的后续功能，不混入本轮等价优化。
+
+- [x] Web 页面改为紧凑管理后台：移除顶部宣传标题与底部功能介绍，采用深色侧栏、浅色面板、连续任务行；首屏展示添加入口和任务，服务设置移至下方，保留窄屏导航。78 个前端测试、lint、typecheck 与生产 build 通过。

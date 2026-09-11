@@ -158,3 +158,5 @@ Web 与 service 的真实代理闭环使用 `tools/web-service-smoke.sh`。它�
 Web service 的 DHT discovery 独立于下载任务：常驻 runtime 注入 Manager，生产 IPv4/IPv6 get_peers 只提供原始 20-byte key，announce_peer 必须通过 token 校验并遵守 implied_port 才提供候选；不得将 get_peers 查询者当作下载 peer。观察通道为有界且非阻塞，不能在 DHT actor 内执行数据库 I/O。目录保存在下载根目录 `.rbittorrent/discovery.sqlite`，单连接通过阻塞线程访问、事务去重和保存原始 info；数据库必须 owner-only，损坏不得覆盖。采集器最多并发 4 个 hash/8 个 metadata 连接，每 hash 30 秒，metadata 4 MiB 上限；复用 uTP 优先/TCP 回退 connector，只收集 metadata，不创建 payload、不对收集的 hash 宣告拥有内容。已知 private 不采集，补齐后发现 private 必须从公开目录排除。第一版仅支持 v1 补齐，未解析 DHT key 不得伪装为已验证 v1。Web Discovery 的观察次数不是 swarm 规模；失败保留快照，禁用 mutation 并自动重连，文件详情懒加载。Add download 必须复用受管上传源与 Manager，Pause collection 持久化并取消在途采集，停止采集不关闭 DHT 协议服务。
 
 运行时添加 DHT node 使用 `POST /api/v1/discovery/nodes`，JSON 地址必须带 UDP 端口。DNS 和 find_node 验证共享 8 秒预算，全服务最多并发 4 次；复用现有 runtime 的事务/来源校验，只有响应节点确实保留在路由表中才报告成功，不直接信任响应附带的未验证 nodes。Web 应显示验证中与结构化失败，空输入/离线/在途 mutation 禁止重复提交；节点只进入当前运行的路由表，不隐式保存为启动 bootstrap。
+
+Web 采用紧凑管理工作区布局：首屏直接展示添加入口与任务列表，不再展示宣传标题或底部功能介绍；服务设置位于任务与发现面板之后，窄屏保留分区导航。
