@@ -48,7 +48,36 @@ impl SharedUtpService {
         receive_window: u32,
     ) -> std::io::Result<Self> {
         let socket = Arc::new(UdpSocket::bind(address).await?);
-        let (listener, mut incoming, listener_task) = spawn_utp_listener(Arc::clone(&socket));
+        Self::with_inbound_router(socket, None, router, handshake_timeout, receive_window)
+    }
+
+    pub(crate) fn from_shared_udp_with_inbound_router(
+        endpoint: Arc<crate::shared_udp::SharedUdp>,
+        router: InboundPeerRouter,
+        handshake_timeout: Duration,
+        receive_window: u32,
+    ) -> std::io::Result<Self> {
+        let input = endpoint.subscribe(crate::shared_udp::Protocol::Utp)?;
+        Self::with_inbound_router(
+            endpoint.socket(),
+            Some(input),
+            router,
+            handshake_timeout,
+            receive_window,
+        )
+    }
+
+    fn with_inbound_router(
+        socket: Arc<UdpSocket>,
+        input: Option<crate::shared_udp::DatagramReceiver>,
+        router: InboundPeerRouter,
+        handshake_timeout: Duration,
+        receive_window: u32,
+    ) -> std::io::Result<Self> {
+        let (listener, mut incoming, listener_task) = match input {
+            Some(input) => crate::utp::spawn_utp_listener_shared(input),
+            None => spawn_utp_listener(Arc::clone(&socket)),
+        };
         drop(listener_task);
         let service = Self {
             inner: Arc::new(SharedUtpServiceInner { socket, listener }),

@@ -30,6 +30,7 @@ use super::transaction::TransactionManager;
 
 #[derive(Debug, Clone)]
 pub struct DhtRuntimeHandle {
+    udp_endpoints: Vec<std::sync::Weak<crate::shared_udp::SharedUdp>>,
     observations: broadcast::Sender<DhtObservation>,
     requests: mpsc::Sender<RuntimeRequest>,
     seeds: Arc<Vec<CompactNode>>,
@@ -278,6 +279,16 @@ pub fn classify_incoming_datagram<A: Into<SocketAddr>>(
 }
 
 impl DhtRuntimeHandle {
+    pub(crate) fn shared_udp(
+        &self,
+        address: SocketAddr,
+    ) -> Option<Arc<crate::shared_udp::SharedUdp>> {
+        self.udp_endpoints
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|endpoint| endpoint.socket().local_addr().ok() == Some(address))
+    }
+
     pub fn is_closed(&self) -> bool {
         self.requests.is_closed()
     }
@@ -1107,6 +1118,21 @@ fn spawn_dht_runtime_with_sockets(
             SocketAddr::V4(_) => panic!("BEP 32 runtime requires an IPv6 UDP socket"),
         }
     });
+    let endpoint = crate::shared_udp::SharedUdp::new(socket);
+    let mut datagrams = endpoint
+        .subscribe(crate::shared_udp::Protocol::Dht)
+        .unwrap();
+    let socket = endpoint.socket();
+    let mut udp_endpoints = vec![Arc::downgrade(&endpoint)];
+    let mut datagrams6 = socket6.map(|socket| {
+        let endpoint = crate::shared_udp::SharedUdp::new(socket);
+        udp_endpoints.push(Arc::downgrade(&endpoint));
+        endpoint
+            .subscribe(crate::shared_udp::Protocol::Dht)
+            .unwrap()
+    });
+    let socket6 = datagrams6.as_ref().map(|input| input.endpoint.socket());
+    drop(endpoint);
     let (requests, mut receiver) = mpsc::channel::<RuntimeRequest>(16);
     let (observations, _) = broadcast::channel(1024);
     let event_sender = observations.clone();
@@ -1609,7 +1635,7 @@ fn spawn_dht_runtime_with_sockets(
                     }
                     maintenance_ticks += 1;
                 }
-                received = socket.recv_from(&mut receive_buffer) => {
+                received = datagrams.recv_from(&mut receive_buffer) => {
                     let Ok((size, SocketAddr::V4(source))) = received else {
                         continue;
                     };
@@ -1728,7 +1754,7 @@ fn spawn_dht_runtime_with_sockets(
                         }
                     }
                 }
-                received = receive_optional_datagram(socket6.as_ref(), &mut receive_buffer6) => {
+                received = receive_optional_datagram(datagrams6.as_mut(), &mut receive_buffer6) => {
                     let Some((size, SocketAddr::V6(source))) = received else {
                         continue;
                     };
@@ -2002,6 +2028,7 @@ fn spawn_dht_runtime_with_sockets(
         }
     });
     let handle = DhtRuntimeHandle {
+        udp_endpoints,
         observations: observations.clone(),
         requests,
         seeds: handle_seeds,
@@ -2024,6 +2051,7 @@ fn spawn_dht_runtime_with_sockets(
             "bucket refresh interval must be positive"
         );
         let weak_requests = handle.requests.downgrade();
+        let driver_endpoints = handle.udp_endpoints.clone();
         let driver_seeds = handle.seeds.clone();
         let driver_seeds6 = handle.seeds6.clone();
         tokio::spawn(async move {
@@ -2036,6 +2064,7 @@ fn spawn_dht_runtime_with_sockets(
                     break;
                 };
                 let driver_handle = DhtRuntimeHandle {
+                    udp_endpoints: driver_endpoints.clone(),
                     observations: observations.clone(),
                     requests,
                     seeds: driver_seeds.clone(),
@@ -2165,7 +2194,7 @@ async fn wait_for_maintenance_tick(interval: &mut Option<Interval>) {
 }
 
 async fn receive_optional_datagram(
-    socket: Option<&UdpSocket>,
+    socket: Option<&mut crate::shared_udp::DatagramReceiver>,
     buffer: &mut [u8],
 ) -> Option<(usize, SocketAddr)> {
     match socket {

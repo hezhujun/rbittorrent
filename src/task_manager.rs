@@ -1180,11 +1180,19 @@ impl TorrentTaskManager {
         if let Some(listener) = peer_listener.as_ref() {
             return Ok(listener.clone());
         }
+        let (ip, ports) = match &self.dht_runtime {
+            Some(runtime) => {
+                let address = runtime.local_address();
+                ((*address.ip()).into(), vec![address.port()])
+            }
+            None => (
+                std::net::Ipv4Addr::UNSPECIFIED.into(),
+                vec![6881, 6882, 6883, 0],
+            ),
+        };
         let listener = crate::peer::session::SharedPeerListener::bind(
-            "0.0.0.0"
-                .parse()
-                .map_err(|error| format!("invalid peer listener IP: {error}"))?,
-            &[6881, 6882, 6883, 0],
+            ip,
+            &ports,
             std::time::Duration::from_secs(15),
         )
         .await
@@ -1223,13 +1231,26 @@ impl TorrentTaskManager {
         let listener_address = peer_listener
             .local_addr()
             .map_err(|error| format!("failed to read peer listener address: {error}"))?;
-        let service = SharedUtpService::bind_with_inbound_router(
-            listener_address,
-            peer_listener.router(),
-            peer_listener.handshake_timeout(),
-            1024 * 1024,
-        )
-        .await
+        let service = if let Some(endpoint) = self
+            .dht_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.shared_udp(listener_address))
+        {
+            SharedUtpService::from_shared_udp_with_inbound_router(
+                endpoint,
+                peer_listener.router(),
+                peer_listener.handshake_timeout(),
+                1024 * 1024,
+            )
+        } else {
+            SharedUtpService::bind_with_inbound_router(
+                listener_address,
+                peer_listener.router(),
+                peer_listener.handshake_timeout(),
+                1024 * 1024,
+            )
+            .await
+        }
         .map_err(|error| format!("failed to bind shared uTP service: {error}"))?;
         *utp_service = Some(service.clone());
         Ok(service)
@@ -2394,6 +2415,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manager_dht_and_utp_share_udp_port() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let (runtime, runtime_task) = crate::dht::runtime::spawn_dht_runtime(
+            socket,
+            [7; 20],
+            vec![],
+            std::time::Duration::from_secs(1),
+        );
+        let manager = TorrentTaskManager::with_dht_runtime(runtime.clone());
+        let peer_listener = manager.peer_listener().await.unwrap();
+        let mut routed = peer_listener.register([0x44; 20], 1).await.unwrap();
+        let utp_service = manager.utp_service(&peer_listener).await.unwrap();
+        assert_eq!(
+            utp_service.local_addr().unwrap().port(),
+            peer_listener.local_addr().unwrap().port()
+        );
+        assert_eq!(utp_service.local_addr().unwrap(), address);
+        assert_eq!(peer_listener.local_addr().unwrap(), address);
+        let remote_dht = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (remote_runtime, remote_task) = crate::dht::runtime::spawn_dht_runtime(
+            remote_dht,
+            [8; 20],
+            vec![],
+            std::time::Duration::from_secs(1),
+        );
+        let ping_runtime = remote_runtime.clone();
+        let ping = tokio::spawn(async move {
+            for _ in 0..8 {
+                ping_runtime
+                    .ping(address.to_string().parse().unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+        let client_socket = Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let (client_listener, client_incoming, client_listener_task) =
+            crate::utp::spawn_utp_listener(Arc::clone(&client_socket));
+        drop(client_incoming);
+        let utp_address = std::net::SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            utp_service.local_addr().unwrap().port(),
+        );
+        let mut stream = crate::utp::connect_stream_via_listener(
+            Arc::clone(&client_socket),
+            client_listener.clone(),
+            utp_address,
+            4096,
+        )
+        .await
+        .unwrap();
+        let handshake = crate::peer::handshake::Handshake {
+            reserved: [0; 8],
+            info_hash: [0x44; 20],
+            peer_id: *b"-RB0001-REMOTE-PEER1",
+        };
+        handshake.write_to(&mut stream).await.unwrap();
+
+        let inbound = tokio::time::timeout(std::time::Duration::from_secs(1), routed.recv())
+            .await
+            .expect("shared uTP listener did not route inbound handshake")
+            .unwrap();
+        assert_eq!(inbound.handshake, handshake);
+        assert!(matches!(
+            inbound.stream,
+            crate::peer::transport::PeerTransport::Utp(_)
+        ));
+
+        ping.await.unwrap();
+        runtime.shutdown().await;
+        runtime_task.await.unwrap();
+        // DHT stopping must not stop the shared uTP receive owner.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream.write_all(b"still alive").await.unwrap();
+        let mut inbound = inbound;
+        let mut payload = [0; 11];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            inbound.stream.read_exact(&mut payload),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&payload, b"still alive");
+        remote_runtime.shutdown().await;
+        remote_task.await.unwrap();
+        drop(inbound);
+        drop(stream);
+        tokio::task::yield_now().await;
+        client_listener.shutdown().await.unwrap();
+        client_listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn manager_shared_ipv6_utp_service_routes_inbound_peer_by_info_hash() {
         let peer_listener = crate::peer::session::SharedPeerListener::bind(
             std::net::Ipv6Addr::LOCALHOST.into(),
@@ -2447,6 +2566,84 @@ mod tests {
             crate::peer::transport::PeerTransport::Utp(_)
         ));
 
+        drop(stream);
+        tokio::task::yield_now().await;
+        client_listener.shutdown().await.unwrap();
+        client_listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_dht_and_utp_share_ipv6_udp_port() {
+        let peer_listener = crate::peer::session::SharedPeerListener::bind(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            &[0],
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket6 = tokio::net::UdpSocket::bind(peer_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (runtime, task) = crate::dht::runtime::spawn_dht_runtime_with_ipv6(
+            socket,
+            socket6,
+            [7; 20],
+            vec![],
+            std::time::Duration::from_secs(1),
+        );
+        let manager = TorrentTaskManager::with_peer_listener(peer_listener.clone())
+            .using_dht_runtime(runtime.clone());
+        let mut routed = peer_listener.register([0x66; 20], 1).await.unwrap();
+        let utp_service = manager.utp_service(&peer_listener).await.unwrap();
+        assert_eq!(
+            utp_service.local_addr().unwrap().port(),
+            peer_listener.local_addr().unwrap().port()
+        );
+        assert!(utp_service.local_addr().unwrap().is_ipv6());
+        let client_socket = Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let (client_listener, client_incoming, client_listener_task) =
+            crate::utp::spawn_utp_listener(Arc::clone(&client_socket));
+        drop(client_incoming);
+        let utp_address = std::net::SocketAddr::new(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            utp_service.local_addr().unwrap().port(),
+        );
+        let mut stream = crate::utp::connect_stream_via_listener(
+            Arc::clone(&client_socket),
+            client_listener.clone(),
+            utp_address,
+            4096,
+        )
+        .await
+        .unwrap();
+        let handshake = crate::peer::handshake::Handshake {
+            reserved: [0; 8],
+            info_hash: [0x66; 20],
+            peer_id: *b"-RB0001-IPV6--PEER1X",
+        };
+        handshake.write_to(&mut stream).await.unwrap();
+
+        let inbound = tokio::time::timeout(std::time::Duration::from_secs(1), routed.recv())
+            .await
+            .expect("shared IPv6 uTP listener did not route inbound handshake")
+            .unwrap();
+        assert_eq!(inbound.handshake, handshake);
+        assert!(matches!(
+            inbound.stream,
+            crate::peer::transport::PeerTransport::Utp(_)
+        ));
+
+        runtime
+            .ping6(runtime.local_address6().unwrap())
+            .await
+            .unwrap();
+        runtime.shutdown().await;
+        task.await.unwrap();
         drop(stream);
         tokio::task::yield_now().await;
         client_listener.shutdown().await.unwrap();

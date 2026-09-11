@@ -160,3 +160,7 @@ Web service 的 DHT discovery 独立于下载任务：常驻 runtime 注入 Mana
 运行时添加 DHT node 使用 `POST /api/v1/discovery/nodes`，JSON 地址必须带 UDP 端口。DNS 和 find_node 验证共享 8 秒预算，全服务最多并发 4 次；复用现有 runtime 的事务/来源校验，只有响应节点确实保留在路由表中才报告成功，不直接信任响应附带的未验证 nodes。Web 应显示验证中与结构化失败，空输入/离线/在途 mutation 禁止重复提交；节点只进入当前运行的路由表，不隐式保存为启动 bootstrap。
 
 Web 采用紧凑管理工作区布局：首屏直接展示添加入口与任务列表，不再展示宣传标题或底部功能介绍；服务设置位于任务与发现面板之后，窄屏保留分区导航。
+
+DHT runtime 与任务管理器的 uTP 在地址和端口一致时必须共用一个 UDP 接收 owner，通过各 256 项有界队列分发；队列满时丢弃该协议数据报，不能阻塞另一协议。DHT handle 仅弱引用共享入口，协议停止不得关闭仍被另一协议使用的入口；最后一个消费者退出后释放 socket。Manager 有 DHT runtime 时，默认 TCP listener 使用其实际 IPv4 地址和端口，不递增回退；UDP Tracker 暂保留独立客户端 socket。
+
+UDP 接收入口变更须运行独立集成测试 `cargo test --test udp_port_sharing_test`，同时覆盖 IPv4/IPv6 共享和不同端口模式的真实 KRPC/uTP 下载及端口释放；fixture 使用 pure-v2 Manager 入口以免依赖 LSD 组播环境。

@@ -649,6 +649,24 @@ mod tests {
         let _ = manager.stop_all_for_service_shutdown().await;
         dht.stop().await;
         assert!(dht.runtime_task.is_finished());
-        assert!(tokio::net::UdpSocket::bind(address).await.is_ok());
+        // DHT has stopped, but the manager still owns the shared uTP listener.
+        assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+        tokio::time::timeout(Duration::from_secs(5), manager.wait_for_all_terminal())
+            .await
+            .unwrap();
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match tokio::net::UdpSocket::bind(address).await {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("failed to rebind shared UDP port: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("last UDP consumer did not release its port");
     }
 }

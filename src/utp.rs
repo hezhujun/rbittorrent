@@ -1857,6 +1857,34 @@ fn spawn_utp_listener_with_capacity(
     mpsc::Receiver<UtpIncomingSyn>,
     JoinHandle<()>,
 ) {
+    spawn_utp_listener_with_input(socket, session_capacity, incoming_syn_capacity, None)
+}
+
+pub(crate) fn spawn_utp_listener_shared(
+    input: crate::shared_udp::DatagramReceiver,
+) -> (
+    UtpListenerHandle,
+    mpsc::Receiver<UtpIncomingSyn>,
+    JoinHandle<()>,
+) {
+    spawn_utp_listener_with_input(
+        input.endpoint.socket(),
+        UTP_SESSION_CHANNEL_CAPACITY,
+        UTP_INCOMING_SYN_CHANNEL_CAPACITY,
+        Some(input),
+    )
+}
+
+fn spawn_utp_listener_with_input(
+    socket: Arc<UdpSocket>,
+    session_capacity: usize,
+    incoming_syn_capacity: usize,
+    mut input: Option<crate::shared_udp::DatagramReceiver>,
+) -> (
+    UtpListenerHandle,
+    mpsc::Receiver<UtpIncomingSyn>,
+    JoinHandle<()>,
+) {
     let (commands, mut command_receiver) = mpsc::unbounded_channel();
     let (incoming_syn, incoming_receiver) = mpsc::channel(incoming_syn_capacity);
     let handle = UtpListenerHandle {
@@ -1930,7 +1958,12 @@ fn spawn_utp_listener_with_capacity(
                     }
                     None => break,
                 },
-                received = socket.recv_from(&mut buffer) => {
+                received = async {
+                    match input.as_mut() {
+                        Some(input) => input.recv_from(&mut buffer).await,
+                        None => socket.recv_from(&mut buffer).await,
+                    }
+                } => {
                     let Ok((length, remote)) = received else {
                         break;
                     };

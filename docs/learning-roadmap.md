@@ -1279,3 +1279,11 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 完成本轮性能分析收尾：四组 Criterion 基准统一复跑，MSE、Piece codec、v1/v2 哈希和 piece 组装均有可重复护栏；BEP 03 真实 loopback 下载及 50 个 v2 定向测试通过。完整串行回归为 981 个 lib、18 个 CLI 和 45 个默认集成测试，共 1044 个通过、8 个外部实战 ignored。首轮中 magnet resume 用例超时，单独复跑和第二轮完整回归均通过，与本轮数据路径改动无稳定关联。性能事项至此闭环；多 peer 并行、rarest-first 和 endgame 作为会改变调度行为的后续功能，不混入本轮等价优化。
 
 - [x] Web 页面改为紧凑管理后台：移除顶部宣传标题与底部功能介绍，采用深色侧栏、浅色面板、连续任务行；首屏展示添加入口和任务，服务设置移至下方，保留窄屏导航。78 个前端测试、lint、typecheck 与生产 build 通过。
+
+### DHT / uTP 共用 UDP 端口
+
+- [x] 新增单接收 owner 的 UDP 分发入口，DHT 字典数据报交给 KRPC 校验，uTP 校验 wire packet 后交给既有 session demux；每协议 256 项有界队列，满队列不阻塞另一协议。
+- [x] Manager 使用 DHT 实际绑定地址和端口建立 TCP listener，并复用对应 IPv4/IPv6 UDP 入口运行 uTP；无 DHT runtime 的独立 uTP 路径继续可用。`--dht-listen 0.0.0.0:6881` 可让 service 的默认 peer listener 使用 TCP/UDP 6881；端口 0 则使用系统为 DHT 分配的实际端口。
+- [x] 本地回归覆盖 DHT/uTP 同时交互、IPv6 共用、DHT 停止后 uTP 继续传输、队列背压隔离及最后消费者释放端口。UDP Tracker 仍使用独立客户端 socket。
+
+- [x] 独立集成测试 `tests/udp_port_sharing_test.rs` 以公开 Manager API 和 pure-v2 runner 对照 IPv4/IPv6 的共享与分离 UDP 端口：每项真实 uTP 下载 64 KiB，在 block 请求间交错 KRPC ping 并核对响应源地址，完全停止 DHT 后继续提交最后一个 block，校验 verified 状态、payload 内容及两种模式的端口释放差异。4 项全部通过；运行命令为 `cargo test --test udp_port_sharing_test`，无需公网或 LSD 组播。
