@@ -4,6 +4,8 @@
 
 当前版本为学习路线完成基线 `0.1.0`。
 
+Linux 服务器的 API/DHT 常驻服务安装、升级和日志查看见 [systemd 部署说明](docs/deploy-systemd.md)。
+
 ## 已实现能力
 
 - BitTorrent v1 torrent 文件与 magnet URI 下载。
