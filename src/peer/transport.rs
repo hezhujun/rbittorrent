@@ -14,6 +14,67 @@ use crate::utp::{
     connect_stream_via_listener, registered_session_into_stream, spawn_utp_listener,
 };
 
+/// Reserve matching TCP/UDP sockets before starting either listener actor.
+/// Port zero gets a bounded retry because an ephemeral TCP port can be busy for UDP.
+pub async fn bind_peer_services_on_same_port(
+    ip: std::net::IpAddr,
+    candidate_ports: &[u16],
+    handshake_timeout: Duration,
+    receive_window: u32,
+) -> std::io::Result<(crate::peer::session::SharedPeerListener, SharedUtpService)> {
+    let mut last_error = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "peer services require at least one candidate port",
+    );
+    for &port in candidate_ports {
+        for _ in 0..if port == 0 { 8 } else { 1 } {
+            let address = SocketAddr::new(ip, port);
+            let tcp = match tokio::net::TcpListener::bind(address).await {
+                Ok(socket) => socket,
+                Err(error) => {
+                    let error = std::io::Error::new(
+                        error.kind(),
+                        format!("failed to bind TCP {address}: {error}"),
+                    );
+                    if error.kind() != std::io::ErrorKind::AddrInUse {
+                        return Err(error);
+                    }
+                    last_error = error;
+                    continue;
+                }
+            };
+            let address = tcp.local_addr()?;
+            let udp = match UdpSocket::bind(address).await {
+                Ok(socket) => socket,
+                Err(error) => {
+                    // No background actor owns TCP yet: release it synchronously.
+                    drop(tcp);
+                    let error = std::io::Error::new(
+                        error.kind(),
+                        format!("failed to bind UDP {address}: {error}"),
+                    );
+                    if error.kind() != std::io::ErrorKind::AddrInUse {
+                        return Err(error);
+                    }
+                    last_error = error;
+                    continue;
+                }
+            };
+            let listener =
+                crate::peer::session::SharedPeerListener::from_listener(tcp, handshake_timeout);
+            let service = SharedUtpService::with_inbound_router(
+                Arc::new(udp),
+                None,
+                listener.router(),
+                handshake_timeout,
+                receive_window,
+            )?;
+            return Ok((listener, service));
+        }
+    }
+    Err(last_error)
+}
+
 const UTP_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct SharedUtpServiceInner {

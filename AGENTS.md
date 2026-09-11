@@ -164,3 +164,9 @@ Web 采用紧凑管理工作区布局：首屏直接展示添加入口与任务�
 DHT runtime 与任务管理器的 uTP 在地址和端口一致时必须共用一个 UDP 接收 owner，通过各 256 项有界队列分发；队列满时丢弃该协议数据报，不能阻塞另一协议。DHT handle 仅弱引用共享入口，协议停止不得关闭仍被另一协议使用的入口；最后一个消费者退出后释放 socket。Manager 有 DHT runtime 时，默认 TCP listener 使用其实际 IPv4 地址和端口，不递增回退；UDP Tracker 暂保留独立客户端 socket。
 
 UDP 接收入口变更须运行独立集成测试 `cargo test --test udp_port_sharing_test`，同时覆盖 IPv4/IPv6 共享和不同端口模式的真实 KRPC/uTP 下载及端口释放；fixture 使用 pure-v2 Manager 入口以免依赖 LSD 组播环境。
+
+DHT discovery 诊断必须将本次 bootstrap 与当前路由证据分开：20 秒整体预算耗尽仍保留 DNS、入口查询与迭代阶段的目标、耗时和结果；bootstrap 不得覆盖或清空 worker 错误。Web 单独显示 IPv4/IPv6 good 节点总数及保留节点的最近响应时间，不把非空路由表或历史收录等同于当前联网。
+
+默认同号端口的 peer 启动必须按候选端口成对预留 TCP/UDP socket，两者均成功后才启动 listener actor；任一 AddrInUse 都先释放本次 socket 再尝试下一候选，随机端口重试有界，错误包含协议与地址。独立 prepare 和无 DHT Manager 复用同一入口。显式提供独立 TCP/uTP 服务时允许端口不同，不强制同号。已有 DHT runtime 的固定共享端口不得静默回退或重复绑定 UDP。
+
+CLI 集成测试若要断言 peer cache 的成功 peer ID/时间戳，必须在同一有界等待内确认 payload 内容和缓存条件，再结束子进程；不能以文件可读代替缓存已持久化。超时报告最近缓存内容或读取错误，子进程启用 kill_on_drop 防止断言失败后遗留进程。

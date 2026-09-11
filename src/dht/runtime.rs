@@ -124,7 +124,19 @@ pub struct BucketRefreshResult6 {
     pub lookup: FindNodeResult6,
 }
 
+/// Current routing evidence, not a guarantee of Internet connectivity.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct RoutingHealth {
+    pub good_nodes: usize,
+    /// Latest response among nodes still retained in either routing table.
+    pub last_response_at: Option<u64>,
+}
+
 enum RuntimeRequest {
+    RoutingHealth {
+        now_seconds: u64,
+        response: oneshot::Sender<RoutingHealth>,
+    },
     Shutdown,
     AnnounceToNode {
         info_hash: NodeId,
@@ -815,6 +827,20 @@ impl DhtRuntimeHandle {
         let (response, receiver) = oneshot::channel();
         self.requests
             .send(RuntimeRequest::PlanBucketRefreshes6 {
+                now_seconds,
+                response,
+            })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())
+    }
+
+    pub async fn routing_health_at(&self, now_seconds: u64) -> Result<RoutingHealth, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RoutingHealth {
                 now_seconds,
                 response,
             })
@@ -1579,6 +1605,16 @@ fn spawn_dht_runtime_with_sockets(
                         })
                         .collect();
                     let _ = response.send(seeds);
+                }
+                RuntimeRequest::RoutingHealth { now_seconds, response } => {
+                    let last_response_at = routing_table.buckets().iter().flat_map(|bucket| bucket.nodes())
+                        .filter_map(|node| node.last_responded_at)
+                        .chain(routing_table6.buckets().iter().flat_map(|bucket| bucket.nodes())
+                            .filter_map(|node| node.last_responded_at)).max();
+                    let _ = response.send(RoutingHealth {
+                        good_nodes: routing_table.good_nodes(now_seconds).len() + routing_table6.good_nodes(now_seconds).len(),
+                        last_response_at,
+                    });
                 }
                 RuntimeRequest::RoutingSnapshot {
                     now_seconds,
@@ -3224,6 +3260,16 @@ mod tests {
         handle.record_verified_node(later_id).await.unwrap();
         handle.record_verified_node(earlier_id).await.unwrap();
         let now = unix_time_seconds();
+
+        let health = handle.routing_health_at(now).await.unwrap();
+        assert_eq!(health.good_nodes, 2);
+        assert!(health.last_response_at.is_some());
+        let stale_health = handle
+            .routing_health_at(now + GOOD_NODE_WINDOW_SECONDS + 1)
+            .await
+            .unwrap();
+        assert_eq!(stale_health.good_nodes, 0);
+        assert_eq!(stale_health.last_response_at, health.last_response_at);
 
         let snapshot = handle.routing_snapshot_at(now).await.unwrap();
         assert_eq!(

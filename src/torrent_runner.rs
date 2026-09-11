@@ -2702,6 +2702,20 @@ async fn prepare_torrent_with_discovery(
     );
     tokio::fs::create_dir_all(&download_directory).await?;
     let listener_ip = peer_listener_ip_for_tracker_sources(&configured_tracker_source_ips)?;
+    let (shared_peer_listener, shared_utp_service) =
+        match (shared_peer_listener, shared_utp_service) {
+            (None, None) => {
+                let (listener, utp) = crate::peer::transport::bind_peer_services_on_same_port(
+                    listener_ip,
+                    &[6881, 6882, 6883, 0],
+                    Duration::from_secs(15),
+                    1024 * 1024,
+                )
+                .await?;
+                (Some(listener), Some(utp))
+            }
+            services => services,
+        };
     let listener = match shared_peer_listener {
         Some(listener) => listener,
         None => {

@@ -1180,6 +1180,19 @@ impl TorrentTaskManager {
         if let Some(listener) = peer_listener.as_ref() {
             return Ok(listener.clone());
         }
+        if self.dht_runtime.is_none() {
+            let (listener, service) = crate::peer::transport::bind_peer_services_on_same_port(
+                std::net::Ipv4Addr::UNSPECIFIED.into(),
+                &[6881, 6882, 6883, 0],
+                std::time::Duration::from_secs(15),
+                1024 * 1024,
+            )
+            .await
+            .map_err(|error| format!("failed to bind shared peer services: {error}"))?;
+            *self.utp_service.lock().await = Some(service);
+            *peer_listener = Some(listener.clone());
+            return Ok(listener);
+        }
         let (ip, ports) = match &self.dht_runtime {
             Some(runtime) => {
                 let address = runtime.local_address();

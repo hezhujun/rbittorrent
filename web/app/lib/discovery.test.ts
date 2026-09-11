@@ -4,7 +4,7 @@ const id = 'a'.repeat(40);
 const item = { id, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
 describe('discovery API', () => {
   it('validates list and status and encodes search', async () => {
-    const fetcher = vi.fn(async (url: RequestInfo | URL) => Response.json(String(url).includes('/status') ? { enabled: true, udpAddress: '0.0.0.0:1234', active: 0, dropped: 0, error: null } : { items: [item], total: 1, offset: 0 }));
+    const fetcher = vi.fn(async (url: RequestInfo | URL) => Response.json(String(url).includes('/status') ? { enabled: true, udpAddress: '0.0.0.0:1234', active: 0, dropped: 0, error: null, goodNodes: 0, lastRoutingResponseAt: null, bootstrap: { outcome: 'not_started', steps: [] } } : { items: [item], total: 1, offset: 0 }));
     expect((await fetchDiscovery('a & b', 0, fetcher)).page.items[0].name).toBe('test');
     expect(String(fetcher.mock.calls[0][0])).toContain('q=a%20%26%20b');
   });
@@ -21,7 +21,7 @@ describe('discovery API', () => {
       .catch(() => { settled = true; });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(settled).toBe(false);
-    release(Response.json({ enabled: true, udpAddress: '127.0.0.1:1', active: 0, dropped: 0, error: null }));
+    release(Response.json({ enabled: true, udpAddress: '127.0.0.1:1', active: 0, dropped: 0, error: null, goodNodes: 0, lastRoutingResponseAt: null, bootstrap: { outcome: 'not_started', steps: [] } }));
     await result;
     expect(settled).toBe(true);
   });
@@ -40,4 +40,24 @@ describe('discovery API', () => {
     await expect(downloadDiscovery('../bad', fetcher)).rejects.toThrow('Invalid discovery ID');
     expect(await downloadDiscovery(id, async () => Response.json({ id }))).toBe(id);
   });
+});
+
+it('rejects malformed bootstrap diagnostics', async () => {
+  const status = { enabled: true, udpAddress: 'x', active: 0, dropped: 0, error: null, goodNodes: 1, lastRoutingResponseAt: null, bootstrap: { outcome: 'connected', steps: [] } };
+  await expect(fetchDiscovery('', 0, async url => Response.json(String(url).includes('/status') ? status : { items: [], total: 0, offset: 0 }))).rejects.toThrow('Invalid discovery');
+});
+
+it('keeps a failed bootstrap separate from routing evidence and worker errors', async () => {
+  const status = { enabled: true, udpAddress: 'x', active: 0, dropped: 0, error: 'worker failure', goodNodes: 2, lastRoutingResponseAt: 100,
+    bootstrap: { outcome: 'timed_out', steps: [
+      { stage: 'entry_query', endpoint: '127.0.0.1:6881', outcome: 'succeeded', elapsedMs: 2, error: null },
+      { stage: 'lookup', endpoint: null, outcome: 'timed_out', elapsedMs: 19998, error: 'Overall budget exhausted' },
+    ] } };
+  const read = (value: unknown) => fetchDiscovery('', 0, async url => Response.json(String(url).includes('/status') ? value : { items: [], total: 0, offset: 0 }));
+  expect((await read(status)).status).toEqual(status);
+  for (const value of [
+    { ...status, goodNodes: -1 }, { ...status, lastRoutingResponseAt: 'today' },
+    { ...status, bootstrap: { ...status.bootstrap, steps: [{ ...status.bootstrap.steps[0], elapsedMs: -1 }] } },
+    { ...status, bootstrap: { ...status.bootstrap, steps: [{ ...status.bootstrap.steps[0], stage: 'unknown' }] } },
+  ]) await expect(read(value)).rejects.toThrow('Invalid discovery');
 });

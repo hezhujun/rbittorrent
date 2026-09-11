@@ -1287,3 +1287,12 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 本地回归覆盖 DHT/uTP 同时交互、IPv6 共用、DHT 停止后 uTP 继续传输、队列背压隔离及最后消费者释放端口。UDP Tracker 仍使用独立客户端 socket。
 
 - [x] 独立集成测试 `tests/udp_port_sharing_test.rs` 以公开 Manager API 和 pure-v2 runner 对照 IPv4/IPv6 的共享与分离 UDP 端口：每项真实 uTP 下载 64 KiB，在 block 请求间交错 KRPC ping 并核对响应源地址，完全停止 DHT 后继续提交最后一个 block，校验 verified 状态、payload 内容及两种模式的端口释放差异。4 项全部通过；运行命令为 `cargo test --test udp_port_sharing_test`，无需公网或 LSD 组播。
+
+- [x] DHT bootstrap 分阶段诊断：保留 DNS、入口查询和迭代的结果与耗时，整体超时保留部分进展；service/Web 将本次 bootstrap、worker 错误和当前路由证据分离。路由状态由 actor 同一快照提供 IPv4/IPv6 good 节点总数与保留节点最近响应时间，原 20 秒预算和五分钟重试周期不变。
+- 验证：完整串行 `cargo test -- --test-threads=1` 共 1457 项通过、8 项外部环境测试 ignored；前端 80 项测试、lint、typecheck、生产 build、全目标严格 Clippy、格式与 diff 检查通过。首轮默认并行回归有 9 项失败，其中 6 项明确为端口占用，另有错误断言和 metadata 等待超时；这些用例在完整串行回归中全部通过，并行端口竞争尚未修复。
+
+- [x] 修复普通 peer 启动只检查 TCP 候选端口、同号 UDP 占用便直接失败的问题：独立 prepare 与无 DHT Manager 成对预留 TCP/UDP，失败同步释放未交给 actor 的 socket 后继续回退；随机端口最多尝试 8 次，DHT 固定共享端口保持原约束。新增 IPv4/IPv6 UDP 占用回退、失败释放 TCP、错误地址及 16 组并发成对绑定回归。
+- 此修复仅针对默认同号端口策略；显式传入 TCP/uTP 服务仍允许不同端口，新增真实 prepare 回归确认地址原样保留。4 项端口回归、全目标严格 Clippy、格式与 diff 检查通过。最终完整默认并行 `cargo test --no-fail-fast` 为 1460 通过、1 失败、8 ignored：原端口占用失败消失，剩余 `cli_downloads_magnet_file_from_ipv6_dht_peer` 为 peer cache 断言失败，单独复跑通过，尚未修复。
+
+- [x] 修复 IPv6 DHT/HTTP Tracker CLI 集成测试过早强杀子进程的竞态：10 秒整体等待内同时核对 payload 与原有 peer cache 条件，保留结束后的全部断言；超时输出缓存原文/读取错误与 payload 就绪状态，并用 kill_on_drop 清理失败路径的子进程。仅修改测试同步，不改生产下载或缓存逻辑。
+- 本次验证：两个 IPv6 定向用例通过；完整默认并行 `cargo test --no-fail-fast` 共 1461 通过、0 失败、8 项外部环境测试 ignored，包含全部 5 项 magnet CLI 用例。全目标严格 Clippy、格式与 diff 检查通过。

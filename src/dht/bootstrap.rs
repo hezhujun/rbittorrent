@@ -140,31 +140,166 @@ fn push_address(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapOutcome {
+    #[default]
+    NotStarted,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapStage {
+    Dns,
+    EntryQuery,
+    Lookup,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapStep {
+    pub stage: BootstrapStage,
+    pub endpoint: Option<String>,
+    pub outcome: BootstrapOutcome,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapDiagnostics {
+    pub outcome: BootstrapOutcome,
+    pub steps: Vec<BootstrapStep>,
+}
+
+/// Publish each step before awaiting it so cancellation retains partial evidence.
+/// This report belongs only to bootstrap; it says nothing about runtime availability.
+pub async fn bootstrap_ipv4_diagnosed<R: DhtBootstrapResolver>(
+    runtime: &DhtRuntimeHandle,
+    endpoints: &[DhtBootstrapHost],
+    resolver: &R,
+    budget: std::time::Duration,
+    progress: &tokio::sync::watch::Sender<BootstrapDiagnostics>,
+) {
+    progress.send_replace(BootstrapDiagnostics {
+        outcome: BootstrapOutcome::Running,
+        steps: Vec::new(),
+    });
+    let mut started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        budget,
+        bootstrap_ipv4_observed(runtime, endpoints, resolver, |stage, endpoint, result| {
+            progress.send_modify(|report| match result {
+                None => {
+                    started = tokio::time::Instant::now();
+                    report.steps.push(BootstrapStep {
+                        stage,
+                        endpoint,
+                        outcome: BootstrapOutcome::Running,
+                        elapsed_ms: 0,
+                        error: None,
+                    });
+                }
+                Some(result) => {
+                    if let Some(step) = report.steps.last_mut() {
+                        step.elapsed_ms = started.elapsed().as_millis() as u64;
+                        step.outcome = if result.is_ok() {
+                            BootstrapOutcome::Succeeded
+                        } else {
+                            BootstrapOutcome::Failed
+                        };
+                        step.error = result.err();
+                    }
+                }
+            });
+        }),
+    )
+    .await;
+    progress.send_modify(|report| {
+        report.outcome = match result {
+            Ok(ref result) if result.lookup.successful_responses > 0 => BootstrapOutcome::Succeeded,
+            Ok(_) => BootstrapOutcome::Failed,
+            Err(_) => {
+                if let Some(step) = report.steps.last_mut() {
+                    step.outcome = BootstrapOutcome::TimedOut;
+                    step.elapsed_ms = started.elapsed().as_millis() as u64;
+                    step.error = Some("Overall bootstrap budget exhausted during this step".into());
+                }
+                BootstrapOutcome::TimedOut
+            }
+        };
+    });
+}
+
 pub async fn bootstrap_ipv4<R: DhtBootstrapResolver>(
     runtime: &DhtRuntimeHandle,
     endpoints: &[DhtBootstrapHost],
     resolver: &R,
 ) -> DhtBootstrapResult {
-    let resolution = resolve_ipv4_bootstrap_hosts(endpoints, resolver).await;
+    bootstrap_ipv4_observed(runtime, endpoints, resolver, |_, _, _| {}).await
+}
+
+async fn bootstrap_ipv4_observed<R: DhtBootstrapResolver>(
+    runtime: &DhtRuntimeHandle,
+    endpoints: &[DhtBootstrapHost],
+    resolver: &R,
+    mut observe: impl FnMut(BootstrapStage, Option<String>, Option<Result<(), String>>),
+) -> DhtBootstrapResult {
+    let mut resolution = DhtBootstrapResolution::default();
+    let mut seen = HashSet::new();
+    for endpoint in endpoints {
+        let label = Some(format!("{}:{}", endpoint.host, endpoint.port));
+        observe(BootstrapStage::Dns, label.clone(), None);
+        let resolved = resolve_ipv4_bootstrap_hosts(std::slice::from_ref(endpoint), resolver).await;
+        let result = resolved
+            .failures
+            .first()
+            .map_or(Ok(()), |failure| Err(failure.error.clone()));
+        observe(BootstrapStage::Dns, label, Some(result));
+        for address in resolved.addresses {
+            push_address(&mut resolution, &mut seen, address);
+        }
+        resolution.failures.extend(resolved.failures);
+    }
     let mut query_failures = Vec::new();
     let mut candidates = Vec::<CompactNode>::new();
     let mut node_ids = HashSet::new();
     let mut addresses = HashSet::new();
     for &address in &resolution.addresses {
+        let label = Some(address.to_string());
+        observe(BootstrapStage::EntryQuery, label.clone(), None);
         match runtime.bootstrap_from_endpoint(address).await {
             Ok(result) => {
+                observe(BootstrapStage::EntryQuery, label, Some(Ok(())));
                 for node in result.closest_nodes {
                     if node_ids.insert(node.id) && addresses.insert(node.address) {
                         candidates.push(node);
                     }
                 }
             }
-            Err(error) => query_failures.push(DhtBootstrapQueryFailure { address, error }),
+            Err(error) => {
+                observe(BootstrapStage::EntryQuery, label, Some(Err(error.clone())));
+                query_failures.push(DhtBootstrapQueryFailure { address, error });
+            }
         }
     }
+    observe(BootstrapStage::Lookup, None, None);
     let lookup = runtime
         .find_node_iterative(runtime.local_node_id(), candidates)
         .await;
+    observe(
+        BootstrapStage::Lookup,
+        None,
+        Some(if lookup.successful_responses > 0 {
+            Ok(())
+        } else {
+            Err("Iterative lookup received no successful responses".into())
+        }),
+    );
     DhtBootstrapResult {
         resolution,
         query_failures,
@@ -183,6 +318,137 @@ mod tests {
     use crate::dht::runtime::spawn_dht_runtime;
 
     use super::*;
+
+    #[tokio::test]
+    async fn diagnostic_timeout_preserves_dns_failure_and_active_stage() {
+        struct SlowResolver;
+        impl DhtBootstrapResolver for SlowResolver {
+            async fn resolve(&self, host: &str, _: u16) -> Result<Vec<SocketAddr>, Box<dyn Error>> {
+                if host == "failed.example" {
+                    return Err(io::Error::other("DNS failed").into());
+                }
+                std::future::pending().await
+            }
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, task) = spawn_dht_runtime(
+            socket,
+            [1; 20],
+            vec![],
+            std::time::Duration::from_millis(20),
+        );
+        let (progress, _) = tokio::sync::watch::channel(BootstrapDiagnostics::default());
+        bootstrap_ipv4_diagnosed(
+            &runtime,
+            &[
+                DhtBootstrapHost::new("failed.example", 1).unwrap(),
+                DhtBootstrapHost::new("slow.example", 1).unwrap(),
+            ],
+            &SlowResolver,
+            std::time::Duration::from_millis(30),
+            &progress,
+        )
+        .await;
+        let report = progress.borrow().clone();
+        assert_eq!(report.outcome, BootstrapOutcome::TimedOut);
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[0].outcome, BootstrapOutcome::Failed);
+        assert_eq!(report.steps[1].stage, BootstrapStage::Dns);
+        assert_eq!(report.steps[1].outcome, BootstrapOutcome::TimedOut);
+        runtime.shutdown().await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnostics_distinguish_entry_timeout_lookup_timeout_and_empty_lookup() {
+        for (responses, budget, query_timeout, expected_stage, expected_outcome) in [
+            (
+                0,
+                200,
+                500,
+                BootstrapStage::EntryQuery,
+                BootstrapOutcome::TimedOut,
+            ),
+            (
+                1,
+                200,
+                500,
+                BootstrapStage::Lookup,
+                BootstrapOutcome::TimedOut,
+            ),
+            (
+                1,
+                1000,
+                20,
+                BootstrapStage::Lookup,
+                BootstrapOutcome::Failed,
+            ),
+            (
+                2,
+                1000,
+                500,
+                BootstrapStage::Lookup,
+                BootstrapOutcome::Succeeded,
+            ),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (runtime, task) = spawn_dht_runtime(
+                socket,
+                [1; 20],
+                vec![],
+                std::time::Duration::from_millis(query_timeout),
+            );
+            let responder = tokio::spawn(async move {
+                let mut buffer = [0; 2048];
+                for _ in 0..responses {
+                    let (length, source) = peer.recv_from(&mut buffer).await.unwrap();
+                    let query = KrpcMessage::decode(&buffer[..length]).unwrap();
+                    peer.send_to(
+                        &KrpcMessage::FindNodeResponse {
+                            transaction_id: query.transaction_id().to_vec(),
+                            node_id: [2; 20],
+                            families: NodeWant::IPV4,
+                            nodes: vec![],
+                            nodes6: vec![],
+                        }
+                        .encode()
+                        .unwrap(),
+                        source,
+                    )
+                    .await
+                    .unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let (progress, _) = tokio::sync::watch::channel(BootstrapDiagnostics::default());
+            bootstrap_ipv4_diagnosed(
+                &runtime,
+                &[DhtBootstrapHost::new("127.0.0.1", port).unwrap()],
+                &TokioDhtBootstrapResolver,
+                std::time::Duration::from_millis(budget),
+                &progress,
+            )
+            .await;
+            let report = progress.borrow().clone();
+            assert_eq!(report.outcome, expected_outcome);
+            assert_eq!(report.steps.last().unwrap().stage, expected_stage);
+            if responses > 0 {
+                assert_eq!(report.steps[1].outcome, BootstrapOutcome::Succeeded);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let health = runtime.routing_health_at(now).await.unwrap();
+                assert_eq!(health.good_nodes, 1);
+                assert!(health.last_response_at.is_some());
+            }
+            runtime.shutdown().await;
+            task.await.unwrap();
+            responder.abort();
+        }
+    }
 
     struct MockResolver {
         results: HashMap<String, Result<Vec<SocketAddr>, String>>,

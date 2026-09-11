@@ -192,7 +192,12 @@ impl SharedPeerListener {
         candidate_ports: &[u16],
         handshake_timeout: Duration,
     ) -> std::io::Result<Self> {
-        let listener = std::sync::Arc::new(bind_peer_listener(ip, candidate_ports).await?);
+        let listener = bind_peer_listener(ip, candidate_ports).await?;
+        Ok(Self::from_listener(listener, handshake_timeout))
+    }
+
+    pub(crate) fn from_listener(listener: TcpListener, handshake_timeout: Duration) -> Self {
+        let listener = std::sync::Arc::new(listener);
         let router = InboundPeerRouter::new();
         let (shutdown, shutdown_receiver) = tokio::sync::watch::channel(false);
         tokio::spawn(run_shared_peer_listener(
@@ -201,14 +206,14 @@ impl SharedPeerListener {
             handshake_timeout,
             shutdown_receiver,
         ));
-        Ok(Self {
+        Self {
             inner: std::sync::Arc::new(SharedPeerListenerInner {
                 listener,
                 router,
                 handshake_timeout,
                 shutdown,
             }),
-        })
+        }
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {

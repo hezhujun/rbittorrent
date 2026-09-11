@@ -6,7 +6,10 @@ use axum::{
 };
 use rbittorrent::{
     dht::{
-        bootstrap::{DhtBootstrapHost, TokioDhtBootstrapResolver, bootstrap_ipv4},
+        bootstrap::{
+            BootstrapDiagnostics, DhtBootstrapHost, TokioDhtBootstrapResolver,
+            bootstrap_ipv4_diagnosed,
+        },
         runtime::{DhtRuntimeHandle, DhtRuntimeState, spawn_maintained_dht_runtime},
     },
     discovery::{
@@ -41,6 +44,7 @@ pub(crate) struct DiscoveryState {
     pub store: DiscoveryStore,
     pub control: DiscoveryControl,
     pub runtime: DhtRuntimeHandle,
+    bootstrap: watch::Receiver<BootstrapDiagnostics>,
     node_additions: std::sync::Arc<tokio::sync::Semaphore>,
 }
 pub(crate) struct RunningDht {
@@ -66,24 +70,18 @@ impl RunningDht {
             spawn_maintained_dht_runtime(socket, socket6, rand::random(), Duration::from_secs(3));
         let control = DiscoveryControl::default();
         let handle = runtime.clone();
-        let bootstrap_control = control.clone();
+        let (bootstrap_progress, bootstrap) = watch::channel(BootstrapDiagnostics::default());
         let bootstrap_task = tokio::spawn(async move {
             loop {
                 if !hosts.is_empty() {
-                    let result = tokio::time::timeout(
+                    bootstrap_ipv4_diagnosed(
+                        &handle,
+                        &hosts,
+                        &TokioDhtBootstrapResolver,
                         Duration::from_secs(20),
-                        bootstrap_ipv4(&handle, &hosts, &TokioDhtBootstrapResolver),
+                        &bootstrap_progress,
                     )
                     .await;
-                    if !result
-                        .as_ref()
-                        .is_ok_and(|r| r.lookup.successful_responses > 0)
-                    {
-                        *bootstrap_control.error.write().await =
-                            Some("DHT bootstrap unavailable; retrying in five minutes".into());
-                    } else {
-                        *bootstrap_control.error.write().await = None;
-                    }
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(10), handle.maintain()).await;
                 tokio::time::sleep(Duration::from_secs(300)).await;
@@ -95,6 +93,7 @@ impl RunningDht {
                 store,
                 control,
                 runtime,
+                bootstrap,
                 node_additions: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             },
             runtime_task,
@@ -210,6 +209,9 @@ pub(crate) struct PageQuery {
 pub(crate) struct Status {
     enabled: bool,
     udp_address: String,
+    good_nodes: usize,
+    last_routing_response_at: Option<u64>,
+    bootstrap: BootstrapDiagnostics,
     active: u64,
     dropped: u64,
     error: Option<String>,
@@ -220,7 +222,20 @@ pub(crate) struct Update {
 }
 pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
     let d = discovery(&state)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let health = d
+        .runtime
+        .routing_health_at(now)
+        .await
+        .map_err(ApiError::discovery_failed)?;
+    let bootstrap = d.bootstrap.borrow().clone();
     Ok(Json(Status {
+        good_nodes: health.good_nodes,
+        last_routing_response_at: health.last_response_at,
+        bootstrap,
         enabled: d
             .store
             .enabled()
@@ -338,6 +353,44 @@ mod tests {
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn bootstrap_status_does_not_overwrite_worker_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let mut dht = RunningDht::start(root.path(), "127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        *dht.state.control.error.write().await = Some("worker failure".into());
+        let (progress, receiver) = watch::channel(BootstrapDiagnostics::default());
+        dht.state.bootstrap = receiver;
+        bootstrap_ipv4_diagnosed(
+            &dht.state.runtime,
+            &[],
+            &TokioDhtBootstrapResolver,
+            Duration::from_secs(1),
+            &progress,
+        )
+        .await;
+        let mut state = AppState::new(TorrentTaskManager::new(), root.path().into());
+        state.discovery = Some(dht.state.clone());
+        let response = crate::app::router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discovery/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "worker failure");
+        assert_eq!(body["bootstrap"]["outcome"], "failed");
+        assert_eq!(body["goodNodes"], 0);
+        assert!(body["lastRoutingResponseAt"].is_null());
+        dht.stop().await;
+    }
 
     #[tokio::test]
     async fn manual_node_api_verifies_admission_and_guards_writes() {

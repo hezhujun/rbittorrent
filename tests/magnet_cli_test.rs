@@ -15,6 +15,39 @@ use tokio::process::Command;
 
 const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
 
+// Payload visibility and peer-cache persistence are independent async operations.
+// Do not kill the CLI until both results required by the test are observable.
+async fn wait_for_payload_and_peer_cache(
+    output_path: &std::path::Path,
+    piece: &[u8],
+    cache_path: &std::path::Path,
+    cache_matches: impl Fn(&[CachedPeer]) -> bool,
+) {
+    let mut payload_ready = false;
+    let mut last_cache = None;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            payload_ready = tokio::fs::read(output_path).await.ok().as_deref() == Some(piece);
+            last_cache = Some(tokio::fs::read_to_string(cache_path).await);
+            let cache_ready = last_cache
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|text| serde_json::from_str::<Vec<CachedPeer>>(text).ok())
+                .is_some_and(|cache| cache_matches(&cache));
+            if payload_ready && cache_ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "download/cache readiness timed out: payload_ready={payload_ready}, cache_path={}, last_cache={last_cache:?}",
+        cache_path.display()
+    );
+}
+
 #[tokio::test]
 async fn cli_downloads_file_from_x_pe_magnet() {
     let piece = b"hello";
@@ -353,29 +386,30 @@ async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
         .arg(seed6)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let output_path = download_directory.path().join("ipv6-dht.bin");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(piece) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let peer_cache_path = download_directory
+        .path()
+        .join(".rbittorrent")
+        .join(format!("{}.peers.json", hex::encode(info_hash)));
+    wait_for_payload_and_peer_cache(&output_path, piece, &peer_cache_path, |cached| {
+        cached.iter().any(|cached| {
+            cached.peer.ip == peer_address.ip().to_string()
+                && cached.peer.port == peer_address.port()
+                && cached.peer.peer_id == Some(REMOTE_PEER_ID)
+                && cached.source == PeerSource::Dht
+                && cached.last_successful_at.is_some()
+        })
     })
-    .await
-    .expect("IPv6 DHT magnet download timed out");
+    .await;
 
     child.kill().await.unwrap();
     child.wait().await.unwrap();
     dht_task.await.unwrap();
     peer_task.await.unwrap();
     assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
-    let peer_cache_path = download_directory
-        .path()
-        .join(".rbittorrent")
-        .join(format!("{}.peers.json", hex::encode(info_hash)));
     let cached: Vec<CachedPeer> =
         serde_json::from_slice(&tokio::fs::read(peer_cache_path).await.unwrap()).unwrap();
     assert!(cached.iter().any(|cached| {
@@ -540,29 +574,32 @@ async fn cli_downloads_magnet_file_from_http_tracker_ipv6_peer() {
         .arg("--no-dht-bootstrap")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let output_path = download_directory.path().join("tracker-magnet.bin");
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if tokio::fs::read(&output_path).await.ok().as_deref() == Some(piece) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let peer_cache_path = download_directory
+        .path()
+        .join(".rbittorrent")
+        .join(format!("{}.peers.json", hex::encode(info_hash)));
+    wait_for_payload_and_peer_cache(&output_path, piece, &peer_cache_path, |cached| {
+        cached.len() == 1
+            && cached.iter().any(|cached| {
+                cached.peer.ip == peer_address.ip().to_string()
+                    && cached.peer.port == peer_address.port()
+                    && cached.peer.peer_id == Some(REMOTE_PEER_ID)
+                    && cached.source == PeerSource::Tracker
+                    && cached.last_successful_at.is_some()
+            })
     })
-    .await
-    .expect("tracker CLI magnet download timed out");
+    .await;
+
     child.kill().await.unwrap();
     child.wait().await.unwrap();
     tracker_task.await.unwrap();
     peer_task.await.unwrap();
     assert_eq!(tokio::fs::read(output_path).await.unwrap(), piece);
-    let peer_cache_path = download_directory
-        .path()
-        .join(".rbittorrent")
-        .join(format!("{}.peers.json", hex::encode(info_hash)));
     let cached: Vec<CachedPeer> =
         serde_json::from_slice(&tokio::fs::read(peer_cache_path).await.unwrap()).unwrap();
     assert_eq!(cached.len(), 1);

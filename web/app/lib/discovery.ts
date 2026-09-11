@@ -5,13 +5,21 @@ export type DiscoveryItem = {
   status: 'pending' | 'fetching' | 'ready' | 'retry_wait'; attempts: number; nextRetryAt: number; error: string | null;
 };
 export type DiscoveryPage = { items: DiscoveryItem[]; total: number; offset: number };
-export type DiscoveryStatus = { enabled: boolean; udpAddress: string; active: number; dropped: number; error: string | null };
+export type BootstrapOutcome = 'not_started' | 'running' | 'succeeded' | 'failed' | 'timed_out';
+export type BootstrapDiagnostics = { outcome: BootstrapOutcome; steps: { stage: 'dns' | 'entry_query' | 'lookup'; endpoint: string | null; outcome: BootstrapOutcome; elapsedMs: number; error: string | null }[] };
+export type DiscoveryStatus = { enabled: boolean; udpAddress: string; goodNodes: number; lastRoutingResponseAt: number | null; bootstrap: BootstrapDiagnostics; active: number; dropped: number; error: string | null };
 export type DiscoverySnapshot = { page: DiscoveryPage; status: DiscoveryStatus };
 export type DiscoveryDetail = { torrent: DiscoveryItem; files: { path: string; length: number }[]; fileOffset: number };
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 const integer = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalText = (value: unknown) => value === null || typeof value === 'string';
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+function isBootstrap(value: unknown): value is BootstrapDiagnostics {
+  const outcome = (value: unknown) => typeof value === 'string' && ['not_started', 'running', 'succeeded', 'failed', 'timed_out'].includes(value);
+  return record(value) && outcome(value.outcome) && Array.isArray(value.steps) && value.steps.every(step =>
+    record(step) && typeof step.stage === 'string' && ['dns', 'entry_query', 'lookup'].includes(step.stage)
+    && optionalText(step.endpoint) && outcome(step.outcome) && integer(step.elapsedMs) && optionalText(step.error));
+}
 function isItem(value: unknown): value is DiscoveryItem {
   return record(value) && validId(value.id) && optionalText(value.name) && optionalText(value.error)
     && (value.totalBytes === null || integer(value.totalBytes))
@@ -37,7 +45,7 @@ export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher
   const page = (results[0] as PromiseFulfilledResult<unknown>).value;
   const status = (results[1] as PromiseFulfilledResult<unknown>).value;
   if (!record(page) || !Array.isArray(page.items) || !page.items.every(isItem) || !integer(page.total) || !integer(page.offset)
-    || !record(status) || typeof status.enabled !== 'boolean' || typeof status.udpAddress !== 'string' || !integer(status.active) || !integer(status.dropped) || !optionalText(status.error)) {
+    || !record(status) || typeof status.enabled !== 'boolean' || typeof status.udpAddress !== 'string' || !integer(status.active) || !integer(status.dropped) || !optionalText(status.error) || !integer(status.goodNodes) || !(status.lastRoutingResponseAt === null || integer(status.lastRoutingResponseAt)) || !isBootstrap(status.bootstrap)) {
     throw new Error('Invalid discovery response');
   }
   return { page: page as DiscoveryPage, status: status as DiscoveryStatus };

@@ -58,6 +58,16 @@ export function DiscoveryPanel({ onAdded }: { onAdded: () => void }) {
     <p>Observations from this node. Names and files appear after verified v1 metadata is collected. Content downloads start only when you choose Add download.</p>
     {offline && <p role="status">Discovery is offline. Showing the last successful snapshot; reconnecting…</p>}
     {snapshot && <p className="discovery-stats">{snapshot.status.enabled ? 'Collecting' : 'Paused'} · {snapshot.page.total} matching records · {snapshot.status.active} metadata jobs · {snapshot.status.dropped} dropped observations · UDP {snapshot.status.udpAddress}</p>}
+    {snapshot && <div className="discovery-diagnostics">
+      <p>Good routing nodes: {snapshot.status.goodNodes} · Latest response from retained nodes: {snapshot.status.lastRoutingResponseAt === null ? 'None recorded' : new Date(snapshot.status.lastRoutingResponseAt * 1000).toLocaleString()}</p>
+      <p>Bootstrap attempt: {{ not_started: 'Not started', running: 'In progress', succeeded: 'Completed', failed: 'Incomplete — no successful iterative response', timed_out: 'Incomplete — overall time budget exhausted' }[snapshot.status.bootstrap.outcome]}{['failed', 'timed_out'].includes(snapshot.status.bootstrap.outcome) && '. Retrying in five minutes.'}</p>
+      <p>Routing evidence and bootstrap results are independent; neither guarantees current Internet reachability.</p>
+      {snapshot.status.bootstrap.steps.length > 0 && <details><summary>Bootstrap diagnostics</summary>
+        <ul>{snapshot.status.bootstrap.steps.map((step, index) => <li key={index}>
+          {{ dns: 'DNS / address resolution', entry_query: 'Entry query', lookup: 'Iterative lookup' }[step.stage]}{step.endpoint && ` · ${step.endpoint}`} · {step.outcome.replaceAll('_', ' ')} · {step.elapsedMs} ms{step.error && ` · ${step.error}`}
+        </li>)}</ul>
+      </details>}
+    </div>}
     {snapshot?.status.error && <p role="status">{snapshot.status.error}</p>}
     <form className="discovery-search" onSubmit={event => {
       event.preventDefault();
