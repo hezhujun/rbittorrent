@@ -12,3 +12,7 @@ pub mod service;
 pub mod token;
 pub mod transaction;
 pub mod udp;
+
+pub mod observation;
+
+pub mod manual_node;

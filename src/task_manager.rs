@@ -315,6 +315,11 @@ impl TorrentTaskManager {
         Ok(restored)
     }
 
+    pub fn using_dht_runtime(mut self, runtime: DhtRuntimeHandle) -> Self {
+        self.dht_runtime = Some(runtime);
+        self
+    }
+
     pub fn with_dht_runtime(dht_runtime: DhtRuntimeHandle) -> Self {
         Self {
             tasks: Arc::default(),

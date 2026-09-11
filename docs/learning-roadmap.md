@@ -2,6 +2,19 @@
 
 更新时间：2026-07-19
 
+## Web DHT 发现（2026-09-11）
+
+在 `codex/dht-discovery` 实现四步，操作和边界见 [DHT 发现说明](dht-discovery.md)。
+
+- [x] service 常驻 DHT：向 Manager 注入同一 runtime，后台 bootstrap、IPv4/IPv6 收包、路由维护与有界关闭。
+- [x] 独立 SQLite 目录：有界观察队列、hash 去重、查询/分页、owner-only 数据库、重试状态恢复及容量限制。
+- [x] 后台 v1 metadata 采集：4 个 hash/8 个连接上限、uTP 优先/TCP 回退、30 秒预算、原始 info SHA-1 校验、private 排除，无 payload 下载。
+- [x] Web Discovery：搜索、分页、文件详情、持久化暂停/恢复、离线保留快照、通过已有受管 source/Manager 添加下载。
+
+- [x] 运行时添加 DHT node：Web 输入 IPv4/IPv6/域名及 UDP 端口，JSON API 复用现有 runtime 的 find_node 验证并确认路由表接纳；8 秒整体预算、4 次并发上限，不重启、不改启动配置。
+
+v2/hybrid 补齐、全网枚举和自动 NAT 配置不在本轮范围。条目观察次数不代表全网热度；目录与下载任务恢复状态相互独立。
+
 ## 分支约定
 
 - BEP 03 的完成基线保存在 `bep03` 分支，提交为 `88ec495`。

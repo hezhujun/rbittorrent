@@ -66,6 +66,8 @@ require_free_port() {
 start_service() {
   "$project_directory/target/debug/rbittorrent-service" \
     --listen 127.0.0.1:3000 \
+    --dht-listen 127.0.0.1:0 \
+    --dht-bootstrap 127.0.0.1:9 \
     --download-directory "$download_directory" >>"$service_log" 2>&1 &
   service_pid=$!
   wait_for_url http://127.0.0.1:3000/api/v1/health || fail 'service did not become ready'
@@ -95,12 +97,17 @@ curl --fail --silent --show-error --max-time 5 \
   http://127.0.0.1:5173/ >"$response_body" || fail 'web page request failed'
 grep -F 'aria-label="Mobile console sections"' "$response_body" >/dev/null || \
   fail 'mobile section navigation is missing'
-for section in overview torrents service-settings; do
+for section in overview torrents service-settings discovery; do
   grep -F "href=\"#$section\"" "$response_body" >/dev/null || \
     fail "navigation link is missing: $section"
   grep -F "id=\"$section\"" "$response_body" >/dev/null || \
     fail "navigation target is missing: $section"
 done
+
+curl --fail --silent --max-time 5 http://127.0.0.1:5173/api/v1/discovery >"$response_body" || fail 'discovery proxy failed'
+grep -F '"items":[]' "$response_body" >/dev/null || fail 'discovery catalogue was not empty'
+status=$(curl --silent --output "$response_body" --write-out '%{http_code}' --max-time 5 --request PUT --header 'Content-Type: application/json' --data '{"enabled":false}' http://127.0.0.1:5173/api/v1/discovery/status)
+[ "$status" = 204 ] || fail 'discovery pause failed'
 
 status=$(curl --silent --show-error --output "$response_body" --write-out '%{http_code}' \
   --max-time 10 --request PUT --header 'Content-Type: application/json' \
@@ -114,6 +121,8 @@ grep -F '"autoResumeInterrupted":true' "$response_body" >/dev/null || \
 
 stop_service
 start_service
+curl --fail --silent --max-time 5 http://127.0.0.1:5173/api/v1/discovery/status >"$response_body" || fail 'discovery status after restart failed'
+grep -F '"enabled":false' "$response_body" >/dev/null || fail 'discovery pause was not persisted'
 curl --fail --silent --show-error --max-time 5 \
   http://127.0.0.1:5173/api/v1/settings >"$response_body" || \
   fail 'restored settings request failed'

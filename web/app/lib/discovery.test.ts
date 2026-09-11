@@ -1,0 +1,43 @@
+import { describe, it, expect, vi } from 'vitest';
+import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode } from './discovery';
+const id = 'a'.repeat(40);
+const item = { id, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
+describe('discovery API', () => {
+  it('validates list and status and encodes search', async () => {
+    const fetcher = vi.fn(async (url: RequestInfo | URL) => Response.json(String(url).includes('/status') ? { enabled: true, udpAddress: '0.0.0.0:1234', active: 0, dropped: 0, error: null } : { items: [item], total: 1, offset: 0 }));
+    expect((await fetchDiscovery('a & b', 0, fetcher)).page.items[0].name).toBe('test');
+    expect(String(fetcher.mock.calls[0][0])).toContain('q=a%20%26%20b');
+  });
+  it('rejects malformed server data and non-2xx responses', async () => {
+    await expect(fetchDiscovery('', 0, async () => Response.json({}))).rejects.toThrow('Invalid discovery');
+    await expect(fetchDiscovery('', 0, async () => Response.json({ error: { message: 'offline' } }, { status: 503 }))).rejects.toThrow('offline');
+    await expect(fetchDiscoveryDetail(id, 0, async () => Response.json({ torrent: { ...item, totalBytes: -1 }, files: [], fileOffset: 0 }))).rejects.toThrow('Invalid discovery');
+  });
+  it('waits for both reads to finish even when one fails', async () => {
+    let release!: (response: Response) => void;
+    const slow = new Promise<Response>(resolve => { release = resolve; });
+    let settled = false;
+    const result = fetchDiscovery('', 0, async url => String(url).includes('/status') ? slow : Response.json({}, { status: 503 }))
+      .catch(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(settled).toBe(false);
+    release(Response.json({ enabled: true, udpAddress: '127.0.0.1:1', active: 0, dropped: 0, error: null }));
+    await result;
+    expect(settled).toBe(true);
+  });
+  it('adds a node using JSON and only accepts a verified node response', async () => {
+    const fetcher = vi.fn(async () => Response.json({ address: '[::1]:6881', nodeId: id }));
+    expect((await addDhtNode(' [::1]:6881 ', fetcher)).nodeId).toBe(id);
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/discovery/nodes', expect.objectContaining({ method: 'POST', body: '{"address":"[::1]:6881"}', headers: { 'content-type': 'application/json' } }));
+    await expect(addDhtNode(' ', fetcher)).rejects.toThrow('Enter a DHT node');
+    await expect(addDhtNode('node.example:6881', async () => Response.json({ address: 'node.example:6881', nodeId: 'bad' }))).rejects.toThrow('Invalid DHT node response');
+    await expect(addDhtNode('node.example:6881', async () => Response.json({ error: { message: 'Node did not respond' } }, { status: 422 }))).rejects.toThrow('Node did not respond');
+  });
+  it('validates IDs and sends JSON for mutations', async () => {
+    const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
+    await updateDiscovery(false, fetcher);
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/discovery/status', expect.objectContaining({ method: 'PUT', body: '{"enabled":false}' }));
+    await expect(downloadDiscovery('../bad', fetcher)).rejects.toThrow('Invalid discovery ID');
+    expect(await downloadDiscovery(id, async () => Response.json({ id }))).toBe(id);
+  });
+});

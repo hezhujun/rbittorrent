@@ -50,7 +50,20 @@ impl PeerStore {
         let address = message
             .announced_peer_address(source)
             .expect("announce_peer query must resolve an address");
+        // Bound memory even when a public node receives a flood of valid announcements.
+        if !self.announced_at.contains_key(&(*info_hash, address))
+            && self.announced_at.len() >= 65_536
+        {
+            return Ok(());
+        }
+        if !self.peers_by_info_hash.contains_key(info_hash) && self.peers_by_info_hash.len() >= 4096
+        {
+            return Ok(());
+        }
         let peers = self.peers_by_info_hash.entry(*info_hash).or_default();
+        if !peers.contains(&address) && peers.len() >= 64 {
+            return Ok(());
+        }
         if !peers.contains(&address) {
             peers.push(address);
         }
@@ -142,6 +155,29 @@ mod tests {
             implied_port,
             token,
         }
+    }
+
+    #[test]
+    fn announcement_flood_keeps_per_hash_peer_storage_bounded() {
+        let source = "127.0.0.1:9000".parse().unwrap();
+        let mut tokens = TokenManager::new(0);
+        let token = tokens
+            .issue(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+            .to_vec();
+        let mut store = PeerStore::default();
+        for port in 1..100 {
+            store
+                .handle_announce(
+                    &announce(token.clone(), port, false),
+                    source,
+                    &mut tokens,
+                    0,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.peers(INFO_HASH).len(), 64);
+        assert_eq!(store.announced_at.len(), 64);
+        assert_eq!(store.cleanup_expired(1801, 1800), 64);
     }
 
     #[test]

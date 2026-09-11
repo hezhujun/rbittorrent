@@ -1,11 +1,13 @@
-use std::net::SocketAddr;
+use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
-pub(crate) const USAGE: &str =
-    "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>]";
+pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ServiceConfig {
+    pub(crate) dht_listen: SocketAddrV4,
+    pub(crate) dht_bootstrap: Vec<DhtBootstrapHost>,
     pub(crate) listen: SocketAddr,
     pub(crate) download_directory: PathBuf,
 }
@@ -16,11 +18,30 @@ pub(crate) fn parse_arguments(
 ) -> Result<ServiceConfig, String> {
     let mut listen = "127.0.0.1:3000".parse::<SocketAddr>().unwrap();
     let mut download_directory = current_directory.join("download");
+    let mut dht_listen = "0.0.0.0:0".parse().unwrap();
+    let mut dht_seen = false;
+    let mut dht_bootstrap = Vec::new();
     let mut listen_seen = false;
     let mut download_directory_seen = false;
 
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
+            "--dht-listen" if !dht_seen => {
+                dht_listen = arguments
+                    .next()
+                    .ok_or(USAGE)?
+                    .parse()
+                    .map_err(|_| "DHT listen must be IPv4:port")?;
+                dht_seen = true;
+            }
+            "--dht-bootstrap" => {
+                let value = arguments.next().ok_or(USAGE)?;
+                let (host, port) = value.rsplit_once(':').ok_or(USAGE)?;
+                dht_bootstrap.push(
+                    DhtBootstrapHost::new(host, port.parse().map_err(|_| USAGE)?)
+                        .map_err(str::to_owned)?,
+                );
+            }
             "--listen" if !listen_seen => {
                 listen = arguments
                     .next()
@@ -51,6 +72,12 @@ pub(crate) fn parse_arguments(
     }
 
     Ok(ServiceConfig {
+        dht_listen,
+        dht_bootstrap: if dht_bootstrap.is_empty() {
+            default_dht_bootstrap_hosts()
+        } else {
+            dht_bootstrap
+        },
         listen,
         download_directory,
     })
@@ -84,6 +111,8 @@ mod tests {
         assert_eq!(
             parse(&[]).unwrap(),
             ServiceConfig {
+                dht_listen: "0.0.0.0:0".parse().unwrap(),
+                dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "127.0.0.1:3000".parse().unwrap(),
                 download_directory: PathBuf::from("/work/download"),
             }
@@ -95,6 +124,8 @@ mod tests {
         assert_eq!(
             parse(&["--listen", "[::1]:4100", "--download-directory", "/data"]).unwrap(),
             ServiceConfig {
+                dht_listen: "0.0.0.0:0".parse().unwrap(),
+                dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "[::1]:4100".parse().unwrap(),
                 download_directory: PathBuf::from("/data"),
             }
@@ -119,6 +150,26 @@ mod tests {
                 .unwrap_err()
                 .contains("must not be empty")
         );
+    }
+
+    #[test]
+    fn configures_dht_separately_from_loopback_http() {
+        let config = parse(&[
+            "--dht-listen",
+            "0.0.0.0:6881",
+            "--dht-bootstrap",
+            "127.0.0.1:9000",
+        ])
+        .unwrap();
+        assert_eq!(config.dht_listen.port(), 6881);
+        assert_eq!(
+            config.dht_bootstrap,
+            vec![DhtBootstrapHost::new("127.0.0.1", 9000).unwrap()]
+        );
+        assert!(config.listen.ip().is_loopback());
+        assert!(parse(&["--dht-listen", "[::]:6881"]).is_err());
+        assert!(parse(&["--dht-listen", "0.0.0.0:1", "--dht-listen", "0.0.0.0:2"]).is_err());
+        assert!(parse(&["--dht-bootstrap", "127.0.0.1:0"]).is_err());
     }
 
     #[tokio::test]

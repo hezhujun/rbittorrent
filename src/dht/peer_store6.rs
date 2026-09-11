@@ -43,7 +43,20 @@ impl PeerStore6 {
         if !implied_port {
             address.set_port(*port);
         }
+        // Bound memory even when a public node receives a flood of valid announcements.
+        if !self.announced_at.contains_key(&(*info_hash, address))
+            && self.announced_at.len() >= 65_536
+        {
+            return Ok(());
+        }
+        if !self.peers_by_info_hash.contains_key(info_hash) && self.peers_by_info_hash.len() >= 4096
+        {
+            return Ok(());
+        }
         let peers = self.peers_by_info_hash.entry(*info_hash).or_default();
+        if !peers.contains(&address) && peers.len() >= 64 {
+            return Ok(());
+        }
         if !peers.contains(&address) {
             peers.push(address);
         }

@@ -23,6 +23,61 @@ struct ErrorDetails {
 }
 
 impl ApiError {
+    pub(crate) fn dht_node_busy() -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "dht_node_busy",
+            message: "Four node verifications are already running; try again shortly".into(),
+        }
+    }
+    pub(crate) fn from_add_node_error(error: rbittorrent::dht::manual_node::AddNodeError) -> Self {
+        use rbittorrent::dht::manual_node::AddNodeError;
+        let (status, code, message) = match error {
+            AddNodeError::InvalidAddress => (
+                StatusCode::BAD_REQUEST,
+                "invalid_dht_node",
+                "Enter a usable IP:UDP-port, [IPv6]:UDP-port or hostname:UDP-port",
+            ),
+            AddNodeError::NoUsableAddress => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "dht_node_unresolved",
+                "No usable address could be resolved for this DHT node",
+            ),
+            AddNodeError::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "discovery_unavailable",
+                "DHT runtime is not running",
+            ),
+            AddNodeError::Unresponsive => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "dht_node_unresponsive",
+                "Node did not return a valid DHT find_node response",
+            ),
+            AddNodeError::NotRetained => (
+                StatusCode::CONFLICT,
+                "dht_node_not_retained",
+                "Node responded but was not retained by the routing table (full bucket or local node ID)",
+            ),
+            AddNodeError::TimedOut => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "dht_node_timeout",
+                "DHT node verification exceeded its eight-second budget",
+            ),
+        };
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn discovery_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "discovery_unavailable",
+            message,
+        }
+    }
     pub(crate) fn invalid_settings(message: String) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,

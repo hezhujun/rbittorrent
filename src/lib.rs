@@ -20,3 +20,5 @@ pub mod torrent_runner;
 pub mod tracker;
 pub mod utp;
 pub mod web_seed;
+
+pub mod discovery;

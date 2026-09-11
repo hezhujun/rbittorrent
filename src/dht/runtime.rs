@@ -3,9 +3,10 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::observation::{DhtObservation, observe};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior};
 
@@ -29,6 +30,7 @@ use super::transaction::TransactionManager;
 
 #[derive(Debug, Clone)]
 pub struct DhtRuntimeHandle {
+    observations: broadcast::Sender<DhtObservation>,
     requests: mpsc::Sender<RuntimeRequest>,
     seeds: Arc<Vec<CompactNode>>,
     seeds6: Arc<Vec<CompactNode6>>,
@@ -122,6 +124,7 @@ pub struct BucketRefreshResult6 {
 }
 
 enum RuntimeRequest {
+    Shutdown,
     AnnounceToNode {
         info_hash: NodeId,
         peer_port: u16,
@@ -275,6 +278,16 @@ pub fn classify_incoming_datagram<A: Into<SocketAddr>>(
 }
 
 impl DhtRuntimeHandle {
+    pub fn is_closed(&self) -> bool {
+        self.requests.is_closed()
+    }
+    pub fn subscribe_observations(&self) -> broadcast::Receiver<DhtObservation> {
+        self.observations.subscribe()
+    }
+    pub async fn shutdown(&self) {
+        let _ = self.requests.send(RuntimeRequest::Shutdown).await;
+    }
+
     pub fn local_node_id(&self) -> NodeId {
         self.local_node_id
     }
@@ -1041,6 +1054,30 @@ pub fn spawn_dht_runtime_with_ipv6_seeds(
     )
 }
 
+/// Long-lived service node: expire peer announcements and refresh routing even with no downloads.
+pub fn spawn_maintained_dht_runtime(
+    socket: UdpSocket,
+    socket6: Option<UdpSocket>,
+    local_node_id: NodeId,
+    query_timeout: Duration,
+) -> (DhtRuntimeHandle, JoinHandle<DhtRuntimeState>) {
+    spawn_dht_runtime_with_sockets(
+        socket,
+        socket6,
+        local_node_id,
+        vec![],
+        vec![],
+        query_timeout,
+        DhtRuntimeSchedules {
+            maintenance: Some(MaintenanceConfig {
+                interval: Duration::from_secs(60),
+                peer_ttl: Duration::from_secs(1800),
+            }),
+            bucket_refresh: Some(BucketRefreshConfig::bep5_default()),
+        },
+    )
+}
+
 fn spawn_dht_runtime_with_sockets(
     socket: UdpSocket,
     socket6: Option<UdpSocket>,
@@ -1071,11 +1108,15 @@ fn spawn_dht_runtime_with_sockets(
         }
     });
     let (requests, mut receiver) = mpsc::channel::<RuntimeRequest>(16);
+    let (observations, _) = broadcast::channel(1024);
+    let event_sender = observations.clone();
     let startup_seeds = seeds.clone();
     let handle_seeds = Arc::new(seeds);
     let handle_seeds6 = Arc::new(seeds6);
     let (timeout_events, mut timeout_receiver) = mpsc::unbounded_channel::<ResponseKey>();
+    let (runtime_alive, mut runtime_closed) = watch::channel(());
     let task = tokio::spawn(async move {
+        let _runtime_alive = runtime_alive;
         let socket6 = socket6;
         let mut routing_table = RoutingTable::new(local_node_id);
         let mut routing_table6 = RoutingTable6::new(local_node_id);
@@ -1105,6 +1146,7 @@ fn spawn_dht_runtime_with_sockets(
                         break;
                     };
                     match request {
+                RuntimeRequest::Shutdown => break,
                 RuntimeRequest::AnnounceToNode {
                     info_hash,
                     peer_port,
@@ -1577,6 +1619,7 @@ fn spawn_dht_runtime_with_sockets(
                         &mut transactions,
                         unix_time_seconds(),
                     );
+                    if let Some(event) = observe(&incoming, source.into(), &mut token_manager, unix_time_seconds()) { let _ = event_sender.send(event); }
                     match incoming {
                         IncomingKrpc::MatchedResponse(response) => {
                             let key = (
@@ -1695,6 +1738,7 @@ fn spawn_dht_runtime_with_sockets(
                         &mut transactions,
                         unix_time_seconds(),
                     );
+                    if let Some(event) = observe(&incoming, source.into(), &mut token_manager, unix_time_seconds()) { let _ = event_sender.send(event); }
                     match incoming {
                         IncomingKrpc::MatchedResponse(response) => {
                             let key = (
@@ -1958,6 +2002,7 @@ fn spawn_dht_runtime_with_sockets(
         }
     });
     let handle = DhtRuntimeHandle {
+        observations: observations.clone(),
         requests,
         seeds: handle_seeds,
         seeds6: handle_seeds6,
@@ -1986,11 +2031,12 @@ fn spawn_dht_runtime_with_sockets(
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! { _=runtime_closed.changed()=>break, _=interval.tick()=>{} }
                 let Some(requests) = weak_requests.upgrade() else {
                     break;
                 };
                 let driver_handle = DhtRuntimeHandle {
+                    observations: observations.clone(),
                     requests,
                     seeds: driver_seeds.clone(),
                     seeds6: driver_seeds6.clone(),

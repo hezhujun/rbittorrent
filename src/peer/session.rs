@@ -3942,6 +3942,32 @@ pub async fn download_metadata_from_peer_with_connector(
     handshake_timeout: Duration,
     message_timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    download_metadata_from_peer_with_limit(
+        connector,
+        peer,
+        info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        usize::MAX,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_metadata_from_peer_with_limit(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    metadata_limit: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let (_remote, mut stream) = connector
         .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, info_hash)
         .await?;
@@ -3976,6 +4002,12 @@ pub async fn download_metadata_from_peer_with_connector(
         || session.remote_metadata_size().is_none()
     {
         session.receive_next().await?;
+    }
+    if session
+        .remote_metadata_size()
+        .is_some_and(|size| size > metadata_limit as u64)
+    {
+        return Err("metadata exceeds configured size limit".into());
     }
     session.download_metadata(info_hash).await
 }

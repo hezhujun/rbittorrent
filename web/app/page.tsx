@@ -18,6 +18,7 @@ export default function Home() {
           <p className="rail__label">Workspace</p>
           <a className="rail__item" href="#overview">Overview</a>
           <a className="rail__item" href="#torrents">Torrents</a>
+          <a className="rail__item" href="#discovery">Discovery</a>
           <a className="rail__item" href="#service-settings">Settings</a>
           <div className="rail__footer"><span>Rust engine</span><code>127.0.0.1:3000</code></div>
         </nav>
@@ -26,6 +27,7 @@ export default function Home() {
           <nav className="mobile-section-nav" aria-label="Mobile console sections">
             <a href="#overview">Overview</a>
             <a href="#torrents">Torrents</a>
+            <a href="#discovery">Discovery</a>
             <a href="#service-settings">Settings</a>
           </nav>
           <div className="workspace__intro" id="overview">

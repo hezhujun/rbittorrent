@@ -37,6 +37,21 @@ struct UpdateSettingsRequest {
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/discovery/status",
+            get(crate::discovery::status).put(crate::discovery::update),
+        )
+        .route("/api/v1/discovery", get(crate::discovery::list))
+        .route(
+            "/api/v1/discovery/nodes",
+            axum::routing::post(crate::discovery::add_node)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/api/v1/discovery/{id}", get(crate::discovery::detail))
+        .route(
+            "/api/v1/discovery/{id}/download",
+            axum::routing::post(crate::discovery::download),
+        )
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(settings).put(update_settings))
         .route("/api/v1/torrents", get(list_torrents).post(add_torrent))
