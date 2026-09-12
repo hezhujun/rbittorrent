@@ -44,6 +44,12 @@ fn default_max_working_trackers() -> usize {
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/v1/auth/status", get(crate::auth::status))
+        .route(
+            "/api/v1/auth/login",
+            axum::routing::post(crate::auth::login)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/api/v1/collector/status", get(crate::discovery::status))
         .route(
             "/api/v1/settings/collector",
@@ -104,6 +110,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/api/v1/torrents/{id}/peers",
             axum::routing::post(add_torrent_peer),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_auth,
+        ))
         .layer(middleware::from_fn(validate_host))
         .with_state(state)
 }
@@ -219,6 +229,15 @@ mod tests {
         ))
     }
 
+    fn auth_router(password: &str) -> axum::Router {
+        let mut state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            std::env::temp_dir().join("rbittorrent-service-tests"),
+        );
+        state.auth = crate::auth::AuthState::with_password(password.to_owned()).unwrap();
+        router(state)
+    }
+
     #[tokio::test]
     async fn health_returns_ok_json() {
         let response = test_router()
@@ -269,6 +288,95 @@ mod tests {
                 .unwrap();
             assert_eq!(accepted.status(), StatusCode::OK, "host {host}");
         }
+    }
+
+    #[tokio::test]
+    async fn auth_status_reports_whether_login_is_required() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], br#"{"enabled":false}"#);
+
+        let response = auth_router("secret")
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], br#"{"enabled":true}"#);
+    }
+
+    #[tokio::test]
+    async fn auth_guard_requires_login_for_service_api() {
+        let app = auth_router("secret");
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+        let failed_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed_login.status(), StatusCode::UNAUTHORIZED);
+
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let body = to_bytes(login.into_body(), 1024).await.unwrap();
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let accepted = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
     }
 
     #[tokio::test]

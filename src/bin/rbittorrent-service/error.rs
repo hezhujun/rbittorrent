@@ -125,6 +125,14 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
+            message: "Login required".to_owned(),
+        }
+    }
+
     pub(crate) fn torrent_start_failed(message: String) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,

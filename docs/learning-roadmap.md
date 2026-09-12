@@ -12,6 +12,7 @@
 - 共享服务收尾验证：完整串行 `cargo test --no-fail-fast -- --test-threads=1` 共 1478 项通过、0 失败、8 ignored；全目标严格 Clippy 通过。本地回归覆盖两类使用者复用同一 DHT 节点、停止采集不影响其他使用者、最后使用者释放端口，以及 LSD 公告同时分发但不将观察到的未知 hash 加入对外公告集合。本轮未部署 VPS。
 - [x] DHT/metadata 独立开关，保留有界队列、重试与原始字节哈希校验；接入同 hash PEX 候选、IPv4 LSD 公告及已确认公开 hash 的公共 Tracker 回退。
 - [x] Web 来源复选框与完整 Start/Stop；增加 collector status/start/stop 和 settings API。协议与预算见 `docs/dht-discovery.md`。
+- [x] Web/service 增加可选登录保护：`--auth-password` 或 `RBITTORRENT_SERVICE_PASSWORD` 启用进程内 Bearer token 登录；health 与 auth status/login 保持开放，其余 API 自动要求 token。未配置密码时保持 loopback 开发兼容；非 loopback 监听必须配置认证。
 - 验证：完整串行 `cargo test --no-fail-fast` 1473 通过、8 ignored；最终预算调整和补充 API 用例后，采集相关 16 项、Manager/API 3 项定向通过。Web 81 项、lint、typecheck、生产 build 通过，桌面和 390px 视口人工核对通过。独立预览实测仅 HTTP 监听，全部来源关闭；没有部署 VPS 或启动公网采集。
 
 更新时间：2026-07-19

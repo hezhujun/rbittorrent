@@ -1,6 +1,6 @@
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
-export async function stopTorrent(taskId: string, fetcher: Fetcher = fetch): Promise<void> {
+export async function stopTorrent(taskId: string, fetcher: Fetcher = apiFetch): Promise<void> {
   if (!taskId) throw new Error('Torrent task id is required');
 
   const response = await fetcher(`/api/v1/torrents/${encodeURIComponent(taskId)}/stop`, {

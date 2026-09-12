@@ -1,3 +1,4 @@
+import { AuthGate } from './components/auth-gate';
 import { ServiceStatus } from './components/service-status';
 import { TorrentWorkspace } from './components/torrent-workspace';
 import Link from 'next/link';
@@ -20,13 +21,15 @@ export default function Home() {
           <div className="rail__footer"><span>Rust engine</span><code>127.0.0.1:3000</code></div>
         </nav>
         <section className="workspace" aria-label="Torrent management">
-          <nav className="mobile-section-nav" aria-label="Mobile console sections">
-            <a href="#torrents">Torrents</a>
-            <a href="#discovery">Discovery</a>
-            <a href="#service-settings">Settings</a>
-          </nav>
-          <TorrentWorkspace />
-          <ServiceStatus />
+          <AuthGate>
+            <nav className="mobile-section-nav" aria-label="Mobile console sections">
+              <a href="#torrents">Torrents</a>
+              <a href="#discovery">Discovery</a>
+              <a href="#service-settings">Settings</a>
+            </nav>
+            <TorrentWorkspace />
+            <ServiceStatus />
+          </AuthGate>
         </section>
       </div>
     </main>

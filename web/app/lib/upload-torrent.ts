@@ -1,8 +1,8 @@
 const maxTorrentFileBytes = 4 * 1024 * 1024;
 
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
-export async function uploadTorrent(file: File, fetcher: Fetcher = fetch): Promise<string> {
+export async function uploadTorrent(file: File, fetcher: Fetcher = apiFetch): Promise<string> {
   validateTorrentFile(file);
 
   const response = await fetcher('/api/v1/torrents/upload', {

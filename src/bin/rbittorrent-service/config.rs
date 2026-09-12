@@ -2,7 +2,7 @@ use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts}
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
-pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>] [--enable-discovery] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
+pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <IP:port>] [--download-directory <PATH>] [--auth-password <PASSWORD>] [--enable-discovery] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ServiceConfig {
@@ -11,6 +11,7 @@ pub(crate) struct ServiceConfig {
     pub(crate) dht_bootstrap: Vec<DhtBootstrapHost>,
     pub(crate) listen: SocketAddr,
     pub(crate) download_directory: PathBuf,
+    pub(crate) auth_password: Option<String>,
 }
 
 pub(crate) fn parse_arguments(
@@ -25,6 +26,8 @@ pub(crate) fn parse_arguments(
     let mut listen_seen = false;
     let mut enable_discovery = false;
     let mut download_directory_seen = false;
+    let mut auth_password = std::env::var("RBITTORRENT_SERVICE_PASSWORD").ok();
+    let mut auth_password_seen = false;
 
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
@@ -51,12 +54,6 @@ pub(crate) fn parse_arguments(
                     .ok_or(USAGE)?
                     .parse()
                     .map_err(|_| "--listen must be an IP address and port".to_owned())?;
-                if !listen.ip().is_loopback() {
-                    return Err(
-                        "--listen must use a loopback IP until authentication is available"
-                            .to_owned(),
-                    );
-                }
                 listen_seen = true;
             }
             "--download-directory" if !download_directory_seen => {
@@ -66,12 +63,28 @@ pub(crate) fn parse_arguments(
                 }
                 download_directory_seen = true;
             }
+            "--auth-password" if !auth_password_seen => {
+                let password = arguments.next().ok_or(USAGE)?;
+                if password.is_empty() {
+                    return Err("--auth-password must not be empty".to_owned());
+                }
+                auth_password = Some(password);
+                auth_password_seen = true;
+            }
             "--listen" => return Err("--listen may only be specified once".to_owned()),
             "--download-directory" => {
                 return Err("--download-directory may only be specified once".to_owned());
             }
+            "--auth-password" => {
+                return Err("--auth-password may only be specified once".to_owned());
+            }
             _ => return Err(USAGE.to_owned()),
         }
+    }
+    if !listen.ip().is_loopback() && auth_password.is_none() {
+        return Err(
+            "--listen must use a loopback IP unless authentication is configured".to_owned(),
+        );
     }
 
     Ok(ServiceConfig {
@@ -84,6 +97,7 @@ pub(crate) fn parse_arguments(
         },
         listen,
         download_directory,
+        auth_password,
     })
 }
 
@@ -120,6 +134,7 @@ mod tests {
                 dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "127.0.0.1:3000".parse().unwrap(),
                 download_directory: PathBuf::from("/work/download"),
+                auth_password: None,
             }
         );
     }
@@ -134,6 +149,7 @@ mod tests {
                 dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "[::1]:4100".parse().unwrap(),
                 download_directory: PathBuf::from("/data"),
+                auth_password: None,
             }
         );
     }
@@ -143,7 +159,13 @@ mod tests {
         assert!(
             parse(&["--listen", "0.0.0.0:3000"])
                 .unwrap_err()
-                .contains("loopback")
+                .contains("authentication")
+        );
+        assert_eq!(
+            parse(&["--listen", "0.0.0.0:3000", "--auth-password", "secret"])
+                .unwrap()
+                .auth_password,
+            Some("secret".to_owned())
         );
         assert_eq!(parse(&["--listen"]).unwrap_err(), USAGE);
         assert!(
@@ -153,6 +175,16 @@ mod tests {
         );
         assert!(
             parse(&["--download-directory", ""])
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+        assert!(
+            parse(&["--auth-password", "one", "--auth-password", "two"])
+                .unwrap_err()
+                .contains("only be specified once")
+        );
+        assert!(
+            parse(&["--auth-password", ""])
                 .unwrap_err()
                 .contains("must not be empty")
         );

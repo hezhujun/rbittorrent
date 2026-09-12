@@ -79,7 +79,7 @@ export function torrentListRefreshing(previous: TorrentListState): TorrentListSt
   return { connection: 'loading', torrents: previous.torrents };
 }
 
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
 const byteFields = [
   'totalBytes',
@@ -90,7 +90,7 @@ const byteFields = [
   'uploadBytesPerSecond',
 ] as const;
 
-export async function fetchTorrents(fetcher: Fetcher = fetch): Promise<TorrentSummary[]> {
+export async function fetchTorrents(fetcher: Fetcher = apiFetch): Promise<TorrentSummary[]> {
   const response = await fetcher('/api/v1/torrents', {
     headers: { accept: 'application/json' },
   });
@@ -105,7 +105,7 @@ export async function fetchTorrents(fetcher: Fetcher = fetch): Promise<TorrentSu
 
 export async function fetchTorrent(
   taskId: string,
-  fetcher: Fetcher = fetch,
+  fetcher: Fetcher = apiFetch,
 ): Promise<TorrentDetail> {
   const response = await fetcher(`/api/v1/torrents/${encodeURIComponent(taskId)}`, {
     headers: { accept: 'application/json' },

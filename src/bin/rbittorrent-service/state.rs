@@ -16,6 +16,7 @@ use rbittorrent::{
 pub(crate) struct AppState {
     pub(crate) collector: Option<crate::collector::CollectorManager>,
     pub(crate) discovery: Option<crate::discovery::DiscoveryState>,
+    pub(crate) auth: crate::auth::AuthState,
     pub(crate) torrent_manager: TorrentTaskManager,
     pub(crate) download_directory: PathBuf,
     pub(crate) managed_sources: ManagedSourceRegistry,
@@ -32,6 +33,7 @@ impl AppState {
         Self {
             collector: None,
             discovery: None,
+            auth: crate::auth::AuthState::disabled(),
             torrent_manager,
             download_directory,
             managed_sources,

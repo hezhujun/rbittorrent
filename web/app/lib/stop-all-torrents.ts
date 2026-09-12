@@ -1,6 +1,6 @@
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
-export async function stopAllTorrents(fetcher: Fetcher = fetch): Promise<void> {
+export async function stopAllTorrents(fetcher: Fetcher = apiFetch): Promise<void> {
   const response = await fetcher('/api/v1/torrents/stop', {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },

@@ -1,9 +1,9 @@
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
 export async function addTorrentPeer(
   taskId: string,
   peer: string,
-  fetcher: Fetcher = fetch,
+  fetcher: Fetcher = apiFetch,
 ): Promise<void> {
   if (!taskId) throw new Error('Torrent task id is required');
   const normalizedPeer = peer.trim();

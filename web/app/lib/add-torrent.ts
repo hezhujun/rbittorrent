@@ -1,6 +1,6 @@
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
-export async function addTorrent(source: string, fetcher: Fetcher = fetch): Promise<string> {
+export async function addTorrent(source: string, fetcher: Fetcher = apiFetch): Promise<string> {
   const normalizedSource = source.trim();
   if (!hasTorrentSource(source)) throw new Error('Enter a torrent source');
 

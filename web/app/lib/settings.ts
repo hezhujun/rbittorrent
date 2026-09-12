@@ -5,14 +5,14 @@ export type ServiceSettings = {
   autoResumeInterrupted: boolean;
 };
 
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 
 export type PreparedPublicTrackers = {
   trackers: string[];
   invalidCount: number;
 };
 
-export async function fetchServiceSettings(fetcher: Fetcher = fetch): Promise<ServiceSettings> {
+export async function fetchServiceSettings(fetcher: Fetcher = apiFetch): Promise<ServiceSettings> {
   const response = await fetcher('/api/v1/settings', { cache: 'no-store' });
   if (!response.ok) throw new Error(`Settings request failed: ${response.status}`);
   const payload: unknown = await response.json();
@@ -31,7 +31,7 @@ export async function updateServiceSettings(
   publicTrackers: string[],
   maxWorkingTrackers: number,
   autoResumeInterrupted: boolean,
-  fetcher: Fetcher = fetch,
+  fetcher: Fetcher = apiFetch,
 ): Promise<ServiceSettings> {
   const normalizedTrackers = preparePublicTrackers(publicTrackers).trackers;
   const response = await fetcher('/api/v1/settings', {

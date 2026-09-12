@@ -1,4 +1,4 @@
-type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+import { apiFetch, type Fetcher } from './auth';
 export type DiscoveryItem = {
   id: string; name: string | null; totalBytes: number | null; fileCount: number;
   version: 'unknown' | 'v1' | 'v2' | 'hybrid'; v1Hash: string | null; v2Hash: string | null;
@@ -43,7 +43,7 @@ async function request(url: string, fetcher: Fetcher, init?: RequestInit): Promi
   }
   return value;
 }
-export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher = fetch): Promise<DiscoverySnapshot> {
+export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher = apiFetch): Promise<DiscoverySnapshot> {
   const results = await Promise.allSettled([
     request(`/api/v1/discovery?q=${encodeURIComponent(q.trim())}&offset=${offset}`, fetcher),
     request('/api/v1/discovery/status', fetcher),
@@ -57,14 +57,14 @@ export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher
   }
   return { page: page as DiscoveryPage, status: status as DiscoveryStatus };
 }
-export async function fetchDiscoveryDetail(id: string, offset: number, fetcher: Fetcher = fetch): Promise<DiscoveryDetail> {
+export async function fetchDiscoveryDetail(id: string, offset: number, fetcher: Fetcher = apiFetch): Promise<DiscoveryDetail> {
   if (!validId(id)) throw new Error('Invalid discovery ID');
   const value = await request(`/api/v1/discovery/${encodeURIComponent(id)}?file_offset=${offset}`, fetcher);
   if (!record(value) || !isItem(value.torrent) || ![value.torrent.id, value.torrent.v1Hash, value.torrent.v2Hash, value.torrent.v2Hash?.slice(0, 40)].includes(id) || !integer(value.fileOffset) || !Array.isArray(value.files)
     || !value.files.every(file => record(file) && typeof file.path === 'string' && integer(file.length))) throw new Error('Invalid discovery detail');
   return value as DiscoveryDetail;
 }
-export async function updateDiscovery(enabled: boolean, fetcher: Fetcher = fetch): Promise<void> {
+export async function updateDiscovery(enabled: boolean, fetcher: Fetcher = apiFetch): Promise<void> {
   await request('/api/v1/discovery/status', fetcher, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled }) });
 }
 export type CollectorOptions = { dhtSniff: boolean; metadataFetch: boolean; lsd: boolean; pex: boolean; publicTracker: boolean; maxMetadataBytes: number; metadataStorageBytes: number | null; failedRetentionDays: number | null };
@@ -75,23 +75,23 @@ function isCollectorOptions(value: unknown): value is CollectorOptions {
     && (value.metadataStorageBytes === null || (integer(value.metadataStorageBytes) && value.metadataStorageBytes > 0))
     && (value.failedRetentionDays === null || (integer(value.failedRetentionDays) && value.failedRetentionDays > 0 && value.failedRetentionDays <= 4294967295));
 }
-export async function fetchCollectorOptions(fetcher: Fetcher = fetch): Promise<CollectorOptions> {
+export async function fetchCollectorOptions(fetcher: Fetcher = apiFetch): Promise<CollectorOptions> {
   const value = await request('/api/v1/settings/collector', fetcher);
   if (!isCollectorOptions(value)) throw new Error('Invalid collector options');
   return value;
 }
-export async function updateCollectorOptions(options: CollectorOptions, fetcher: Fetcher = fetch): Promise<void> {
+export async function updateCollectorOptions(options: CollectorOptions, fetcher: Fetcher = apiFetch): Promise<void> {
   if (!isCollectorOptions(options)) throw new Error('Invalid collector options');
   await request('/api/v1/settings/collector', fetcher, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(options) });
 }
-export async function downloadDiscovery(id: string, fetcher: Fetcher = fetch): Promise<string> {
+export async function downloadDiscovery(id: string, fetcher: Fetcher = apiFetch): Promise<string> {
   if (!validId(id)) throw new Error('Invalid discovery ID');
   const value = await request(`/api/v1/discovery/${encodeURIComponent(id)}/download`, fetcher, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   if (!record(value) || typeof value.id !== 'string' || !value.id) throw new Error('Invalid discovery download response');
   return value.id;
 }
 
-export async function addDhtNode(address: string, fetcher: Fetcher = fetch): Promise<{ address: string; nodeId: string }> {
+export async function addDhtNode(address: string, fetcher: Fetcher = apiFetch): Promise<{ address: string; nodeId: string }> {
   const normalized = address.trim();
   if (!normalized || normalized.length > 320) throw new Error('Enter a DHT node address and UDP port (up to 320 characters)');
   const value = await request('/api/v1/discovery/nodes', fetcher, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: normalized }) });
