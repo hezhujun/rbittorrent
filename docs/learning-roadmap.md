@@ -1272,6 +1272,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 增加运行中任务手动添加 peer 的后端入口：`POST /api/v1/torrents/{id}/peers` 接收 magnet `x.pe` 风格的 `host:port`、`IPv4:port` 或 `[IPv6]:port`，复用显式 peer 的零端口/未指定/广播/多播过滤，并作为有界 external peer batch 注入现有 v1/hybrid outbound peer 调度；请求只表示候选已入队，不等待或保证连接成功。非 running、未知任务、非法 endpoint 和纯 v2 暂未接入分别返回类型化错误；Web 表单与 pure-v2 手动 peer 留待后续小步。
 - [x] 接入 Web 手动 peer 表单：任务详情 Peers tab 顶部可向 running 且非 pure-v2 的任务提交显式 peer，前端发送 JSON 到 `/api/v1/torrents/{id}/peers`，提交期间复用行级 pending 锁并在成功后刷新当前详情与列表快照；离线、非 running、pure-v2 或空白输入均禁用提交。新增 HTTP helper 测试，前端 86 项测试、lint 与 typecheck 通过。
 - [x] 增加任务级 peer 连接诊断：Manager 为每个任务保留最近 64 条有界记录，手动候选显示 queued/rejected，统一出站连接器实时上报 network connecting/connected/failed，覆盖 Tracker、DHT/LSD、PEX、TEX、静态与手动来源的实际 socket 尝试且不反压下载。详情 Peers 页签展示时间、来源、endpoint、状态和消息；当前 connected 表示 TCP/uTP/MSE transport 已建立，BitTorrent handshake 失败仍由既有 outbound failure 日志与任务结果记录，后续若需要可再细分握手阶段。
+- [x] 在任务详情增加 Copy magnet：直接从已验证任务 identity 生成规范磁力链接；v1 使用 `urn:btih`，pure-v2 使用 BEP 52 `urn:btmh:1220`，hybrid 同时保留两种 exact topic，并附带 URL 编码显示名称。链接追加去重后的 working、无凭据 Tracker 和当前已握手 peer；因详情 API 强制脱敏路径，只有仍构成可用 endpoint 的 Tracker（如带端口 UDP）会保留，避免输出无效 HTTP origin 或泄露 passkey。未知协议或异常 identity 禁用复制，剪贴板成功或失败提供原位反馈。
 
 ## 第三阶段：集中重构与性能优化
 

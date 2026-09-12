@@ -35,6 +35,7 @@ import { RemoveTorrentButton } from './remove-torrent-button';
 import { RestartTorrentButton } from './restart-torrent-button';
 import { updatePendingActionCount } from '../lib/pending-actions';
 import { addTorrentPeer } from '../lib/add-peer';
+import { torrentMagnetLink } from '../lib/torrent-magnet-link';
 
 export function TorrentList({
   externalRefreshKey,
@@ -423,12 +424,14 @@ function TorrentDetailPanel({
   const [peer, setPeer] = useState('');
   const [peerPending, setPeerPending] = useState(false);
   const [peerError, setPeerError] = useState<string>();
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'failed'>();
   const completedBytes = torrentCompletedBytes(torrent);
   const eta = ['resolving_metadata', 'waiting_for_retry'].includes(torrent.status)
     ? '—'
     : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond));
   const canAddPeer = torrent.status === 'running' && torrent.protocol !== 'v2';
   const peerSubmitDisabled = disabled || peerPending || !canAddPeer || peer.trim() === '';
+  const magnetLink = torrentMagnetLink(torrent);
 
   async function submitPeer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -450,12 +453,28 @@ function TorrentDetailPanel({
     }
   }
 
+  async function copyMagnetLink() {
+    if (magnetLink === undefined) return;
+    try {
+      await navigator.clipboard.writeText(magnetLink);
+      setCopyStatus('copied');
+    } catch {
+      setCopyStatus('failed');
+    }
+  }
+
   return (
     <div className="torrent-detail-shell">
-      <div className="torrent-detail-tabs" role="tablist" aria-label="Torrent details">
-        {(['general', 'trackers', 'peers', 'content'] as const).map((item) => (
-          <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item[0].toUpperCase() + item.slice(1)}</button>
-        ))}
+      <div className="torrent-detail-toolbar">
+        <div className="torrent-detail-tabs" role="tablist" aria-label="Torrent details">
+          {(['general', 'trackers', 'peers', 'content'] as const).map((item) => (
+            <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item[0].toUpperCase() + item.slice(1)}</button>
+          ))}
+        </div>
+        <div className="torrent-detail-copy">
+          <button type="button" disabled={magnetLink === undefined} onClick={() => void copyMagnetLink()}>Copy magnet</button>
+          {copyStatus && <span role="status">{copyStatus === 'copied' ? 'Magnet copied' : 'Copy failed'}</span>}
+        </div>
       </div>
       {tab === 'general' && <dl className="torrent-detail">
       <div><dt>Status</dt><dd>{torrent.status.replaceAll('_', ' ')}</dd></div>

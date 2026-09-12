@@ -81,9 +81,14 @@ button,a { font:inherit; }
 .progress-track { height:5px; margin-top:10px; overflow:hidden; border-radius:99px; background:rgba(255,255,255,.08); }.progress-track span { display:block; height:100%; border-radius:inherit; background:var(--accent); }
 .torrent-row__progress-bytes { display:block; margin-top:7px; color:var(--muted); font:14px ui-monospace,SFMono-Regular,Menlo,monospace; text-align:right; }
 .torrent-detail-shell { grid-column:1/-1; border-top:1px solid var(--line); padding-top:12px; }
-.torrent-detail-tabs { display:flex; gap:4px; margin-bottom:12px; border-bottom:1px solid var(--line); }
+.torrent-detail-toolbar { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:8px 12px; margin-bottom:12px; border-bottom:1px solid var(--line); }
+.torrent-detail-tabs { display:flex; min-width:0; gap:4px; overflow-x:auto; }
 .torrent-detail-tabs button { border:0; border-bottom:2px solid transparent; background:transparent; padding:8px 12px; color:var(--muted); cursor:pointer; text-transform:capitalize; }
 .torrent-detail-tabs button[aria-selected="true"] { border-bottom-color:var(--accent); color:var(--text); }
+.torrent-detail-copy { display:flex; align-items:center; gap:8px; padding:3px 0; }
+.torrent-detail-copy button { padding:6px 10px; border:1px solid var(--line); border-radius:5px; color:var(--ink); background:#fff; cursor:pointer; font-size:13px; }
+.torrent-detail-copy button:disabled { cursor:not-allowed; opacity:.45; }
+.torrent-detail-copy span { color:var(--muted); font-size:12px; white-space:nowrap; }
 .torrent-detail-table-wrap { overflow-x:auto; }
 .torrent-detail-table { width:100%; border-collapse:collapse; font-size:12px; }
 .torrent-detail-table th,.torrent-detail-table td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
