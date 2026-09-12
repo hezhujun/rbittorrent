@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +13,10 @@ use crate::file_manager::{FileManager, V2FileManager};
 use crate::lsd::SharedLsdService;
 use crate::magnet::MagnetDocument;
 use crate::peer::session::{SharedDownloadState, SharedV2DownloadState};
-use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
+use crate::peer::transport::{
+    OutboundPeerConnectionEvent, OutboundPeerConnectionStatus, OutboundPeerConnector,
+    SharedUtpService,
+};
 use crate::pending_task_store::{PendingTaskStore, SavedPendingTask, SavedPendingTaskStatus};
 use crate::task_stop_store::{TaskStopReasonStore, TorrentTaskStopReason};
 use crate::torrent_runner::{
@@ -191,6 +194,7 @@ pub struct TorrentTaskSnapshot {
     pub protocol: &'static str,
     pub trackers: Vec<TorrentTrackerSnapshot>,
     pub peers: Vec<TorrentPeerSnapshot>,
+    pub peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
     pub files: Vec<TorrentFileSnapshot>,
 }
 
@@ -199,6 +203,33 @@ pub struct TorrentTaskSnapshot {
 pub struct TorrentPeerSnapshot {
     pub address: String,
     pub peer_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentPeerDiagnosticSource {
+    Network,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentPeerDiagnosticStatus {
+    Queued,
+    Connecting,
+    Connected,
+    Failed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentPeerDiagnosticSnapshot {
+    pub observed_at: u64,
+    pub source: TorrentPeerDiagnosticSource,
+    pub endpoint: String,
+    pub status: TorrentPeerDiagnosticStatus,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -226,6 +257,7 @@ struct TorrentTaskEntry {
     source: Option<String>,
     stop_reason: Option<TorrentTaskStopReason>,
     manual_peer_sender: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+    peer_diagnostics: PeerDiagnostics,
 }
 
 #[derive(Clone)]
@@ -238,6 +270,26 @@ enum TorrentTaskState {
 enum TorrentTaskCheckpoint {
     V1(Arc<Mutex<SharedDownloadState>>),
     V2(Arc<Mutex<SharedV2DownloadState>>),
+}
+
+const MAX_PEER_DIAGNOSTICS: usize = 64;
+
+#[derive(Clone, Default)]
+struct PeerDiagnostics {
+    entries: VecDeque<TorrentPeerDiagnosticSnapshot>,
+}
+
+impl PeerDiagnostics {
+    fn push(&mut self, entry: TorrentPeerDiagnosticSnapshot) {
+        if self.entries.len() == MAX_PEER_DIAGNOSTICS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn snapshot(&self) -> Vec<TorrentPeerDiagnosticSnapshot> {
+        self.entries.iter().cloned().collect()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -351,6 +403,7 @@ impl TorrentTaskManager {
                     source: Some(saved.source),
                     stop_reason,
                     manual_peer_sender: None,
+                    peer_diagnostics: PeerDiagnostics::default(),
                 },
             );
             restored += 1;
@@ -425,6 +478,7 @@ impl TorrentTaskManager {
                 source: Some(source),
                 stop_reason,
                 manual_peer_sender: None,
+                peer_diagnostics: PeerDiagnostics::default(),
             },
         );
         Ok(())
@@ -464,6 +518,7 @@ impl TorrentTaskManager {
                 source: Some(source),
                 stop_reason,
                 manual_peer_sender: None,
+                peer_diagnostics: PeerDiagnostics::default(),
             },
         );
         Ok(())
@@ -488,6 +543,7 @@ impl TorrentTaskManager {
             shared_state,
             shutdown,
             TorrentTaskSourceType::Unknown,
+            None,
             None,
             None,
             task,
@@ -573,6 +629,7 @@ impl TorrentTaskManager {
                     source,
                     stop_reason: None,
                     manual_peer_sender: None,
+                    peer_diagnostics: PeerDiagnostics::default(),
                 },
             );
         }
@@ -650,7 +707,10 @@ impl TorrentTaskManager {
                 return Err(error);
             }
         };
-        let connector = OutboundPeerConnector::utp_then_tcp(utp_service, 1024 * 1024);
+        let (peer_diagnostics_sender, mut peer_diagnostics_receiver) =
+            tokio::sync::mpsc::channel(64);
+        let connector = OutboundPeerConnector::utp_then_tcp(utp_service, 1024 * 1024)
+            .with_diagnostics(peer_diagnostics_sender);
         let source_type = classify_source(&source);
         let start = self
             .start_v2_shared_with_shutdown(
@@ -693,6 +753,17 @@ impl TorrentTaskManager {
             failed_start_listener.unregister(&wire_info_hash).await;
             return Err(error);
         }
+        let tasks = Arc::clone(&self.tasks);
+        let diagnostic_id = id.clone();
+        tokio::spawn(async move {
+            while let Some(event) = peer_diagnostics_receiver.recv().await {
+                let mut tasks = tasks.lock().await;
+                let Some(entry) = tasks.get_mut(&diagnostic_id) else {
+                    return;
+                };
+                entry.peer_diagnostics.push(peer_diagnostic_snapshot(event));
+            }
+        });
         Ok(id)
     }
 
@@ -762,6 +833,11 @@ impl TorrentTaskManager {
         );
         let (manual_peer_sender, manual_peer_receiver) = tokio::sync::mpsc::channel(1);
         prepared.input.manual_peer_batches = Some(manual_peer_receiver);
+        let (peer_diagnostics_sender, peer_diagnostics_receiver) = tokio::sync::mpsc::channel(64);
+        prepared.input.outbound_connector = prepared
+            .input
+            .outbound_connector
+            .with_diagnostics(peer_diagnostics_sender);
         let start = self
             .start_shared(
                 id.clone(),
@@ -770,6 +846,7 @@ impl TorrentTaskManager {
                 source_type,
                 source,
                 Some(manual_peer_sender),
+                Some(peer_diagnostics_receiver),
                 move |_, shutdown| {
                     let peer_listener = peer_listener.clone();
                     let lsd_service = lsd_service.clone();
@@ -1008,6 +1085,7 @@ impl TorrentTaskManager {
                     source: Some(source.clone()),
                     stop_reason: None,
                     manual_peer_sender: None,
+                    peer_diagnostics: PeerDiagnostics::default(),
                 },
             );
         }
@@ -1344,6 +1422,7 @@ impl TorrentTaskManager {
         Ok(service)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_shared<F, Fut>(
         &self,
         id: String,
@@ -1352,6 +1431,7 @@ impl TorrentTaskManager {
         source_type: TorrentTaskSourceType,
         source: Option<String>,
         manual_peer_sender: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+        peer_diagnostics_receiver: Option<tokio::sync::mpsc::Receiver<OutboundPeerConnectionEvent>>,
         task: F,
     ) -> Result<(), String>
     where
@@ -1387,8 +1467,23 @@ impl TorrentTaskManager {
                     source,
                     stop_reason: None,
                     manual_peer_sender,
+                    peer_diagnostics: PeerDiagnostics::default(),
                 },
             );
+        }
+
+        if let Some(mut diagnostics) = peer_diagnostics_receiver {
+            let tasks = Arc::clone(&self.tasks);
+            let diagnostic_id = id.clone();
+            tokio::spawn(async move {
+                while let Some(event) = diagnostics.recv().await {
+                    let mut tasks = tasks.lock().await;
+                    let Some(entry) = tasks.get_mut(&diagnostic_id) else {
+                        return;
+                    };
+                    entry.peer_diagnostics.push(peer_diagnostic_snapshot(event));
+                }
+            });
         }
 
         let tasks = Arc::clone(&self.tasks);
@@ -1745,31 +1840,58 @@ impl TorrentTaskManager {
         endpoint: &str,
     ) -> Result<(), TorrentTaskPeerError> {
         let peer = parse_manual_peer_endpoint(endpoint)?;
+        let endpoint = format_peer_endpoint(&peer);
         let sender = {
-            let tasks = self.tasks.lock().await;
-            let entry = tasks.get(id).ok_or(TorrentTaskPeerError::NotFound)?;
+            let mut tasks = self.tasks.lock().await;
+            let entry = tasks.get_mut(id).ok_or(TorrentTaskPeerError::NotFound)?;
             if entry.status != TorrentTaskStatus::Running {
                 return Err(TorrentTaskPeerError::NotRunning);
             }
             match &entry.state {
-                TorrentTaskState::V1(_) => entry
-                    .manual_peer_sender
-                    .clone()
-                    .ok_or(TorrentTaskPeerError::PeerQueueClosed)?,
+                TorrentTaskState::V1(_) => {
+                    entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
+                        observed_at: unix_timestamp_now(),
+                        source: TorrentPeerDiagnosticSource::Manual,
+                        endpoint: endpoint.clone(),
+                        status: TorrentPeerDiagnosticStatus::Queued,
+                        message: "manual peer queued for connection".to_owned(),
+                    });
+                    if let Some(sender) = entry.manual_peer_sender.clone() {
+                        sender
+                    } else {
+                        entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
+                            observed_at: unix_timestamp_now(),
+                            source: TorrentPeerDiagnosticSource::Manual,
+                            endpoint,
+                            status: TorrentPeerDiagnosticStatus::Rejected,
+                            message: "manual peer queue is closed".to_owned(),
+                        });
+                        return Err(TorrentTaskPeerError::PeerQueueClosed);
+                    }
+                }
                 TorrentTaskState::V2(_) => return Err(TorrentTaskPeerError::UnsupportedProtocol),
                 TorrentTaskState::PendingMetadata { .. } => {
                     return Err(TorrentTaskPeerError::NotRunning);
                 }
             }
         };
-        sender
-            .send(vec![peer])
-            .await
-            .map_err(|_| TorrentTaskPeerError::PeerQueueClosed)
+        if sender.send(vec![peer]).await.is_ok() {
+            return Ok(());
+        }
+        if let Some(entry) = self.tasks.lock().await.get_mut(id) {
+            entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
+                observed_at: unix_timestamp_now(),
+                source: TorrentPeerDiagnosticSource::Manual,
+                endpoint,
+                status: TorrentPeerDiagnosticStatus::Rejected,
+                message: "manual peer queue is closed".to_owned(),
+            });
+        }
+        Err(TorrentTaskPeerError::PeerQueueClosed)
     }
 
     pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
-        let (status, state, started_at, source_type, stop_reason) = {
+        let (status, state, started_at, source_type, stop_reason, peer_diagnostics) = {
             let tasks = self.tasks.lock().await;
             let entry = tasks.get(id)?;
             (
@@ -1778,6 +1900,7 @@ impl TorrentTaskManager {
                 entry.started_at,
                 entry.source_type,
                 entry.stop_reason,
+                entry.peer_diagnostics.snapshot(),
             )
         };
         Some(
@@ -1788,6 +1911,7 @@ impl TorrentTaskManager {
                 started_at,
                 source_type,
                 stop_reason,
+                peer_diagnostics,
             )
             .await,
         )
@@ -1830,17 +1954,42 @@ impl TorrentTaskManager {
                         entry.started_at,
                         entry.source_type,
                         entry.stop_reason,
+                        entry.peer_diagnostics.snapshot(),
                     )
                 })
                 .collect::<Vec<_>>()
         };
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let mut snapshots = Vec::with_capacity(entries.len());
-        for (id, status, state, started_at, source_type, stop_reason) in entries {
-            snapshots
-                .push(task_snapshot(id, status, state, started_at, source_type, stop_reason).await);
+        for (id, status, state, started_at, source_type, stop_reason, peer_diagnostics) in entries {
+            snapshots.push(
+                task_snapshot(
+                    id,
+                    status,
+                    state,
+                    started_at,
+                    source_type,
+                    stop_reason,
+                    peer_diagnostics,
+                )
+                .await,
+            );
         }
         snapshots
+    }
+}
+
+fn peer_diagnostic_snapshot(event: OutboundPeerConnectionEvent) -> TorrentPeerDiagnosticSnapshot {
+    TorrentPeerDiagnosticSnapshot {
+        observed_at: unix_timestamp_now(),
+        source: TorrentPeerDiagnosticSource::Network,
+        endpoint: event.endpoint,
+        status: match event.status {
+            OutboundPeerConnectionStatus::Connecting => TorrentPeerDiagnosticStatus::Connecting,
+            OutboundPeerConnectionStatus::Connected => TorrentPeerDiagnosticStatus::Connected,
+            OutboundPeerConnectionStatus::Failed => TorrentPeerDiagnosticStatus::Failed,
+        },
+        message: event.message,
     }
 }
 
@@ -1870,6 +2019,7 @@ async fn task_snapshot(
     started_at: u64,
     source_type: TorrentTaskSourceType,
     stop_reason: Option<TorrentTaskStopReason>,
+    peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
 ) -> TorrentTaskSnapshot {
     match state {
         TorrentTaskState::PendingMetadata { name, .. } => TorrentTaskSnapshot {
@@ -1895,6 +2045,7 @@ async fn task_snapshot(
             protocol: "unknown",
             trackers: Vec::new(),
             peers: Vec::new(),
+            peer_diagnostics,
             files: Vec::new(),
         },
         TorrentTaskState::V1(shared_state) => {
@@ -1936,6 +2087,7 @@ async fn task_snapshot(
                 } else {
                     "v1"
                 },
+                peer_diagnostics,
             );
             let verified_trackers = shared_state.tex_verified_trackers();
             snapshot.trackers = file
@@ -2009,6 +2161,7 @@ async fn task_snapshot(
                 file.metainfo.info.files.len(),
                 file.metainfo.private,
                 "v2",
+                peer_diagnostics,
             );
             let verified_trackers = shared_state.tex_verified_trackers();
             snapshot.trackers = file
@@ -2071,6 +2224,7 @@ fn task_snapshot_from_parts(
     file_count: usize,
     private: bool,
     protocol: &'static str,
+    peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
 ) -> TorrentTaskSnapshot {
     let selected_pieces = selected.iter().filter(|selected| **selected).count();
     let verified_pieces = selected
@@ -2101,6 +2255,7 @@ fn task_snapshot_from_parts(
         protocol,
         trackers: Vec::new(),
         peers: Vec::new(),
+        peer_diagnostics,
         files: Vec::new(),
     }
 }
@@ -2219,6 +2374,13 @@ fn classify_source(source: &str) -> TorrentTaskSourceType {
             TorrentTaskSourceType::Http
         }
         _ => TorrentTaskSourceType::TorrentFile,
+    }
+}
+
+fn format_peer_endpoint(peer: &PeerInfo) -> String {
+    match peer.ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(_)) => format!("[{}]:{}", peer.ip, peer.port),
+        _ => format!("{}:{}", peer.ip, peer.port),
     }
 }
 
@@ -2476,6 +2638,53 @@ mod tests {
         assert!(parse_manual_peer_endpoint("127.0.0.1:0").is_err());
         assert!(parse_manual_peer_endpoint("255.255.255.255:6881").is_err());
         assert!(parse_manual_peer_endpoint("peer.example:6881/path").is_err());
+    }
+
+    #[test]
+    fn outbound_connection_event_maps_to_network_diagnostic() {
+        let snapshot = peer_diagnostic_snapshot(OutboundPeerConnectionEvent {
+            endpoint: "127.0.0.1:6881".to_owned(),
+            status: OutboundPeerConnectionStatus::Failed,
+            message: "connection refused".to_owned(),
+        });
+
+        assert_eq!(snapshot.source, TorrentPeerDiagnosticSource::Network);
+        assert_eq!(snapshot.status, TorrentPeerDiagnosticStatus::Failed);
+        assert_eq!(snapshot.endpoint, "127.0.0.1:6881");
+        assert_eq!(snapshot.message, "connection refused");
+    }
+
+    #[tokio::test]
+    async fn manual_peer_closed_queue_is_exposed_in_task_diagnostics() {
+        let manager = TorrentTaskManager::new();
+        let id = "manual-diagnostics".to_owned();
+        let (blocker, pending) = tokio::sync::oneshot::channel::<()>();
+        manager
+            .start(id.clone(), file_manager(&id), move |_, _| async move {
+                let _ = pending.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        manager
+            .add_manual_peer(&id, "127.0.0.1:6881")
+            .await
+            .unwrap_err();
+
+        let snapshot = manager.get(&id).await.unwrap();
+        assert_eq!(snapshot.peer_diagnostics.len(), 2);
+        let diagnostic = &snapshot.peer_diagnostics[0];
+        assert_eq!(diagnostic.source, TorrentPeerDiagnosticSource::Manual);
+        assert_eq!(diagnostic.status, TorrentPeerDiagnosticStatus::Queued);
+        assert_eq!(diagnostic.endpoint, "127.0.0.1:6881");
+        assert_eq!(diagnostic.message, "manual peer queued for connection");
+        let diagnostic = &snapshot.peer_diagnostics[1];
+        assert_eq!(diagnostic.source, TorrentPeerDiagnosticSource::Manual);
+        assert_eq!(diagnostic.status, TorrentPeerDiagnosticStatus::Rejected);
+        assert_eq!(diagnostic.endpoint, "127.0.0.1:6881");
+        assert_eq!(diagnostic.message, "manual peer queue is closed");
+        drop(blocker);
     }
 
     #[tokio::test]
@@ -4582,6 +4791,7 @@ mod tests {
                                 TorrentTaskSourceType::TorrentFile,
                                 None,
                                 None,
+                                None,
                                 |_, _| async { std::future::pending().await },
                             )
                             .await?;
@@ -4645,6 +4855,7 @@ mod tests {
                                 shared_state,
                                 pending_shutdown,
                                 TorrentTaskSourceType::TorrentFile,
+                                None,
                                 None,
                                 None,
                                 move |_, shutdown| async move {
@@ -4730,6 +4941,7 @@ mod tests {
                                 pending_shutdown,
                                 TorrentTaskSourceType::Magnet,
                                 Some(source),
+                                None,
                                 None,
                                 move |_, shutdown| async move {
                                     let mut shutdown = shutdown.subscribe();
@@ -4826,6 +5038,7 @@ mod tests {
                                     pending_shutdown,
                                     TorrentTaskSourceType::TorrentFile,
                                     Some(source),
+                                    None,
                                     None,
                                     move |_, shutdown| async move {
                                         let mut shutdown = shutdown.subscribe();

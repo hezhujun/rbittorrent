@@ -39,6 +39,13 @@ export type TorrentDetail = TorrentSummary & {
   protocol: 'v1' | 'v2' | 'hybrid' | 'unknown';
   trackers: { url: string; status: 'working' | 'not_contacted' }[];
   peers: { address: string; peerId: string }[];
+  peerDiagnostics: {
+    observedAt: number;
+    source: 'manual' | 'network';
+    endpoint: string;
+    status: 'queued' | 'connecting' | 'connected' | 'failed' | 'rejected';
+    message: string;
+  }[];
   files: { path: string; size: number }[];
 };
 
@@ -342,7 +349,19 @@ function isTorrentDetail(value: unknown): value is TorrentDetail {
     ['v1', 'v2', 'hybrid', 'unknown'].includes(detail.protocol as string) &&
     Array.isArray(detail.trackers) && detail.trackers.every((item) => isRecord(item) && typeof item.url === 'string' && ['working', 'not_contacted'].includes(item.status as string)) &&
     Array.isArray(detail.peers) && detail.peers.every((item) => isRecord(item) && typeof item.address === 'string' && typeof item.peerId === 'string') &&
+    Array.isArray(detail.peerDiagnostics) && detail.peerDiagnostics.every(isPeerDiagnostic) &&
     Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size))
+  );
+}
+
+function isPeerDiagnostic(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isNonNegativeNumber(value.observedAt) &&
+    ['manual', 'network'].includes(value.source as string) &&
+    typeof value.endpoint === 'string' &&
+    ['queued', 'connecting', 'connected', 'failed', 'rejected'].includes(value.status as string) &&
+    typeof value.message === 'string'
   );
 }
 

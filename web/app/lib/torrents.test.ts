@@ -129,6 +129,13 @@ describe('fetchTorrent', () => {
       protocol: 'v1',
       trackers: [{ url: 'https://tracker.example', status: 'working' }],
       peers: [{ address: '127.0.0.1:6881', peerId: '00'.repeat(20) }],
+      peerDiagnostics: [{
+        observedAt: 1_700_000_001,
+        source: 'manual',
+        endpoint: '127.0.0.1:6881',
+        status: 'queued',
+        message: 'manual peer queued for connection',
+      }],
       files: [{ path: 'ubuntu.iso', size: 1_000 }],
       verifiedPieces: 4,
       selectedPieces: 10,

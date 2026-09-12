@@ -498,6 +498,17 @@ function TorrentDetailPanel({
           </form>
           {peerError && <p className="torrent-peer-form__error" role="alert">{peerError}</p>}
           <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty="No connected peers" />
+          <DetailTable
+            headers={['Observed', 'Source', 'Endpoint', 'Status', 'Message']}
+            rows={torrent.peerDiagnostics.map((item) => [
+              new Date(item.observedAt * 1_000).toLocaleTimeString(),
+              item.source,
+              item.endpoint,
+              item.status,
+              item.message,
+            ])}
+            empty="No recent peer connection attempts"
+          />
         </>
       )}
       {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty="Metadata is not available" />}

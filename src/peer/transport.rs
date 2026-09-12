@@ -224,6 +224,21 @@ pub struct OutboundPeerConnector {
     utp: Option<SharedUtpService>,
     utp_receive_window: u32,
     mse_enabled: bool,
+    diagnostics: Option<tokio::sync::mpsc::Sender<OutboundPeerConnectionEvent>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutboundPeerConnectionStatus {
+    Connecting,
+    Connected,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutboundPeerConnectionEvent {
+    pub endpoint: String,
+    pub status: OutboundPeerConnectionStatus,
+    pub message: String,
 }
 
 impl OutboundPeerConnector {
@@ -233,6 +248,7 @@ impl OutboundPeerConnector {
             utp: None,
             utp_receive_window: 0,
             mse_enabled: false,
+            diagnostics: None,
         }
     }
 
@@ -242,6 +258,7 @@ impl OutboundPeerConnector {
             utp: Some(utp),
             utp_receive_window: receive_window,
             mse_enabled: false,
+            diagnostics: None,
         }
     }
 
@@ -251,12 +268,37 @@ impl OutboundPeerConnector {
             utp: Some(utp),
             utp_receive_window: receive_window,
             mse_enabled: false,
+            diagnostics: None,
         }
     }
 
     pub fn with_mse(mut self, enabled: bool) -> Self {
         self.mse_enabled = enabled;
         self
+    }
+
+    pub fn with_diagnostics(
+        mut self,
+        diagnostics: tokio::sync::mpsc::Sender<OutboundPeerConnectionEvent>,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    fn report(
+        &self,
+        remote: SocketAddr,
+        status: OutboundPeerConnectionStatus,
+        message: impl Into<String>,
+    ) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        let _ = diagnostics.try_send(OutboundPeerConnectionEvent {
+            endpoint: remote.to_string(),
+            status,
+            message: message.into(),
+        });
     }
 
     pub fn mse_enabled(&self) -> bool {
@@ -302,6 +344,11 @@ impl OutboundPeerConnector {
         timeout: Duration,
         info_hash: [u8; 20],
     ) -> std::io::Result<PeerTransport> {
+        self.report(
+            remote,
+            OutboundPeerConnectionStatus::Connecting,
+            "opening peer transport",
+        );
         let result = if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
             self.connect(remote, timeout).await
         } else {
@@ -329,6 +376,17 @@ impl OutboundPeerConnector {
                 peer = %remote,
                 transport = %transport.kind(),
                 "outbound peer transport connected"
+            );
+            self.report(
+                remote,
+                OutboundPeerConnectionStatus::Connected,
+                format!("{} transport connected", transport.kind()),
+            );
+        } else if let Err(error) = &result {
+            self.report(
+                remote,
+                OutboundPeerConnectionStatus::Failed,
+                error.to_string(),
             );
         }
         result
@@ -542,6 +600,32 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connector_reports_transport_event_without_blocking() {
+        let address = "127.0.0.1:6881".parse().unwrap();
+        let (diagnostics, mut events) = tokio::sync::mpsc::channel(4);
+        let connector = OutboundPeerConnector::tcp_only().with_diagnostics(diagnostics);
+
+        connector.report(
+            address,
+            OutboundPeerConnectionStatus::Connecting,
+            "opening peer transport",
+        );
+        connector.report(
+            address,
+            OutboundPeerConnectionStatus::Failed,
+            "connection refused",
+        );
+
+        let connecting = events.recv().await.unwrap();
+        assert_eq!(connecting.endpoint, address.to_string());
+        assert_eq!(connecting.status, OutboundPeerConnectionStatus::Connecting);
+        let failed = events.recv().await.unwrap();
+        assert_eq!(failed.endpoint, address.to_string());
+        assert_eq!(failed.status, OutboundPeerConnectionStatus::Failed);
+        assert_eq!(failed.message, "connection refused");
+    }
 
     #[tokio::test]
     async fn mse_connector_wraps_real_tcp_stream_bidirectionally() {

@@ -1271,6 +1271,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 闭环短时实战暴露的增量持久化竞态：peer cache 的成功连接与延后 DHT 候选通过同一写锁原子合并，避免并发 load/merge/save 丢失 endpoint；HTTP Seed 与 WebSeed 每个校验、同步落盘成功的 piece 都立即保存 checkpoint，中途取消或后续 seed 卡住时仍可从最后提交的 piece 恢复；pending restart 的同步持久化失败会恢复原 stopped 任务。
 - [x] 增加运行中任务手动添加 peer 的后端入口：`POST /api/v1/torrents/{id}/peers` 接收 magnet `x.pe` 风格的 `host:port`、`IPv4:port` 或 `[IPv6]:port`，复用显式 peer 的零端口/未指定/广播/多播过滤，并作为有界 external peer batch 注入现有 v1/hybrid outbound peer 调度；请求只表示候选已入队，不等待或保证连接成功。非 running、未知任务、非法 endpoint 和纯 v2 暂未接入分别返回类型化错误；Web 表单与 pure-v2 手动 peer 留待后续小步。
 - [x] 接入 Web 手动 peer 表单：任务详情 Peers tab 顶部可向 running 且非 pure-v2 的任务提交显式 peer，前端发送 JSON 到 `/api/v1/torrents/{id}/peers`，提交期间复用行级 pending 锁并在成功后刷新当前详情与列表快照；离线、非 running、pure-v2 或空白输入均禁用提交。新增 HTTP helper 测试，前端 86 项测试、lint 与 typecheck 通过。
+- [x] 增加任务级 peer 连接诊断：Manager 为每个任务保留最近 64 条有界记录，手动候选显示 queued/rejected，统一出站连接器实时上报 network connecting/connected/failed，覆盖 Tracker、DHT/LSD、PEX、TEX、静态与手动来源的实际 socket 尝试且不反压下载。详情 Peers 页签展示时间、来源、endpoint、状态和消息；当前 connected 表示 TCP/uTP/MSE transport 已建立，BitTorrent handshake 失败仍由既有 outbound failure 日志与任务结果记录，后续若需要可再细分握手阶段。
 
 ## 第三阶段：集中重构与性能优化
 

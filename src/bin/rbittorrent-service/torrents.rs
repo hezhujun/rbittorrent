@@ -5,8 +5,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use rbittorrent::task_manager::{
-    TorrentFileSnapshot, TorrentPeerSnapshot, TorrentTaskRemoveError, TorrentTaskSnapshot,
-    TorrentTaskSourceType, TorrentTaskStatus, TorrentTrackerSnapshot,
+    TorrentFileSnapshot, TorrentPeerDiagnosticSnapshot, TorrentPeerSnapshot,
+    TorrentTaskRemoveError, TorrentTaskSnapshot, TorrentTaskSourceType, TorrentTaskStatus,
+    TorrentTrackerSnapshot,
 };
 use rbittorrent::task_stop_store::TorrentTaskStopReason;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,7 @@ pub(crate) struct TorrentDetail {
     protocol: &'static str,
     trackers: Vec<TorrentTrackerSnapshot>,
     peers: Vec<TorrentPeerSnapshot>,
+    peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
     files: Vec<TorrentFileSnapshot>,
 }
 
@@ -85,6 +87,7 @@ impl From<TorrentTaskSnapshot> for TorrentDetail {
             protocol: snapshot.protocol,
             trackers: snapshot.trackers.clone(),
             peers: snapshot.peers.clone(),
+            peer_diagnostics: snapshot.peer_diagnostics.clone(),
             files: snapshot.files.clone(),
             summary: snapshot.into(),
         }
@@ -430,6 +433,7 @@ mod tests {
             protocol: "v1",
             trackers: Vec::new(),
             peers: Vec::new(),
+            peer_diagnostics: Vec::new(),
             files: Vec::new(),
         });
 
@@ -478,6 +482,7 @@ mod tests {
             protocol: "unknown",
             trackers: Vec::new(),
             peers: Vec::new(),
+            peer_diagnostics: Vec::new(),
             files: Vec::new(),
         });
 
@@ -512,6 +517,7 @@ mod tests {
             protocol: "v1",
             trackers: Vec::new(),
             peers: Vec::new(),
+            peer_diagnostics: Vec::new(),
             files: Vec::new(),
         };
 
@@ -552,6 +558,7 @@ mod tests {
             protocol: "unknown",
             trackers: Vec::new(),
             peers: Vec::new(),
+            peer_diagnostics: Vec::new(),
             files: Vec::new(),
         });
 
