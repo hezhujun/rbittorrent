@@ -149,7 +149,7 @@ Web 添加任务同时支持文本 source 和本机 `.torrent` 文件；文件�
 
 Service 启动只恢复同时存在受管 source、对应 checkpoint 和实际上传文件的任务，状态固定为 stopped 且不得自动联网；受管相对路径必须拒绝绝对路径和目录逃逸。Manager 任务条目用 `V1 | V2` 状态枚举统一两种文件状态；纯 v2 恢复要求 `<id>.v2.json` 已存在，并复用本地 prepare 路径严格解析 source、加载状态及重验磁盘 piece，缺失 checkpoint 只跳过，损坏 checkpoint 明确中止启动。Manager 的 `start_v2_torrent` 已连接本地 prepare、共享 TCP/uTP listener、wire-hash route、共享状态 runner 与 shutdown；任务结束及登记失败都必须注销 route。统一 restart 会按已有任务的 `V1 | V2` 状态选择对应入口，不依赖 source 后缀或重新猜测协议版本。Web `.torrent` 上传在严格解析后按 `MetainfoDocument::V2` 分派到纯 v2 入口，v1/hybrid 保持原入口；媒体类型、4 MiB、Host、受管目录和 source 注册安全边界不变。上传写入受管 source 后若 Manager 同步拒绝启动，只能在注册表当前值仍等于本次写入值时恢复旧映射，不得覆盖并发请求的新值；内容寻址的上传文件此时保留，因为另一并发请求可能已读取或引用同一路径。Service 只在恢复完成且 HTTP 尚未开始监听的启动窗口清理 `uploads/` 中没有注册表引用的顶层普通 `.torrent` 文件；其他扩展名、目录和注册表引用文件一律保留，运行期间不得执行同一扫描以免与在途上传竞态。
 
-Web 与 service 的真实代理闭环使用 `tools/web-service-smoke.sh`。它固定占用 loopback `3000/5173`，使用临时下载目录、仓库 BEP 03 fixture 和 `tools/web-smoke-v2-fixture.mjs` 生成的 canonical pure-v2 fixture，覆盖 SSR 页内导航契约、非法上传 400、v1/v2 有效上传 201、failed 列表、service 重启后 stopped 冷恢复、Remove 204 及两类恢复状态清空。脚本必须在启动前用独占 TCP bind 探针确认两个端口空闲，占用时非零退出且不得请求、终止或复用已有 listener；退出时必须自动停止自己的子进程并删除临时目录。Service 必须先完成 `cargo build` 再直接运行 binary，确保脚本持有的 PID 就是接收 SIGINT 并执行优雅关闭的进程。桌面侧栏只提供已存在 section 的语义化页内链接；每个 `href="#name"` 必须有同名唯一 `id` 目标，键盘 focus 清晰，平滑滚动服从 reduced-motion 设置。760px 以下隐藏桌面 rail 时，必须显示复用相同目标的独立移动导航，不能让窄屏用户失去 section 入口。
+Web 与 service 的真实代理闭环使用 `tools/web-service-smoke.sh`。它固定占用 loopback `3000/5173`，使用临时下载目录、仓库 BEP 03 fixture 和 `tools/web-smoke-v2-fixture.mjs` 生成的 canonical pure-v2 fixture，覆盖 SSR 页面导航契约、非法上传 400、v1/v2 有效上传 201、failed 列表、service 重启后 stopped 冷恢复、Remove 204 及两类恢复状态清空。脚本必须在启动前用独占 TCP bind 探针确认两个端口空闲，占用时非零退出且不得请求、终止或复用已有 listener；退出时必须自动停止自己的子进程并删除临时目录。Service 必须先完成 `cargo build` 再直接运行 binary，确保脚本持有的 PID 就是接收 SIGINT 并执行优雅关闭的进程。桌面侧栏只提供 Torrents、Discovery、Settings 三个语义化页面链接，移动端隐藏桌面 rail 时也必须显示相同页面入口；当前页面用 `aria-current="page"` 标记，键盘 focus 清晰。
 
 真实代理 smoke 还必须在空任务列表验证 collection stop/restart 的 JSON POST 均幂等返回 204，并验证缺少 JSON Content-Type 的批量写请求返回结构化 415；不得只依赖 Axum 内存 Router 测试证明前端代理可达。
 
@@ -165,7 +165,7 @@ Web service 的 DHT discovery 独立于下载任务：常驻 runtime 注入 Mana
 
 运行时添加 DHT node 使用 `POST /api/v1/discovery/nodes`，JSON 地址必须带 UDP 端口。DNS 和 find_node 验证共享 8 秒预算，全服务最多并发 4 次；复用现有 runtime 的事务/来源校验，只有响应节点确实保留在路由表中才报告成功，不直接信任响应附带的未验证 nodes。Web 应显示验证中与结构化失败，空输入/离线/在途 mutation 禁止重复提交；节点只进入当前运行的路由表，不隐式保存为启动 bootstrap。
 
-Web 采用紧凑管理工作区布局：首屏直接展示添加入口与任务列表，不再展示宣传标题或底部功能介绍；服务设置位于任务与发现面板之后，窄屏保留分区导航。
+Web 采用紧凑管理工作区布局：`/` 首屏直接展示添加入口与任务列表，不再展示宣传标题或底部功能介绍；`/discovery` 独立展示 DHT catalogue/collector；`/settings` 独立展示 service 健康、下载根目录与公共 Tracker 设置。桌面侧栏和窄屏导航都使用页面链接。
 
 DHT runtime 与任务管理器的 uTP 在地址和端口一致时必须共用一个 UDP 接收 owner，通过各 256 项有界队列分发；队列满时丢弃该协议数据报，不能阻塞另一协议。DHT handle 仅弱引用共享入口，协议停止不得关闭仍被另一协议使用的入口；最后一个消费者退出后释放 socket。Manager 有 DHT runtime 时，默认 TCP listener 使用其实际 IPv4 地址和端口，不递增回退；UDP Tracker 暂保留独立客户端 socket。
 

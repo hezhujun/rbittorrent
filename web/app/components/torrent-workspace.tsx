@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from 'react';
 import { AddTorrentForm } from './add-torrent-form';
-import { DiscoveryPanel } from './discovery-panel';
 import { TorrentList } from './torrent-list';
 
 export function TorrentWorkspace() {
@@ -25,7 +24,6 @@ export function TorrentWorkspace() {
         externalRefreshKey={refreshKey}
         addSubmissionPending={addSubmissionPending}
       />
-      <DiscoveryPanel onAdded={() => setRefreshKey(key => key + 1)} />
     </>
   );
 }

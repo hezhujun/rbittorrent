@@ -4,7 +4,7 @@ import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscover
 import { formatBytes } from '../lib/torrents';
 import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } from '../lib/discovery';
 
-export function DiscoveryPanel({ onAdded }: { onAdded: () => void }) {
+export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [snapshot, setSnapshot] = useState<DiscoverySnapshot>();
   const [options, setOptions] = useState<CollectorOptions>();
   const [offline, setOffline] = useState(false);
@@ -107,7 +107,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded: () => void }) {
         <small>Last seen {new Date(item.lastSeen * 1000).toLocaleString()}{item.nextRetryAt > 0 ? ` · Retry ${new Date(item.nextRetryAt * 1000).toLocaleString()}` : ''}</small>
       </div>
       <div className="discovery-actions"><button disabled={detailPending} onClick={() => void showDetail(item.id)}>Details</button>
-        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded(); setMessage(`Added ${item.name ?? item.id} to downloads`); })}>Add download</button></div>
+        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage(`Added ${item.name ?? item.id} to downloads`); })}>Add download</button></div>
     </li>)}</ul>
     {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>Previous</button><span>{snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1}–{snapshot.page.offset + snapshot.page.items.length} of {snapshot.page.total}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>Next</button></div>}
     {detailPending && <p role="status">Loading files…</p>}

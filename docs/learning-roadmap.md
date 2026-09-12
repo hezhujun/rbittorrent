@@ -1300,6 +1300,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 完成本轮性能分析收尾：四组 Criterion 基准统一复跑，MSE、Piece codec、v1/v2 哈希和 piece 组装均有可重复护栏；BEP 03 真实 loopback 下载及 50 个 v2 定向测试通过。完整串行回归为 981 个 lib、18 个 CLI 和 45 个默认集成测试，共 1044 个通过、8 个外部实战 ignored。首轮中 magnet resume 用例超时，单独复跑和第二轮完整回归均通过，与本轮数据路径改动无稳定关联。性能事项至此闭环；多 peer 并行、rarest-first 和 endgame 作为会改变调度行为的后续功能，不混入本轮等价优化。
 
 - [x] Web 页面改为紧凑管理后台：移除顶部宣传标题与底部功能介绍，采用深色侧栏、浅色面板、连续任务行；首屏展示添加入口和任务，服务设置移至下方，保留窄屏导航。78 个前端测试、lint、typecheck 与生产 build 通过。
+- [x] Web 管理台拆成三个独立页面：`/` 只展示 Torrent 添加与列表，`/discovery` 展示 DHT catalogue/collector，`/settings` 展示 service 健康与公共 Tracker 设置；桌面侧栏和移动导航改为页面链接并标记当前页，登录保护继续包裹全部页面。前端 100 项测试、lint、typecheck 与生产 build 通过。
 
 ### DHT / uTP 共用 UDP 端口
 

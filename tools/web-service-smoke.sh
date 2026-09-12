@@ -95,14 +95,18 @@ web_pid=$!
 wait_for_url http://127.0.0.1:5173/ || fail 'web server did not become ready'
 curl --fail --silent --show-error --max-time 5 \
   http://127.0.0.1:5173/ >"$response_body" || fail 'web page request failed'
-grep -F 'aria-label="Mobile console sections"' "$response_body" >/dev/null || \
-  fail 'mobile section navigation is missing'
-for section in overview torrents service-settings discovery; do
-  grep -F "href=\"#$section\"" "$response_body" >/dev/null || \
-    fail "navigation link is missing: $section"
-  grep -F "id=\"$section\"" "$response_body" >/dev/null || \
-    fail "navigation target is missing: $section"
+grep -F 'aria-label="Mobile console pages"' "$response_body" >/dev/null || \
+  fail 'mobile page navigation is missing'
+for page in 'href="/"' 'href="/discovery"' 'href="/settings"'; do
+  grep -F "$page" "$response_body" >/dev/null || \
+    fail "navigation link is missing: $page"
 done
+curl --fail --silent --show-error --max-time 5 \
+  http://127.0.0.1:5173/discovery >"$response_body" || fail 'discovery page request failed'
+grep -F 'id="discovery-title"' "$response_body" >/dev/null || fail 'discovery page content missing'
+curl --fail --silent --show-error --max-time 5 \
+  http://127.0.0.1:5173/settings >"$response_body" || fail 'settings page request failed'
+grep -F 'id="service-settings"' "$response_body" >/dev/null || fail 'settings page content missing'
 
 curl --fail --silent --max-time 5 http://127.0.0.1:5173/api/v1/discovery >"$response_body" || fail 'discovery proxy failed'
 grep -F '"items":[]' "$response_body" >/dev/null || fail 'discovery catalogue was not empty'
