@@ -36,6 +36,7 @@ import { RestartTorrentButton } from './restart-torrent-button';
 import { updatePendingActionCount } from '../lib/pending-actions';
 import { addTorrentPeer } from '../lib/add-peer';
 import { torrentMagnetLink } from '../lib/torrent-magnet-link';
+import { copyText } from '../lib/clipboard';
 
 export function TorrentList({
   externalRefreshKey,
@@ -456,7 +457,7 @@ function TorrentDetailPanel({
   async function copyMagnetLink() {
     if (magnetLink === undefined) return;
     try {
-      await navigator.clipboard.writeText(magnetLink);
+      await copyText(magnetLink);
       setCopyStatus('copied');
     } catch {
       setCopyStatus('failed');

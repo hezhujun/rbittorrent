@@ -1,8 +1,9 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
+import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
 import { formatBytes } from '../lib/torrents';
 import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } from '../lib/discovery';
+import { copyText } from '../lib/clipboard';
 
 export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [snapshot, setSnapshot] = useState<DiscoverySnapshot>();
@@ -19,6 +20,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [pending, setPending] = useState(false);
   const [detail, setDetail] = useState<DiscoveryDetail>();
   const [detailPending, setDetailPending] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<{ id: string; result: 'copied' | 'failed' }>();
   const generation = useRef(0);
   useEffect(() => {
     let cancelled = false;
@@ -107,6 +109,11 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
         <small>Last seen {new Date(item.lastSeen * 1000).toLocaleString()}{item.nextRetryAt > 0 ? ` · Retry ${new Date(item.nextRetryAt * 1000).toLocaleString()}` : ''}</small>
       </div>
       <div className="discovery-actions"><button disabled={detailPending} onClick={() => void showDetail(item.id)}>Details</button>
+        <button disabled={discoveryMagnetLink(item) === undefined} onClick={() => void copyText(discoveryMagnetLink(item)!).then(
+          () => setCopyStatus({ id: item.id, result: 'copied' }),
+          () => setCopyStatus({ id: item.id, result: 'failed' }),
+        )}>Copy magnet</button>
+        {copyStatus?.id === item.id && <span role="status">{copyStatus.result === 'copied' ? 'Magnet copied' : 'Copy failed'}</span>}
         <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage(`Added ${item.name ?? item.id} to downloads`); })}>Add download</button></div>
     </li>)}</ul>
     {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>Previous</button><span>{snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1}–{snapshot.page.offset + snapshot.page.items.length} of {snapshot.page.total}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>Next</button></div>}

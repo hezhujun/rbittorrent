@@ -35,6 +35,16 @@ function isItem(value: unknown): value is DiscoveryItem {
     && ['pending', 'fetching', 'ready', 'retry_wait'].includes(String(value.status))
     && (value.status !== 'ready' || (typeof value.name === 'string' && integer(value.totalBytes)));
 }
+
+export function discoveryMagnetLink(item: DiscoveryItem): string | undefined {
+  const topics: string[] = [];
+  if (item.v1Hash !== null && hash(item.v1Hash, 40)) topics.push(`urn:btih:${item.v1Hash}`);
+  if (item.v2Hash !== null && hash(item.v2Hash, 64)) topics.push(`urn:btmh:1220${item.v2Hash}`);
+  if (topics.length === 0) return undefined;
+  const query = topics.map(topic => `xt=${topic}`);
+  if (item.name !== null && item.name.length > 0) query.push(`dn=${encodeURIComponent(item.name)}`);
+  return `magnet:?${query.join('&')}`;
+}
 async function request(url: string, fetcher: Fetcher, init?: RequestInit): Promise<unknown> {
   const response = await fetcher(url, { signal: AbortSignal.timeout(12_000), ...init });
   const value: unknown = response.status === 204 ? undefined : await response.json().catch(() => undefined);

@@ -1,9 +1,19 @@
 import { describe, it, expect, vi } from 'vitest';
-import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode } from './discovery';
+import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode, discoveryMagnetLink } from './discovery';
 import { fetchCollectorOptions, updateCollectorOptions } from './discovery';
+import type { DiscoveryItem } from './discovery';
 const id = 'a'.repeat(40);
-const item = { id, version: 'v1', v1Hash: id, v2Hash: null, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
+const item: DiscoveryItem = { id, version: 'v1', v1Hash: id, v2Hash: null, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
 describe('discovery API', () => {
+  it('builds v1, v2, and hybrid magnet links from exact hashes', () => {
+    const v2 = 'b'.repeat(64);
+    expect(discoveryMagnetLink(item)).toBe(`magnet:?xt=urn:btih:${id}&dn=test`);
+    expect(discoveryMagnetLink({ ...item, id: v2, version: 'v2', v1Hash: null, v2Hash: v2 }))
+      .toBe(`magnet:?xt=urn:btmh:1220${v2}&dn=test`);
+    expect(discoveryMagnetLink({ ...item, version: 'hybrid', v2Hash: v2, name: 'test name' }))
+      .toBe(`magnet:?xt=urn:btih:${id}&xt=urn:btmh:1220${v2}&dn=test%20name`);
+    expect(discoveryMagnetLink({ ...item, version: 'unknown', v1Hash: null })).toBeUndefined();
+  });
   it('validates all source switches and writes explicit booleans', async () => {
     const options = { dhtSniff: false, metadataFetch: false, lsd: false, pex: false, publicTracker: false, maxMetadataBytes: 4194304, metadataStorageBytes: null, failedRetentionDays: null };
     expect(await fetchCollectorOptions(async () => Response.json(options))).toEqual(options);
