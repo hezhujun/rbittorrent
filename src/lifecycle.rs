@@ -811,6 +811,7 @@ async fn connect_tracker_peers(
         };
         let _ = spawn_outbound_connect(
             &mut tasks,
+            file_manager.clone(),
             connector.clone(),
             peer,
             Some(address),
@@ -837,7 +838,7 @@ async fn connect_tracker_peers(
         let joined = tokio::select! {
             biased;
             _ = shutdown.changed() => {
-                tasks.abort_all();
+                finish_outbound_cache_saves(&mut tasks).await;
                 break;
             }
             joined = tasks.join_next() => joined,
@@ -846,16 +847,7 @@ async fn connect_tracker_peers(
             continue;
         };
         match result {
-            Ok(Some(successful_peer)) => {
-                let successful_at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|error| error.to_string())?
-                    .as_secs();
-                file_manager
-                    .record_successful_peer(info_hash, successful_peer, successful_at)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
+            Ok(Some(_)) => {}
             Ok(None) => {}
             Err(error) => {
                 failures.push(OutboundPeerFailure { peer, error });
@@ -864,6 +856,7 @@ async fn connect_tracker_peers(
         if let Some((peer, address)) = pending.pop_front() {
             let _ = spawn_outbound_connect(
                 &mut tasks,
+                file_manager.clone(),
                 connector.clone(),
                 peer,
                 Some(address),
@@ -1016,14 +1009,14 @@ async fn connect_peer_batches(
                     true,
                 );
             }
-            tasks.abort_all();
+            finish_outbound_cache_saves(&mut tasks).await;
             return Ok(failures);
         }
         let can_dispatch = !pending.is_empty() && tasks.len() < max_outbound_sessions;
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    tasks.abort_all();
+                    finish_outbound_cache_saves(&mut tasks).await;
                     return Ok(failures);
                 }
             }
@@ -1047,10 +1040,11 @@ async fn connect_peer_batches(
                         );
                     }
                     None => {
-                        tasks.abort_all();
                         if *shutdown.borrow() {
+                            finish_outbound_cache_saves(&mut tasks).await;
                             return Ok(failures);
                         }
+                        tasks.abort_all();
                         return Err(
                             "outbound peer batch producers closed before shutdown".to_owned()
                         );
@@ -1062,19 +1056,7 @@ async fn connect_peer_batches(
                     Some(Ok((task_id, (peer, result)))) => {
                         connecting_endpoints.remove(&task_id);
                         let batch_failures = match result {
-                            Ok(Some(successful_peer)) => {
-                                let successful_at = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_err(|error| error.to_string())?
-                                    .as_secs();
-                                if let Err(error) = file_manager
-                                    .record_successful_peer(info_hash, successful_peer, successful_at)
-                                    .await
-                                {
-                                    return Err(error.to_string());
-                                }
-                                Vec::new()
-                            }
+                            Ok(Some(_)) => Vec::new(),
                             Ok(None) => Vec::new(),
                             Err(error) => vec![OutboundPeerFailure { peer, error }],
                         };
@@ -1112,6 +1094,7 @@ async fn connect_peer_batches(
                 let local_verified_pieces = verified_pieces.snapshot().await;
                 let task = spawn_outbound_connect(
                     &mut tasks,
+                    file_manager.clone(),
                     connector.clone(),
                     peer,
                     address,
@@ -1331,9 +1314,48 @@ enum OutboundSessionPermit {
     Acquired(tokio::sync::OwnedSemaphorePermit),
 }
 
+const PEER_CACHE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn persist_peer_before_delivery(
+    save: impl std::future::Future<Output = Result<(), String>>,
+    address: std::net::SocketAddr,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    deliver: impl FnOnce(),
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    // The save operation owns its deadline, including cache lock acquisition.
+    if let Err(error) = save.await {
+        tracing::warn!(peer = %address, %error, "failed to save successful peer; continuing without cache confirmation");
+    }
+    if *shutdown.borrow() {
+        return false;
+    }
+    deliver();
+    true
+}
+
+async fn finish_outbound_cache_saves(
+    tasks: &mut tokio::task::JoinSet<(PeerInfo, Result<Option<PeerInfo>, String>)>,
+) {
+    // Connecting tasks observe shutdown themselves. Already-started saves get
+    // their remaining one-second budget instead of being aborted immediately.
+    if tokio::time::timeout(PEER_CACHE_SHUTDOWN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_connect(
     tasks: &mut tokio::task::JoinSet<(PeerInfo, Result<Option<PeerInfo>, String>)>,
+    file_manager: std::sync::Arc<RuntimeDataManager>,
     connector: OutboundPeerConnector,
     peer: PeerInfo,
     address: Option<std::net::SocketAddr>,
@@ -1363,6 +1385,9 @@ fn spawn_outbound_connect(
         .as_ref()
         .map(|scope| scope.borrow().generation);
     tasks.spawn(async move {
+        if *shutdown.borrow() {
+            return (peer, Ok(None));
+        }
         #[allow(clippy::infallible_destructuring_match)]
         let session_permit = match session_permit {
             OutboundSessionPermit::Acquired(permit) => permit,
@@ -1442,13 +1467,37 @@ fn spawn_outbound_connect(
                 }
                 let remote_peer_id = remote_handshake.peer_id;
                 session.set_admission_permit(session_permit);
-                permit.send((address, remote_handshake, session));
                 let successful_peer = PeerInfo {
                     peer_id: Some(remote_peer_id),
                     ip: address.ip().to_string(),
                     port: address.port(),
                 };
-                (peer, Ok(Some(successful_peer)))
+                let delivered = persist_peer_before_delivery(
+                    async {
+                        let successful_at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(|error| error.to_string())?
+                            .as_secs();
+                        file_manager
+                            .record_successful_peer(
+                                info_hash,
+                                successful_peer.clone(),
+                                successful_at,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    address,
+                    &shutdown,
+                    || {
+                        if private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer)
+                        {
+                            permit.send((address, remote_handshake, session));
+                        }
+                    },
+                )
+                .await;
+                (peer, Ok(delivered.then_some(successful_peer)))
             }
             Err(error) => (peer, Err(error)),
         }
@@ -2028,6 +2077,142 @@ mod tests {
     use crate::peer::message::PeerMessage;
     use crate::peer::pex::{PexContact, PexMessage, UT_PEX_EXTENSION_ID};
     use crate::peer::tex::TexMessage;
+
+    #[tokio::test]
+    async fn peer_cache_save_finishes_before_delivery_even_during_shutdown() {
+        for stop_during_save in [false, true] {
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let (entered, entering) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let (delivered, mut delivery) = tokio::sync::mpsc::channel(1);
+            let task = tokio::spawn(async move {
+                persist_peer_before_delivery(
+                    async {
+                        entered.send(()).unwrap();
+                        released.await.unwrap();
+                        Ok(())
+                    },
+                    "127.0.0.1:1".parse().unwrap(),
+                    &shutdown,
+                    || {
+                        delivered.try_send(()).unwrap();
+                    },
+                )
+                .await
+            });
+            entering.await.unwrap();
+            assert!(delivery.try_recv().is_err());
+            if stop_during_save {
+                stop.send_replace(true);
+            }
+            assert!(!task.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(task.await.unwrap(), !stop_during_save);
+            assert_eq!(delivery.try_recv().is_ok(), !stop_during_save);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_cache_failure_and_timeout_do_not_prevent_delivery() {
+        for timeout in [false, true] {
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            let mut delivered = false;
+            let started = tokio::time::Instant::now();
+            let result = persist_peer_before_delivery(
+                async {
+                    if timeout {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        return Err("successful peer cache save timed out".to_owned());
+                    }
+                    Err("cache unavailable".to_owned())
+                },
+                "127.0.0.1:1".parse().unwrap(),
+                &shutdown,
+                || delivered = true,
+            )
+            .await;
+            assert!(result && delivered);
+            assert_eq!(
+                started.elapsed(),
+                if timeout {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_cache_shutdown_during_timeout_prevents_delivery() {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let delivered = persist_peer_before_delivery(
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                stop.send_replace(true);
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                Err("successful peer cache save timed out".to_owned())
+            },
+            "127.0.0.1:1".parse().unwrap(),
+            &shutdown,
+            || panic!("must not deliver after shutdown"),
+        )
+        .await;
+        assert!(!delivered);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(
+            !persist_peer_before_delivery(
+                async { panic!("must not start saving after shutdown") },
+                "127.0.0.1:1".parse().unwrap(),
+                &shutdown,
+                || panic!("must not deliver")
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_cache_shutdown_drain_finishes_started_save() {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (entered, entering) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = saved.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            persist_peer_before_delivery(
+                async {
+                    entered.send(()).unwrap();
+                    released.await.unwrap();
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                "127.0.0.1:1".parse().unwrap(),
+                &shutdown,
+                || panic!("shutdown must prevent delivery"),
+            )
+            .await;
+            (
+                PeerInfo {
+                    peer_id: None,
+                    ip: "127.0.0.1".into(),
+                    port: 1,
+                },
+                Ok(None),
+            )
+        });
+        entering.await.unwrap();
+        stop.send_replace(true);
+        let drain = tokio::spawn(async move {
+            finish_outbound_cache_saves(&mut tasks).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!drain.is_finished());
+        release.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[test]
     fn private_tracker_scope_accumulates_same_tracker_and_replaces_on_switch() {
@@ -3073,78 +3258,92 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_connector_forwards_dht_port_and_hybrid_v2_capability() {
-        let info_hash = [1; 20];
-        let upgraded_info_hash = [4; 20];
-        let local_peer_id = [2; 20];
-        let remote_peer_id = [3; 20];
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let peer_address = listener.local_addr().unwrap();
-        let mock_peer = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
-            assert_eq!(local_handshake.info_hash, info_hash);
-            assert!(local_handshake.supports_dht());
-            assert!(local_handshake.supports_v2());
+        for cache_available in [true, false] {
+            let info_hash = [1; 20];
+            let upgraded_info_hash = [4; 20];
+            let local_peer_id = [2; 20];
+            let remote_peer_id = [3; 20];
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let peer_address = listener.local_addr().unwrap();
+            let mock_peer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let local_handshake = Handshake::read_from(&mut stream).await.unwrap();
+                assert_eq!(local_handshake.info_hash, info_hash);
+                assert!(local_handshake.supports_dht());
+                assert!(local_handshake.supports_v2());
 
-            let mut remote_handshake = Handshake {
-                reserved: [0; 8],
-                info_hash: upgraded_info_hash,
-                peer_id: remote_peer_id,
-            };
-            remote_handshake.enable_dht();
-            remote_handshake.write_to(&mut stream).await.unwrap();
+                let mut remote_handshake = Handshake {
+                    reserved: [0; 8],
+                    info_hash: upgraded_info_hash,
+                    peer_id: remote_peer_id,
+                };
+                remote_handshake.enable_dht();
+                remote_handshake.write_to(&mut stream).await.unwrap();
 
-            let message = PeerMessage::read_from(&mut stream, 64).await.unwrap();
-            assert_eq!(message, PeerMessage::Port { port: 49_001 });
-        });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_manager = Arc::new(RuntimeDataManager::new(
-            temp_dir
-                .path()
-                .join(".rbittorrent/files.json")
-                .to_string_lossy()
-                .into_owned(),
-        ));
-        let (connected, mut receiver) = tokio::sync::mpsc::channel(1);
-        let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+                let message = PeerMessage::read_from(&mut stream, 64).await.unwrap();
+                assert_eq!(message, PeerMessage::Port { port: 49_001 });
+            });
+            let temp_dir = tempfile::tempdir().unwrap();
+            let file_manager = Arc::new(RuntimeDataManager::new(
+                temp_dir
+                    .path()
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            if !cache_available {
+                tokio::fs::write(temp_dir.path().join(".rbittorrent"), b"not a directory")
+                    .await
+                    .unwrap();
+            }
+            let (connected, mut receiver) = tokio::sync::mpsc::channel(1);
+            let session_slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
 
-        let failures = connect_tracker_peers(
-            file_manager,
-            OutboundPeerConnector::tcp_only(),
-            vec![PeerInfo {
-                peer_id: Some(remote_peer_id),
-                ip: peer_address.ip().to_string(),
-                port: peer_address.port(),
-            }],
-            info_hash,
-            Some(upgraded_info_hash),
-            local_peer_id,
-            None,
-            6881,
-            Some(49_001),
-            true,
-            true,
-            None,
-            Vec::new(),
-            64,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            1,
-            connected,
-            session_slots,
-            shutdown,
-        )
-        .await
-        .unwrap();
-
-        assert!(failures.is_empty());
-        let (_, remote_handshake, session) = receiver.recv().await.unwrap();
-        assert_eq!(remote_handshake.info_hash, upgraded_info_hash);
-        assert!(remote_handshake.supports_dht());
-        assert!(matches!(session.into_inner(), PeerTransport::Tcp(_)));
-        mock_peer.await.unwrap();
+            let connect = tokio::spawn(connect_tracker_peers(
+                file_manager.clone(),
+                OutboundPeerConnector::tcp_only(),
+                vec![PeerInfo {
+                    peer_id: Some(remote_peer_id),
+                    ip: peer_address.ip().to_string(),
+                    port: peer_address.port(),
+                }],
+                info_hash,
+                Some(upgraded_info_hash),
+                local_peer_id,
+                None,
+                6881,
+                Some(49_001),
+                true,
+                true,
+                None,
+                Vec::new(),
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                1,
+                connected,
+                session_slots,
+                shutdown,
+            ));
+            let (_, remote_handshake, session) = receiver.recv().await.unwrap();
+            if cache_available {
+                let cached = file_manager.load_peers(info_hash).await.unwrap();
+                assert!(
+                    cached
+                        .iter()
+                        .any(|cached| cached.peer.peer_id == Some(remote_peer_id)
+                            && cached.last_successful_at.is_some())
+                );
+            }
+            let failures = connect.await.unwrap().unwrap();
+            assert!(failures.is_empty());
+            assert_eq!(remote_handshake.info_hash, upgraded_info_hash);
+            assert!(remote_handshake.supports_dht());
+            assert!(matches!(session.into_inner(), PeerTransport::Tcp(_)));
+            mock_peer.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4283,8 +4482,24 @@ mod tests {
             .write_to(&mut stream)
             .await
             .unwrap();
+            // A handshake alone no longer means the session was delivered:
+            // wait for a scheduler response after the cache-save attempt.
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if PeerMessage::read_from(&mut stream, 1024).await.unwrap()
+                        == PeerMessage::Interested
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("introduced peer was not admitted to the downloader");
             introduced_connected.notify_one();
-            tokio::time::sleep(Duration::from_millis(50)).await;
             stop.send(true).unwrap();
         });
         let file_manager = Arc::new(RuntimeDataManager::new(
@@ -4296,7 +4511,7 @@ mod tests {
         ));
 
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             run_static_peer_lifecycle(
                 file_manager,
                 OutboundPeerConnector::tcp_only(),

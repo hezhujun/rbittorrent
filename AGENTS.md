@@ -170,3 +170,5 @@ DHT discovery 诊断必须将本次 bootstrap 与当前路由证据分开：20 �
 默认同号端口的 peer 启动必须按候选端口成对预留 TCP/UDP socket，两者均成功后才启动 listener actor；任一 AddrInUse 都先释放本次 socket 再尝试下一候选，随机端口重试有界，错误包含协议与地址。独立 prepare 和无 DHT Manager 复用同一入口。显式提供独立 TCP/uTP 服务时允许端口不同，不强制同号。已有 DHT runtime 的固定共享端口不得静默回退或重复绑定 UDP。
 
 CLI 集成测试若要断言 peer cache 的成功 peer ID/时间戳，必须在同一有界等待内确认 payload 内容和缓存条件，再结束子进程；不能以文件可读代替缓存已持久化。超时报告最近缓存内容或读取错误，子进程启用 kill_on_drop 防止断言失败后遗留进程。
+
+Outbound peer 握手完成后，必须在交付 session 前等待 record_successful_peer 返回；该保存接口内部设置 1 秒整体超时（含等待缓存锁）；失败或超时 warning 后继续交付。收到 shutdown 不再交付，已开始的保存尝试在原预算内收尾。成功记录取得缓存锁后，写入任务必须持锁到原子替换结束，调用方超时不能提前释放锁导致迟到写入覆盖后续合并；等待锁阶段可取消。此策略不承诺磁盘故障或强杀时一定保存成功。

@@ -1296,3 +1296,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 
 - [x] 修复 IPv6 DHT/HTTP Tracker CLI 集成测试过早强杀子进程的竞态：10 秒整体等待内同时核对 payload 与原有 peer cache 条件，保留结束后的全部断言；超时输出缓存原文/读取错误与 payload 就绪状态，并用 kill_on_drop 清理失败路径的子进程。仅修改测试同步，不改生产下载或缓存逻辑。
 - 本次验证：两个 IPv6 定向用例通过；完整默认并行 `cargo test --no-fail-fast` 共 1461 通过、0 失败、8 项外部环境测试 ignored，包含全部 5 项 magnet CLI 用例。全目标严格 Clippy、格式与 diff 检查通过。
+
+- [x] 成功 peer 保存移到 outbound session 交付前；record_successful_peer 内部负责 1 秒超时，覆盖锁等待与写入，交付层只等待保存结果；失败或超时只 warning，不阻断下载。shutdown 后不再交付并有界等待保存收尾。获得缓存锁后的写入由独立任务持锁至完成，避免超时取消造成迟到 rename 覆盖新缓存。覆盖保存先于交付、真实文件系统失败仍交付、超时、预先 shutdown 和保存期间 shutdown。
+- 验证：完整默认并行回归 1465 通过、0 失败、8 ignored；随后将 PEX fixture 的固定 50ms 等待替换为收到 Interested 后再停止，最终 lifecycle 42 项定向回归通过；缓存相关 25 项测试、全目标严格 Clippy、格式和 diff 检查通过。
+- 保存超时归属调整验证：record_successful_peer 内部超时测试通过；lifecycle 42 项通过；完整默认回归 1466 通过、0 失败、8 ignored，全目标严格 Clippy、格式及 diff 检查通过。

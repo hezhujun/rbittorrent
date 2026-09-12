@@ -1098,16 +1098,40 @@ impl RuntimeDataManager {
         peer: PeerInfo,
         successful_at: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.merge_peers(
-            info_hash,
-            [CachedPeer {
-                peer,
-                source: PeerSource::SuccessfulConnection,
-                last_successful_at: Some(successful_at),
-            }],
-        )
-        .await?;
-        Ok(())
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            // Waiting for this lock is cancellable. Once held, a separate task keeps
+            // it through rename even if the save operation's deadline expires.
+            // Otherwise a late filesystem rename could overwrite a newer merge.
+            let guard = PEER_CACHE_WRITE_LOCK.lock().await;
+            let manager = Self::new(self.data_path.clone());
+            tokio::spawn(async move {
+                let _guard = guard;
+                let mut peers = manager
+                    .load_peers_unlocked(info_hash)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                peers.push(CachedPeer {
+                    peer,
+                    source: PeerSource::SuccessfulConnection,
+                    last_successful_at: Some(successful_at),
+                });
+                manager
+                    .save_peers_unlocked(info_hash, &peers)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok::<(), String>(())
+            })
+            .await?
+            .map_err(std::io::Error::other)?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "successful peer cache save exceeded one second",
+            )
+        })?
     }
 
     fn normalize_cached_peers(
@@ -4162,6 +4186,38 @@ mod tests {
             "cached peer IP address is invalid"
         );
         assert_eq!(manager.load_peers(info_hash).await.unwrap(), valid);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_peer_save_times_out_internally_while_waiting_for_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let _guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let started = tokio::time::Instant::now();
+        let error = manager
+            .record_successful_peer(
+                [11; 20],
+                PeerInfo {
+                    peer_id: None,
+                    ip: "127.0.0.1".into(),
+                    port: 6881,
+                },
+                30,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
