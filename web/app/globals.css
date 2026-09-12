@@ -41,6 +41,14 @@ button,a { font:inherit; }
 .status-card__directory code { color:var(--ink); font-size:12px; font-weight:500; text-transform:none; letter-spacing:0; overflow-wrap:anywhere; }
 .tracker-settings { display:grid; gap:8px; margin-top:14px; }.tracker-settings label { display:grid; gap:6px; color:var(--muted); font-size:14px; }.tracker-settings textarea,.tracker-settings input[type="number"] { width:100%; padding:9px; border:1px solid var(--line); border-radius:9px; color:var(--ink); background:#fff; font:14px ui-monospace,SFMono-Regular,Menlo,monospace; }.tracker-settings textarea { resize:vertical; }.tracker-settings small { color:var(--muted); font-size:14px; }
 .tracker-settings .tracker-settings__toggle { display:flex; align-items:center; gap:8px; }.tracker-settings__toggle input { margin:0; accent-color:var(--accent); }
+.password-settings { display:grid; grid-template-columns:minmax(180px,.6fr) minmax(280px,1fr); gap:24px; margin-top:20px; padding:20px; border:1px solid var(--line); border-radius:8px; background:var(--panel); }
+.password-settings h2 { margin:5px 0 0; font-size:18px; letter-spacing:0; }
+.password-settings form { display:grid; gap:10px; }
+.password-settings label { display:grid; gap:6px; color:var(--muted); font-size:14px; }
+.password-settings input { min-height:40px; padding:9px 11px; border:1px solid var(--line); border-radius:5px; color:var(--ink); background:#fff; }
+.password-settings button { width:max-content; min-height:40px; padding:9px 14px; border:1px solid var(--line); border-radius:5px; color:var(--ink); background:#f8fafc; cursor:pointer; font-weight:700; }
+.password-settings button:disabled { cursor:wait; opacity:.5; }
+.password-settings small { color:var(--muted); }.password-settings .form-error { color:var(--coral); }
 .status-card__meta { display:flex; align-items:center; gap:12px; }
 .status-pill { display:flex; align-items:center; gap:7px; padding:8px 11px; border:1px solid var(--line); border-radius:999px; color:var(--ink); font:14px ui-monospace,SFMono-Regular,Menlo,monospace; text-transform:uppercase; }
 .status-pill i { width:6px; height:6px; border-radius:50%; background:var(--muted); }
@@ -161,6 +169,7 @@ button,a { font:inherit; }
 .auth-card button { min-height:40px; border:0; border-radius:5px; color:#fff; background:var(--accent); cursor:pointer; font-weight:700; }
 .auth-card button:disabled { cursor:wait; opacity:.55; }
 .auth-card__error { color:var(--coral)!important; }
+@media(max-width:760px){.password-settings{grid-template-columns:1fr}}
 .eyebrow { font-size:12px; letter-spacing:.06em; }
 .add-torrent { grid-template-columns:minmax(180px,.6fr) minmax(0,1.4fr); gap:24px; margin:0; padding:20px; border-radius:8px; }
 .add-torrent__copy h2 { margin:0 0 8px; font-size:18px; letter-spacing:0; }

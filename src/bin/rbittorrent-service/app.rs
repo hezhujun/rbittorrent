@@ -50,6 +50,11 @@ pub(crate) fn router(state: AppState) -> Router {
             axum::routing::post(crate::auth::login)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/api/v1/auth/password",
+            axum::routing::put(crate::auth::change_password)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/api/v1/collector/status", get(crate::discovery::status))
         .route(
             "/api/v1/settings/collector",
@@ -238,6 +243,17 @@ mod tests {
         router(state)
     }
 
+    async fn persistent_auth_router(password: &str, root: &std::path::Path) -> axum::Router {
+        let mut state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            root.to_path_buf(),
+        );
+        state.auth = crate::auth::AuthState::load(root, Some(password.to_owned()))
+            .await
+            .unwrap();
+        router(state)
+    }
+
     #[tokio::test]
     async fn health_returns_ok_json() {
         let response = test_router()
@@ -377,6 +393,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_cookie_lasts_twenty_four_hours() {
+        let app = auth_router("secret");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("rbittorrent_session="));
+        assert!(cookie.contains("Max-Age=86400"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+
+        let cookie_pair = cookie.split(';').next().unwrap();
+        let accepted = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings")
+                    .header(header::COOKIE, cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn authenticated_password_change_rotates_credentials_and_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = persistent_auth_router("old-secret", directory.path()).await;
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"old-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(login.into_body(), 1024).await.unwrap();
+        let old_token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let incorrect = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/auth/password")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {old_token}"))
+                    .body(Body::from(
+                        r#"{"currentPassword":"wrong","newPassword":"new-secret"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incorrect.status(), StatusCode::FORBIDDEN);
+
+        let changed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/auth/password")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {old_token}"))
+                    .body(Body::from(
+                        r#"{"currentPassword":"old-secret","newPassword":"new-secret"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert!(
+            changed.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=86400")
+        );
+
+        let old_session = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {old_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_session.status(), StatusCode::UNAUTHORIZED);
+
+        let old_password = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"old-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_password.status(), StatusCode::UNAUTHORIZED);
+
+        let new_password = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"new-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_password.status(), StatusCode::OK);
     }
 
     #[tokio::test]

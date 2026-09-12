@@ -25,11 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .map_err(std::io::Error::other)?;
+    let auth = auth::AuthState::load(&download_directory, config.auth_password).await?;
     let mut state = state::AppState::new(torrent_manager.clone(), download_directory);
-    if let Some(password) = config.auth_password {
-        state.auth = auth::AuthState::with_password(password)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    }
+    state.auth = auth;
     state.collector = Some(collector.clone());
     let settings = state.load_settings().await?;
     state.restore_managed_tasks().await?;

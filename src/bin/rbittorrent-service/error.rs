@@ -133,6 +133,30 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn invalid_password() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_password",
+            message: "New password must not be empty".to_owned(),
+        }
+    }
+
+    pub(crate) fn incorrect_current_password() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "incorrect_current_password",
+            message: "Current password is incorrect".to_owned(),
+        }
+    }
+
+    pub(crate) fn auth_update_failed(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "auth_update_failed",
+            message: format!("Could not save the new password: {message}"),
+        }
+    }
+
     pub(crate) fn torrent_start_failed(message: String) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
