@@ -273,6 +273,7 @@ enum TorrentTaskCheckpoint {
 }
 
 const MAX_PEER_DIAGNOSTICS: usize = 64;
+pub const DEFAULT_MAX_WORKING_TRACKERS: usize = 32;
 
 #[derive(Clone, Default)]
 struct PeerDiagnostics {
@@ -303,6 +304,7 @@ pub struct TorrentTaskManager {
     pending_store: Option<PendingTaskStore>,
     stop_reason_store: Option<TaskStopReasonStore>,
     public_trackers: Arc<RwLock<Vec<String>>>,
+    max_working_trackers: Arc<RwLock<Option<std::num::NonZeroUsize>>>,
 }
 
 impl TorrentTaskManager {
@@ -335,8 +337,60 @@ impl TorrentTaskManager {
         *self.public_trackers.write().await = trackers;
     }
 
+    pub async fn set_max_working_trackers(&self, maximum: usize) -> Result<(), String> {
+        let maximum = std::num::NonZeroUsize::new(maximum)
+            .ok_or_else(|| "max working trackers must be greater than zero".to_owned())?;
+        *self.max_working_trackers.write().await = Some(maximum);
+        Ok(())
+    }
+
+    pub async fn max_working_trackers(&self) -> usize {
+        self.max_working_trackers
+            .read()
+            .await
+            .map_or(DEFAULT_MAX_WORKING_TRACKERS, std::num::NonZeroUsize::get)
+    }
+
     pub async fn public_trackers(&self) -> Vec<String> {
         self.public_trackers.read().await.clone()
+    }
+
+    pub async fn active_task_ids(&self) -> Vec<String> {
+        let mut ids = self
+            .tasks
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.status,
+                    TorrentTaskStatus::ResolvingMetadata
+                        | TorrentTaskStatus::WaitingForRetry { .. }
+                        | TorrentTaskStatus::Running
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    pub async fn wait_for_terminal(&self, id: &str) {
+        loop {
+            let active = self.tasks.lock().await.get(id).is_some_and(|entry| {
+                matches!(
+                    entry.status,
+                    TorrentTaskStatus::ResolvingMetadata
+                        | TorrentTaskStatus::WaitingForRetry { .. }
+                        | TorrentTaskStatus::Running
+                        | TorrentTaskStatus::Stopping
+                )
+            });
+            if !active {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     pub async fn restore_pending_tasks(&self) -> Result<usize, String> {
@@ -427,6 +481,7 @@ impl TorrentTaskManager {
             pending_store: None,
             stop_reason_store: None,
             public_trackers: Arc::default(),
+            max_working_trackers: Arc::default(),
         }
     }
 
@@ -441,6 +496,7 @@ impl TorrentTaskManager {
             pending_store: None,
             stop_reason_store: None,
             public_trackers: Arc::default(),
+            max_working_trackers: Arc::default(),
         }
     }
 
@@ -680,6 +736,7 @@ impl TorrentTaskManager {
         prepend_public_tracker_tier(
             &mut prepared.tracker_tiers,
             &self.public_trackers().await,
+            self.max_working_trackers().await,
             prepared.file_manager.metainfo.private,
         );
         let id = prepared.file_manager.file().id.clone();
@@ -934,6 +991,7 @@ impl TorrentTaskManager {
         prepend_public_tracker_tier(
             &mut prepared.input.tracker_tiers,
             &self.public_trackers().await,
+            self.max_working_trackers().await,
             private,
         );
         self.start_prepared_with_shutdown(
@@ -2263,6 +2321,7 @@ fn task_snapshot_from_parts(
 fn prepend_public_tracker_tier(
     tracker_tiers: &mut Vec<Vec<String>>,
     public_trackers: &[String],
+    max_working_trackers: usize,
     private: bool,
 ) -> usize {
     if private {
@@ -2276,6 +2335,7 @@ fn prepend_public_tracker_tier(
     let public_tier = public_trackers
         .iter()
         .filter(|tracker| !existing.contains(tracker.as_str()))
+        .take(max_working_trackers)
         .cloned()
         .collect::<Vec<_>>();
     let added = public_tier.len();
@@ -2441,6 +2501,7 @@ mod tests {
             prepend_public_tracker_tier(
                 &mut public,
                 &["udp://public.example:80/announce".to_owned()],
+                DEFAULT_MAX_WORKING_TRACKERS,
                 false
             ),
             1
@@ -2452,11 +2513,28 @@ mod tests {
             prepend_public_tracker_tier(
                 &mut private,
                 &["udp://public.example:80/announce".to_owned()],
+                DEFAULT_MAX_WORKING_TRACKERS,
                 true
             ),
             0
         );
         assert_eq!(private.len(), 1);
+
+        let mut bounded = vec![vec!["https://origin.example/announce".to_owned()]];
+        assert_eq!(
+            prepend_public_tracker_tier(
+                &mut bounded,
+                &[
+                    "udp://one.example:80/announce".to_owned(),
+                    "udp://two.example:80/announce".to_owned(),
+                    "udp://three.example:80/announce".to_owned(),
+                ],
+                2,
+                false,
+            ),
+            2
+        );
+        assert_eq!(bounded[0].len(), 2);
     }
     use crate::bencode::BencodeValue;
     use crate::file_manager::{FileDownloadStatus, FileItem, V2FileItem};

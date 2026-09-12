@@ -65,7 +65,7 @@ Endgame 已在独立分支 `codex/endgame` 完成。只有所有选中且未完�
 
 第十二阶段 BEP 19 WebSeed 已在 `bep19` 完成。顶层 `url-list` 兼容单 URL/列表，当前按规范忽略未支持的 FTP；HTTP(S) 单文件目录补 name，多文件逐段追加 name/path。Range 请求只接受起止、声明长度和实际 body 全部匹配的 206；跨文件 piece 按既有映射分段请求，padding 补零，v1/hybrid 哈希成功后才落盘，哈希失败弃用镜像，其他失败保留给 seed/peer 回退。真实 loopback 已验证生产单文件和跨两文件 piece，完整默认回归现有 1131 个通过、8 个外部/公网实战 ignored，严格 Clippy 零 warning。FTP 与长 gap 批量 Range 未实现，当前按 piece/file chunk 请求。
 
-非 BEP 的公共 Tracker 列表发现已完成。CLI `--public-tracker-list <HTTPS-URL>` 使用 15 秒超时和 256 KiB 流式上限获取纯文本列表，只保留 HTTP(S) 与带端口 UDP tracker，去除非法、含凭据、fragment、超长及重复 URL，最多 256 项。公共条目作为单个最低优先级 fallback tier 接入 v1、hybrid 与纯 v2 torrent/magnet，不改写元数据；magnet 仅在 metadata 到手并确认公开后合并，BEP 27 private torrent 完全禁用。列表失败只记录 warning。6 个模块测试、13 个 CLI 定向测试、严格全目标 Clippy、格式与 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过，两个既有 magnet 二次启动用例曾在整套运行中超时，单独复跑通过。
+非 BEP 的公共 Tracker 列表发现已完成。CLI `--public-tracker-list <HTTPS-URL>` 使用 15 秒超时和 256 KiB 流式上限获取纯文本列表，只保留 HTTP(S)、WebTorrent WS(S) 与带端口 UDP tracker，去除非法、含凭据、fragment、超长及重复 URL，不限制解析后的条目数量。公共条目作为单个最低优先级 fallback tier 接入 v1、hybrid 与纯 v2 torrent/magnet，不改写元数据；magnet 仅在 metadata 到手并确认公开后合并，BEP 27 private torrent 完全禁用。列表失败只记录 warning。
 
 可用 Tracker 注册表已在 `codex/tracker-registry` 完成。公开 torrent 运行中实际 announce 成功的 URL 及最近成功时间会并发安全、原子地写入 `.rbittorrent/trackers.json`，后续启动将历史已验证地址与本次外部静态公共列表合并为 fallback 候选；静态候选只有成功后才持久化。首次、周期、completed、stopped 共享 tracker manager 成功观察点，magnet bootstrap 成功项在 metadata 确认公开后补登记。BEP 27 private torrent 不加载候选、不挂观察器、不写全局注册表。注册表最多保留最近 4096 项。
 
@@ -91,7 +91,9 @@ Torrent 列表必须保留最后一次成功的 service 快照；后续轮询失
 
 Web 的 peer 数只表示已完成握手且当前仍存活的 session，不得伪装为 Tracker swarm 总量。Tracker 只有本次 torrent 生命周期真实 announce 成功后才显示 working，不能仅因 URL 出现在 metainfo 中就标记成功。v1、hybrid 与 pure-v2 的 Web 瞬时速度统一从共享累计传输计数按真实采样间隔计算；高频详情读取不得把已有速率重置为零。
 
-Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换最多 256 个经过校验、去重的 HTTP(S)/UDP endpoint。Manager 在每次新准备或 Restart 后读取当前设置，为每个公开 torrent 注入最高优先级公共 tier，确保任务主动使用公共 Tracker寻找 peer；公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更不热改已经运行的 tracker lifecycle。
+Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换任意数量经过校验、去重的 Tracker endpoint；保存数量不得用运行容量截断，读取旧文件时也必须原子回写去重结果。独立的 `maxWorkingTrackers` 设置限制每个新准备或 Restart 的公开 torrent 实际注入最高优先级公共 tier 的数量，默认 32；底层网络并发和超时预算继续独立有界。公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更必须串行停止并等待当前活动任务完成 checkpoint 与 Tracker Stopped，原子保存后通过既有 Restart lifecycle 恢复；保存失败回滚旧设置并恢复已停止任务。该过程不得重建共享 DHT、listener 或缓存，Web 必须用服务端返回的规范化设置和刷新后的任务快照更新页面。
+
+WebTorrent Tracker 已支持 WS/WSS announce、raw 20-byte info hash/peer ID、每轮最多 5 个 SDP offer、乱序 answer 与远端 offer 回答；Tracker WebSocket 在 interval 返回后继续作为有界后台信令会话，周期 announce 替换旧会话，stopped 与 Manager drop 终止会话。WebRTC ordered reliable DataChannel 适配为 `PeerTransport`，v1、hybrid 与 pure-v2 复用既有 BitTorrent handshake 和 peer scheduler；生产 ICE 包含 host 与公共 STUN 候选，不内置 TURN，因此严格 NAT 下仍可能无法连接。
 
 任务停止原因由 Manager 区分为 `user_stopped` 与 `service_shutdown`，并以 owner-only 原子文件保存到统一下载根目录 `.rbittorrent/task-stop-reasons.json`。Web 的单项/批量 Stop 使用前者，service Ctrl-C graceful shutdown 使用后者；v1、v2 和 pending 任务冷启动恢复时必须重新关联原因，成功 Restart 或 Remove 后清除旧记录。默认启用的 `autoResumeInterrupted` 设置使 service 在完整恢复快照后只 Restart `stopped + service_shutdown` 任务；用户停止、未知旧记录、failed 和 completed 不得自动启动。
 

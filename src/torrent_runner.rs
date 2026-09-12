@@ -42,7 +42,8 @@ use crate::peer::session::{
     PeerServiceResult, PeerSessionStats, SharedV2DownloadState, V2PeerDownloadConfig,
     connect_v2_peer_session, download_hybrid_piece_layers_from_candidates_with_connector,
     download_v2_metadata_and_piece_layers_from_candidates_with_connector,
-    prepare_routed_v2_peer_session, run_v2_peer_sessions,
+    establish_outbound_peer_session_with_policy, prepare_routed_v2_peer_session,
+    run_v2_peer_sessions,
 };
 use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
 use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
@@ -635,7 +636,62 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         .map(|peer| (peer.ip.clone(), peer.port));
     let mut immediate_outbound_failures = Vec::new();
     let mut immediate_feed_error = None;
+    let local_dht_port = (!private)
+        .then(|| dht_runtime.map(|runtime| runtime.local_address().port()))
+        .flatten();
     let (ready_sender, ready_receiver) = tokio::sync::mpsc::channel(20);
+    let webtorrent_forwarder = if private {
+        None
+    } else {
+        tracker
+            .take_webtorrent_sessions()
+            .await
+            .map(|mut sessions| {
+                let sender = ready_sender.clone();
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    while let Some(negotiated) = sessions.recv().await {
+                        let verified = shared.lock().await.advertised_pieces();
+                        let established = establish_outbound_peer_session_with_policy(
+                            negotiated.transport,
+                            Some(negotiated.peer_id),
+                            identity.wire_info_hash(),
+                            local_peer_id,
+                            None,
+                            Some(listen_port),
+                            local_dht_port,
+                            true,
+                            true,
+                            &verified,
+                            max_message_length,
+                            handshake_timeout,
+                            message_timeout,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+                        let (handshake, session) = match established {
+                            Ok(connected) => connected,
+                            Err(error) => {
+                                tracing::debug!(%error, "WebTorrent v2 handshake failed");
+                                continue;
+                            }
+                        };
+                        if !handshake.supports_v2()
+                            || sender
+                                .send((
+                                    std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                                    handshake,
+                                    session,
+                                ))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            })
+    };
     let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
     shared
         .lock()
@@ -651,9 +707,6 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     );
     tokio::pin!(scheduler);
     let mut scheduler_result = None;
-    let local_dht_port = (!private)
-        .then(|| dht_runtime.map(|runtime| runtime.local_address().port()))
-        .flatten();
     let allow_pex = !private;
     let initial_discovery_result = {
         let initial_discovery = async {
@@ -1496,6 +1549,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         }
     };
     let (feed_result, session_results) = tokio::join!(feed_with_shutdown, finish_scheduler);
+    if let Some(forwarder) = webtorrent_forwarder {
+        forwarder.abort();
+        let _ = forwarder.await;
+    }
     let ((selected_tracker, mut outbound_failures), stopped) = match feed_result {
         Ok(result) => result,
         Err(error) => {
@@ -7544,7 +7601,10 @@ mod tests {
         let collected = collector.unwrap().await.unwrap();
         assert_eq!(
             collected.candidates,
-            vec![mock_address.into(), mock_address6.into()]
+            vec![
+                std::net::SocketAddr::from(mock_address),
+                std::net::SocketAddr::from(mock_address6)
+            ]
         );
         assert_eq!(
             collected.verified_nodes,
@@ -7629,7 +7689,10 @@ mod tests {
 
         let result = bootstrap_metainfo_nodes(&metainfo, &handle, &TokioMetainfoNodeResolver).await;
 
-        assert_eq!(result.candidates, vec![seed_address.into()]);
+        assert_eq!(
+            result.candidates,
+            vec![std::net::SocketAddr::from(seed_address)]
+        );
         assert_eq!(
             result.verified_nodes,
             vec![CompactNode {

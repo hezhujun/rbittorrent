@@ -8,7 +8,6 @@ use url::Url;
 
 pub const MAX_PUBLIC_TRACKER_LIST_BYTES: usize = 256 * 1024;
 pub const MAX_TRACKER_URL_BYTES: usize = 2 * 1024;
-pub const MAX_PUBLIC_TRACKERS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicTrackerListError {
@@ -168,9 +167,6 @@ pub fn parse_public_tracker_list(body: &[u8]) -> Result<Vec<String>, PublicTrack
         }
 
         trackers.push(candidate.to_owned());
-        if trackers.len() == MAX_PUBLIC_TRACKERS {
-            break;
-        }
     }
 
     Ok(trackers)
@@ -189,7 +185,7 @@ fn is_supported_tracker_url(candidate: &str) -> bool {
     }
 
     match url.scheme() {
-        "http" | "https" => true,
+        "http" | "https" | "ws" | "wss" => true,
         "udp" => url.port().is_some(),
         _ => false,
     }
@@ -240,6 +236,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_webtorrent_tracker_urls() {
+        assert_eq!(
+            parse_public_tracker_list(b"wss://tracker.example/announce\n").unwrap(),
+            ["wss://tracker.example/announce"]
+        );
+    }
+
+    #[test]
     fn rejects_non_utf8_and_oversized_input() {
         assert_eq!(
             parse_public_tracker_list(&[0xff]).unwrap_err(),
@@ -254,25 +258,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_oversized_lines_and_caps_the_number_of_trackers() {
+    fn ignores_oversized_lines_without_capping_the_number_of_trackers() {
         let mut body = format!(
             "https://tracker.example/{}\n",
             "a".repeat(MAX_TRACKER_URL_BYTES)
         );
-        for index in 0..=MAX_PUBLIC_TRACKERS {
+        for index in 0..=288 {
             body.push_str(&format!("https://tracker{index}.example/announce\n"));
         }
 
         let trackers = parse_public_tracker_list(body.as_bytes()).unwrap();
 
-        assert_eq!(trackers.len(), MAX_PUBLIC_TRACKERS);
+        assert_eq!(trackers.len(), 289);
         assert_eq!(trackers[0], "https://tracker0.example/announce");
         assert_eq!(
             trackers.last().unwrap(),
-            &format!(
-                "https://tracker{}.example/announce",
-                MAX_PUBLIC_TRACKERS - 1
-            )
+            &format!("https://tracker{}.example/announce", 288)
         );
     }
 

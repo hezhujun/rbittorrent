@@ -299,6 +299,81 @@ pub struct StaticPeerLifecycleResult {
     pub outbound_failures: Vec<OutboundPeerFailure>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn forward_webtorrent_sessions(
+    mut sessions: tokio::sync::mpsc::Receiver<
+        crate::tracker::tracker_manager::NegotiatedWebTorrentPeer,
+    >,
+    accepted: tokio::sync::mpsc::Sender<(
+        std::net::SocketAddr,
+        Handshake,
+        PeerSession<PeerTransport>,
+    )>,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_metadata_size: Option<u64>,
+    local_listen_port: Option<u16>,
+    local_dht_port: Option<u16>,
+    allow_pex: bool,
+    enable_v2: bool,
+    local_verified_pieces: Vec<bool>,
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    loop {
+        let Some(negotiated) = (tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            session = sessions.recv() => session,
+        }) else {
+            return Ok(());
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            permit = std::sync::Arc::clone(&slots).acquire_owned() => {
+                permit.map_err(|_| "peer session semaphore is closed")?
+            }
+        };
+        let established = crate::peer::session::establish_outbound_peer_session_with_policy(
+            negotiated.transport,
+            Some(negotiated.peer_id),
+            info_hash,
+            local_peer_id,
+            local_metadata_size,
+            local_listen_port,
+            local_dht_port,
+            allow_pex,
+            enable_v2,
+            &local_verified_pieces,
+            max_message_length,
+            handshake_timeout,
+            message_timeout,
+        )
+        .await
+        .map_err(|error| error.to_string());
+        let (handshake, mut session) = match established {
+            Ok(connected) => connected,
+            Err(error) => {
+                tracing::debug!(%error, "WebTorrent peer handshake failed");
+                continue;
+            }
+        };
+        session.set_admission_permit(permit);
+        accepted
+            .send((
+                std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                handshake,
+                session,
+            ))
+            .await
+            .map_err(|_| "peer session receiver is closed".to_owned())?;
+    }
+}
+
 enum VerifiedPiecesSource {
     #[cfg(test)]
     Snapshot(Vec<bool>),
@@ -1635,6 +1710,35 @@ where
             shared.hybrid_v2_wire_info_hash(),
         )
     };
+    let local_verified_pieces = shared_state
+        .lock()
+        .await
+        .file_manager
+        .verified_pieces
+        .clone();
+    let local_listen_port = Some(listener.local_addr()?.port());
+    let webtorrent_forwarder = tracker_manager
+        .take_webtorrent_sessions()
+        .await
+        .map(|sessions| {
+            tokio::spawn(forward_webtorrent_sessions(
+                sessions,
+                accepted_sender.clone(),
+                std::sync::Arc::clone(&outbound_session_slots),
+                info_hash,
+                local_peer_id,
+                local_metadata_size,
+                local_listen_port,
+                local_dht_port,
+                allow_pex,
+                enable_v2,
+                local_verified_pieces,
+                max_message_length,
+                handshake_timeout,
+                message_timeout,
+                shutdown.subscribe(),
+            ))
+        });
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = tokio::spawn(connect_peer_batches(
         file_manager,
@@ -1882,6 +1986,10 @@ where
     }
     if let Some(reducer) = private_tracker_reducer {
         reducer.await??;
+    }
+    if let Some(forwarder) = webtorrent_forwarder {
+        forwarder.abort();
+        let _ = forwarder.await;
     }
     let outbound_failures = connector.await??;
 

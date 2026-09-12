@@ -3576,8 +3576,8 @@ mod tests {
         assert_eq!(
             result.addresses,
             vec![
-                "192.0.2.10:6881".parse().unwrap(),
-                "192.0.2.11:6881".parse().unwrap(),
+                "192.0.2.10:6881".parse::<std::net::SocketAddrV4>().unwrap(),
+                "192.0.2.11:6881".parse::<std::net::SocketAddrV4>().unwrap(),
             ]
         );
         assert_eq!(result.failures.len(), 1);

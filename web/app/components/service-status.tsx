@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { checkServiceHealth, type ServiceHealth } from '../lib/health';
-import { fetchServiceSettings, updateServiceSettings } from '../lib/settings';
+import { fetchServiceSettings, preparePublicTrackers, updateServiceSettings } from '../lib/settings';
 
 const statusCopy = {
   checking: ['Checking local service', 'Connecting to rbittorrent', 'Waiting for a response from the Rust service.'],
@@ -14,6 +14,7 @@ export function ServiceStatus() {
   const [status, setStatus] = useState<ServiceHealth>('checking');
   const [downloadDirectory, setDownloadDirectory] = useState<string>();
   const [publicTrackers, setPublicTrackers] = useState('');
+  const [maxWorkingTrackers, setMaxWorkingTrackers] = useState(32);
   const [autoResumeInterrupted, setAutoResumeInterrupted] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState<string>();
@@ -26,6 +27,7 @@ export function ServiceStatus() {
       const settings = await fetchServiceSettings().catch(() => undefined);
       setDownloadDirectory(settings?.downloadDirectory);
       setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+      setMaxWorkingTrackers(settings?.maxWorkingTrackers ?? 32);
       setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
     }
   }, []);
@@ -40,6 +42,7 @@ export function ServiceStatus() {
         if (active) {
           setDownloadDirectory(settings?.downloadDirectory);
           setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+          setMaxWorkingTrackers(settings?.maxWorkingTrackers ?? 32);
           setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
         }
       }
@@ -62,14 +65,21 @@ export function ServiceStatus() {
           <form className="tracker-settings" onSubmit={async (event) => {
             event.preventDefault(); setSaving(true); setSettingsMessage(undefined);
             try {
-              const updated = await updateServiceSettings(publicTrackers.split('\n'), autoResumeInterrupted);
+              const prepared = preparePublicTrackers(publicTrackers.split('\n'));
+              const updated = await updateServiceSettings(prepared.trackers, maxWorkingTrackers, autoResumeInterrupted);
               setPublicTrackers(updated.publicTrackers.join('\n'));
+              setMaxWorkingTrackers(updated.maxWorkingTrackers);
               setAutoResumeInterrupted(updated.autoResumeInterrupted);
-              setSettingsMessage(`Settings saved. ${updated.autoResumeInterrupted ? 'Interrupted tasks will resume when the service starts.' : 'Interrupted tasks will remain stopped.'}`);
+              window.dispatchEvent(new Event('rbittorrent:settings-updated'));
+              const invalid = prepared.invalidCount > 0
+                ? ` ${prepared.invalidCount} unsupported or invalid trackers were omitted.`
+                : '';
+              setSettingsMessage(`Settings saved.${invalid} Active tasks were refreshed and now use up to ${updated.maxWorkingTrackers} public trackers. ${updated.autoResumeInterrupted ? 'Interrupted tasks will resume when the service starts.' : 'Interrupted tasks will remain stopped.'}`);
             } catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings'); }
             finally { setSaving(false); }
           }}>
             <label><span>Public trackers · one URL per line</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
+            <label><span>Maximum working trackers per task</span><input type="number" min="1" step="1" value={maxWorkingTrackers} onChange={(event) => setMaxWorkingTrackers(event.currentTarget.valueAsNumber)} required /></label>
             <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>Resume tasks interrupted by service shutdown</span></label>
             <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
             {settingsMessage && <small role="status">{settingsMessage}</small>}

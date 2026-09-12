@@ -15,3 +15,4 @@ pub mod super_seed;
 pub mod tex;
 pub mod transport;
 pub mod upload_slots;
+pub mod webtorrent_stream;

@@ -25,6 +25,7 @@ struct HealthResponse {
 struct SettingsResponse {
     download_directory: String,
     public_trackers: Vec<String>,
+    max_working_trackers: usize,
     auto_resume_interrupted: bool,
 }
 
@@ -32,7 +33,13 @@ struct SettingsResponse {
 #[serde(rename_all = "camelCase")]
 struct UpdateSettingsRequest {
     public_trackers: Vec<String>,
+    #[serde(default = "default_max_working_trackers")]
+    max_working_trackers: usize,
     auto_resume_interrupted: bool,
+}
+
+fn default_max_working_trackers() -> usize {
+    rbittorrent::task_manager::DEFAULT_MAX_WORKING_TRACKERS
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -132,6 +139,7 @@ async fn settings(State(state): State<AppState>) -> Json<SettingsResponse> {
     Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
         public_trackers: state.torrent_manager.public_trackers().await,
+        max_working_trackers: state.torrent_manager.max_working_trackers().await,
         auto_resume_interrupted: *state.auto_resume_interrupted.read().await,
     })
 }
@@ -141,12 +149,17 @@ async fn update_settings(
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponse>, crate::error::ApiError> {
     let settings = state
-        .save_settings(request.public_trackers, request.auto_resume_interrupted)
+        .save_settings(
+            request.public_trackers,
+            request.max_working_trackers,
+            request.auto_resume_interrupted,
+        )
         .await
         .map_err(|error| crate::error::ApiError::invalid_settings(error.to_string()))?;
     Ok(Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
         public_trackers: settings.trackers,
+        max_working_trackers: settings.max_working_trackers,
         auto_resume_interrupted: settings.auto_resume_interrupted,
     }))
 }
@@ -279,6 +292,7 @@ mod tests {
                     .join("rbittorrent-service-tests")
                     .to_string_lossy(),
                 "publicTrackers": [],
+                "maxWorkingTrackers": 32,
                 "autoResumeInterrupted": true
             })
         );
@@ -298,7 +312,7 @@ mod tests {
                     .uri("/api/v1/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"],"autoResumeInterrupted":false}"#,
+                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"],"maxWorkingTrackers":48,"autoResumeInterrupted":false}"#,
                     ))
                     .unwrap(),
             )
@@ -327,6 +341,7 @@ mod tests {
             ]
         );
         assert!(!restored_settings.auto_resume_interrupted);
+        assert_eq!(restored_settings.max_working_trackers, 48);
         assert!(!*restarted.auto_resume_interrupted.read().await);
     }
 
@@ -339,7 +354,7 @@ mod tests {
                     .uri("/api/v1/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"publicTrackers":["file:///tmp/not-a-tracker"],"autoResumeInterrupted":true}"#,
+                        r#"{"publicTrackers":["file:///tmp/not-a-tracker"],"maxWorkingTrackers":32,"autoResumeInterrupted":true}"#,
                     ))
                     .unwrap(),
             )
@@ -1029,6 +1044,7 @@ mod tests {
                 "protocol": "v1",
                 "trackers": [],
                 "peers": [],
+                "peerDiagnostics": [],
                 "files": [{"path": "active.bin", "size": 1}]
             })
         );

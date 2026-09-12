@@ -484,6 +484,7 @@ pub enum PeerTransport {
     Tcp(TcpStream),
     MseTcp(Box<MseEncryptedStream<TcpStream>>),
     Utp(UtpStream),
+    WebTorrent(crate::peer::webtorrent_stream::WebTorrentStream),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -491,6 +492,7 @@ pub enum PeerTransportKind {
     Tcp,
     MseTcp,
     Utp,
+    WebTorrent,
 }
 
 impl std::fmt::Display for PeerTransportKind {
@@ -499,6 +501,7 @@ impl std::fmt::Display for PeerTransportKind {
             Self::Tcp => "tcp",
             Self::MseTcp => "mse-tcp",
             Self::Utp => "utp",
+            Self::WebTorrent => "webtorrent",
         })
     }
 }
@@ -509,6 +512,7 @@ impl PeerTransport {
             Self::Tcp(_) => PeerTransportKind::Tcp,
             Self::MseTcp(_) => PeerTransportKind::MseTcp,
             Self::Utp(_) => PeerTransportKind::Utp,
+            Self::WebTorrent(_) => PeerTransportKind::WebTorrent,
         }
     }
 }
@@ -535,6 +539,7 @@ impl AsyncRead for PeerTransport {
             Self::Tcp(stream) => Pin::new(stream).poll_read(context, buffer),
             Self::MseTcp(stream) => Pin::new(stream).poll_read(context, buffer),
             Self::Utp(stream) => Pin::new(stream).poll_read(context, buffer),
+            Self::WebTorrent(stream) => Pin::new(stream).poll_read(context, buffer),
         }
     }
 }
@@ -549,6 +554,7 @@ impl AsyncWrite for PeerTransport {
             Self::Tcp(stream) => Pin::new(stream).poll_write(context, buffer),
             Self::MseTcp(stream) => Pin::new(stream).poll_write(context, buffer),
             Self::Utp(stream) => Pin::new(stream).poll_write(context, buffer),
+            Self::WebTorrent(stream) => Pin::new(stream).poll_write(context, buffer),
         }
     }
 
@@ -557,6 +563,7 @@ impl AsyncWrite for PeerTransport {
             Self::Tcp(stream) => Pin::new(stream).poll_flush(context),
             Self::MseTcp(stream) => Pin::new(stream).poll_flush(context),
             Self::Utp(stream) => Pin::new(stream).poll_flush(context),
+            Self::WebTorrent(stream) => Pin::new(stream).poll_flush(context),
         }
     }
 
@@ -565,6 +572,7 @@ impl AsyncWrite for PeerTransport {
             Self::Tcp(stream) => Pin::new(stream).poll_shutdown(context),
             Self::MseTcp(stream) => Pin::new(stream).poll_shutdown(context),
             Self::Utp(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::WebTorrent(stream) => Pin::new(stream).poll_shutdown(context),
         }
     }
 
@@ -583,6 +591,7 @@ impl AsyncWrite for PeerTransport {
                 }
             }
             Self::Utp(stream) => Pin::new(stream).poll_write_vectored(context, buffers),
+            Self::WebTorrent(stream) => Pin::new(stream).poll_write_vectored(context, buffers),
         }
     }
 
@@ -591,6 +600,7 @@ impl AsyncWrite for PeerTransport {
             Self::Tcp(stream) => stream.is_write_vectored(),
             Self::MseTcp(_) => false,
             Self::Utp(stream) => stream.is_write_vectored(),
+            Self::WebTorrent(stream) => stream.is_write_vectored(),
         }
     }
 }

@@ -999,6 +999,7 @@ mod tests {
             magnet.tracker_tiers(),
             [
                 vec!["https://tracker.example/private/announce?token=secret".to_owned()],
+                vec!["wss://tracker.example/socket?passkey=secret".to_owned()],
                 vec!["udp://tracker.example:6969/announce".to_owned()],
             ]
         );

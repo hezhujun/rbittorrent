@@ -1622,11 +1622,13 @@ mod tests {
     fn udp_tracker_url_parses_ip_literals_and_ignores_path() {
         assert_eq!(
             parse_udp_tracker_url("udp://127.0.0.1:6969/announce").unwrap(),
-            "127.0.0.1:6969".parse().unwrap()
+            "127.0.0.1:6969".parse::<std::net::SocketAddr>().unwrap()
         );
         assert_eq!(
             parse_udp_tracker_url("udp://[2001:db8::1]:6969/announce").unwrap(),
-            "[2001:db8::1]:6969".parse().unwrap()
+            "[2001:db8::1]:6969"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
         );
     }
 
@@ -1665,7 +1667,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(address, "192.0.2.10:6969".parse().unwrap());
+        assert_eq!(
+            address,
+            "192.0.2.10:6969".parse::<std::net::SocketAddr>().unwrap()
+        );
         assert_eq!(
             resolver.queries.lock().unwrap().as_slice(),
             &[("tracker.example".to_string(), 6969)]
@@ -1683,21 +1688,21 @@ mod tests {
             resolve_udp_tracker_url("udp://127.0.0.1:6969/announce", &resolver)
                 .await
                 .unwrap(),
-            "127.0.0.1:6969".parse().unwrap()
+            "127.0.0.1:6969".parse::<std::net::SocketAddr>().unwrap()
         );
         assert!(resolver.queries.lock().unwrap().is_empty());
         assert_eq!(
             resolve_udp_tracker_url("udp://[::1]:6969/announce", &resolver)
                 .await
                 .unwrap(),
-            "[::1]:6969".parse().unwrap()
+            "[::1]:6969".parse::<std::net::SocketAddr>().unwrap()
         );
         assert!(resolver.queries.lock().unwrap().is_empty());
         assert_eq!(
             resolve_udp_tracker_url("udp://tracker.example:6969/announce", &resolver)
                 .await
                 .unwrap(),
-            "[::1]:6969".parse().unwrap()
+            "[::1]:6969".parse::<std::net::SocketAddr>().unwrap()
         );
 
         let empty_resolver = MockUdpTrackerResolver {
@@ -1729,7 +1734,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "192.0.2.10:6969".parse().unwrap()
+            "192.0.2.10:6969".parse::<std::net::SocketAddr>().unwrap()
         );
         assert_eq!(
             resolve_udp_tracker_url_for_source(
@@ -1739,7 +1744,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            "[2001:db8::1]:6969".parse().unwrap()
+            "[2001:db8::1]:6969"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
         );
     }
 

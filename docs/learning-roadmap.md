@@ -1122,7 +1122,7 @@ actor runtime 和 magnet 接入已完成；完成度审查确认仍有下列 BEP
 
 该功能不对应 BEP，只在运行时为公开 torrent/magnet 补充低优先级 tracker 候选；不得改写原始元数据，且 BEP 27 private torrent 必须禁用。
 
-- [x] 新增无网络依赖的公共 tracker 文本解析器：响应上限 256 KiB、单 URL 上限 2 KiB、最多保留 256 项；逐行忽略空白、注释、非法 URL、含凭据 URL 和重复项，只接受带 host 的 HTTP(S) 及带显式端口的 UDP tracker，并保持首次出现顺序。非 UTF-8 与响应整体超限明确报错。3 个定向测试覆盖正常解析、非法输入、保序去重及全部资源边界；本步尚未下载远程列表或接入 torrent/magnet 生命周期。
+- [x] 新增无网络依赖的公共 tracker 文本解析器：响应上限 256 KiB、单 URL 上限 2 KiB；逐行忽略空白、注释、非法 URL、含凭据 URL 和重复项，只接受带 host 的 HTTP(S) 及带显式端口的 UDP tracker，并保持首次出现顺序。非 UTF-8 与响应整体超限明确报错。条目数量不再截断，运行时工作集合独立有界。
 - [x] 增加 `--public-tracker-list <HTTPS-URL>` 与可注入下载边界：列表源必须是无凭据、无 fragment 的 HTTPS URL，重定向不得降级到 HTTP；请求最长等待 15 秒，Content-Length 和流式响应均执行 256 KiB 上限。HTTP、解析或超时失败只记录 warning，不阻止原下载流程。
 - [x] 完成 v1、hybrid、纯 v2 的 torrent/magnet 接入：公共条目去除与原 tiers 重复的 URL 后组成单个最低优先级 fallback tier，不改写 metainfo 或 magnet。torrent 在 metadata 已知后合并；magnet 也只在 metadata 到手并确认 `private=false` 后合并，因此公共 tracker 不参与未知 private 状态的 metadata bootstrap。private torrent 保持原 tiers，公共列表完全不参与 announce。
 - [x] 完成功能收尾：6 个公共列表单测与 13 个 CLI 定向测试通过，严格全目标 Clippy、格式和 diff 检查通过；完整回归中的 1070 个 lib 与 20 个 CLI 测试通过。既有两个 magnet 二次启动用例在完整套件中各发生一次超时，均在失败后单独精确复跑通过，与本次仅追加 tracker tier 的路径无稳定关联。
@@ -1250,7 +1250,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 在 Web 任务行展示 piece 下载进度：Manager 已有的 selected/verified piece 计数现在进入列表 DTO，前端运行时校验非负整数及 `verified <= selected`，并在字节进度旁显示 `verified / selected pieces`。字节百分比仍从 `left/total` 推导；大 torrent 尚不足 1% 时也能通过已校验 piece 数观察实际推进。
 - [x] Web 在 service 暂停或重启期间保留最后一次成功任务快照：轮询失败切换为明确的 offline/stale 提示而不清空列表，禁用所有写操作并每 2 秒重连；service 恢复后的首次成功响应自动替换旧快照。手动刷新同样不卸载任务行，因此筛选和已加载详情继续保留。
 - [x] 修复 Web peer/Tracker/速度观测口径：peer 明确显示当前已握手存活连接，不冒充 swarm 总数；Tracker URL 不再仅因存在于 metainfo 就标为 working，只保留真实成功 announce；v1/hybrid/pure-v2 从共享累计下载上传量与真实采样间隔计算 API 瞬时速度，500ms 内的列表/详情重复读取沿用上一采样而不错误归零。Ubuntu 24.04.4 官方 torrent 隔离实战确认 Tracker 当前只返回 1 个 peer，该连接在约 14 秒下载并校验 3 个 256 KiB piece。
-- [x] 为 Web service 增加可持久化公共 Tracker 设置：settings API 与页面支持每行一个 HTTP(S) 或带端口 UDP endpoint，严格校验、去重并限制 256 项，以 owner-only 原子文件保存到 `.rbittorrent/public-trackers.json`；启动时恢复到 Manager，新添加和 Restart 的公开 v1/hybrid/pure-v2 任务注入最高优先级公共 tier，确保主动通过公共 Tracker寻找 peer，失败后再回退 torrent 原 tiers；private torrent 保持隔离，运行中任务不热改生命周期。
+- [x] 为 Web service 增加可持久化公共 Tracker 设置：settings API 与页面支持每行一个 Tracker endpoint，严格校验、保序去重且不限制保存条数，以 owner-only 原子文件保存到 `.rbittorrent/public-trackers.json`；读取旧文件时自动原子回写去重结果。独立的 `maxWorkingTrackers`（默认 32）限制公开任务实际注入的公共工作集合，原列表不被截断；private torrent 保持隔离。设置更新串行停止并等待活动任务完成 checkpoint 与 Tracker Stopped，保存后复用现有 Restart lifecycle 动态应用，失败时恢复旧设置和已停止任务，不重建共享 DHT、listener 或缓存；Web 同步刷新规范化设置和任务快照。
 - [x] 增加 Web 当前连接 peer 数：v1/hybrid 与纯 v2 共享状态持有 runner session scheduler 原有 active-session watch receiver，Manager 快照和列表 DTO 只读暴露 `connectedPeers`，任务行显示 Peers。计数随同一 scheduler 的 session 加入/退出更新，不在 Web 或 Manager 重复累计；Tracker/DHT/PEX 已发现候选总数尚未建立统一去重快照。
 - [x] 将任务详情扩展为 qBittorrent 风格 `General / Trackers / Peers / Content`：General 展示协议、private、piece size、文件数、连接、进度、速度、流量、ETA、来源与路径；Tracker URL 强制脱敏并区分 working/not contacted；peer scheduler 按 availability session ID 实时登记 endpoint 与 raw peer ID、退出即撤销；Content 从 v1/v2 metainfo 返回真实路径和长度。详情仍按展开动作懒加载，不让列表轮询产生 N+1 请求。
 - [x] 修复详细信息与 service 冷启动回归：嵌套 peer DTO 显式使用 camelCase，确保有活动连接时返回 `peerId` 而非令前端拒绝的 `peer_id`；service 在受管 checkpoint 恢复后加载 `pending-tasks.json`，resolving/waiting 因原 worker 已随进程退出而规范化为 stopped，failed 保留原因，全部保留 source、类型和创建时间供显式 Restart。与已恢复真实任务冲突的陈旧 pending 记录由真实 checkpoint 胜出并清理。
@@ -1273,6 +1273,8 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 接入 Web 手动 peer 表单：任务详情 Peers tab 顶部可向 running 且非 pure-v2 的任务提交显式 peer，前端发送 JSON 到 `/api/v1/torrents/{id}/peers`，提交期间复用行级 pending 锁并在成功后刷新当前详情与列表快照；离线、非 running、pure-v2 或空白输入均禁用提交。新增 HTTP helper 测试，前端 86 项测试、lint 与 typecheck 通过。
 - [x] 增加任务级 peer 连接诊断：Manager 为每个任务保留最近 64 条有界记录，手动候选显示 queued/rejected，统一出站连接器实时上报 network connecting/connected/failed，覆盖 Tracker、DHT/LSD、PEX、TEX、静态与手动来源的实际 socket 尝试且不反压下载。详情 Peers 页签展示时间、来源、endpoint、状态和消息；当前 connected 表示 TCP/uTP/MSE transport 已建立，BitTorrent handshake 失败仍由既有 outbound failure 日志与任务结果记录，后续若需要可再细分握手阶段。
 - [x] 在任务详情增加 Copy magnet：直接从已验证任务 identity 生成规范磁力链接；v1 使用 `urn:btih`，pure-v2 使用 BEP 52 `urn:btmh:1220`，hybrid 同时保留两种 exact topic，并附带 URL 编码显示名称。链接追加去重后的 working、无凭据 Tracker 和当前已握手 peer；因详情 API 强制脱敏路径，只有仍构成可用 endpoint 的 Tracker（如带端口 UDP）会保留，避免输出无效 HTTP origin 或泄露 passkey。未知协议或异常 identity 禁用复制，剪贴板成功或失败提供原位反馈。
+- [x] 收紧 Web 公共 Tracker 设置提交：客户端在 PUT 前 trim、忽略空行、过滤暂不支持的协议并按首次出现顺序去重，与 service 持久化规则一致；所有唯一合法项均保存，运行数量由独立设置控制。400 等错误优先展示 service 的结构化 message，不再只显示状态码。
+- [x] 支持 WebTorrent Tracker 与 peer transport：公共列表、service 和 Web 接受 WS/WSS；announce 保留 raw 20-byte 标识，按轮并发生成 5 个 offer，处理乱序 answer 与远端 offer，并在 interval 返回后保持后台信令连接。ordered reliable WebRTC DataChannel 适配到统一 `PeerTransport`，v1/hybrid/pure-v2 均复用既有 BitTorrent handshake、调度和 checkpoint；本地中继测试贯通双客户端 announce、offer/answer、DataChannel 与双向 BitTorrent handshake。生产 ICE 使用 host 与公共 STUN 候选，未配置 TURN 时严格 NAT 仍可能连接失败。
 
 ## 第三阶段：集中重构与性能优化
 
