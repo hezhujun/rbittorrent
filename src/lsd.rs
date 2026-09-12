@@ -207,7 +207,7 @@ impl LsdSocket4 {
     }
 
     #[cfg(test)]
-    async fn bind_for_test(
+    pub(crate) async fn bind_for_test(
         bind_address: SocketAddrV4,
         target: SocketAddrV4,
     ) -> Result<Self, Box<dyn Error>> {
@@ -496,18 +496,35 @@ impl SharedLsdSocket {
 
 #[derive(Clone)]
 pub struct SharedLsdService {
+    inner: Arc<LsdServiceInner>,
+}
+struct LsdServiceInner {
     router: LsdPeerRouter,
     cookie: Arc<[u8]>,
-    owners: Arc<()>,
-    listener_port: u16,
+    listener_port: std::sync::atomic::AtomicU16,
     shutdown: tokio::sync::watch::Sender<bool>,
+    observations: tokio::sync::broadcast::Sender<LsdPeerAnnouncement>,
+}
+#[derive(Clone)]
+pub struct WeakLsdService(std::sync::Weak<LsdServiceInner>);
+impl WeakLsdService {
+    pub fn upgrade(&self) -> Option<SharedLsdService> {
+        self.0.upgrade().map(|inner| SharedLsdService { inner })
+    }
 }
 
 impl SharedLsdService {
+    #[cfg(test)]
+    pub(crate) fn from_test_socket(socket: LsdSocket4) -> Self {
+        Self::start(SharedLsdSocket::Ipv4(Arc::new(socket)), 0, b"test".to_vec())
+    }
     pub async fn bind(listener_address: SocketAddr) -> Result<Self, Box<dyn Error>> {
         if listener_address.port() == 0 {
             return Err(invalid_data("LSD requires a non-zero peer listener port").into());
         }
+        Self::bind_shared(listener_address).await
+    }
+    pub async fn bind_shared(listener_address: SocketAddr) -> Result<Self, Box<dyn Error>> {
         let socket = match listener_address {
             SocketAddr::V4(address) => {
                 SharedLsdSocket::Ipv4(Arc::new(LsdSocket4::bind(*address.ip()).await?))
@@ -524,17 +541,21 @@ impl SharedLsdService {
     fn start(socket: SharedLsdSocket, listener_port: u16, cookie: Vec<u8>) -> Self {
         let router = LsdPeerRouter::new();
         let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (observations, _) = tokio::sync::broadcast::channel(128);
         let service = Self {
-            router: router.clone(),
-            cookie: Arc::from(cookie),
-            owners: Arc::new(()),
-            listener_port,
-            shutdown: shutdown.clone(),
+            inner: Arc::new(LsdServiceInner {
+                router: router.clone(),
+                cookie: Arc::from(cookie),
+                listener_port: std::sync::atomic::AtomicU16::new(listener_port),
+                shutdown: shutdown.clone(),
+                observations: observations.clone(),
+            }),
         };
 
         let announce_socket = socket.clone();
         let announce_router = router.clone();
-        let announce_cookie = Arc::clone(&service.cookie);
+        let announce_cookie = Arc::clone(&service.inner.cookie);
+        let announce_owner = Arc::downgrade(&service.inner);
         let mut announce_shutdown = shutdown.subscribe();
         tokio::spawn(async move {
             let mut scheduler = LsdAnnounceScheduler::new();
@@ -553,6 +574,16 @@ impl SharedLsdService {
                     _ = announce_router.routes_changed() => true,
                 };
                 if should_announce {
+                    let Some(owner) = announce_owner.upgrade() else {
+                        break;
+                    };
+                    let listener_port = owner
+                        .listener_port
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    drop(owner);
+                    if listener_port == 0 {
+                        continue;
+                    }
                     let hashes = announce_router.active_info_hashes().await;
                     let planned = scheduler
                         .plan_at(
@@ -577,7 +608,7 @@ impl SharedLsdService {
         });
 
         let receive_router = router;
-        let receive_cookie = Arc::clone(&service.cookie);
+        let receive_cookie = Arc::clone(&service.inner.cookie);
         let mut receive_shutdown = shutdown.subscribe();
         tokio::spawn(async move {
             loop {
@@ -593,6 +624,7 @@ impl SharedLsdService {
                             if let Some(announcement) =
                                 received.peer_announcement(Some(&receive_cookie))
                             {
+                                let _ = observations.send(announcement.clone());
                                 receive_router.route(announcement).await;
                             }
                         }
@@ -608,11 +640,13 @@ impl SharedLsdService {
     pub(crate) fn without_socket(listener_port: u16) -> Self {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
-            router: LsdPeerRouter::new(),
-            cookie: Arc::from(&b"test-cookie"[..]),
-            owners: Arc::new(()),
-            listener_port,
-            shutdown,
+            inner: Arc::new(LsdServiceInner {
+                router: LsdPeerRouter::new(),
+                cookie: Arc::from(&b"test-cookie"[..]),
+                listener_port: std::sync::atomic::AtomicU16::new(listener_port),
+                shutdown,
+                observations: tokio::sync::broadcast::channel(128).0,
+            }),
         }
     }
 
@@ -621,28 +655,39 @@ impl SharedLsdService {
         info_hash: [u8; 20],
         capacity: usize,
     ) -> Result<mpsc::Receiver<PeerInfo>, String> {
-        self.router.register(info_hash, capacity).await
+        self.inner.router.register(info_hash, capacity).await
     }
 
     pub async fn unregister(&self, info_hash: &[u8; 20]) {
-        self.router.unregister(info_hash).await;
+        self.inner.router.unregister(info_hash).await;
     }
 
     pub fn listener_port(&self) -> u16 {
-        self.listener_port
+        self.inner
+            .listener_port
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_listener_port(&self, port: u16) {
+        self.inner
+            .listener_port
+            .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn downgrade(&self) -> WeakLsdService {
+        WeakLsdService(Arc::downgrade(&self.inner))
+    }
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<LsdPeerAnnouncement> {
+        self.inner.observations.subscribe()
     }
 
     #[cfg(test)]
     pub(crate) async fn active_info_hashes(&self) -> Vec<[u8; 20]> {
-        self.router.active_info_hashes().await
+        self.inner.router.active_info_hashes().await
     }
 }
 
-impl Drop for SharedLsdService {
+impl Drop for LsdServiceInner {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.owners) == 1 {
-            let _ = self.shutdown.send(true);
-        }
+        self.shutdown.send_replace(true);
     }
 }
 
@@ -1107,6 +1152,73 @@ mod tests {
                 port: 51413,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn download_and_collector_share_packets_without_announcing_observed_hashes() {
+        let capture = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(target) = capture.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let socket = LsdSocket4::bind_for_test("127.0.0.1:0".parse().unwrap(), target)
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let service =
+            SharedLsdService::start(SharedLsdSocket::Ipv4(Arc::new(socket)), 0, b"ours".to_vec());
+        let collector = service.clone();
+        let mut observations = collector.subscribe();
+        assert!(service.active_info_hashes().await.is_empty());
+        service.set_listener_port(6881);
+        let mut download = service.register([1; 20], 2).await.unwrap();
+        let packet = LsdAnnounce {
+            group: LsdMulticastGroup::Ipv4,
+            port: 51413,
+            info_hashes: vec![[1; 20], [2; 20]],
+            cookie: Some(b"remote".to_vec()),
+        }
+        .encode()
+        .unwrap();
+        capture.send_to(&packet, address).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), observations.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.info_hashes, vec![[1; 20], [2; 20]]);
+        assert_eq!(download.recv().await.unwrap().port, 51413);
+        assert_eq!(service.active_info_hashes().await, vec![[1; 20]]);
+        let mut bytes = [0; 1400];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(1), capture.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            LsdAnnounce::decode(&bytes[..length]).unwrap().info_hashes,
+            vec![[1; 20]]
+        );
+        drop(observations);
+        drop(collector);
+        capture.send_to(&packet, address).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), download.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .port,
+            51413
+        );
+        drop(service);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if UdpSocket::bind(address).await.is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

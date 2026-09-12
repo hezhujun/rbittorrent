@@ -550,7 +550,9 @@ impl MetainfoDocument {
     }
 }
 
-fn parse_hybrid_v1_view(decoded: BencodeValue) -> Result<Metainfo, Box<dyn std::error::Error>> {
+pub(crate) fn parse_hybrid_v1_view(
+    decoded: BencodeValue,
+) -> Result<Metainfo, Box<dyn std::error::Error>> {
     let mut metainfo = strict_bittorrent_value(decoded)?;
     let BittorrentValue::Dict(top_level) = &mut metainfo else {
         return Err("metainfo must be a dictionary".into());

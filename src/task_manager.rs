@@ -216,8 +216,9 @@ enum TorrentTaskCheckpoint {
 pub struct TorrentTaskManager {
     tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
     dht_runtime: Option<DhtRuntimeHandle>,
+    shared_dht: Arc<RwLock<Option<crate::dht::shared::SharedDhtPool>>>,
     peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
-    lsd_service: Arc<Mutex<Option<SharedLsdService>>>,
+    lsd_service: Arc<Mutex<[Option<crate::lsd::WeakLsdService>; 2]>>,
     utp_service: Arc<Mutex<Option<SharedUtpService>>>,
     pending_store: Option<PendingTaskStore>,
     stop_reason_store: Option<TaskStopReasonStore>,
@@ -225,6 +226,19 @@ pub struct TorrentTaskManager {
 }
 
 impl TorrentTaskManager {
+    pub async fn configure_shared_dht(&self, pool: crate::dht::shared::SharedDhtPool) {
+        *self.shared_dht.write().await = Some(pool);
+    }
+    async fn download_dht(&self) -> Result<Option<DhtRuntimeHandle>, String> {
+        if let Some(runtime) = &self.dht_runtime {
+            return Ok(Some(runtime.clone()));
+        }
+        let pool = self.shared_dht.read().await.clone();
+        match pool {
+            Some(pool) => pool.acquire().await.map(Some),
+            None => Ok(None),
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -324,6 +338,7 @@ impl TorrentTaskManager {
         Self {
             tasks: Arc::default(),
             dht_runtime: Some(dht_runtime),
+            shared_dht: Arc::default(),
             peer_listener: Arc::default(),
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
@@ -337,6 +352,7 @@ impl TorrentTaskManager {
         Self {
             tasks: Arc::default(),
             dht_runtime: None,
+            shared_dht: Arc::default(),
             peer_listener: Arc::new(Mutex::new(Some(peer_listener))),
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
@@ -580,6 +596,11 @@ impl TorrentTaskManager {
         let file_manager = prepared.file_manager.checkpoint_copy();
         let identity = prepared.identity;
         let wire_info_hash = identity.wire_info_hash();
+        let dht_runtime = if prepared.file_manager.metainfo.private {
+            None
+        } else {
+            self.download_dht().await?
+        };
         let peer_listener = self.peer_listener().await?;
         let listener_address = peer_listener
             .local_addr()
@@ -597,7 +618,6 @@ impl TorrentTaskManager {
             }
         };
         let connector = OutboundPeerConnector::utp_then_tcp(utp_service, 1024 * 1024);
-        let dht_runtime = self.dht_runtime.clone();
         let source_type = classify_source(&source);
         let start = self
             .start_v2_shared_with_shutdown(
@@ -773,13 +793,14 @@ impl TorrentTaskManager {
         shutdown: watch::Sender<bool>,
     ) -> Result<String, String> {
         let source_type = classify_source(&source);
+        let dht_runtime = self.download_dht().await?;
         let peer_listener = self.peer_listener().await?;
         let lsd_service = self.lsd_service(&peer_listener).await?;
         let utp_service = self.utp_service(&peer_listener).await?;
         let mut prepared = prepare_torrent_with_dht_handle_and_services_using_tracker(
             source.clone(),
             download_directory,
-            self.dht_runtime.clone(),
+            dht_runtime,
             peer_listener,
             Some(lsd_service),
             Some(utp_service),
@@ -1181,9 +1202,19 @@ impl TorrentTaskManager {
             return Ok(listener.clone());
         }
         if self.dht_runtime.is_none() {
+            let reserved_port = self
+                .shared_dht
+                .read()
+                .await
+                .as_ref()
+                .map(|pool| pool.listen_address().port());
+            let ports: Vec<_> = [6881, 6882, 6883, 0]
+                .into_iter()
+                .filter(|port| *port == 0 || Some(*port) != reserved_port)
+                .collect();
             let (listener, service) = crate::peer::transport::bind_peer_services_on_same_port(
                 std::net::Ipv4Addr::UNSPECIFIED.into(),
-                &[6881, 6882, 6883, 0],
+                &ports,
                 std::time::Duration::from_secs(15),
                 1024 * 1024,
             )
@@ -1218,18 +1249,25 @@ impl TorrentTaskManager {
         &self,
         peer_listener: &crate::peer::session::SharedPeerListener,
     ) -> Result<SharedLsdService, String> {
-        let mut lsd_service = self.lsd_service.lock().await;
-        if let Some(service) = lsd_service.as_ref() {
-            return Ok(service.clone());
+        self.acquire_lsd(peer_listener.local_addr().map_err(|e| e.to_string())?)
+            .await
+    }
+    pub async fn acquire_lsd(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Result<SharedLsdService, String> {
+        let mut slots = self.lsd_service.lock().await;
+        let lsd_service = &mut slots[usize::from(address.is_ipv6())];
+        if let Some(service) = lsd_service.as_ref().and_then(|service| service.upgrade()) {
+            if address.port() != 0 {
+                service.set_listener_port(address.port());
+            }
+            return Ok(service);
         }
-        let service = SharedLsdService::bind(
-            peer_listener
-                .local_addr()
-                .map_err(|error| format!("failed to read peer listener address: {error}"))?,
-        )
-        .await
-        .map_err(|error| format!("failed to bind shared LSD service: {error}"))?;
-        *lsd_service = Some(service.clone());
+        let service = SharedLsdService::bind_shared(address)
+            .await
+            .map_err(|error| format!("failed to bind shared LSD service: {error}"))?;
+        *lsd_service = Some(service.downgrade());
         Ok(service)
     }
 
@@ -2338,7 +2376,7 @@ mod tests {
         let listener = manager.peer_listener().await.unwrap();
         let service =
             crate::lsd::SharedLsdService::without_socket(listener.local_addr().unwrap().port());
-        *manager.lsd_service.lock().await = Some(service);
+        manager.lsd_service.lock().await[0] = Some(service.downgrade());
 
         let first = manager.lsd_service(&listener).await.unwrap();
         let second = manager.lsd_service(&listener).await.unwrap();
@@ -2350,6 +2388,35 @@ mod tests {
             second.register([4; 20], 1).await.unwrap_err(),
             "LSD route is already registered"
         );
+        let observer = manager
+            .acquire_lsd("0.0.0.0:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(observer.listener_port(), first.listener_port());
+        assert_eq!(observer.active_info_hashes().await, vec![[4; 20]]);
+        drop(observer);
+        assert_eq!(first.active_info_hashes().await, vec![[4; 20]]);
+        let weak = first.downgrade();
+        drop(first);
+        drop(second);
+        drop(service);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn download_uses_the_collectors_lazy_dht_pool() {
+        let manager = TorrentTaskManager::new();
+        let pool = crate::dht::shared::SharedDhtPool::new("127.0.0.1:0".parse().unwrap(), vec![]);
+        manager.configure_shared_dht(pool.clone()).await;
+        let collector = pool.acquire().await.unwrap();
+        let download = manager.download_dht().await.unwrap().unwrap();
+        assert_eq!(collector.local_node_id(), download.local_node_id());
+        drop(collector);
+        assert!(download.routing_health_at(1).await.is_ok());
+        let address = download.local_address();
+        drop(download);
+        pool.wait_if_idle().await;
+        let _socket = tokio::net::UdpSocket::bind(address).await.unwrap();
     }
 
     #[tokio::test]

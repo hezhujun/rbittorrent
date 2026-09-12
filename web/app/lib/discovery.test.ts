@@ -1,8 +1,31 @@
 import { describe, it, expect, vi } from 'vitest';
 import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode } from './discovery';
+import { fetchCollectorOptions, updateCollectorOptions } from './discovery';
 const id = 'a'.repeat(40);
-const item = { id, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
+const item = { id, version: 'v1', v1Hash: id, v2Hash: null, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
 describe('discovery API', () => {
+  it('validates all source switches and writes explicit booleans', async () => {
+    const options = { dhtSniff: false, metadataFetch: false, lsd: false, pex: false, publicTracker: false, maxMetadataBytes: 4194304, metadataStorageBytes: null, failedRetentionDays: null };
+    expect(await fetchCollectorOptions(async () => Response.json(options))).toEqual(options);
+    await expect(fetchCollectorOptions(async () => Response.json({ ...options, pex: 'false' }))).rejects.toThrow('Invalid collector');
+    await expect(fetchCollectorOptions(async () => Response.json({}))).rejects.toThrow('Invalid collector');
+    const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
+    await updateCollectorOptions(options, fetcher);
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/settings/collector', expect.objectContaining({ method: 'PUT', body: JSON.stringify(options) }));
+    for (const bad of [{ ...options, maxMetadataBytes: 0 }, { ...options, metadataStorageBytes: -1 }, { ...options, failedRetentionDays: 0 }]) {
+      await expect(updateCollectorOptions(bad, fetcher)).rejects.toThrow('Invalid collector');
+    }
+  });
+  it('accepts full v2 identities and verified aliases but rejects mismatched identity fields', async () => {
+    const full = 'b'.repeat(64);
+    const v2 = { ...item, id: full, version: 'v2', v1Hash: null, v2Hash: full };
+    const response = (torrent: unknown) => async () => Response.json({ torrent, files: [], fileOffset: 0 });
+    expect((await fetchDiscoveryDetail(full, 0, response(v2))).torrent.id).toBe(full);
+    expect((await fetchDiscoveryDetail(full.slice(0, 40), 0, response(v2))).torrent.id).toBe(full);
+    await expect(fetchDiscoveryDetail(id, 0, response(v2))).rejects.toThrow('Invalid discovery detail');
+    await expect(fetchDiscoveryDetail(full, 0, response({ ...v2, v2Hash: id }))).rejects.toThrow('Invalid discovery detail');
+    expect((await fetchDiscoveryDetail(full, 0, response({ ...item, version: 'hybrid', v2Hash: full }))).torrent.id).toBe(id);
+  });
   it('validates list and status and encodes search', async () => {
     const fetcher = vi.fn(async (url: RequestInfo | URL) => Response.json(String(url).includes('/status') ? { enabled: true, udpAddress: '0.0.0.0:1234', active: 0, dropped: 0, error: null, goodNodes: 0, lastRoutingResponseAt: null, bootstrap: { outcome: 'not_started', steps: [] } } : { items: [item], total: 1, offset: 0 }));
     expect((await fetchDiscovery('a & b', 0, fetcher)).page.items[0].name).toBe('test');

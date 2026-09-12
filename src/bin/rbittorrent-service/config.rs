@@ -2,10 +2,11 @@ use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts}
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
-pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
+pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <loopback-IP:port>] [--download-directory <PATH>] [--enable-discovery] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ServiceConfig {
+    pub(crate) enable_discovery: bool,
     pub(crate) dht_listen: SocketAddrV4,
     pub(crate) dht_bootstrap: Vec<DhtBootstrapHost>,
     pub(crate) listen: SocketAddr,
@@ -22,10 +23,12 @@ pub(crate) fn parse_arguments(
     let mut dht_seen = false;
     let mut dht_bootstrap = Vec::new();
     let mut listen_seen = false;
+    let mut enable_discovery = false;
     let mut download_directory_seen = false;
 
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
+            "--enable-discovery" if !enable_discovery => enable_discovery = true,
             "--dht-listen" if !dht_seen => {
                 dht_listen = arguments
                     .next()
@@ -72,6 +75,7 @@ pub(crate) fn parse_arguments(
     }
 
     Ok(ServiceConfig {
+        enable_discovery,
         dht_listen,
         dht_bootstrap: if dht_bootstrap.is_empty() {
             default_dht_bootstrap_hosts()
@@ -111,6 +115,7 @@ mod tests {
         assert_eq!(
             parse(&[]).unwrap(),
             ServiceConfig {
+                enable_discovery: false,
                 dht_listen: "0.0.0.0:0".parse().unwrap(),
                 dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "127.0.0.1:3000".parse().unwrap(),
@@ -124,6 +129,7 @@ mod tests {
         assert_eq!(
             parse(&["--listen", "[::1]:4100", "--download-directory", "/data"]).unwrap(),
             ServiceConfig {
+                enable_discovery: false,
                 dht_listen: "0.0.0.0:0".parse().unwrap(),
                 dht_bootstrap: default_dht_bootstrap_hosts(),
                 listen: "[::1]:4100".parse().unwrap(),
@@ -162,6 +168,9 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.dht_listen.port(), 6881);
+        assert!(!config.enable_discovery);
+        assert!(parse(&["--enable-discovery"]).unwrap().enable_discovery);
+        assert!(parse(&["--enable-discovery", "--enable-discovery"]).is_err());
         assert_eq!(
             config.dht_bootstrap,
             vec![DhtBootstrapHost::new("127.0.0.1", 9000).unwrap()]

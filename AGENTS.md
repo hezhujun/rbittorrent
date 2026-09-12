@@ -1,5 +1,9 @@
 # rbittorrent 协作指南
 
+采集目录不得设置记录条数或持久化待处理队列数量上限；网络并发和内存 peer 缓存必须独立有界，不能以缓存容量阻止 hash 入库。原始 metadata 总量默认不限，单份上限默认 4 MiB 且可配置；显式配额不足须持久化暂停领取，不能无限拉取后保存失败。修改配置先停止旧 worker，再原子保存并重启，不重建共享 DHT。失败记录清理仅按显式保留天数删除过期 retry_wait，不删除 ready。未知 20-byte wire hash 不预判版本；按原始 info 校验 v1 SHA-1 或 v2 SHA-256 前缀，保存完整 v2 身份，hybrid 校验两种文件布局并合并别名。目录 ready 仅表示 info 校验完成，v2/hybrid 下载必须由已有 magnet 生命周期补齐 piece layers，不得伪造完整 torrent。
+
+采集器默认关闭；旧 enabled 设置、`--dht-listen` 和 bootstrap 参数不得隐式启动嗅探，来源开关首次全部 false。下载任务和采集器通过惰性共享入口使用同一 DHT 节点；LSD 按地址族共用 socket，下载 router 只分发已注册 hash，采集通过有界广播订阅公告，观察到的 hash 不得自动注册或公告。CollectorManager 的 Stop 只取消并等待采集 worker，释放自己的订阅和服务句柄；下载使用者仍持有句柄时网络服务继续运行，最后一个使用者退出后释放资源。来源变更不得重置共享 DHT 节点及路由表。目录读取不启动网络。公共 Tracker 回退只接受 Manager 已解析为公开 v1/hybrid 的 hash，未知/pending/private 禁止；PEX 只扩充当前 hash 的有界候选。
+
 ## 项目目标
 
 这是一个面向 Rust 初学者的 BitTorrent 下载器练习项目。

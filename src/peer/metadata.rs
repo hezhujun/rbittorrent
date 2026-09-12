@@ -65,6 +65,8 @@ pub struct MetadataCollector {
 pub enum MetadataInfoHash {
     V1([u8; 20]),
     V2([u8; 32]),
+    /// Discovery only: callers must validate the info structure and retain the full identity.
+    DiscoveryWire([u8; 20]),
 }
 
 impl MetadataCollector {
@@ -76,7 +78,7 @@ impl MetadataCollector {
         Self::with_hash(total_size, MetadataInfoHash::V2(expected_info_hash))
     }
 
-    fn with_hash(
+    pub(crate) fn with_hash(
         total_size: u64,
         expected_info_hash: MetadataInfoHash,
     ) -> Result<Self, Box<dyn Error>> {
@@ -132,6 +134,10 @@ impl MetadataCollector {
             MetadataInfoHash::V1(expected) => <[u8; 20]>::from(Sha1::digest(&metadata)) == expected,
             MetadataInfoHash::V2(expected) => {
                 <[u8; 32]>::from(<Sha256 as Sha256Digest>::digest(&metadata)) == expected
+            }
+            MetadataInfoHash::DiscoveryWire(expected) => {
+                Sha1::digest(&metadata)[..] == expected
+                    || <Sha256 as Sha256Digest>::digest(&metadata)[..20] == expected
             }
         };
         if !matches {

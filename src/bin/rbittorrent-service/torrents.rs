@@ -17,7 +17,7 @@ use crate::state::AppState;
 
 #[derive(Deserialize)]
 pub(crate) struct AddTorrentRequest {
-    source: String,
+    pub(crate) source: String,
 }
 
 #[derive(Serialize)]

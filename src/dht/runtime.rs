@@ -30,6 +30,7 @@ use super::transaction::TransactionManager;
 
 #[derive(Debug, Clone)]
 pub struct DhtRuntimeHandle {
+    shared_owner: Option<Arc<super::shared::DhtLeaseOwner>>,
     udp_endpoints: Vec<std::sync::Weak<crate::shared_udp::SharedUdp>>,
     observations: broadcast::Sender<DhtObservation>,
     requests: mpsc::Sender<RuntimeRequest>,
@@ -291,6 +292,17 @@ pub fn classify_incoming_datagram<A: Into<SocketAddr>>(
 }
 
 impl DhtRuntimeHandle {
+    pub(crate) fn with_shared_owner(mut self, owner: Arc<super::shared::DhtLeaseOwner>) -> Self {
+        self.shared_owner = Some(owner);
+        self
+    }
+    pub fn shared_bootstrap(
+        &self,
+    ) -> Option<watch::Receiver<super::bootstrap::BootstrapDiagnostics>> {
+        self.shared_owner
+            .as_ref()
+            .map(|owner| owner.bootstrap.clone())
+    }
     pub(crate) fn shared_udp(
         &self,
         address: SocketAddr,
@@ -2064,6 +2076,7 @@ fn spawn_dht_runtime_with_sockets(
         }
     });
     let handle = DhtRuntimeHandle {
+        shared_owner: None,
         udp_endpoints,
         observations: observations.clone(),
         requests,
@@ -2100,6 +2113,7 @@ fn spawn_dht_runtime_with_sockets(
                     break;
                 };
                 let driver_handle = DhtRuntimeHandle {
+                    shared_owner: None,
                     udp_endpoints: driver_endpoints.clone(),
                     observations: observations.clone(),
                     requests,

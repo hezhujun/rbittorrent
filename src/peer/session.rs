@@ -1588,6 +1588,9 @@ where
         let mut collector = match expected_info_hash {
             MetadataInfoHash::V1(hash) => MetadataCollector::new(metadata_size, hash)?,
             MetadataInfoHash::V2(hash) => MetadataCollector::new_v2(metadata_size, hash)?,
+            MetadataInfoHash::DiscoveryWire(hash) => {
+                MetadataCollector::with_hash(metadata_size, MetadataInfoHash::DiscoveryWire(hash))?
+            }
         };
         self.request_all_metadata_pieces().await?;
         loop {
@@ -3973,6 +3976,94 @@ pub async fn download_metadata_from_peer_with_limit(
     message_timeout: Duration,
     metadata_limit: usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    download_metadata_with_pex(
+        connector,
+        peer,
+        info_hash,
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        metadata_limit,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_metadata_with_pex(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    metadata_limit: usize,
+    pex: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    download_metadata_with_pex_hash(
+        connector,
+        peer,
+        MetadataInfoHash::V1(info_hash),
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        metadata_limit,
+        pex,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_discovery_metadata_with_pex(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    metadata_limit: usize,
+    pex: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    download_metadata_with_pex_hash(
+        connector,
+        peer,
+        MetadataInfoHash::DiscoveryWire(info_hash),
+        local_peer_id,
+        max_message_length,
+        connection_timeout,
+        handshake_timeout,
+        message_timeout,
+        metadata_limit,
+        pex,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_metadata_with_pex_hash(
+    connector: &OutboundPeerConnector,
+    peer: &PeerInfo,
+    expected_hash: MetadataInfoHash,
+    local_peer_id: [u8; 20],
+    max_message_length: usize,
+    connection_timeout: Duration,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    metadata_limit: usize,
+    pex: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let info_hash = match expected_hash {
+        MetadataInfoHash::V1(hash) | MetadataInfoHash::DiscoveryWire(hash) => hash,
+        MetadataInfoHash::V2(hash) => crate::metainfo::Metainfo::truncate_v2_info_hash(hash),
+    };
     let (_remote, mut stream) = connector
         .connect_host_for_torrent(&peer.ip, peer.port, connection_timeout, info_hash)
         .await?;
@@ -3985,8 +4076,11 @@ pub async fn download_metadata_from_peer_with_limit(
             local_metadata_size: None,
             local_listen_port: None,
             local_dht_port: None,
-            allow_pex: true,
-            enable_v2: false,
+            allow_pex: pex.is_some(),
+            enable_v2: matches!(
+                expected_hash,
+                MetadataInfoHash::DiscoveryWire(_) | MetadataInfoHash::V2(_)
+            ),
             local_verified_pieces: None,
         },
         peer.peer_id,
@@ -4003,18 +4097,33 @@ pub async fn download_metadata_from_peer_with_limit(
         session.enable_fast_extension();
     }
     session.defer_piece_availability = true;
-    while session.remote_extension_id(b"ut_metadata").is_none()
-        || session.remote_metadata_size().is_none()
-    {
-        session.receive_next().await?;
+    let result = async {
+        while session.remote_extension_id(b"ut_metadata").is_none()
+            || session.remote_metadata_size().is_none()
+        {
+            session.receive_next().await?;
+        }
+        if session
+            .remote_metadata_size()
+            .is_some_and(|size| size > metadata_limit as u64)
+        {
+            return Err("metadata exceeds configured size limit".into());
+        }
+        session.download_metadata_with_hash(expected_hash).await
     }
-    if session
-        .remote_metadata_size()
-        .is_some_and(|size| size > metadata_limit as u64)
-    {
-        return Err("metadata exceeds configured size limit".into());
+    .await;
+    if let Some(pex) = pex {
+        let peers = session
+            .take_received_pex_peers()
+            .into_iter()
+            .filter(crate::magnet::is_usable_magnet_peer)
+            .take(32)
+            .collect::<Vec<_>>();
+        if !peers.is_empty() {
+            let _ = pex.try_send(peers);
+        }
     }
-    session.download_metadata(info_hash).await
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

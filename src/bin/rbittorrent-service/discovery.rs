@@ -4,13 +4,15 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
+#[cfg(test)]
+use rbittorrent::dht::{
+    bootstrap::{DhtBootstrapHost, TokioDhtBootstrapResolver, bootstrap_ipv4_diagnosed},
+    runtime::spawn_maintained_dht_runtime,
+};
 use rbittorrent::{
     dht::{
-        bootstrap::{
-            BootstrapDiagnostics, DhtBootstrapHost, TokioDhtBootstrapResolver,
-            bootstrap_ipv4_diagnosed,
-        },
-        runtime::{DhtRuntimeHandle, DhtRuntimeState, spawn_maintained_dht_runtime},
+        bootstrap::BootstrapDiagnostics,
+        runtime::{DhtRuntimeHandle, DhtRuntimeState},
     },
     discovery::{
         store::{DiscoveryDetail, DiscoveryPage, DiscoveryStore},
@@ -19,9 +21,12 @@ use rbittorrent::{
     peer::transport::{OutboundPeerConnector, SharedUtpService},
 };
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddrV4, sync::atomic::Ordering, time::Duration};
+#[cfg(test)]
+use std::net::SocketAddrV4;
+use std::{sync::atomic::Ordering, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 
+#[cfg(test)]
 fn bind_ipv6(loopback: bool, port: u16) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
@@ -49,12 +54,36 @@ pub(crate) struct DiscoveryState {
 }
 pub(crate) struct RunningDht {
     pub state: DiscoveryState,
-    runtime_task: JoinHandle<DhtRuntimeState>,
-    bootstrap_task: JoinHandle<()>,
+    runtime_task: Option<JoinHandle<DhtRuntimeState>>,
+    bootstrap_task: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
     shutdown: watch::Sender<bool>,
 }
 impl RunningDht {
+    pub async fn start_shared(
+        root: &std::path::Path,
+        pool: &rbittorrent::dht::shared::SharedDhtPool,
+    ) -> Result<Self, String> {
+        let store = DiscoveryStore::open(root).await?;
+        let runtime = pool.acquire().await?;
+        let bootstrap = runtime
+            .shared_bootstrap()
+            .ok_or("shared bootstrap unavailable")?;
+        Ok(Self {
+            state: DiscoveryState {
+                store,
+                control: DiscoveryControl::default(),
+                runtime,
+                bootstrap,
+                node_additions: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            },
+            runtime_task: None,
+            bootstrap_task: None,
+            workers: vec![],
+            shutdown: watch::channel(false).0,
+        })
+    }
+    #[cfg(test)]
     pub async fn start(
         root: &std::path::Path,
         listen: SocketAddrV4,
@@ -96,8 +125,8 @@ impl RunningDht {
                 bootstrap,
                 node_additions: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             },
-            runtime_task,
-            bootstrap_task,
+            runtime_task: Some(runtime_task),
+            bootstrap_task: Some(bootstrap_task),
             workers: vec![],
             shutdown,
         })
@@ -106,17 +135,31 @@ impl RunningDht {
         &mut self,
         manager: rbittorrent::task_manager::TorrentTaskManager,
     ) -> Result<(), String> {
+        self.shutdown.send_replace(false);
+        *self.state.control.error.write().await = None;
         self.state.sync_private(&manager).await;
-        let utp = SharedUtpService::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| e.to_string())?;
-        let connector = OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024);
-        self.workers.push(tokio::spawn(worker::run(
+        let options = self.state.store.options().await?;
+        let connector = if options.metadata_fetch {
+            let utp = SharedUtpService::bind("0.0.0.0:0")
+                .await
+                .map_err(|e| e.to_string())?;
+            OutboundPeerConnector::utp_then_tcp(utp, 1024 * 1024)
+        } else {
+            OutboundPeerConnector::tcp_only()
+        };
+        let lsd = if options.lsd {
+            Some(manager.acquire_lsd("0.0.0.0:0".parse().unwrap()).await?)
+        } else {
+            None
+        };
+        self.workers.push(tokio::spawn(worker::run_with_shared_lsd(
             self.state.store.clone(),
             self.state.runtime.clone(),
             connector,
             self.state.control.clone(),
             self.shutdown.subscribe(),
+            options,
+            lsd,
         )));
         let state = self.state.clone();
         let mut shutdown = self.shutdown.subscribe();
@@ -125,44 +168,63 @@ impl RunningDht {
         }));
         Ok(())
     }
-    pub fn shutdown_handle(&self) -> watch::Sender<bool> {
-        self.shutdown.clone()
-    }
-
     pub async fn stop(&mut self) {
-        self.shutdown.send_replace(true);
-        self.bootstrap_task.abort();
-        for task in &mut self.workers {
-            if tokio::time::timeout(Duration::from_secs(5), &mut *task)
+        self.stop_workers().await;
+        if let Some(mut task) = self.bootstrap_task.take() {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+        if let Some(mut task) = self.runtime_task.take() {
+            self.state.runtime.shutdown().await;
+            if tokio::time::timeout(Duration::from_secs(5), &mut task)
                 .await
                 .is_err()
             {
                 task.abort();
+                let _ = task.await;
             }
         }
-        self.state.runtime.shutdown().await;
-        if tokio::time::timeout(Duration::from_secs(5), &mut self.runtime_task)
-            .await
-            .is_err()
-        {
-            self.runtime_task.abort();
+    }
+    pub async fn stop_workers(&mut self) {
+        self.shutdown.send_replace(true);
+        for mut task in self.workers.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
 impl Drop for RunningDht {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
-        self.bootstrap_task.abort();
+        if let Some(task) = &self.bootstrap_task {
+            task.abort();
+        }
         for task in &self.workers {
             task.abort();
         }
-        self.runtime_task.abort();
+        if let Some(task) = &self.runtime_task {
+            task.abort();
+        }
     }
 }
 impl DiscoveryState {
     async fn sync_private(&self, manager: &rbittorrent::task_manager::TorrentTaskManager) {
         let mut hashes = std::collections::HashSet::new();
-        for task in manager.list().await.into_iter().filter(|task| task.private) {
+        let mut public = std::collections::HashMap::new();
+        for task in manager.list().await {
+            if !task.private {
+                if matches!(task.protocol, "v1" | "hybrid")
+                    && let Some(hash) = task.id.get(..40)
+                {
+                    public.insert(hash.to_owned(), task.total_bytes);
+                }
+                continue;
+            }
             // Hybrid persistent identities contain both hashes; v2 wire keys use their first 20 bytes.
             for hash in task.id.split('-') {
                 if hash.len() >= 40 {
@@ -176,16 +238,31 @@ impl DiscoveryState {
             }
         }
         *self.control.private_hashes.write().await = hashes;
+        *self.control.public_hashes.write().await = public;
+        *self.control.public_trackers.write().await = manager.public_trackers().await;
     }
 }
-fn discovery(state: &AppState) -> Result<&DiscoveryState, ApiError> {
+async fn discovery(state: &AppState) -> Result<DiscoveryState, ApiError> {
+    if let Some(collector) = &state.collector {
+        return collector
+            .state()
+            .await
+            .ok_or_else(|| ApiError::discovery_failed("Collector is stopped".into()));
+    }
     state
         .discovery
         .as_ref()
+        .cloned()
         .ok_or_else(|| ApiError::discovery_failed("DHT discovery is unavailable".into()))
 }
+async fn catalogue(state: &AppState) -> Result<DiscoveryStore, ApiError> {
+    if let Some(collector) = &state.collector {
+        return Ok(collector.store.clone());
+    }
+    Ok(discovery(state).await?.store)
+}
 fn valid_id(id: &str) -> Result<(), ApiError> {
-    if id.len() == 40
+    if matches!(id.len(), 40 | 64)
         && id
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -221,7 +298,21 @@ pub(crate) struct Update {
     enabled: bool,
 }
 pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
-    let d = discovery(&state)?;
+    if let Some(collector) = &state.collector
+        && collector.state().await.is_none()
+    {
+        return Ok(Json(Status {
+            enabled: false,
+            udp_address: String::new(),
+            good_nodes: 0,
+            last_routing_response_at: None,
+            bootstrap: BootstrapDiagnostics::default(),
+            active: 0,
+            dropped: 0,
+            error: None,
+        }));
+    }
+    let d = discovery(&state).await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -258,12 +349,55 @@ pub(crate) async fn update(
     State(state): State<AppState>,
     Json(update): Json<Update>,
 ) -> Result<StatusCode, ApiError> {
-    discovery(&state)?
-        .store
+    if let Some(collector) = &state.collector {
+        collector
+            .set_running(update.enabled)
+            .await
+            .map_err(ApiError::discovery_failed)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    catalogue(&state)
+        .await?
         .set_enabled(update.enabled)
         .await
         .map_err(ApiError::discovery_failed)?;
     Ok(StatusCode::NO_CONTENT)
+}
+pub(crate) async fn options(
+    State(state): State<AppState>,
+) -> Result<Json<rbittorrent::discovery::options::CollectorOptions>, ApiError> {
+    catalogue(&state)
+        .await?
+        .options()
+        .await
+        .map(Json)
+        .map_err(ApiError::discovery_failed)
+}
+pub(crate) async fn update_options(
+    State(state): State<AppState>,
+    Json(options): Json<rbittorrent::discovery::options::CollectorOptions>,
+) -> Result<StatusCode, ApiError> {
+    options.validate().map_err(ApiError::invalid_settings)?;
+    state
+        .collector
+        .as_ref()
+        .ok_or_else(|| ApiError::discovery_failed("collector manager unavailable".into()))?
+        .set_options(options)
+        .await
+        .map_err(ApiError::discovery_failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(crate) async fn start(
+    State(state): State<AppState>,
+    _json: Json<serde_json::Value>,
+) -> Result<StatusCode, ApiError> {
+    update(State(state), Json(Update { enabled: true })).await
+}
+pub(crate) async fn stop(
+    State(state): State<AppState>,
+    _json: Json<serde_json::Value>,
+) -> Result<StatusCode, ApiError> {
+    update(State(state), Json(Update { enabled: false })).await
 }
 pub(crate) async fn list(
     State(state): State<AppState>,
@@ -273,8 +407,8 @@ pub(crate) async fn list(
         return Err(ApiError::invalid_source());
     }
     Ok(Json(
-        discovery(&state)?
-            .store
+        catalogue(&state)
+            .await?
             .list(query.q, query.offset, 50)
             .await
             .map_err(ApiError::discovery_failed)?,
@@ -287,8 +421,8 @@ pub(crate) async fn detail(
 ) -> Result<Json<DiscoveryDetail>, ApiError> {
     valid_id(&id)?;
     Ok(Json(
-        discovery(&state)?
-            .store
+        catalogue(&state)
+            .await?
             .detail(id, query.file_offset)
             .await
             .map_err(ApiError::discovery_failed)?
@@ -301,12 +435,26 @@ pub(crate) async fn download(
     _json: Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<crate::torrents::AddTorrentResponse>), ApiError> {
     valid_id(&id)?;
-    let raw = discovery(&state)?
-        .store
-        .raw_info(id)
+    let store = catalogue(&state).await?;
+    let raw = store
+        .raw_info(id.clone())
         .await
         .map_err(ApiError::discovery_failed)?
         .ok_or_else(ApiError::task_not_found)?;
+    let metadata = rbittorrent::discovery::validate_metadata_with_limit(&id, &raw, raw.len())
+        .map_err(ApiError::discovery_failed)?;
+    if let Some(v2) = metadata.v2_hash {
+        // ut_metadata has no piece layers. The normal magnet lifecycle retrieves and verifies them.
+        let mut source = format!("magnet:?xt=urn:btmh:1220{v2}");
+        if let Some(v1) = metadata.v1_hash {
+            source.push_str(&format!("&xt=urn:btih:{v1}"));
+        }
+        return crate::torrents::add_torrent(
+            State(state),
+            Json(crate::torrents::AddTorrentRequest { source }),
+        )
+        .await;
+    }
     let body = rbittorrent::discovery::torrent_bytes(&raw);
     let mut headers = HeaderMap::new();
     headers.insert("content-type", "application/x-bittorrent".parse().unwrap());
@@ -322,7 +470,7 @@ pub(crate) async fn add_node(
     State(state): State<AppState>,
     Json(request): Json<AddNodeRequest>,
 ) -> Result<Json<rbittorrent::dht::manual_node::AddedNode>, ApiError> {
-    let discovery = discovery(&state)?;
+    let discovery = discovery(&state).await?;
     let _permit = discovery
         .node_additions
         .try_acquire()
@@ -486,6 +634,16 @@ mod tests {
             .unwrap();
         let manager = TorrentTaskManager::with_pending_task_store(root.path())
             .using_dht_runtime(dht.state.runtime.clone());
+        dht.state.store.set_enabled(true).await.unwrap();
+        dht.state
+            .store
+            .set_options(rbittorrent::discovery::options::CollectorOptions {
+                dht_sniff: true,
+                metadata_fetch: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         dht.start_workers(manager.clone()).await.unwrap();
         let mut state = AppState::new(manager.clone(), root.path().into());
         state.discovery = Some(dht.state.clone());
@@ -701,7 +859,7 @@ mod tests {
         assert_eq!(dht.state.control.active.load(Ordering::Relaxed), 0);
         let _ = manager.stop_all_for_service_shutdown().await;
         dht.stop().await;
-        assert!(dht.runtime_task.is_finished());
+        assert!(dht.runtime_task.is_none());
         // DHT has stopped, but the manager still owns the shared uTP listener.
         assert!(tokio::net::UdpSocket::bind(address).await.is_err());
         tokio::time::timeout(Duration::from_secs(5), manager.wait_for_all_terminal())

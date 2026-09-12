@@ -14,6 +14,7 @@ use rbittorrent::{
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) collector: Option<crate::collector::CollectorManager>,
     pub(crate) discovery: Option<crate::discovery::DiscoveryState>,
     pub(crate) torrent_manager: TorrentTaskManager,
     pub(crate) download_directory: PathBuf,
@@ -28,6 +29,7 @@ impl AppState {
         let managed_sources = ManagedSourceRegistry::new(&download_directory);
         let public_trackers = PublicTrackerSettings::new(&download_directory);
         Self {
+            collector: None,
             discovery: None,
             torrent_manager,
             download_directory,

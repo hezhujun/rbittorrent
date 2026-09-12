@@ -1,5 +1,19 @@
 # rbittorrent 学习路线与当前状态
 
+## 可选采集器（2026-09-12）
+
+- [x] 取消目录记录数与持久化待处理队列的 10,000 条上限；公告 peer 内存缓存保持独立有界，缓存满后已有 hash 仍可更新。
+- [x] metadata 总量默认不限，移除旧 64 MiB/SQLite 128 MiB 应用上限；单份网络上限、可选总量配额与失败保留天数通过统一 API/Web 配置。配额不足持久化暂停，修改配置可恢复，失败清理仅作用于过期 retry_wait。
+- [x] v1/v2/hybrid info 校验与目录身份适配：纯 v2 保存完整 SHA-256，hybrid 验证两种布局并合并 wire 别名；旧 v1 数据库保留并迁移，详情和下载接受完整 v2 身份。真实 TCP fixture 覆盖 v2/hybrid metadata；piece layers 继续由显式下载的既有 magnet 流程获取。
+- 本轮验证：完整串行 Rust 回归 1490 通过、0 失败、8 ignored；全目标严格 Clippy 通过。Web 82 项测试、lint、typecheck、生产 build 通过；本地 HTTP 代理确认总量配额为 null、全部来源关闭且采集未启动。未部署 VPS。
+
+- [x] 默认不启动采集 DHT；旧 enabled 设置不自动恢复嗅探，显式 CLI/API 才启动。来源设置首次全部关闭。
+- [x] CollectorManager 串行启停与来源更新，停止只释放采集使用权；下载与采集共用惰性 DHT 池和按地址族缓存的 LSD 服务，最后一个使用者退出后关闭。来源更新不重置 DHT 路由。
+- 共享服务收尾验证：完整串行 `cargo test --no-fail-fast -- --test-threads=1` 共 1478 项通过、0 失败、8 ignored；全目标严格 Clippy 通过。本地回归覆盖两类使用者复用同一 DHT 节点、停止采集不影响其他使用者、最后使用者释放端口，以及 LSD 公告同时分发但不将观察到的未知 hash 加入对外公告集合。本轮未部署 VPS。
+- [x] DHT/metadata 独立开关，保留有界队列、重试与原始字节哈希校验；接入同 hash PEX 候选、IPv4 LSD 公告及已确认公开 hash 的公共 Tracker 回退。
+- [x] Web 来源复选框与完整 Start/Stop；增加 collector status/start/stop 和 settings API。协议与预算见 `docs/dht-discovery.md`。
+- 验证：完整串行 `cargo test --no-fail-fast` 1473 通过、8 ignored；最终预算调整和补充 API 用例后，采集相关 16 项、Manager/API 3 项定向通过。Web 81 项、lint、typecheck、生产 build 通过，桌面和 390px 视口人工核对通过。独立预览实测仅 HTTP 监听，全部来源关闭；没有部署 VPS 或启动公网采集。
+
 更新时间：2026-07-19
 
 ## Web DHT 发现（2026-09-11）

@@ -37,6 +37,19 @@ struct UpdateSettingsRequest {
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/v1/collector/status", get(crate::discovery::status))
+        .route(
+            "/api/v1/settings/collector",
+            get(crate::discovery::options).put(crate::discovery::update_options),
+        )
+        .route(
+            "/api/v1/collector/start",
+            axum::routing::post(crate::discovery::start),
+        )
+        .route(
+            "/api/v1/collector/stop",
+            axum::routing::post(crate::discovery::stop),
+        )
         .route(
             "/api/v1/discovery/status",
             get(crate::discovery::status).put(crate::discovery::update),

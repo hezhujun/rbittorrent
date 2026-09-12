@@ -9,6 +9,7 @@ pub mod routing;
 pub mod routing6;
 pub mod runtime;
 pub mod service;
+pub mod shared;
 pub mod token;
 pub mod transaction;
 pub mod udp;

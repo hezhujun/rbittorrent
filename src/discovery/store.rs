@@ -6,9 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const MAX_RECORDS: u64 = 10_000;
 pub const MAX_METADATA: usize = 4 * 1024 * 1024;
-const MAX_STORED_METADATA: u64 = 64 * 1024 * 1024;
 pub type StoreResult<T> = Result<T, String>;
 
 #[derive(Clone)]
@@ -18,6 +16,9 @@ pub struct DiscoveryStore(Arc<Mutex<Connection>>);
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredTorrent {
     pub id: String,
+    pub version: String,
+    pub v1_hash: Option<String>,
+    pub v2_hash: Option<String>,
     pub name: Option<String>,
     pub total_bytes: Option<u64>,
     pub file_count: usize,
@@ -55,7 +56,7 @@ fn sql_int(value: u64) -> StoreResult<i64> {
     i64::try_from(value).map_err(|_| "integer exceeds SQLite range".into())
 }
 
-const COLUMNS: &str = "id,name,total_bytes,file_count,first_seen,last_seen,observations,source,status,attempts,next_retry_at,error";
+const COLUMNS: &str = "id,name,total_bytes,file_count,first_seen,last_seen,observations,source,status,attempts,next_retry_at,error,version,v1_hash,v2_hash";
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DiscoveredTorrent> {
     Ok(DiscoveredTorrent {
         id: r.get(0)?,
@@ -70,6 +71,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DiscoveredTorrent> {
         attempts: r.get(9)?,
         next_retry_at: r.get::<_, i64>(10)? as u64,
         error: r.get(11)?,
+        version: r.get(12)?,
+        v1_hash: r.get(13)?,
+        v2_hash: r.get(14)?,
     })
 }
 impl DiscoveryStore {
@@ -91,7 +95,7 @@ impl DiscoveryStore {
             }
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e|e.to_string())?; }
             let db = Connection::open(path).map_err(|e|e.to_string())?;
-            db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768; PRAGMA busy_timeout=3000;
+            db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count=4294967294; PRAGMA busy_timeout=3000;
                 CREATE TABLE IF NOT EXISTS torrents (
                   id TEXT PRIMARY KEY, name TEXT, total_bytes INTEGER, file_count INTEGER NOT NULL DEFAULT 0,
                   first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, observations INTEGER NOT NULL DEFAULT 1,
@@ -99,8 +103,22 @@ impl DiscoveryStore {
                   next_retry_at INTEGER NOT NULL DEFAULT 0, error TEXT, raw_info BLOB, files TEXT NOT NULL DEFAULT '[]');
                 CREATE INDEX IF NOT EXISTS work ON torrents(status,next_retry_at);
                 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);
-                INSERT OR IGNORE INTO settings VALUES (1,1);
+                INSERT OR IGNORE INTO settings VALUES (1,0);
+                CREATE TABLE IF NOT EXISTS collector_options (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+                INSERT OR IGNORE INTO collector_options VALUES (1,'{}');
+                CREATE TABLE IF NOT EXISTS discovery_aliases (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS storage_pause (id INTEGER PRIMARY KEY CHECK(id=1), reason TEXT);
+                INSERT OR IGNORE INTO storage_pause VALUES (1,NULL);
                 UPDATE torrents SET status='pending' WHERE status='fetching';").map_err(|e|e.to_string())?;
+            let columns: Vec<String> = db.prepare("PRAGMA table_info(torrents)").map_err(|e|e.to_string())?
+                .query_map([], |r| r.get(1)).map_err(|e|e.to_string())?
+                .collect::<Result<_,_>>().map_err(|e|e.to_string())?;
+            for (name, declaration) in [("version", "TEXT NOT NULL DEFAULT 'unknown'"), ("v1_hash", "TEXT"), ("v2_hash", "TEXT")] {
+                if !columns.iter().any(|column| column == name) {
+                    db.execute_batch(&format!("ALTER TABLE torrents ADD COLUMN {name} {declaration}")).map_err(|e|e.to_string())?;
+                }
+            }
+            db.execute_batch("UPDATE torrents SET version='v1',v1_hash=id WHERE status='ready' AND version='unknown';").map_err(|e|e.to_string())?;
             Ok(Self(Arc::new(Mutex::new(db))))
         }).await.map_err(|e|e.to_string())?
     }
@@ -123,6 +141,31 @@ impl DiscoveryStore {
         })
         .await
     }
+    pub async fn options(&self) -> StoreResult<super::options::CollectorOptions> {
+        self.call(|db| {
+            let value: String = db
+                .query_row("SELECT value FROM collector_options WHERE id=1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            serde_json::from_str(&value).map_err(|e| e.to_string())
+        })
+        .await
+    }
+    pub async fn set_options(&self, options: super::options::CollectorOptions) -> StoreResult<()> {
+        options.validate()?;
+        self.call(move |db| {
+            let tx = db.transaction().map_err(|e| e.to_string())?;
+            let value = serde_json::to_string(&options).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE collector_options SET value=?1 WHERE id=1", [value])
+                .map_err(|e| e.to_string())?;
+            tx.execute("UPDATE storage_pause SET reason=NULL WHERE id=1", [])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+    }
     pub async fn set_enabled(&self, enabled: bool) -> StoreResult<()> {
         self.call(move |db| {
             db.execute("UPDATE settings SET enabled=?1 WHERE id=1", [enabled])
@@ -132,14 +175,15 @@ impl DiscoveryStore {
         .await
     }
     pub async fn observe(&self, event: DhtObservation) -> StoreResult<bool> {
+        self.observe_source(event, false).await
+    }
+    pub async fn observe_source(&self, event: DhtObservation, local: bool) -> StoreResult<bool> {
         self.call(move |db| {
             let tx=db.transaction().map_err(|e|e.to_string())?;
-            let id=hex::encode(event.key);
-            let source=if event.peer.is_some(){"announce_peer"}else{"get_peers"};
+            let id=resolve_id(&tx, &hex::encode(event.key))?;
+            let source=if local {"lsd"} else if event.peer.is_some(){"announce_peer"}else{"get_peers"};
             let updated=tx.execute("UPDATE torrents SET last_seen=max(last_seen,?2),observations=min(observations+1,9007199254740991),source=CASE WHEN ?3='announce_peer' THEN ?3 ELSE source END WHERE id=?1", params![id,sql_int(event.seen_at)?,source]).map_err(|e|e.to_string())?;
             if updated==0 {
-                let count:i64=tx.query_row("SELECT count(*) FROM torrents",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-                if count>=MAX_RECORDS as i64 { return Ok(false); }
                 tx.execute("INSERT INTO torrents(id,first_seen,last_seen,source) VALUES(?1,?2,?2,?3)",params![id,sql_int(event.seen_at)?,source]).map_err(|e|e.to_string())?;
             }
             tx.commit().map_err(|e|e.to_string())?; Ok(true)
@@ -153,7 +197,7 @@ impl DiscoveryStore {
     ) -> StoreResult<DiscoveryPage> {
         self.call(move |db| {
             let search=search.trim().to_lowercase();
-            let filter="WHERE status!='excluded' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
+            let filter="WHERE status!='excluded' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
             let total:i64=db.query_row(&format!("SELECT count(*) FROM torrents {filter}"),[&search],|r|r.get(0)).map_err(|e|e.to_string())?;
             let mut statement=db.prepare(&format!("SELECT {COLUMNS} FROM torrents {filter} ORDER BY last_seen DESC,id ASC LIMIT ?2 OFFSET ?3")).map_err(|e|e.to_string())?;
             let items=statement.query_map(params![search,sql_int(limit.min(100))?,sql_int(offset)?],row).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
@@ -162,6 +206,7 @@ impl DiscoveryStore {
     }
     pub async fn detail(&self, id: String, offset: usize) -> StoreResult<Option<DiscoveryDetail>> {
         self.call(move |db| {
+            let id = resolve_id(db, &id)?;
             let torrent = db
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM torrents WHERE id=?1 AND status!='excluded'"),
@@ -191,6 +236,13 @@ impl DiscoveryStore {
     pub async fn claim(&self, now: u64) -> StoreResult<Option<String>> {
         self.call(move |db| {
             let tx=db.transaction().map_err(|e|e.to_string())?;
+            let paused: Option<String> = tx.query_row("SELECT reason FROM storage_pause WHERE id=1", [], |r| r.get(0)).map_err(|e|e.to_string())?;
+            if let Some(reason) = paused { return Err(reason); }
+            let options = read_options(&tx)?;
+            if let Some(limit) = options.metadata_storage_bytes {
+                let used: i64 = tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents", [], |r| r.get(0)).map_err(|e|e.to_string())?;
+                if used as u64 >= limit { return Err("Metadata storage quota reached; increase or disable the quota to resume".into()); }
+            }
             let id:Option<String>=tx.query_row("SELECT id FROM torrents WHERE status IN ('pending','retry_wait') AND next_retry_at<=?1 ORDER BY next_retry_at,first_seen,id LIMIT 1",[sql_int(now)?],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
             if let Some(id)=&id { tx.execute("UPDATE torrents SET status='fetching',attempts=attempts+1 WHERE id=?1",[id]).map_err(|e|e.to_string())?; }
             tx.commit().map_err(|e|e.to_string())?; Ok(id)
@@ -208,27 +260,59 @@ impl DiscoveryStore {
         .await
     }
     pub async fn failed(&self, id: String, now: u64) -> StoreResult<()> {
-        self.call(move |db| { db.execute("UPDATE torrents SET status='retry_wait',error='Metadata unavailable (v1 only); retry scheduled',next_retry_at=?2+min(3600,30*(1 << min(attempts,7))) WHERE id=?1 AND status='fetching'",params![id,sql_int(now)?]).map_err(|e|e.to_string())?; Ok(()) }).await
+        self.call(move |db| { db.execute("UPDATE torrents SET status='retry_wait',error='Metadata unavailable; retry scheduled',next_retry_at=?2+min(3600,30*(1 << min(attempts,7))) WHERE id=?1 AND status='fetching'",params![id,sql_int(now)?]).map_err(|e|e.to_string())?; Ok(()) }).await
     }
     pub async fn exclude(&self, id: String) -> StoreResult<()> {
-        self.call(move |db|{db.execute("UPDATE torrents SET status='excluded',name=NULL,total_bytes=NULL,file_count=0,raw_info=NULL,files='[]',error=NULL WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}).await
+        self.call(move |db|{let id=resolve_id(db,&id)?;db.execute("UPDATE torrents SET status='excluded',name=NULL,total_bytes=NULL,file_count=0,raw_info=NULL,files='[]',error=NULL WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}).await
     }
     pub async fn save_metadata(&self, id: String, raw: Vec<u8>) -> StoreResult<()> {
-        let parsed = super::validate_metadata(&id, &raw)?;
-        if parsed.private {
-            return self.exclude(id).await;
-        }
+        let options = self.options().await?;
+        let parsed = super::validate_metadata_with_limit(&id, &raw, options.max_metadata_bytes)?;
         self.call(move |db| {
             let tx=db.transaction().map_err(|e|e.to_string())?;
-            let used:i64=tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents WHERE id!=?1",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if used as u64+raw.len() as u64>MAX_STORED_METADATA { return Err("discovery metadata quota reached".into()); }
+            let original = resolve_id(&tx, &id)?;
+            let mut aliases = vec![id, original.clone(), parsed.id.clone()];
+            aliases.extend(parsed.v1_hash.clone());
+            if let Some(v2) = &parsed.v2_hash { aliases.extend([v2.clone(), v2[..40].to_owned()]); }
+            aliases.sort(); aliases.dedup();
+            for alias in &aliases {
+                let target = resolve_id(&tx, alias)?;
+                if target != *alias && target != parsed.id { return Err("conflicting metadata identity alias".into()); }
+            }
+            // Merge only verified aliases; in-flight jobs for a removed alias cannot recreate it.
+            tx.execute("INSERT OR IGNORE INTO torrents(id,first_seen,last_seen,source,observations) SELECT ?1,first_seen,last_seen,source,0 FROM torrents WHERE id=?2", params![parsed.id, original]).map_err(|e|e.to_string())?;
+            let mut excluded = parsed.private;
+            for alias in &aliases {
+                let status: Option<String> = tx.query_row("SELECT status FROM torrents WHERE id=?1", [alias], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
+                excluded |= status.as_deref() == Some("excluded");
+                if alias != &parsed.id {
+                    tx.execute("UPDATE torrents SET first_seen=min(first_seen,(SELECT first_seen FROM torrents WHERE id=?2)),last_seen=max(last_seen,(SELECT last_seen FROM torrents WHERE id=?2)),observations=min(9007199254740991,observations+(SELECT observations FROM torrents WHERE id=?2)) WHERE id=?1 AND EXISTS(SELECT 1 FROM torrents WHERE id=?2)", params![parsed.id,alias]).map_err(|e|e.to_string())?;
+                    tx.execute("DELETE FROM torrents WHERE id=?1", [alias]).map_err(|e|e.to_string())?;
+                }
+                tx.execute("INSERT INTO discovery_aliases(alias,canonical) VALUES(?1,?2) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",params![alias,parsed.id]).map_err(|e|e.to_string())?;
+            }
+            if excluded {
+                tx.execute("UPDATE torrents SET status='excluded',name=NULL,total_bytes=NULL,file_count=0,raw_info=NULL,files='[]',error=NULL,version=?2,v1_hash=?3,v2_hash=?4 WHERE id=?1",params![parsed.id,parsed.version,parsed.v1_hash,parsed.v2_hash]).map_err(|e|e.to_string())?;
+                tx.commit().map_err(|e|e.to_string())?;
+                return Ok(());
+            }
+            let options = read_options(&tx)?;
+            let used:i64=tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents WHERE id!=?1",[&parsed.id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            if options.metadata_storage_bytes.is_some_and(|limit| used as u64 + raw.len() as u64 > limit) {
+                // Roll back identity changes before pausing so the original queued key stays usable.
+                tx.rollback().map_err(|e|e.to_string())?;
+                let reason = "Metadata storage quota reached; increase or disable the quota to resume";
+                db.execute("UPDATE storage_pause SET reason=?1 WHERE id=1", [reason]).map_err(|e|e.to_string())?;
+                return Err(reason.into());
+            }
             let files=serde_json::to_string(&parsed.files).map_err(|e|e.to_string())?;
-            tx.execute("UPDATE torrents SET name=?2,total_bytes=?3,file_count=?4,raw_info=?5,files=?6,status='ready',error=NULL,next_retry_at=0 WHERE id=?1 AND status!='excluded'",params![id,parsed.name,sql_int(parsed.total)?,parsed.files.len() as i64,raw,files]).map_err(|e|e.to_string())?;
+            tx.execute("UPDATE torrents SET name=?2,total_bytes=?3,file_count=?4,raw_info=?5,files=?6,status='ready',error=NULL,next_retry_at=0,version=?7,v1_hash=?8,v2_hash=?9 WHERE id=?1 AND status!='excluded'",params![parsed.id,parsed.name,sql_int(parsed.total)?,parsed.files.len() as i64,raw,files,parsed.version,parsed.v1_hash,parsed.v2_hash]).map_err(|e|e.to_string())?;
             tx.commit().map_err(|e|e.to_string())?;Ok(())
         }).await
     }
     pub async fn raw_info(&self, id: String) -> StoreResult<Option<Vec<u8>>> {
         self.call(move |db| {
+            let id = resolve_id(db, &id)?;
             db.query_row(
                 "SELECT raw_info FROM torrents WHERE id=?1 AND status='ready'",
                 [id],
@@ -239,20 +323,205 @@ impl DiscoveryStore {
         })
         .await
     }
+
+    pub async fn prune_failed(&self, now: u64) -> StoreResult<()> {
+        self.call(move |db| {
+            if let Some(days) = read_options(db)?.failed_retention_days {
+                let cutoff = now.saturating_sub(u64::from(days) * 86400);
+                db.execute(
+                    "DELETE FROM torrents WHERE status='retry_wait' AND last_seen<?1",
+                    [sql_int(cutoff)?],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn resolve_id(db: &Connection, id: &str) -> StoreResult<String> {
+    Ok(db
+        .query_row(
+            "SELECT canonical FROM discovery_aliases WHERE alias=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| id.to_owned()))
+}
+
+fn read_options(db: &Connection) -> StoreResult<super::options::CollectorOptions> {
+    let value: String = db
+        .query_row("SELECT value FROM collector_options WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let options: super::options::CollectorOptions =
+        serde_json::from_str(&value).map_err(|e| e.to_string())?;
+    options.validate()?;
+    Ok(options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha1::{Digest, Sha1};
+
     #[tokio::test]
-    async fn quota_rejects_new_keys_but_allows_updates_and_preserves_ready_entries() {
+    async fn legacy_v1_database_migrates_without_losing_raw_info_or_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".rbittorrent");
+        std::fs::create_dir_all(&path).unwrap();
+        let legacy = Connection::open(path.join("discovery.sqlite")).unwrap();
+        legacy.execute_batch("CREATE TABLE torrents (id TEXT PRIMARY KEY,name TEXT,total_bytes INTEGER,file_count INTEGER NOT NULL DEFAULT 0,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,observations INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_retry_at INTEGER NOT NULL DEFAULT 0,error TEXT,raw_info BLOB,files TEXT NOT NULL DEFAULT '[]'); CREATE TABLE collector_options (id INTEGER PRIMARY KEY,value TEXT NOT NULL); INSERT INTO collector_options VALUES(1,'{\"pex\":true}');").unwrap();
+        let raw = crate::discovery::tests::fixture(false);
+        let id = hex::encode(Sha1::digest(&raw));
+        legacy.execute("INSERT INTO torrents(id,name,total_bytes,first_seen,last_seen,source,status,raw_info) VALUES(?1,'test',1,1,1,'get_peers','ready',?2)",params![id,raw]).unwrap();
+        drop(legacy);
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let detail = db.detail(id.clone(), 0).await.unwrap().unwrap();
+        assert_eq!(detail.torrent.version, "v1");
+        assert_eq!(detail.torrent.v1_hash, Some(id.clone()));
+        assert_eq!(db.raw_info(id).await.unwrap(), Some(raw));
+        let options = db.options().await.unwrap();
+        assert!(options.pex);
+        assert_eq!(options.metadata_storage_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn quota_pauses_claims_and_configuration_resumes_without_losing_records() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let raw = crate::discovery::tests::fixture(false);
+        let key = Sha1::digest(&raw).into();
+        db.observe(DhtObservation {
+            key,
+            peer: None,
+            seen_at: 1,
+        })
+        .await
+        .unwrap();
+        let mut options = super::super::options::CollectorOptions {
+            metadata_storage_bytes: Some(1),
+            ..Default::default()
+        };
+        db.set_options(options.clone()).await.unwrap();
+        let id = db.claim(1).await.unwrap().unwrap();
+        assert!(db.save_metadata(id.clone(), raw.clone()).await.is_err());
+        db.reset_fetching().await.unwrap();
+        assert!(db.claim(2).await.is_err());
+        drop(db);
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        assert!(db.claim(2).await.is_err());
+        options.metadata_storage_bytes = None;
+        db.set_options(options).await.unwrap();
+        assert_eq!(db.claim(2).await.unwrap(), Some(id.clone()));
+        db.save_metadata(id.clone(), raw.clone()).await.unwrap();
+        assert_eq!(db.raw_info(id).await.unwrap(), Some(raw));
+    }
+
+    #[tokio::test]
+    async fn default_storage_accepts_more_than_the_old_sixty_four_mib_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        db.call(|db| {
+            db.execute("INSERT INTO torrents(id,first_seen,last_seen,source,status,raw_info) VALUES('existing',1,1,'get_peers','ready',zeroblob(67108864))",[]).map_err(|e|e.to_string())?;
+            Ok(())
+        }).await.unwrap();
+        let raw = crate::discovery::tests::fixture(false);
+        let key = Sha1::digest(&raw).into();
+        db.observe(DhtObservation {
+            key,
+            peer: None,
+            seen_at: 1,
+        })
+        .await
+        .unwrap();
+        db.save_metadata(hex::encode(key), raw).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn optional_retention_only_removes_old_failed_records() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        for key in [[1; 20], [2; 20], [3; 20]] {
+            db.observe(DhtObservation {
+                key,
+                peer: None,
+                seen_at: 1,
+            })
+            .await
+            .unwrap();
+        }
+        let id = db.claim(1).await.unwrap().unwrap();
+        db.failed(id, 1).await.unwrap();
+        db.prune_failed(200000).await.unwrap();
+        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 3);
+        db.set_options(super::super::options::CollectorOptions {
+            failed_retention_days: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        db.prune_failed(200000).await.unwrap();
+        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 2);
+    }
+
+    #[tokio::test]
+    async fn metadata_size_limit_is_configurable_and_old_database_page_cap_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let raw = crate::discovery::tests::fixture(false);
+        let key = Sha1::digest(&raw).into();
+        db.observe(DhtObservation {
+            key,
+            peer: None,
+            seen_at: 1,
+        })
+        .await
+        .unwrap();
+        db.set_options(super::super::options::CollectorOptions {
+            max_metadata_bytes: raw.len() - 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            db.save_metadata(hex::encode(key), raw.clone())
+                .await
+                .is_err()
+        );
+        db.set_options(Default::default()).await.unwrap();
+        db.save_metadata(hex::encode(key), raw).await.unwrap();
+        db.call(|db| {
+            db.execute_batch("PRAGMA max_page_count=32768")
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let max: i64 = db
+            .call(|db| {
+                db.query_row("PRAGMA max_page_count", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(max > 32768);
+    }
+    #[tokio::test]
+    async fn records_above_ten_thousand_remain_queued_and_deduplicated() {
         let root = tempfile::tempdir().unwrap();
         let store = DiscoveryStore::open(root.path()).await.unwrap();
         store.call(|db| {
             db.execute_batch("WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<9999) INSERT INTO torrents(id,first_seen,last_seen,source) SELECT printf('%040x',x),1,1,'get_peers' FROM n;").map_err(|e|e.to_string())?;Ok(())
         }).await.unwrap();
         assert!(
-            !store
+            store
                 .observe(DhtObservation {
                     key: [255; 20],
                     peer: None,
@@ -275,10 +544,20 @@ mod tests {
             store.list("".into(), 0, 1000).await.unwrap().items.len(),
             100
         );
-        assert_eq!(
-            store.list("".into(), 0, 100).await.unwrap().total,
-            MAX_RECORDS
-        );
+        assert_eq!(store.list("".into(), 0, 100).await.unwrap().total, 10_001);
+        store
+            .call(|db| {
+                db.execute(
+                    "UPDATE torrents SET status='ready' WHERE id!=?1",
+                    [hex::encode([255; 20])],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.claim(3).await.unwrap(), Some(hex::encode([255; 20])));
+        assert_eq!(store.claim(3).await.unwrap(), None);
     }
     #[cfg(unix)]
     #[tokio::test]

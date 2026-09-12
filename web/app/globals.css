@@ -183,6 +183,16 @@ button,a { font:inherit; }
 .tracker-settings textarea { line-height:1.6; }
 .discovery-panel { margin-top:24px; padding:20px; border-radius:8px; }
 .discovery-heading h2 { font-size:20px; }
+.discovery-options { display:flex; flex-wrap:wrap; gap:12px 20px; margin:12px 0; padding:12px 0; border:0; min-width:0; }
+.discovery-options legend { font-weight:600; padding:0; }
+.discovery-options label { display:flex; align-items:center; gap:8px; max-width:100%; overflow-wrap:anywhere; }
+.discovery-options input { flex:0 0 auto; width:16px; height:16px; }
+.discovery-limits { display:flex; flex-wrap:wrap; align-items:end; gap:12px 20px; margin:12px 0; padding:12px 0; border:0; min-width:0; }
+.discovery-limits legend { font-weight:600; padding:0; }
+.discovery-limits label { display:flex; flex-wrap:wrap; align-items:center; gap:8px; max-width:100%; font-size:12px; }
+.discovery-limits input[type=number] { width:180px; max-width:100%; min-width:0; }
+.discovery-limits input[type=checkbox] { width:16px; height:16px; flex:0 0 auto; }
+.discovery-detail code { overflow-wrap:anywhere; }
 .discovery-heading .eyebrow { display:none; }
 .transfers__notice { background:#fff; border:1px solid var(--line); border-radius:8px; }
 @media(max-width:1200px) {
