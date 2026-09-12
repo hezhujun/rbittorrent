@@ -1269,6 +1269,8 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 统一 payload 和敏感状态的本地所有权边界：v1、hybrid 与纯 v2 FileManager 以 canonical 下载根目录和非 padding 路径共享进程级原子 reservation，不同 torrent identity 无法并发接管同一文件，pure-v2 终态 Remove 成功后按 owner 释放 reservation。所有固定临时文件写改为同目录唯一名称、`create_new`、flush/`sync_data`、rename 和错误清理，旧 fixed-temp symlink 会安全删除而不跟随；Unix 上 v1 manifest/sidecar、pending task store 与 Tracker registry 的旧文件和新文件均强制 owner-only `0600`。
 - [x] 闭环 pending stop、remove 与真实任务交接：resolving/waiting Stop 先持久化 stopped 再发 shutdown，失败时不谎报停止；终态 Remove 同步删除可能含私有 source 的 pending 记录，失败保留内存项供重试。same-ID 与 different-ID handoff 复用 pending shutdown sender，显式 Stop 会传递到已启动 runner，而 sender 因任务替换关闭不会被误判为取消。
 - [x] 闭环短时实战暴露的增量持久化竞态：peer cache 的成功连接与延后 DHT 候选通过同一写锁原子合并，避免并发 load/merge/save 丢失 endpoint；HTTP Seed 与 WebSeed 每个校验、同步落盘成功的 piece 都立即保存 checkpoint，中途取消或后续 seed 卡住时仍可从最后提交的 piece 恢复；pending restart 的同步持久化失败会恢复原 stopped 任务。
+- [x] 增加运行中任务手动添加 peer 的后端入口：`POST /api/v1/torrents/{id}/peers` 接收 magnet `x.pe` 风格的 `host:port`、`IPv4:port` 或 `[IPv6]:port`，复用显式 peer 的零端口/未指定/广播/多播过滤，并作为有界 external peer batch 注入现有 v1/hybrid outbound peer 调度；请求只表示候选已入队，不等待或保证连接成功。非 running、未知任务、非法 endpoint 和纯 v2 暂未接入分别返回类型化错误；Web 表单与 pure-v2 手动 peer 留待后续小步。
+- [x] 接入 Web 手动 peer 表单：任务详情 Peers tab 顶部可向 running 且非 pure-v2 的任务提交显式 peer，前端发送 JSON 到 `/api/v1/torrents/{id}/peers`，提交期间复用行级 pending 锁并在成功后刷新当前详情与列表快照；离线、非 running、pure-v2 或空白输入均禁用提交。新增 HTTP helper 测试，前端 86 项测试、lint 与 typecheck 通过。
 
 ## 第三阶段：集中重构与性能优化
 

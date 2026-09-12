@@ -20,6 +20,11 @@ pub(crate) struct AddTorrentRequest {
     pub(crate) source: String,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AddPeerRequest {
+    pub(crate) peer: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AddTorrentResponse {
@@ -330,6 +335,23 @@ pub(crate) async fn restart_all_torrents(
             .join("; ");
         Err(ApiError::restart_all_failed(message))
     }
+}
+
+pub(crate) async fn add_torrent_peer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    require_json_content_type(&headers)?;
+    let request = serde_json::from_slice::<AddPeerRequest>(&body)
+        .map_err(|error| ApiError::invalid_peer_request(error.to_string()))?;
+    state
+        .torrent_manager
+        .add_manual_peer(&id, &request.peer)
+        .await
+        .map_err(ApiError::from_peer_error)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {

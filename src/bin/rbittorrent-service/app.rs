@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
 use crate::torrents::{
-    add_torrent, get_torrent, list_torrents, remove_torrent, restart_all_torrents, restart_torrent,
-    stop_all_torrents, stop_torrent, upload_torrent,
+    add_torrent, add_torrent_peer, get_torrent, list_torrents, remove_torrent,
+    restart_all_torrents, restart_torrent, stop_all_torrents, stop_torrent, upload_torrent,
 };
 
 #[derive(Serialize)]
@@ -92,6 +92,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(
             "/api/v1/torrents/{id}/restart",
             axum::routing::post(restart_torrent),
+        )
+        .route(
+            "/api/v1/torrents/{id}/peers",
+            axum::routing::post(add_torrent_peer),
         )
         .layer(middleware::from_fn(validate_host))
         .with_state(state)
@@ -868,6 +872,7 @@ mod tests {
             "/api/v1/torrents/restart",
             "/api/v1/torrents/example/stop",
             "/api/v1/torrents/example/restart",
+            "/api/v1/torrents/example/peers",
         ] {
             let response = test_router()
                 .oneshot(
@@ -903,6 +908,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn add_torrent_peer_returns_not_found_for_unknown_id() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/torrents/missing/peers")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"peer":"127.0.0.1:6881"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn add_torrent_peer_rejects_invalid_endpoint() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/torrents/example/peers")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"peer":"255.255.255.255:6881"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            "invalid_peer_endpoint"
+        );
     }
 
     #[tokio::test]

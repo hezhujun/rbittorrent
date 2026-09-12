@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
+use url::{Host, Url};
 
 use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{FileManager, V2FileManager};
@@ -20,6 +21,7 @@ use crate::torrent_runner::{
     prepare_torrent_with_dht_handle_and_services_using_tracker, prepare_v2_torrent_file,
     run_prepared_torrent, run_prepared_v2_torrent_with_shared_state,
 };
+use crate::tracker::response::PeerInfo;
 use crate::tracker::tracker_manager::TrackerManager;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -140,6 +142,31 @@ impl std::fmt::Display for TorrentTaskRestartError {
 
 impl std::error::Error for TorrentTaskRestartError {}
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum TorrentTaskPeerError {
+    NotFound,
+    NotRunning,
+    UnsupportedProtocol,
+    InvalidPeerEndpoint(String),
+    PeerQueueClosed,
+}
+
+impl std::fmt::Display for TorrentTaskPeerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("torrent task was not found"),
+            Self::NotRunning => formatter.write_str("torrent task is not running"),
+            Self::UnsupportedProtocol => {
+                formatter.write_str("manual peers are not supported for this torrent protocol yet")
+            }
+            Self::InvalidPeerEndpoint(error) => write!(formatter, "invalid peer endpoint: {error}"),
+            Self::PeerQueueClosed => formatter.write_str("torrent task peer queue is closed"),
+        }
+    }
+}
+
+impl std::error::Error for TorrentTaskPeerError {}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct TorrentTaskSnapshot {
     pub id: String,
@@ -198,6 +225,7 @@ struct TorrentTaskEntry {
     source_type: TorrentTaskSourceType,
     source: Option<String>,
     stop_reason: Option<TorrentTaskStopReason>,
+    manual_peer_sender: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
 }
 
 #[derive(Clone)]
@@ -322,6 +350,7 @@ impl TorrentTaskManager {
                     source_type: saved.source_type,
                     source: Some(saved.source),
                     stop_reason,
+                    manual_peer_sender: None,
                 },
             );
             restored += 1;
@@ -395,6 +424,7 @@ impl TorrentTaskManager {
                 source_type: TorrentTaskSourceType::TorrentFile,
                 source: Some(source),
                 stop_reason,
+                manual_peer_sender: None,
             },
         );
         Ok(())
@@ -433,6 +463,7 @@ impl TorrentTaskManager {
                 source_type: TorrentTaskSourceType::TorrentFile,
                 source: Some(source),
                 stop_reason,
+                manual_peer_sender: None,
             },
         );
         Ok(())
@@ -457,6 +488,7 @@ impl TorrentTaskManager {
             shared_state,
             shutdown,
             TorrentTaskSourceType::Unknown,
+            None,
             None,
             task,
         )
@@ -540,6 +572,7 @@ impl TorrentTaskManager {
                     source_type,
                     source,
                     stop_reason: None,
+                    manual_peer_sender: None,
                 },
             );
         }
@@ -705,7 +738,7 @@ impl TorrentTaskManager {
 
     async fn start_prepared_with_shutdown<F, Fut>(
         &self,
-        prepared: PreparedTorrent,
+        mut prepared: PreparedTorrent,
         shutdown: watch::Sender<bool>,
         source_type: TorrentTaskSourceType,
         source: Option<String>,
@@ -727,6 +760,8 @@ impl TorrentTaskManager {
             prepared.input.info_hash,
             prepared.input.local_peer_id,
         );
+        let (manual_peer_sender, manual_peer_receiver) = tokio::sync::mpsc::channel(1);
+        prepared.input.manual_peer_batches = Some(manual_peer_receiver);
         let start = self
             .start_shared(
                 id.clone(),
@@ -734,6 +769,7 @@ impl TorrentTaskManager {
                 shutdown,
                 source_type,
                 source,
+                Some(manual_peer_sender),
                 move |_, shutdown| {
                     let peer_listener = peer_listener.clone();
                     let lsd_service = lsd_service.clone();
@@ -971,6 +1007,7 @@ impl TorrentTaskManager {
                     source_type,
                     source: Some(source.clone()),
                     stop_reason: None,
+                    manual_peer_sender: None,
                 },
             );
         }
@@ -1314,6 +1351,7 @@ impl TorrentTaskManager {
         shutdown: watch::Sender<bool>,
         source_type: TorrentTaskSourceType,
         source: Option<String>,
+        manual_peer_sender: Option<tokio::sync::mpsc::Sender<Vec<PeerInfo>>>,
         task: F,
     ) -> Result<(), String>
     where
@@ -1348,6 +1386,7 @@ impl TorrentTaskManager {
                     source_type,
                     source,
                     stop_reason: None,
+                    manual_peer_sender,
                 },
             );
         }
@@ -1698,6 +1737,35 @@ impl TorrentTaskManager {
             }
         }
         errors
+    }
+
+    pub async fn add_manual_peer(
+        &self,
+        id: &str,
+        endpoint: &str,
+    ) -> Result<(), TorrentTaskPeerError> {
+        let peer = parse_manual_peer_endpoint(endpoint)?;
+        let sender = {
+            let tasks = self.tasks.lock().await;
+            let entry = tasks.get(id).ok_or(TorrentTaskPeerError::NotFound)?;
+            if entry.status != TorrentTaskStatus::Running {
+                return Err(TorrentTaskPeerError::NotRunning);
+            }
+            match &entry.state {
+                TorrentTaskState::V1(_) => entry
+                    .manual_peer_sender
+                    .clone()
+                    .ok_or(TorrentTaskPeerError::PeerQueueClosed)?,
+                TorrentTaskState::V2(_) => return Err(TorrentTaskPeerError::UnsupportedProtocol),
+                TorrentTaskState::PendingMetadata { .. } => {
+                    return Err(TorrentTaskPeerError::NotRunning);
+                }
+            }
+        };
+        sender
+            .send(vec![peer])
+            .await
+            .map_err(|_| TorrentTaskPeerError::PeerQueueClosed)
     }
 
     pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
@@ -2154,6 +2222,52 @@ fn classify_source(source: &str) -> TorrentTaskSourceType {
     }
 }
 
+fn parse_manual_peer_endpoint(endpoint: &str) -> Result<PeerInfo, TorrentTaskPeerError> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return Err(TorrentTaskPeerError::InvalidPeerEndpoint(
+            "peer must not be blank".to_owned(),
+        ));
+    }
+    let url = Url::parse(&format!("peer://{endpoint}")).map_err(|_| {
+        TorrentTaskPeerError::InvalidPeerEndpoint(
+            "peer must be hostname:port, IPv4:port, or [IPv6]:port".to_owned(),
+        )
+    })?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || (!url.path().is_empty() && url.path() != "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(TorrentTaskPeerError::InvalidPeerEndpoint(
+            "peer must contain only a host and port".to_owned(),
+        ));
+    }
+    let ip = match url.host().ok_or_else(|| {
+        TorrentTaskPeerError::InvalidPeerEndpoint("peer must contain a host".to_owned())
+    })? {
+        Host::Domain(domain) => domain.to_owned(),
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+    };
+    let port = url.port().filter(|port| *port != 0).ok_or_else(|| {
+        TorrentTaskPeerError::InvalidPeerEndpoint("peer must contain a non-zero port".to_owned())
+    })?;
+    let peer = PeerInfo {
+        peer_id: None,
+        ip,
+        port,
+    };
+    if crate::magnet::is_usable_magnet_peer(&peer) {
+        Ok(peer)
+    } else {
+        Err(TorrentTaskPeerError::InvalidPeerEndpoint(
+            "peer endpoint is not connectable".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2347,6 +2461,21 @@ mod tests {
             classify_source("/downloads/sample.torrent"),
             TorrentTaskSourceType::TorrentFile
         );
+    }
+
+    #[test]
+    fn manual_peer_endpoint_uses_magnet_style_explicit_peer_rules() {
+        let hostname = parse_manual_peer_endpoint("peer.example:6881").unwrap();
+        assert_eq!(hostname.ip, "peer.example");
+        assert_eq!(hostname.port, 6881);
+
+        let ipv6 = parse_manual_peer_endpoint("[2001:db8::1]:51413").unwrap();
+        assert_eq!(ipv6.ip, "2001:db8::1");
+        assert_eq!(ipv6.port, 51413);
+
+        assert!(parse_manual_peer_endpoint("127.0.0.1:0").is_err());
+        assert!(parse_manual_peer_endpoint("255.255.255.255:6881").is_err());
+        assert!(parse_manual_peer_endpoint("peer.example:6881/path").is_err());
     }
 
     #[tokio::test]
@@ -3670,6 +3799,7 @@ mod tests {
                 initial_verified_dht_nodes: Vec::new(),
                 initial_verified_dht_nodes6: Vec::new(),
                 initial_dht_candidate_failures: Vec::new(),
+                manual_peer_batches: None,
                 verified_metadata: None,
                 shared_state: Arc::clone(&shared_state),
             },
@@ -3779,6 +3909,7 @@ mod tests {
                 initial_verified_dht_nodes: Vec::new(),
                 initial_verified_dht_nodes6: Vec::new(),
                 initial_dht_candidate_failures: Vec::new(),
+                manual_peer_batches: None,
                 verified_metadata: None,
                 shared_state: Arc::new(Mutex::new(SharedDownloadState::from_file_manager(
                     file_manager("duplicate"),
@@ -4450,6 +4581,7 @@ mod tests {
                                 pending_shutdown,
                                 TorrentTaskSourceType::TorrentFile,
                                 None,
+                                None,
                                 |_, _| async { std::future::pending().await },
                             )
                             .await?;
@@ -4513,6 +4645,7 @@ mod tests {
                                 shared_state,
                                 pending_shutdown,
                                 TorrentTaskSourceType::TorrentFile,
+                                None,
                                 None,
                                 move |_, shutdown| async move {
                                     let mut shutdown = shutdown.subscribe();
@@ -4597,6 +4730,7 @@ mod tests {
                                 pending_shutdown,
                                 TorrentTaskSourceType::Magnet,
                                 Some(source),
+                                None,
                                 move |_, shutdown| async move {
                                     let mut shutdown = shutdown.subscribe();
                                     if !*shutdown.borrow() {
@@ -4692,6 +4826,7 @@ mod tests {
                                     pending_shutdown,
                                     TorrentTaskSourceType::TorrentFile,
                                     Some(source),
+                                    None,
                                     move |_, shutdown| async move {
                                         let mut shutdown = shutdown.subscribe();
                                         if !*shutdown.borrow() {

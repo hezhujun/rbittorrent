@@ -141,6 +141,7 @@ pub struct TorrentTaskInput {
     pub initial_verified_dht_nodes: Vec<CompactNode>,
     pub initial_verified_dht_nodes6: Vec<CompactNode6>,
     pub initial_dht_candidate_failures: Vec<DhtCandidateFailure>,
+    pub manual_peer_batches: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
     pub verified_metadata: Option<Vec<u8>>,
     pub shared_state: Arc<tokio::sync::Mutex<SharedDownloadState>>,
 }
@@ -3223,6 +3224,7 @@ async fn prepare_torrent_with_discovery(
             initial_verified_dht_nodes: initial_dht_collection.verified_nodes,
             initial_verified_dht_nodes6: initial_dht_collection.verified_nodes6,
             initial_dht_candidate_failures: initial_dht_collection.failures,
+            manual_peer_batches: None,
             verified_metadata,
             shared_state,
         },
@@ -3246,6 +3248,33 @@ pub async fn run_prepared_torrent(
     let mut result = result.map_err(std::io::Error::other)?;
     result.listener_address = listener_address;
     Ok(result)
+}
+
+fn merge_peer_batch_receivers(
+    primary: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
+    secondary: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
+) -> tokio::sync::mpsc::Receiver<Vec<PeerInfo>> {
+    let Some(mut secondary) = secondary else {
+        return primary;
+    };
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let mut primary = primary;
+    let primary_sender = sender.clone();
+    tokio::spawn(async move {
+        while let Some(batch) = primary.recv().await {
+            if primary_sender.send(batch).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(batch) = secondary.recv().await {
+            if sender.send(batch).await.is_err() {
+                return;
+            }
+        }
+    });
+    receiver
 }
 
 pub async fn run_torrent_task(
@@ -3363,6 +3392,7 @@ pub async fn run_torrent_task(
                 input.local_dht_port,
                 dht_candidates,
                 lsd_peers,
+                input.manual_peer_batches.take(),
                 input.verified_metadata,
                 file,
                 Some(Arc::clone(&input.shared_state)),
@@ -3403,7 +3433,10 @@ pub async fn run_torrent_task(
                     input.local_dht_port,
                     dht_candidates,
                     lsd_peers,
-                    Some(tex_peer_receiver),
+                    Some(merge_peer_batch_receivers(
+                        tex_peer_receiver,
+                        input.manual_peer_batches.take(),
+                    )),
                     input.verified_metadata,
                     file,
                     Some(Arc::clone(&input.shared_state)),

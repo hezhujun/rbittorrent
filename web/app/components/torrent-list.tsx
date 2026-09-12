@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   fetchTorrents,
   fetchTorrent,
@@ -34,6 +34,7 @@ import { RestartAllTorrentsButton } from './restart-all-torrents-button';
 import { RemoveTorrentButton } from './remove-torrent-button';
 import { RestartTorrentButton } from './restart-torrent-button';
 import { updatePendingActionCount } from '../lib/pending-actions';
+import { addTorrentPeer } from '../lib/add-peer';
 
 export function TorrentList({
   externalRefreshKey,
@@ -383,7 +384,15 @@ function TorrentRow({
           />
         )}
       </div>
-      {detail.kind === 'ready' && <TorrentDetailPanel torrent={detail.torrent} />}
+      {detail.kind === 'ready' && (
+        <TorrentDetailPanel
+          torrent={detail.torrent}
+          disabled={rowMutationsDisabled}
+          onPendingChange={setRowPending}
+          onChanged={onChanged}
+          onDetailChanged={(updated) => setDetail({ kind: 'ready', torrent: updated })}
+        />
+      )}
       {detail.kind === 'error' && <p className="torrent-row__detail-error" role="alert">{detail.message}</p>}
       {torrent.error && (
         <p className="torrent-row__error">
@@ -397,12 +406,50 @@ function TorrentRow({
   );
 }
 
-function TorrentDetailPanel({ torrent }: { torrent: TorrentDetail }) {
+function TorrentDetailPanel({
+  torrent,
+  disabled,
+  onPendingChange,
+  onChanged,
+  onDetailChanged,
+}: {
+  torrent: TorrentDetail;
+  disabled: boolean;
+  onPendingChange: (pending: boolean) => void;
+  onChanged: () => void;
+  onDetailChanged: (torrent: TorrentDetail) => void;
+}) {
   const [tab, setTab] = useState<'general' | 'trackers' | 'peers' | 'content'>('general');
+  const [peer, setPeer] = useState('');
+  const [peerPending, setPeerPending] = useState(false);
+  const [peerError, setPeerError] = useState<string>();
   const completedBytes = torrentCompletedBytes(torrent);
   const eta = ['resolving_metadata', 'waiting_for_retry'].includes(torrent.status)
     ? '—'
     : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond));
+  const canAddPeer = torrent.status === 'running' && torrent.protocol !== 'v2';
+  const peerSubmitDisabled = disabled || peerPending || !canAddPeer || peer.trim() === '';
+
+  async function submitPeer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (peerSubmitDisabled) return;
+    setPeerPending(true);
+    onPendingChange(true);
+    setPeerError(undefined);
+    try {
+      await addTorrentPeer(torrent.id, peer);
+      setPeer('');
+      const updated = await fetchTorrent(torrent.id);
+      onDetailChanged(updated);
+      onChanged();
+    } catch (error) {
+      setPeerError(error instanceof Error ? error.message : 'Could not add peer');
+    } finally {
+      setPeerPending(false);
+      onPendingChange(false);
+    }
+  }
+
   return (
     <div className="torrent-detail-shell">
       <div className="torrent-detail-tabs" role="tablist" aria-label="Torrent details">
@@ -433,7 +480,26 @@ function TorrentDetailPanel({ torrent }: { torrent: TorrentDetail }) {
       <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath}</dd></div>
       </dl>}
       {tab === 'trackers' && <DetailTable headers={['Tracker', 'Status']} rows={torrent.trackers.map((tracker) => [tracker.url, tracker.status === 'working' ? 'Working' : 'Not contacted'])} empty="No trackers" />}
-      {tab === 'peers' && <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((peer) => [peer.address, peer.peerId])} empty="No connected peers" />}
+      {tab === 'peers' && (
+        <>
+          <form className="torrent-peer-form" onSubmit={(event) => void submitPeer(event)}>
+            <label>
+              <span>Manual peer</span>
+              <input
+                value={peer}
+                onChange={(event) => setPeer(event.target.value)}
+                placeholder="127.0.0.1:6881"
+                disabled={disabled || peerPending || !canAddPeer}
+              />
+            </label>
+            <button type="submit" disabled={peerSubmitDisabled}>
+              {peerPending ? 'Adding…' : 'Add peer'}
+            </button>
+          </form>
+          {peerError && <p className="torrent-peer-form__error" role="alert">{peerError}</p>}
+          <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty="No connected peers" />
+        </>
+      )}
       {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty="Metadata is not available" />}
     </div>
   );

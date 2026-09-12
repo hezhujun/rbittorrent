@@ -1,6 +1,6 @@
 use axum::{Json, http::StatusCode, response::IntoResponse};
 use rbittorrent::task_manager::{
-    TorrentTaskRemoveError, TorrentTaskRestartError, TorrentTaskStopError,
+    TorrentTaskPeerError, TorrentTaskRemoveError, TorrentTaskRestartError, TorrentTaskStopError,
 };
 use serde::Serialize;
 
@@ -97,6 +97,14 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_torrent_file",
+            message,
+        }
+    }
+
+    pub(crate) fn invalid_peer_request(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_peer_request",
             message,
         }
     }
@@ -210,6 +218,27 @@ impl ApiError {
             message: error.to_string(),
         }
     }
+
+    pub(crate) fn from_peer_error(error: TorrentTaskPeerError) -> Self {
+        let (status, code) = match &error {
+            TorrentTaskPeerError::NotFound => return Self::task_not_found(),
+            TorrentTaskPeerError::NotRunning => (StatusCode::CONFLICT, "task_not_running"),
+            TorrentTaskPeerError::UnsupportedProtocol => {
+                (StatusCode::CONFLICT, "manual_peer_unsupported")
+            }
+            TorrentTaskPeerError::InvalidPeerEndpoint(_) => {
+                (StatusCode::BAD_REQUEST, "invalid_peer_endpoint")
+            }
+            TorrentTaskPeerError::PeerQueueClosed => {
+                (StatusCode::SERVICE_UNAVAILABLE, "peer_queue_closed")
+            }
+        };
+        Self {
+            status,
+            code,
+            message: error.to_string(),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -304,6 +333,29 @@ mod tests {
         assert_eq!(
             (failed.status, failed.code),
             (StatusCode::UNPROCESSABLE_ENTITY, "torrent_restart_failed")
+        );
+    }
+
+    #[test]
+    fn manual_peer_errors_map_to_stable_http_statuses_and_codes() {
+        let invalid = ApiError::from_peer_error(TorrentTaskPeerError::InvalidPeerEndpoint(
+            "bad peer".to_owned(),
+        ));
+        assert_eq!(
+            (invalid.status, invalid.code),
+            (StatusCode::BAD_REQUEST, "invalid_peer_endpoint")
+        );
+
+        let unsupported = ApiError::from_peer_error(TorrentTaskPeerError::UnsupportedProtocol);
+        assert_eq!(
+            (unsupported.status, unsupported.code),
+            (StatusCode::CONFLICT, "manual_peer_unsupported")
+        );
+
+        let closed = ApiError::from_peer_error(TorrentTaskPeerError::PeerQueueClosed);
+        assert_eq!(
+            (closed.status, closed.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "peer_queue_closed")
         );
     }
 }

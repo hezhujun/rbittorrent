@@ -1524,6 +1524,7 @@ pub async fn run_bep03_lifecycle<C, S>(
     local_dht_port: Option<u16>,
     dht_candidates: Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
     discovered_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
+    external_peer_batches: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
     verified_metadata: Option<Vec<u8>>,
     file: FileItem,
     shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
@@ -1615,6 +1616,13 @@ where
     let discovered_peer_forwarder = discovered_peers.map(|discovered| {
         tokio::spawn(forward_discovered_peers(
             discovered,
+            peer_batch_sender.clone(),
+            shutdown.subscribe(),
+        ))
+    });
+    let external_batch_forwarder = external_peer_batches.map(|batches| {
+        tokio::spawn(forward_peer_batches(
+            batches,
             peer_batch_sender.clone(),
             shutdown.subscribe(),
         ))
@@ -1867,6 +1875,9 @@ where
         }
     };
     if let Some(forwarder) = discovered_peer_forwarder {
+        forwarder.await??;
+    }
+    if let Some(forwarder) = external_batch_forwarder {
         forwarder.await??;
     }
     if let Some(reducer) = private_tracker_reducer {
@@ -2807,6 +2818,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             file,
             None,
             64,
@@ -2978,6 +2990,7 @@ mod tests {
             None,
             None,
             Some(dht_receiver),
+            None,
             None,
             file,
             None,
@@ -3169,6 +3182,7 @@ mod tests {
             None,
             info_hash,
             local_peer_id,
+            None,
             None,
             None,
             None,
