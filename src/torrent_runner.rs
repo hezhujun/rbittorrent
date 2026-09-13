@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,6 +128,7 @@ pub struct TorrentTaskInput {
     pub tracker_source_ips: Vec<std::net::IpAddr>,
     pub bootstrap_response: Option<TrackerResponse>,
     pub magnet_tracker_lifecycle: bool,
+    pub public_tracker_discovery: bool,
     pub static_peers: Vec<PeerInfo>,
     pub listener: SharedPeerListener,
     pub outbound_connector: OutboundPeerConnector,
@@ -224,6 +225,9 @@ fn deferred_magnet_tracker_response(
         TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval: DEFERRED_MAGNET_TRACKER_INTERVAL.as_secs() as i64,
             peers: peers.to_vec(),
+            complete: None,
+            incomplete: None,
+            downloaded: None,
             external_ip: None,
         })
     })
@@ -428,6 +432,9 @@ async fn request_v2_magnet_tracker_round<C: TrackerHttpClient>(
                         TrackerResponse::Success(TrackerResponseSuccessInfo {
                             interval: 1,
                             peers: Vec::new(),
+                            complete: None,
+                            incomplete: None,
+                            downloaded: None,
                             external_ip: None,
                         }),
                     ))
@@ -631,9 +638,8 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     let immediate_peer = concurrently_feed_initial_peer
         .then(|| peers.first().cloned())
         .flatten();
-    let immediate_peer_endpoint = immediate_peer
-        .as_ref()
-        .map(|peer| (peer.ip.clone(), peer.port));
+    let immediate_peer_record = immediate_peer.clone();
+    let immediate_lease = Arc::new(());
     let mut immediate_outbound_failures = Vec::new();
     let mut immediate_feed_error = None;
     let local_dht_port = (!private)
@@ -692,6 +698,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 })
             })
     };
+    let (pex_batches, mut pex_receiver) = tokio::sync::mpsc::channel(16);
+    if !private {
+        shared.lock().await.candidate_batches = Some(pex_batches);
+    }
     let (active_sessions, mut active_session_count) = tokio::sync::watch::channel(0);
     shared
         .lock()
@@ -873,6 +883,9 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                                             TrackerResponse::Success(TrackerResponseSuccessInfo {
                                                 interval: 1,
                                                 peers: Vec::new(),
+                                                complete: None,
+                                                incomplete: None,
+                                                downloaded: None,
                                                 external_ip: None,
                                             }),
                                         ))
@@ -975,7 +988,8 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 .await
                 .map_err(|error| error.to_string())
                 {
-                    Ok((handshake, session)) => {
+                    Ok((handshake, mut session)) => {
+                        session.set_endpoint_lease(Arc::clone(&immediate_lease));
                         immediate_ready_sender
                             .send((address, handshake, session))
                             .await
@@ -1065,7 +1079,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         .await;
         return Err(std::io::Error::other(error).into());
     }
-    let (mut selected_tracker, mut peers) = match initial_discovery_result {
+    let (mut selected_tracker, peers) = match initial_discovery_result {
         Ok(discovery) => discovery,
         Err(error) => {
             stop_sessions.send_replace(true);
@@ -1084,9 +1098,18 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             return Err(std::io::Error::other(error).into());
         }
     };
-    let mut seen_peers = immediate_peer_endpoint.into_iter().collect::<HashSet<_>>();
-    peers.retain(|peer| seen_peers.insert((peer.ip.clone(), peer.port)));
-    let mut peers = VecDeque::from(peers);
+    let mut candidates = crate::peer::candidates::PeerCandidatePool::new(4096);
+    for peer in peers {
+        candidates.insert(peer, tokio::time::Instant::now());
+    }
+    if let Some(peer) = immediate_peer_record {
+        candidates.hold_existing(
+            peer,
+            Arc::downgrade(&immediate_lease),
+            tokio::time::Instant::now(),
+        );
+    }
+    drop(immediate_lease);
     let mut outbound_failures = immediate_outbound_failures;
     let tex_trackers = started_trackers.iter().cloned().collect::<Vec<_>>();
     shared
@@ -1114,6 +1137,11 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     }
     let feed_sessions = async {
         let mut attempted_tex_trackers = HashSet::new();
+        let mut connections = tokio::task::JoinSet::new();
+        let slots = Arc::new(tokio::sync::Semaphore::new(20));
+        let mut wake = tokio::time::interval(Duration::from_secs(1));
+        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_refill = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let download_complete = {
                 let state = shared.lock().await;
@@ -1122,165 +1150,107 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             if download_complete {
                 break;
             }
-            if let Some(peer) = peers.pop_front() {
-                let address = match peer.ip.parse::<std::net::IpAddr>() {
-                    Ok(ip) if peer.port > 0 => std::net::SocketAddr::new(ip, peer.port),
-                    Ok(_) => {
-                        outbound_failures.push(OutboundPeerFailure {
-                            peer,
-                            error: "peer port must be non-zero".to_owned(),
-                        });
-                        continue;
-                    }
-                    Err(error) => {
-                        outbound_failures.push(OutboundPeerFailure {
-                            peer,
-                            error: format!("invalid peer IP address: {error}"),
-                        });
-                        continue;
-                    }
+            candidates.reap(tokio::time::Instant::now());
+            while connections.len() < 16 && candidates.has_ready(tokio::time::Instant::now()) {
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    break;
                 };
-                let verified = shared.lock().await.advertised_pieces();
-                let config = V2PeerDownloadConfig {
-                    wire_info_hash: identity.wire_info_hash(),
-                    local_peer_id,
-                    expected_peer_id: peer.peer_id,
-                    connection_timeout,
-                    handshake_timeout,
-                    message_timeout,
-                    max_message_length,
+                let Some((peer, lease)) = candidates.take_ready(tokio::time::Instant::now()) else {
+                    break;
                 };
-                let outbound = connect_v2_peer_session(
-                    connector,
-                    address,
-                    config,
-                    listen_port,
-                    local_dht_port,
-                    &verified,
-                    allow_pex,
-                );
-                let outbound = async move { outbound.await.map_err(|error| error.to_string()) };
-                tokio::pin!(outbound);
-                let routed = if let Some(receiver) = routed_inbound.as_deref_mut() {
-                    tokio::select! {
-                        result = &mut outbound => {
-                            match result {
-                                Ok((handshake, session)) => {
-                                    ready_sender.send((address, handshake, session)).await
-                                        .map_err(|_| "v2 ready session receiver is closed")?;
-                                    active_session_count.wait_for(|count| *count > 0).await
-                                        .map_err(|_| "v2 active session counter is closed")?;
-                                }
-                                Err(error) => outbound_failures.push(OutboundPeerFailure {
-                                    peer: peer.clone(),
-                                    error,
-                                }),
-                            }
-                            None
-                        }
-                        routed = receiver.recv() => routed,
-                    }
-                } else {
-                    match outbound.await {
-                        Ok((handshake, session)) => {
-                            ready_sender
-                                .send((address, handshake, session))
-                                .await
-                                .map_err(|_| "v2 ready session receiver is closed")?;
-                            active_session_count
-                                .wait_for(|count| *count > 0)
-                                .await
-                                .map_err(|_| "v2 active session counter is closed")?;
-                        }
-                        Err(error) => outbound_failures.push(OutboundPeerFailure {
-                            peer: peer.clone(),
-                            error,
-                        }),
-                    }
-                    None
-                };
-                if let Some(routed) = routed {
-                    peers.push_front(peer);
-                    let inbound_peer = PeerInfo {
-                        peer_id: Some(routed.handshake.peer_id),
-                        ip: routed.remote_address.ip().to_string(),
-                        port: routed.remote_address.port(),
-                    };
+                let connector = connector.clone();
+                let shared = Arc::clone(&shared);
+                let sender = ready_sender.clone();
+                let generation = shared.lock().await.tracker_generation;
+                connections.spawn(async move {
                     let verified = shared.lock().await.advertised_pieces();
-                    match prepare_routed_v2_peer_session(
-                        routed,
-                        V2PeerDownloadConfig {
-                            expected_peer_id: inbound_peer.peer_id,
-                            ..config
-                        },
+                    let config = V2PeerDownloadConfig {
+                        wire_info_hash: identity.wire_info_hash(),
+                        local_peer_id,
+                        expected_peer_id: peer.peer_id,
+                        connection_timeout,
+                        handshake_timeout,
+                        message_timeout,
+                        max_message_length,
+                    };
+                    let result = crate::peer::session::connect_v2_peer_endpoint(
+                        &connector,
+                        &peer,
+                        config,
                         listen_port,
                         local_dht_port,
                         &verified,
                         allow_pex,
                     )
                     .await
-                    .map_err(|error| error.to_string())
-                    {
-                        Ok((address, handshake, session)) => {
-                            ready_sender
+                    .map_err(|error| error.to_string());
+                    let result = match result {
+                        Ok((address, handshake, mut session)) => {
+                            if private {
+                                if shared.lock().await.tracker_generation != generation {
+                                    return (
+                                        peer,
+                                        Err("private tracker scope changed during connection"
+                                            .into()),
+                                    );
+                                }
+                                session.set_tracker_generation(generation);
+                            }
+                            session.set_endpoint_lease(lease);
+                            session.set_admission_permit(permit);
+                            sender
                                 .send((address, handshake, session))
                                 .await
-                                .map_err(|_| "v2 ready session receiver is closed")?;
-                            active_session_count
-                                .wait_for(|count| *count > 0)
-                                .await
-                                .map_err(|_| "v2 active session counter is closed")?;
+                                .map_err(|_| "v2 ready session receiver is closed".to_string())
                         }
-                        Err(error) => outbound_failures.push(OutboundPeerFailure {
-                            peer: inbound_peer,
-                            error,
-                        }),
-                    }
-                }
-                continue;
+                        Err(error) => Err(error),
+                    };
+                    (peer, result)
+                });
             }
-
-            if *active_session_count.borrow() > 0 {
-                if let Some(receiver) = routed_inbound.as_deref_mut() {
-                    tokio::select! {
-                        _ = active_session_count.changed() => {}
-                        routed = receiver.recv() => {
-                            if let Some(routed) = routed {
-                                let inbound_peer = PeerInfo {
-                                    peer_id: Some(routed.handshake.peer_id),
-                                    ip: routed.remote_address.ip().to_string(),
-                                    port: routed.remote_address.port(),
-                                };
-                                let verified = shared.lock().await.advertised_pieces();
-                                let config = V2PeerDownloadConfig {
-                                    wire_info_hash: identity.wire_info_hash(),
-                                    local_peer_id,
-                                    expected_peer_id: inbound_peer.peer_id,
-                                    connection_timeout,
-                                    handshake_timeout,
-                                    message_timeout,
-                                    max_message_length,
-                                };
-                                match prepare_routed_v2_peer_session(
-                                    routed, config, listen_port, local_dht_port, &verified, allow_pex,
-                                ).await.map_err(|error| error.to_string()) {
-                                    Ok((address, handshake, session)) => ready_sender
-                                        .send((address, handshake, session)).await
-                                        .map_err(|_| "v2 ready session receiver is closed")?,
-                                    Err(error) => outbound_failures.push(OutboundPeerFailure {
-                                        peer: inbound_peer,
-                                        error,
-                                    }),
+            if tokio::time::Instant::now() < next_refill {
+                tokio::select! {
+                    _ = wake.tick() => {}
+                    Some(batch) = pex_receiver.recv(), if !private => {
+                        for peer in batch { candidates.insert(peer, tokio::time::Instant::now()); }
+                    }
+                    _ = active_session_count.changed() => {}
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(result) = result {
+                            match result {
+                                Ok((peer, Ok(()))) => candidates.succeeded(&peer),
+                                Ok((peer, Err(error))) => {
+                                    candidates.failed(&peer, tokio::time::Instant::now());
+                                    if outbound_failures.len() < 4096 {
+                                        outbound_failures.push(OutboundPeerFailure { peer, error });
+                                    }
                                 }
+                                Err(error) => tracing::warn!(%error, "v2 connection task failed"),
                             }
                         }
                     }
-                } else {
-                    let _ = active_session_count.changed().await;
+                    routed = async { routed_inbound.as_deref_mut().unwrap().recv().await }, if routed_inbound.is_some() => {
+                        if let Some(routed) = routed {
+                            let verified = shared.lock().await.advertised_pieces();
+                            let config = V2PeerDownloadConfig {
+                                wire_info_hash: identity.wire_info_hash(), local_peer_id,
+                                expected_peer_id: Some(routed.handshake.peer_id), connection_timeout,
+                                handshake_timeout, message_timeout, max_message_length,
+                            };
+                            match prepare_routed_v2_peer_session(routed, config, listen_port, local_dht_port, &verified, allow_pex)
+                                .await.map_err(|error| error.to_string()) {
+                                Ok((address, handshake, mut session)) => {
+                                    if private { session.set_tracker_generation(shared.lock().await.tracker_generation); }
+                                    ready_sender.send((address, handshake, session)).await.map_err(|_| "v2 ready session receiver is closed")?;
+                                }
+                                Err(error) => tracing::debug!(%error, "v2 inbound handshake failed"),
+                            }
+                        } else { routed_inbound = None; }
+                    }
                 }
                 continue;
             }
-
+            next_refill = tokio::time::Instant::now() + Duration::from_secs(30);
             let (uploaded, downloaded, left, partial_seed) = {
                 let shared = shared.lock().await;
                 (
@@ -1301,6 +1271,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 event: None,
             };
             refill_request.mark_partial_seed(partial_seed);
+            let previous_tracker = selected_tracker.clone();
             let mut refill = Vec::new();
             let tex_candidates = shared.lock().await.tex_candidates();
             attempted_tex_trackers.retain(|candidate| tex_candidates.contains(candidate));
@@ -1309,6 +1280,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 .find(|candidate| attempted_tex_trackers.insert(candidate.clone()))
             {
                 let mut tiers = [vec![candidate.clone()]];
+                tracker.telemetry().set_source(
+                    &candidate,
+                    crate::tracker::tracker_manager::TrackerTelemetrySource::Tex,
+                );
                 let mut tex_started = HashSet::new();
                 match tracker
                     .request_tiers(&mut tiers, &refill_request, &mut tex_started)
@@ -1470,59 +1445,27 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                     Err(error) => tracing::warn!(%error, "v2 DHT refill failed"),
                 }
             }
-            refill.retain(|candidate| seen_peers.insert((candidate.ip.clone(), candidate.port)));
-            peers.extend(refill);
-            if peers.is_empty() {
-                if let Some(receiver) = routed_inbound.as_deref_mut() {
-                    match tokio::time::timeout(Duration::from_secs(30), receiver.recv()).await {
-                        Ok(Some(routed)) => {
-                            let inbound_peer = PeerInfo {
-                                peer_id: Some(routed.handshake.peer_id),
-                                ip: routed.remote_address.ip().to_string(),
-                                port: routed.remote_address.port(),
-                            };
-                            let verified = shared.lock().await.advertised_pieces();
-                            let config = V2PeerDownloadConfig {
-                                wire_info_hash: identity.wire_info_hash(),
-                                local_peer_id,
-                                expected_peer_id: inbound_peer.peer_id,
-                                connection_timeout,
-                                handshake_timeout,
-                                message_timeout,
-                                max_message_length,
-                            };
-                            match prepare_routed_v2_peer_session(
-                                routed,
-                                config,
-                                listen_port,
-                                local_dht_port,
-                                &verified,
-                                allow_pex,
-                            )
+            if private && previous_tracker != selected_tracker {
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                shared.lock().await.tracker_generation += 1;
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while *active_session_count.borrow() > 0 {
+                        active_session_count
+                            .changed()
                             .await
-                            .map_err(|error| error.to_string())
-                            {
-                                Ok((address, handshake, session)) => {
-                                    ready_sender
-                                        .send((address, handshake, session))
-                                        .await
-                                        .map_err(|_| "v2 ready session receiver is closed")?;
-                                    active_session_count
-                                        .wait_for(|count| *count > 0)
-                                        .await
-                                        .map_err(|_| "v2 active session counter is closed")?;
-                                }
-                                Err(error) => outbound_failures.push(OutboundPeerFailure {
-                                    peer: inbound_peer,
-                                    error,
-                                }),
-                            }
-                            continue;
-                        }
-                        _ => break,
+                            .map_err(|_| "v2 active session counter is closed")?;
                     }
-                }
-                break;
+                    Ok::<(), &str>(())
+                })
+                .await
+                .map_err(|_| "private v2 sessions did not leave the old tracker scope")??;
+                candidates.retain(|_| false);
+            }
+            // A failed/empty refresh within the same tracker scope must not
+            // erase retry candidates. Only a scope switch retires the old pool.
+            for peer in refill {
+                candidates.insert(peer, tokio::time::Instant::now());
             }
         }
         Ok::<_, Box<dyn Error>>((selected_tracker, outbound_failures))
@@ -2010,6 +1953,9 @@ async fn prepare_v2_magnet_with_connector_inner<C: TrackerHttpClient>(
                         TrackerResponse::Success(TrackerResponseSuccessInfo {
                             interval: 1,
                             peers: Vec::new(),
+                            complete: None,
+                            incomplete: None,
+                            downloaded: None,
                             external_ip: None,
                         }),
                     ));
@@ -3267,6 +3213,7 @@ async fn prepare_torrent_with_discovery(
             tracker_source_ips,
             bootstrap_response,
             magnet_tracker_lifecycle,
+            public_tracker_discovery: false,
             static_peers,
             listener,
             outbound_connector,
@@ -3369,7 +3316,27 @@ pub async fn run_torrent_task(
     ) {
         (Some(response), _) => (input.selected_tracker.take(), Some(response)),
         (None, true) => {
-            let announce = if input.tracker_source_ips.is_empty() {
+            let announce = if input.public_tracker_discovery && input.tracker_source_ips.is_empty()
+            {
+                input
+                    .tracker
+                    .request_public_tiers_for_peers(
+                        &mut input.tracker_tiers,
+                        &tracker_request,
+                        &mut input.started_trackers,
+                    )
+                    .await
+            } else if input.public_tracker_discovery {
+                input
+                    .tracker
+                    .request_public_tiers_for_peers_from_sources(
+                        &mut input.tracker_tiers,
+                        &input.tracker_source_ips,
+                        &tracker_request,
+                        &mut input.started_trackers,
+                    )
+                    .await
+            } else if input.tracker_source_ips.is_empty() {
                 input
                     .tracker
                     .request_tiers(
@@ -3441,6 +3408,7 @@ pub async fn run_torrent_task(
                 &tracker_request,
                 selected_tracker,
                 input.magnet_tracker_lifecycle,
+                input.public_tracker_discovery,
                 initial_response,
                 input.listener.listener(),
                 Some(&mut input.routed_inbound),
@@ -4234,7 +4202,8 @@ mod tests {
         let task = tokio::spawn(async move {
             for _ in 0..2 {
                 let Ok(Ok((mut stream, _))) =
-                    tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+                    // Keep the fixture alive through the bounded uTP retry window.
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
                 else {
                     break;
                 };
@@ -4683,7 +4652,7 @@ mod tests {
         );
 
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(12),
             prepare_torrent(source, directory.path().join("download")),
         )
         .await
@@ -6937,6 +6906,7 @@ mod tests {
                     interval: 60,
                     peers: Vec::new(),
                     external_ip: None,
+                    ..Default::default()
                 }),
             )),
             magnet_tracker_bootstrap: false,
@@ -7151,6 +7121,7 @@ mod tests {
                     interval: 60,
                     peers: vec![tracker_peer],
                     external_ip: None,
+                    ..Default::default()
                 }),
             )),
             magnet_tracker_bootstrap: false,
@@ -7210,6 +7181,117 @@ mod tests {
                 .unwrap(),
             piece
         );
+    }
+
+    #[tokio::test]
+    async fn v2_refills_while_a_peer_keeps_connection_open_without_blocks() {
+        use crate::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
+        use crate::peer::{handshake::Handshake, message::PeerMessage};
+        let directory = tempfile::tempdir().unwrap();
+        let full_hash = [0x61; 32];
+        let wire_hash = Metainfo::truncate_v2_info_hash(full_hash);
+        let metainfo = MetainfoV2 {
+            announce: "http://tracker.example/announce".into(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "stall".into(),
+                piece_length: 16384,
+                files: vec![MetainfoV2File {
+                    path: vec!["stall.bin".into()],
+                    length: 1,
+                    pieces_root: calculate_v2_file_root(b"x"),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let file = V2FileItem::new(metainfo, full_hash, directory.path().to_path_buf()).unwrap();
+        let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
+            V2FileManager::new(file.clone()),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            let mut handshake = Handshake {
+                reserved: [0; 8],
+                info_hash: wire_hash,
+                peer_id: [5; 20],
+            };
+            handshake.enable_v2();
+            handshake.write_to(&mut stream).await.unwrap();
+            let _ = PeerMessage::read_from(&mut stream, 1024).await.unwrap();
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut stream)
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let urls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tracker = TrackerManager::with_client(V2MockTrackerClient {
+            response: b"d8:intervali60e5:peers0:e".to_vec(),
+            urls: urls.clone(),
+        });
+        let prepared = PreparedV2Torrent {
+            identity: TorrentIdentity::V2(full_hash),
+            file_manager: V2FileManager::new(file),
+            tracker_tiers: vec![vec!["http://tracker.example/announce".into()]],
+            verified_metadata: Vec::new(),
+            initial_peers: vec![PeerInfo {
+                ip: address.ip().to_string(),
+                port: address.port(),
+                peer_id: None,
+            }],
+            started_trackers: HashSet::new(),
+            bootstrap_tracker: None,
+            magnet_tracker_bootstrap: false,
+        };
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let driver = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while shared.lock().await.active_peer_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while urls.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("an active but nonproductive session must not suppress refill");
+            assert_eq!(shared.lock().await.active_peer_count(), 1);
+            stop.send_replace(true);
+        };
+        let connector = OutboundPeerConnector::tcp_only();
+        let runner = run_prepared_v2_torrent_with_shared_state(
+            prepared,
+            shared.clone(),
+            shutdown,
+            false,
+            &tracker,
+            None,
+            None,
+            &connector,
+            [4; 20],
+            6882,
+            &[],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+            1024,
+        );
+        let (result, ()) = tokio::join!(runner, driver);
+        assert!(result.is_ok());
+        remote.abort();
+        let _ = remote.await;
     }
 
     #[tokio::test]
@@ -7280,6 +7362,9 @@ mod tests {
                     info_hash: wire_hash,
                     peer_id: remote_peer_id,
                 };
+                // Both TCP handshakes must be in flight before either can
+                // complete: this tests connector concurrency, not only sessions.
+                barrier.wait().await;
                 response.enable_v2();
                 response.write_to(&mut stream).await.unwrap();
                 assert_eq!(

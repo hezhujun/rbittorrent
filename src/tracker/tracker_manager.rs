@@ -60,6 +60,206 @@ enum TrackerCandidateFailure {
     Request(String),
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TrackerTelemetrySource {
+    Torrent,
+    Public,
+    Tex,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TrackerTelemetryStatus {
+    NotContacted,
+    Updating,
+    Working,
+    Empty,
+    CoolingDown,
+    Rejected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TrackerTelemetryEntry {
+    pub url: String,
+    pub source: TrackerTelemetrySource,
+    pub tier: Option<usize>,
+    pub status: TrackerTelemetryStatus,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub downloaded: Option<u32>,
+    pub returned_peers: Option<usize>,
+    pub next_announce_at: Option<u64>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct TrackerTelemetry {
+    entries: Arc<std::sync::Mutex<std::collections::BTreeMap<String, TrackerTelemetryEntry>>>,
+    discovery: Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, bool>>>,
+    attempts: Arc<std::sync::Mutex<HashMap<String, Arc<()>>>>,
+}
+
+struct TrackerAttemptGuard {
+    telemetry: TrackerTelemetry,
+    tracker: String,
+    previous: TrackerTelemetryStatus,
+    token: Arc<()>,
+}
+
+impl Drop for TrackerAttemptGuard {
+    fn drop(&mut self) {
+        let mut attempts = self
+            .telemetry
+            .attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !attempts
+            .get(&self.tracker)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            return;
+        }
+        attempts.remove(&self.tracker);
+        self.telemetry.update(&self.tracker, |entry| {
+            if entry.status == TrackerTelemetryStatus::Updating {
+                entry.status = self.previous;
+                entry.message =
+                    Some("Tracker request cancelled or round budget expired".to_owned());
+            }
+        });
+    }
+}
+
+impl TrackerTelemetry {
+    pub fn configure(&self, tiers: &[Vec<String>], public_trackers: &HashSet<String>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        for (tier, trackers) in tiers.iter().enumerate() {
+            for tracker in trackers {
+                let source = if public_trackers.contains(tracker) {
+                    TrackerTelemetrySource::Public
+                } else {
+                    TrackerTelemetrySource::Torrent
+                };
+                let entry =
+                    entries
+                        .entry(tracker.clone())
+                        .or_insert_with(|| TrackerTelemetryEntry {
+                            url: tracker.clone(),
+                            source,
+                            tier: Some(tier),
+                            status: TrackerTelemetryStatus::NotContacted,
+                            seeders: None,
+                            leechers: None,
+                            downloaded: None,
+                            returned_peers: None,
+                            next_announce_at: None,
+                            message: None,
+                        });
+                entry.source = source;
+                entry.tier = Some(tier);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<TrackerTelemetryEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_source(&self, tracker: &str, source: TrackerTelemetrySource) {
+        self.update(tracker, |entry| entry.source = source);
+    }
+
+    pub fn configure_discovery(&self, dht: bool, pex: bool, lsd: bool, tex: bool) {
+        *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
+            std::collections::BTreeMap::from([
+                ("dht", dht),
+                ("pex", pex),
+                ("lsd", lsd),
+                ("tex", tex),
+            ]);
+    }
+
+    pub fn discovery_snapshot(&self) -> Vec<(&'static str, bool)> {
+        self.discovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(source, enabled)| (*source, *enabled))
+            .collect()
+    }
+
+    fn update(&self, tracker: &str, update: impl FnOnce(&mut TrackerTelemetryEntry)) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = entries
+            .entry(tracker.to_owned())
+            .or_insert_with(|| TrackerTelemetryEntry {
+                url: tracker.to_owned(),
+                source: TrackerTelemetrySource::Torrent,
+                tier: None,
+                status: TrackerTelemetryStatus::NotContacted,
+                seeders: None,
+                leechers: None,
+                downloaded: None,
+                returned_peers: None,
+                next_announce_at: None,
+                message: None,
+            });
+        update(entry);
+    }
+
+    fn updating(&self, tracker: &str) {
+        self.update(tracker, |entry| {
+            entry.status = TrackerTelemetryStatus::Updating;
+            entry.message = None;
+        });
+    }
+
+    fn cooling_down(&self, tracker: &str) {
+        self.update(tracker, |entry| {
+            entry.status = TrackerTelemetryStatus::CoolingDown
+        });
+    }
+
+    fn success(&self, tracker: &str, success: &TrackerResponseSuccessInfo) {
+        let now = unix_timestamp_now();
+        self.update(tracker, |entry| {
+            entry.status = if success.peers.iter().any(tracker_peer_is_usable) {
+                TrackerTelemetryStatus::Working
+            } else {
+                TrackerTelemetryStatus::Empty
+            };
+            entry.seeders = success.complete;
+            entry.leechers = success.incomplete;
+            entry.downloaded = success.downloaded;
+            entry.returned_peers = Some(success.peers.len());
+            entry.next_announce_at = u64::try_from(success.interval)
+                .ok()
+                .map(|interval| now.saturating_add(interval));
+            entry.message = None;
+        });
+    }
+
+    fn failure(&self, tracker: &str, status: TrackerTelemetryStatus, message: String) {
+        self.update(tracker, |entry| {
+            entry.status = status;
+            entry.message = Some(message);
+        });
+    }
+}
+
+fn unix_timestamp_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[derive(Debug)]
 struct MagnetTrackerCandidate {
     order: usize,
@@ -262,10 +462,16 @@ fn merge_source_bound_results(
     let mut known_peers = HashSet::new();
     let mut external_ip = None;
     let mut conflicting_external_ip = false;
+    let mut complete = None;
+    let mut incomplete = None;
+    let mut downloaded = None;
     let mut errors = Vec::new();
     for (source_ip, response) in results {
         match response {
             Ok(TrackerResponse::Success(success)) => {
+                complete = max_optional_count(complete, success.complete);
+                incomplete = max_optional_count(incomplete, success.incomplete);
+                downloaded = max_optional_count(downloaded, success.downloaded);
                 interval = Some(interval.map_or(success.interval, |current: i64| {
                     current.min(success.interval)
                 }));
@@ -294,6 +500,9 @@ fn merge_source_bound_results(
         Some(interval) => Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval,
             peers,
+            complete,
+            incomplete,
+            downloaded,
             external_ip: (!conflicting_external_ip).then_some(external_ip).flatten(),
         })),
         None => Err(if errors.is_empty() {
@@ -301,6 +510,13 @@ fn merge_source_bound_results(
         } else {
             errors.join("; ").into()
         }),
+    }
+}
+
+fn max_optional_count(left: Option<u32>, right: Option<u32>) -> Option<u32> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (left, right) => left.or(right),
     }
 }
 
@@ -414,6 +630,7 @@ pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
         AsyncMutex<Option<tokio::sync::mpsc::Receiver<NegotiatedWebTorrentPeer>>>,
     webtorrent_tasks:
         std::sync::Mutex<HashMap<(TrackerSessionKey, String), tokio::task::JoinHandle<()>>>,
+    telemetry: TrackerTelemetry,
 }
 
 impl TrackerManager<ReqwestTrackerHttpClient> {
@@ -440,6 +657,7 @@ impl TrackerManager<ReqwestTrackerHttpClient> {
             webtorrent_session_sender,
             webtorrent_session_receiver: AsyncMutex::new(Some(webtorrent_session_receiver)),
             webtorrent_tasks: std::sync::Mutex::new(HashMap::new()),
+            telemetry: TrackerTelemetry::default(),
         }
     }
 }
@@ -451,6 +669,10 @@ impl Default for TrackerManager<ReqwestTrackerHttpClient> {
 }
 
 impl<C: TrackerHttpClient> TrackerManager<C> {
+    pub fn telemetry(&self) -> TrackerTelemetry {
+        self.telemetry.clone()
+    }
+
     pub fn with_client(http_client: C) -> Self {
         let announce_key = rand::random();
         let (webtorrent_session_sender, webtorrent_session_receiver) =
@@ -472,6 +694,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             webtorrent_session_sender,
             webtorrent_session_receiver: AsyncMutex::new(Some(webtorrent_session_receiver)),
             webtorrent_tasks: std::sync::Mutex::new(HashMap::new()),
+            telemetry: TrackerTelemetry::default(),
         }
     }
 
@@ -709,7 +932,8 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             match parsed {
                 crate::tracker::webtorrent::WebTorrentTrackerMessage::Interval {
                     interval_seconds,
-                    ..
+                    complete,
+                    incomplete,
                 } => {
                     if wants_peers {
                         let sender = self.webtorrent_session_sender.clone();
@@ -743,6 +967,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     return Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                         interval: i64::try_from(interval_seconds)?,
                         peers: Vec::new(),
+                        complete: complete.and_then(|count| u32::try_from(count).ok()),
+                        incomplete: incomplete.and_then(|count| u32::try_from(count).ok()),
+                        downloaded: None,
                         external_ip: None,
                     }));
                 }
@@ -920,6 +1147,127 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         .await
     }
 
+    /// Collects public discovery candidates without treating an address as proof
+    /// of connectivity. Network concurrency and the returned peer set are bounded.
+    pub async fn request_public_tiers_for_peers(
+        &self,
+        tiers: &mut [Vec<String>],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        Box::pin(self.request_public_peer_round(tiers, request, started_trackers, None)).await
+    }
+
+    pub async fn request_public_tiers_for_peers_from_sources(
+        &self,
+        tiers: &mut [Vec<String>],
+        source_ips: &[IpAddr],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+    ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        Box::pin(self.request_public_peer_round(tiers, request, started_trackers, Some(source_ips)))
+            .await
+    }
+
+    async fn request_public_peer_round(
+        &self,
+        tiers: &mut [Vec<String>],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+        source_ips: Option<&[IpAddr]>,
+    ) -> Result<(String, TrackerResponse), Box<dyn Error>> {
+        const MAX_PEERS: usize = 4096;
+        // Leave room for callers' 20-second cancellation boundary so completed
+        // responses survive a round containing endpoints that never respond.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(19);
+        let mut seen = HashSet::new();
+        let candidates = tiers
+            .iter()
+            .enumerate()
+            .flat_map(|(tier_index, tier)| {
+                tier.iter()
+                    .enumerate()
+                    .map(move |(tracker_index, tracker)| {
+                        (tier_index, tracker_index, tracker.clone())
+                    })
+            })
+            .filter(|(_, _, tracker)| seen.insert(tracker.clone()))
+            .enumerate()
+            .map(
+                |(order, (tier_index, tracker_index, tracker))| MagnetTrackerCandidate {
+                    order,
+                    tier_index,
+                    tracker_index,
+                    tracker,
+                },
+            )
+            .collect::<Vec<_>>();
+        let mut candidates = candidates.into_iter();
+        let mut in_flight = FuturesUnordered::new();
+        for candidate in candidates.by_ref().take(MAGNET_TRACKER_MAX_IN_FLIGHT) {
+            let started = started_trackers.contains(&candidate.tracker);
+            in_flight.push(
+                self.request_magnet_tracker_candidate(candidate, request, started, source_ips),
+            );
+        }
+        let mut merged: Option<(String, TrackerResponseSuccessInfo)> = None;
+        let mut endpoints = HashSet::new();
+        let mut last_error = None;
+        while let Ok(Some(attempt)) = tokio::time::timeout_at(deadline, in_flight.next()).await {
+            match attempt {
+                MagnetTrackerAttempt::Success {
+                    candidate,
+                    mut success,
+                    started,
+                } => {
+                    if started {
+                        started_trackers.insert(candidate.tracker.clone());
+                    }
+                    success.peers.retain(|peer| {
+                        tracker_peer_is_usable(peer)
+                            && peer.peer_id != Some(request.peer_id)
+                            && !(peer.port == request.port
+                                && success
+                                    .external_ip
+                                    .is_some_and(|ip| peer.ip.parse::<IpAddr>() == Ok(ip)))
+                            && endpoints.len() < MAX_PEERS
+                            && endpoints.insert((peer.ip.clone(), peer.port))
+                    });
+                    if let Some((selected, previous)) = &mut merged {
+                        if previous.peers.is_empty() && !success.peers.is_empty() {
+                            *selected = candidate.tracker;
+                        }
+                        previous.peers.extend(success.peers);
+                        // Counts belong to individual trackers, not the union.
+                        previous.complete = None;
+                        previous.incomplete = None;
+                        previous.downloaded = None;
+                        if previous.external_ip != success.external_ip {
+                            previous.external_ip = None;
+                        }
+                        previous.interval = previous.interval.max(success.interval);
+                    } else {
+                        merged = Some((candidate.tracker, success));
+                    }
+                }
+                MagnetTrackerAttempt::Failure { error, .. } => last_error = Some(error),
+            }
+            if let Some(candidate) = candidates.next() {
+                let started = started_trackers.contains(&candidate.tracker);
+                in_flight.push(
+                    self.request_magnet_tracker_candidate(candidate, request, started, source_ips),
+                );
+            }
+        }
+        merged
+            .map(|(tracker, success)| (tracker, TrackerResponse::Success(success)))
+            .ok_or_else(|| {
+                last_error
+                    .unwrap_or_else(|| "public tracker round returned no response".to_owned())
+                    .into()
+            })
+    }
+
     async fn request_magnet_periodic_tiers(
         &self,
         tiers: &mut [Vec<String>],
@@ -1026,6 +1374,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let trackers = self.local_trackers.lock().await.clone();
         let mut successes = Vec::new();
         for tracker in trackers {
+            self.telemetry.update(&tracker, |entry| {
+                entry.source = TrackerTelemetrySource::Local;
+                entry.tier = None;
+            });
+            self.telemetry.updating(&tracker);
             let mut local_request = request.clone();
             if matches!(
                 request.event,
@@ -1048,10 +1401,24 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             };
             match successful_tracker_response(response) {
                 Ok(success) => {
+                    self.telemetry.success(&tracker, &success);
                     self.register_started_tracker(&local_request, source_ips, &tracker);
                     successes.push((tracker, success));
                 }
-                Err(_) => {
+                Err(error) => {
+                    let (status, message) = match error {
+                        TrackerCandidateFailure::Rejected(message) => {
+                            (TrackerTelemetryStatus::Rejected, message)
+                        }
+                        TrackerCandidateFailure::Request(message) => {
+                            (TrackerTelemetryStatus::Failed, message)
+                        }
+                    };
+                    self.telemetry.failure(
+                        &tracker,
+                        status,
+                        redact_tracker_error_text(&message, &tracker),
+                    );
                     tracing::debug!(tracker = %redact_tracker_url(&tracker), "local tracker announce failed")
                 }
             }
@@ -1123,11 +1490,13 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 let tracker = tier[tracker_index].clone();
                 let tracker_label = redact_tracker_url(&tracker);
                 if !self.tracker_is_retryable(&tracker).await {
+                    self.telemetry.cooling_down(&tracker);
                     last_error = Some(format!(
                         "tracker {tracker_label} is waiting for health retry"
                     ));
                     continue;
                 }
+                self.telemetry.updating(&tracker);
                 let mut candidate_request = request.clone();
                 if matches!(
                     request.event,
@@ -1171,6 +1540,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     Ok(success) => success,
                     Err(TrackerCandidateFailure::Rejected(reason)) => {
                         let reason = redact_tracker_error_text(&reason, &tracker);
+                        self.telemetry.failure(
+                            &tracker,
+                            TrackerTelemetryStatus::Rejected,
+                            reason.clone(),
+                        );
                         tracing::warn!(
                             tracker = %tracker_label,
                             %reason,
@@ -1183,6 +1557,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     }
                     Err(TrackerCandidateFailure::Request(error)) => {
                         let error = redact_tracker_error_text(&error, &tracker);
+                        self.telemetry.failure(
+                            &tracker,
+                            TrackerTelemetryStatus::Failed,
+                            error.clone(),
+                        );
                         tracing::warn!(
                             tracker = %tracker_label,
                             %error,
@@ -1196,6 +1575,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         continue;
                     }
                 };
+                self.telemetry.success(&tracker, &success);
                 if matches!(
                     candidate_request.event,
                     Some(TrackerAnnouncementEvent::Started | TrackerAnnouncementEvent::Paused)
@@ -1409,11 +1789,35 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
     ) -> MagnetTrackerAttempt {
         let tracker_label = redact_tracker_url(&candidate.tracker);
         if !self.tracker_is_retryable(&candidate.tracker).await {
+            self.telemetry.cooling_down(&candidate.tracker);
             return MagnetTrackerAttempt::Failure {
                 order: candidate.order,
                 error: format!("tracker {tracker_label} is waiting for health retry"),
             };
         }
+        let previous = self
+            .telemetry
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.url == candidate.tracker)
+            .map(|entry| entry.status)
+            .filter(|status| *status != TrackerTelemetryStatus::Updating)
+            .unwrap_or(TrackerTelemetryStatus::NotContacted);
+        let _attempt = TrackerAttemptGuard {
+            telemetry: self.telemetry.clone(),
+            tracker: candidate.tracker.clone(),
+            previous,
+            token: {
+                let token = Arc::new(());
+                self.telemetry
+                    .attempts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(candidate.tracker.clone(), token.clone());
+                token
+            },
+        };
+        self.telemetry.updating(&candidate.tracker);
 
         let mut candidate_request = request.clone();
         if matches!(
@@ -1472,6 +1876,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             Ok(success) => success,
             Err(TrackerCandidateFailure::Rejected(reason)) => {
                 let reason = redact_tracker_error_text(&reason, &candidate.tracker);
+                self.telemetry.failure(
+                    &candidate.tracker,
+                    TrackerTelemetryStatus::Rejected,
+                    reason.clone(),
+                );
                 tracing::warn!(
                     tracker = %tracker_label,
                     %reason,
@@ -1484,6 +1893,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             }
             Err(TrackerCandidateFailure::Request(error)) => {
                 let error = redact_tracker_error_text(&error, &candidate.tracker);
+                self.telemetry.failure(
+                    &candidate.tracker,
+                    TrackerTelemetryStatus::Failed,
+                    error.clone(),
+                );
                 tracing::warn!(
                     tracker = %tracker_label,
                     %error,
@@ -1499,6 +1913,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 return failure;
             }
         };
+        self.telemetry.success(&candidate.tracker, &success);
 
         let started = matches!(
             candidate_request.event,
@@ -1525,7 +1940,22 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let mut periodic_request = request.clone();
         periodic_request.event = (request.event == Some(TrackerAnnouncementEvent::Paused))
             .then_some(TrackerAnnouncementEvent::Paused);
-        self.request(tracker, &periodic_request).await
+        self.telemetry.updating(tracker);
+        let response = self.request(tracker, &periodic_request).await;
+        match &response {
+            Ok(TrackerResponse::Success(success)) => self.telemetry.success(tracker, success),
+            Ok(TrackerResponse::Failed(failure)) => self.telemetry.failure(
+                tracker,
+                TrackerTelemetryStatus::Rejected,
+                redact_tracker_error_text(&failure.fail_reason, tracker),
+            ),
+            Err(error) => self.telemetry.failure(
+                tracker,
+                TrackerTelemetryStatus::Failed,
+                redact_tracker_error_text(&error.to_string(), tracker),
+            ),
+        }
+        response
     }
 
     async fn request_event_to_started_trackers(
@@ -1591,6 +2021,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let requests = eligible_trackers.into_iter().map(|tracker| {
             let event_request = event_request.clone();
             async move {
+                self.telemetry.updating(&tracker);
                 let request_result = match source_ips {
                     Some(source_ips) => {
                         match tracker_protocol(&tracker).map_err(|error| error.to_string()) {
@@ -1620,12 +2051,18 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         for (tracker, response) in request_results {
             match response {
                 Ok(success) => {
+                    self.telemetry.success(&tracker, &success);
                     self.record_successful_lifecycle_tracker(&tracker).await;
                     first_success.get_or_insert((tracker, TrackerResponse::Success(success)));
                 }
                 Err(TrackerCandidateFailure::Rejected(reason)) => {
                     let tracker_label = redact_tracker_url(&tracker);
                     let reason = redact_tracker_error_text(&reason, &tracker);
+                    self.telemetry.failure(
+                        &tracker,
+                        TrackerTelemetryStatus::Rejected,
+                        reason.clone(),
+                    );
                     tracing::warn!(
                         tracker = %tracker_label,
                         %reason,
@@ -1640,6 +2077,8 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 Err(TrackerCandidateFailure::Request(error)) => {
                     let tracker_label = redact_tracker_url(&tracker);
                     let error = redact_tracker_error_text(&error, &tracker);
+                    self.telemetry
+                        .failure(&tracker, TrackerTelemetryStatus::Failed, error.clone());
                     tracing::warn!(
                         tracker = %tracker_label,
                         %error,
@@ -2838,6 +3277,11 @@ mod tests {
 
     struct OutOfOrderEmptyTrackerHttpClient;
 
+    struct DelayedPublicTrackerHttpClient {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        max_active: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
     struct FirstEmptyThenPendingTrackerHttpClient;
 
     struct WinnerThenBoundedFallbackTrackerHttpClient {
@@ -2854,6 +3298,37 @@ mod tests {
                 } else {
                     Ok(b"d8:intervali222e5:peers0:e".to_vec())
                 }
+            }
+        }
+    }
+
+    impl TrackerHttpClient for DelayedPublicTrackerHttpClient {
+        fn get(&self, url: Url) -> impl Future<Output = Result<Vec<u8>, Box<dyn Error>>> + Send {
+            let tracker_index = url
+                .host_str()
+                .and_then(|host| host.strip_prefix("tracker-"))
+                .and_then(|host| host.strip_suffix(".example"))
+                .and_then(|index| index.parse::<usize>().ok())
+                .unwrap();
+            let active = Arc::clone(&self.active);
+            let max_active = Arc::clone(&self.max_active);
+            async move {
+                let active_count = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(active_count, std::sync::atomic::Ordering::SeqCst);
+                let _active_request = ActiveTrackerRequest { active };
+                if tracker_index <= 16 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return Ok(b"d8:intervali60e5:peers0:e".to_vec());
+                }
+                if tracker_index == 18 {
+                    return Ok([
+                        b"d8:intervali60e5:peers6:".as_slice(),
+                        &[192, 0, 2, 18, 0x1a, 0xe1],
+                        b"e",
+                    ]
+                    .concat());
+                }
+                Ok(b"d8:intervali60e5:peers0:e".to_vec())
             }
         }
     }
@@ -3276,6 +3751,149 @@ mod tests {
             panic!("expected tracker success")
         };
         assert_eq!(success.peers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn public_tracker_discovery_skips_empty_success_and_bounds_parallelism() {
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = TrackerManager::with_client(DelayedPublicTrackerHttpClient {
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_active: Arc::clone(&max_active),
+        });
+        let mut tiers = vec![
+            (1..=32)
+                .map(|index| format!("http://tracker-{index}.example/announce"))
+                .collect(),
+        ];
+        let mut started = HashSet::new();
+        let began = tokio::time::Instant::now();
+
+        let (selected, response) = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.request_public_tiers_for_peers(
+                &mut tiers,
+                &magnet_started_request(),
+                &mut started,
+            ),
+        )
+        .await
+        .expect("public tracker discovery should not wait serially for empty responses")
+        .unwrap();
+
+        assert_eq!(selected, "http://tracker-18.example/announce");
+        assert!(matches!(
+            response,
+            TrackerResponse::Success(TrackerResponseSuccessInfo { peers, .. }) if !peers.is_empty()
+        ));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 16);
+    }
+
+    #[tokio::test]
+    async fn public_discovery_merges_later_tracker_peers_and_deduplicates() {
+        let response = |last| {
+            [
+                b"d8:intervali60e5:peers6:".as_slice(),
+                &[192, 0, 2, last, 0x1a, 0xe1],
+                b"e",
+            ]
+            .concat()
+        };
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+            responses: Mutex::new(VecDeque::from([
+                Ok(response(1)),
+                Ok(response(2)),
+                Ok(response(1)),
+            ])),
+            urls: Arc::clone(&urls),
+        });
+        let mut tiers = vec![vec![
+            "http://a.example/announce".into(),
+            "http://b.example/announce".into(),
+            "http://c.example/announce".into(),
+        ]];
+        let mut started = HashSet::new();
+        let (_, response) = manager
+            .request_public_tiers_for_peers(&mut tiers, &magnet_started_request(), &mut started)
+            .await
+            .unwrap();
+        let TrackerResponse::Success(success) = response else {
+            panic!("expected success")
+        };
+        assert_eq!(success.peers.len(), 2);
+        assert_eq!(urls.lock().unwrap().len(), 3);
+        assert_eq!(started.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn public_discovery_filters_exact_observed_self_but_keeps_other_nat_port() {
+        let response = [
+            b"d11:external ip4:".as_slice(),
+            &[192, 0, 2, 1],
+            b"8:intervali60e5:peers12:",
+            &[192, 0, 2, 1, 0x1a, 0xe1, 192, 0, 2, 1, 0x1a, 0xe2],
+            b"e",
+        ]
+        .concat();
+        let manager = TrackerManager::with_client(MockTrackerHttpClient { response });
+        let mut tiers = vec![vec!["http://a.example/announce".into()]];
+        let (_, response) = manager
+            .request_public_tiers_for_peers(
+                &mut tiers,
+                &magnet_started_request(),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        let TrackerResponse::Success(success) = response else {
+            panic!("expected success")
+        };
+        assert_eq!(success.peers.len(), 1);
+        assert_eq!(success.peers[0].port, 6882);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_tracker_round_clears_updating_state() {
+        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+        let mut tiers = vec![vec!["http://tracker-2.example/announce".into()]];
+        let request = magnet_started_request();
+        let mut started = HashSet::new();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started)
+            )
+            .await
+            .is_err()
+        );
+        let entries = manager.telemetry.snapshot();
+        assert_eq!(entries[0].status, TrackerTelemetryStatus::NotContacted);
+        assert!(entries[0].message.as_ref().unwrap().contains("cancelled"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_discovery_budget_keeps_completed_response_and_cancels_pending() {
+        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+        let mut tiers = indexed_tracker_tiers(256);
+        let began = tokio::time::Instant::now();
+        let (_, response) = manager
+            .request_public_tiers_for_peers(
+                &mut tiers,
+                &magnet_started_request(),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(response, TrackerResponse::Success(_)));
+        assert_eq!(began.elapsed(), Duration::from_secs(19));
+        assert!(
+            manager
+                .telemetry
+                .snapshot()
+                .iter()
+                .all(|entry| entry.status != TrackerTelemetryStatus::Updating)
+        );
     }
 
     #[tokio::test]
@@ -3825,6 +4443,7 @@ mod tests {
                 interval: 30,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             })
         );
     }
@@ -3895,6 +4514,7 @@ mod tests {
                     interval: 1800,
                     external_ip: None,
                     peers: vec![peer.clone()],
+                    ..Default::default()
                 })),
             },
             SourceBoundUdpTrackerResult {
@@ -3903,6 +4523,7 @@ mod tests {
                     interval: 900,
                     external_ip: None,
                     peers: vec![peer],
+                    ..Default::default()
                 })),
             },
             SourceBoundUdpTrackerResult {
@@ -3921,6 +4542,7 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                ..Default::default()
             })
         );
         assert!(merge_source_bound_udp_results(Vec::new()).is_err());
@@ -3933,6 +4555,7 @@ mod tests {
                 interval: 1800,
                 peers: Vec::new(),
                 external_ip,
+                ..Default::default()
             }))
         };
         let first_source = "192.0.2.1".parse().unwrap();
@@ -4014,6 +4637,7 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                ..Default::default()
             })
         );
         let requests = requests.lock().unwrap();
@@ -4114,6 +4738,9 @@ mod tests {
                 interval: 30,
                 external_ip: None,
                 peers: Vec::new(),
+                complete: Some(0),
+                incomplete: Some(0),
+                ..Default::default()
             })
         );
         mock_tracker.await.unwrap();
@@ -4255,6 +4882,7 @@ mod tests {
                     interval: 30,
                     external_ip: None,
                     peers: Vec::new(),
+                    ..Default::default()
                 }),
                 &TokioTrackerSleeper,
                 tokio::sync::watch::channel(TrackerTransferStats {
@@ -4339,6 +4967,9 @@ mod tests {
                 interval: 1800,
                 external_ip: None,
                 peers: Vec::new(),
+                complete: Some(0),
+                incomplete: Some(0),
+                ..Default::default()
             })
         );
         mock_tracker.await.unwrap();
@@ -4622,6 +5253,7 @@ mod tests {
                 interval: 120,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
 
         assert_eq!(
@@ -4646,6 +5278,7 @@ mod tests {
                     interval,
                     peers: Vec::new(),
                     external_ip: None,
+                    ..Default::default()
                 });
             assert_eq!(
                 next_announce_delay(&invalid).unwrap_err().to_string(),
@@ -4684,6 +5317,7 @@ mod tests {
                 interval,
                 peers: Vec::new(),
                 external_ip: None,
+                ..Default::default()
             });
             let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
             let sleeper = RecordingTrackerSleeper {
@@ -4763,6 +5397,7 @@ mod tests {
                 interval: 15,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
         let durations = Arc::new(Mutex::new(Vec::new()));
         let sleeper = RecordingTrackerSleeper {
@@ -4889,6 +5524,7 @@ mod tests {
                 interval: 15,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
         let durations = Arc::new(Mutex::new(Vec::new()));
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -4969,6 +5605,7 @@ mod tests {
             interval: 10,
             external_ip: None,
             peers: Vec::new(),
+            ..Default::default()
         });
         let durations = Arc::new(Mutex::new(Vec::new()));
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -5052,6 +5689,7 @@ mod tests {
                 interval: 10,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
         let sleeper = StoppingTrackerSleeper {
@@ -5154,6 +5792,7 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                ..Default::default()
             });
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
         let sleeper = StoppingTrackerSleeper {
@@ -5230,6 +5869,7 @@ mod tests {
                 interval: 10,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
         let (transfer_stats_sender, transfer_stats_receiver) =
             tokio::sync::watch::channel(TrackerTransferStats {
@@ -5301,6 +5941,7 @@ mod tests {
                 interval: 10,
                 external_ip: None,
                 peers: Vec::new(),
+                ..Default::default()
             });
         let stats_receiver = tokio::sync::watch::channel(TrackerTransferStats {
             downloaded: 5,
@@ -6147,4 +6788,53 @@ mod tests {
             assert_eq!(actual.as_deref(), expected);
         }
     }
+}
+#[test]
+fn tracker_telemetry_preserves_source_swarm_counts_and_unknown_values() {
+    let telemetry = TrackerTelemetry::default();
+    let public = "udp://public.example:80/announce".to_owned();
+    let original = "https://torrent.example/announce".to_owned();
+    telemetry.configure(
+        &[vec![public.clone()], vec![original.clone()]],
+        &HashSet::from([public.clone()]),
+    );
+    telemetry.success(
+        &public,
+        &TrackerResponseSuccessInfo {
+            interval: 60,
+            peers: vec![crate::tracker::response::PeerInfo {
+                peer_id: None,
+                ip: "192.0.2.10".to_owned(),
+                port: 6881,
+            }],
+            complete: Some(12),
+            incomplete: Some(34),
+            downloaded: Some(56),
+            external_ip: None,
+        },
+    );
+    telemetry.success(
+        &original,
+        &TrackerResponseSuccessInfo {
+            interval: 120,
+            ..Default::default()
+        },
+    );
+
+    let entries = telemetry.snapshot();
+    let public = entries.iter().find(|entry| entry.url == public).unwrap();
+    assert_eq!(public.source, TrackerTelemetrySource::Public);
+    assert_eq!(public.tier, Some(0));
+    assert_eq!(public.status, TrackerTelemetryStatus::Working);
+    assert_eq!(
+        (public.seeders, public.leechers, public.downloaded),
+        (Some(12), Some(34), Some(56))
+    );
+    assert_eq!(public.returned_peers, Some(1));
+    assert!(public.next_announce_at.is_some());
+
+    let original = entries.iter().find(|entry| entry.url == original).unwrap();
+    assert_eq!(original.status, TrackerTelemetryStatus::Empty);
+    assert_eq!((original.seeders, original.leechers), (None, None));
+    assert_eq!(original.returned_peers, Some(0));
 }

@@ -8,6 +8,11 @@ name = "bep05-lab"
 path = "tools/bep05-lab/main.rs"
 test = false
 
+[[bin]]
+name = "checkpoint-bench"
+path = "tools/checkpoint-bench/main.rs"
+test = false
+
 [dependencies]
 axum = "0.8.9"
 async-trait = "0.1.89"

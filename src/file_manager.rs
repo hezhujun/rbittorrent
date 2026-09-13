@@ -792,7 +792,7 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        let data = serde_json::to_vec_pretty(&self.files)?;
+        let data = serde_json::to_vec(&self.files)?;
         write_owner_only_atomic(path, &data).await?;
         Ok(())
     }
@@ -820,12 +820,12 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(manifest_path, &serde_json::to_vec_pretty(&files)?).await?;
+        write_owner_only_atomic(manifest_path, &serde_json::to_vec(&files)?).await?;
 
         let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
         let task_path =
             Path::new(download_directory).join(format!("{}.rbittorrent", file.metainfo.info.name));
-        write_owner_only_atomic(&task_path, &serde_json::to_vec_pretty(file)?).await?;
+        write_owner_only_atomic(&task_path, &serde_json::to_vec(file)?).await?;
         Ok(())
     }
 
@@ -854,12 +854,12 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(manifest_path, &serde_json::to_vec_pretty(&files)?).await?;
+        write_owner_only_atomic(manifest_path, &serde_json::to_vec(&files)?).await?;
 
         let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
         let task_path = Path::new(download_directory)
             .join(format!("{}.rbittorrent", merged.metainfo.info.name));
-        write_owner_only_atomic(&task_path, &serde_json::to_vec_pretty(&merged)?).await?;
+        write_owner_only_atomic(&task_path, &serde_json::to_vec(&merged)?).await?;
         Ok(())
     }
 
@@ -1045,11 +1045,21 @@ impl RuntimeDataManager {
     ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
         let path = self.peers_path(info_hash);
         cleanup_legacy_temporary(&path.with_extension("peers.tmp")).await?;
-        let encoded = match tokio::fs::read(path).await {
-            Ok(encoded) => encoded,
+        // Bound both the encoded legacy file and the decoded in-memory cache.
+        // New files are normalized to 4096 endpoints before serialization.
+        const MAX_PEER_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+        let file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let mut encoded = Vec::new();
+        file.take(MAX_PEER_CACHE_BYTES + 1)
+            .read_to_end(&mut encoded)
+            .await?;
+        if encoded.len() as u64 > MAX_PEER_CACHE_BYTES {
+            return Err("peer cache exceeds 8 MiB read limit".into());
+        }
         let peers: Vec<CachedPeer> = serde_json::from_slice(&encoded)?;
         Self::normalize_cached_peers(peers)
     }
@@ -1160,6 +1170,11 @@ impl RuntimeDataManager {
                 indices.insert(key, unique.len());
                 unique.push(cached);
             }
+        }
+        let capacity = crate::peer::candidates::MAX_PEER_CANDIDATES;
+        if unique.len() > capacity {
+            unique.sort_by_key(|p| std::cmp::Reverse(p.last_successful_at));
+            unique.truncate(capacity);
         }
         Ok(unique)
     }
@@ -1839,7 +1854,7 @@ impl RuntimeDataManager {
                     .parent()
                     .ok_or("file manager data path has no parent directory")?;
                 tokio::fs::create_dir_all(state_directory).await?;
-                write_owner_only_atomic(path, &serde_json::to_vec_pretty(&files)?).await?;
+                write_owner_only_atomic(path, &serde_json::to_vec(&files)?).await?;
             }
             persisted_file
         };
@@ -3762,6 +3777,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_checkpoint_preserves_legacy_state_and_reduces_written_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_path = directory.path().join(".rbittorrent/files.json");
+        let file = single_file_item(
+            directory.path(),
+            "compact.bin",
+            262144,
+            vec![[7; 20]; 1024],
+            262144 * 1024,
+        );
+        let legacy =
+            serde_json::to_vec_pretty(&HashMap::from([(file.id.clone(), file.clone())])).unwrap();
+        tokio::fs::create_dir_all(data_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&data_path, &legacy).await.unwrap();
+        let manager = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        manager.save_file_state(&file).await.unwrap();
+        let encoded = tokio::fs::read(&data_path).await.unwrap();
+        assert!(
+            encoded.len() < legacy.len() / 2,
+            "checkpoint should not rewrite pretty-print whitespace"
+        );
+        let files: HashMap<String, FileItem> = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(files[&file.id], file);
+        let sidecar = tokio::fs::read(directory.path().join("compact.bin.rbittorrent"))
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<FileItem>(&sidecar).unwrap(), file);
+        let mut reloaded = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        reloaded.load_data().await.unwrap();
+        assert_eq!(reloaded.files[&file.id], file);
+    }
+
+    #[tokio::test]
     async fn completed_file_checkpoint_does_not_regress_when_an_older_snapshot_writes_last() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
@@ -3860,6 +3910,37 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "cached metadata does not match the expected info hash"
+        );
+    }
+
+    #[test]
+    fn peer_cache_bounds_unique_endpoints_and_keeps_recent_success() {
+        let mut peers = (1..=5000)
+            .map(|port| CachedPeer {
+                peer: PeerInfo {
+                    ip: "127.0.0.1".into(),
+                    port,
+                    peer_id: None,
+                },
+                source: PeerSource::Dht,
+                last_successful_at: None,
+            })
+            .collect::<Vec<_>>();
+        peers.push(CachedPeer {
+            peer: PeerInfo {
+                ip: "127.0.0.1".into(),
+                port: 1,
+                peer_id: Some([1; 20]),
+            },
+            source: PeerSource::SuccessfulConnection,
+            last_successful_at: Some(99),
+        });
+        let normalized = RuntimeDataManager::normalize_cached_peers(peers).unwrap();
+        assert_eq!(normalized.len(), 4096);
+        assert!(
+            normalized
+                .iter()
+                .any(|p| p.peer.port == 1 && p.last_successful_at == Some(99))
         );
     }
 

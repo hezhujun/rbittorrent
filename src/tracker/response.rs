@@ -124,10 +124,16 @@ impl From<PeerInfo> for BittorrentValue {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrackerResponseSuccessInfo {
     pub interval: i64,
     pub peers: Vec<PeerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ip: Option<IpAddr>,
 }
@@ -212,9 +218,15 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
                         .remove("external ip")
                         .map(parse_external_ip)
                         .transpose()?;
+                    let complete = take_optional_non_negative_count(&mut dict, "complete")?;
+                    let incomplete = take_optional_non_negative_count(&mut dict, "incomplete")?;
+                    let downloaded = take_optional_non_negative_count(&mut dict, "downloaded")?;
                     Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
                         interval,
                         peers,
+                        complete,
+                        incomplete,
+                        downloaded,
                         external_ip,
                     }))
                 }
@@ -222,6 +234,21 @@ impl TryFrom<BittorrentValue> for TrackerResponse {
             _ => Err("Tracker response must be a dict".into()),
         }
     }
+}
+
+fn take_optional_non_negative_count(
+    dict: &mut BTreeMap<String, BittorrentValue>,
+    key: &str,
+) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    let Some(value) = dict.remove(key) else {
+        return Ok(None);
+    };
+    let BittorrentValue::Integer(value) = value else {
+        return Err(format!("{key} must be an int").into());
+    };
+    Ok(Some(value.try_into().map_err(|_| {
+        format!("{key} must be a non-negative 32-bit integer")
+    })?))
 }
 
 impl From<TrackerResponse> for BittorrentValue {
@@ -244,6 +271,24 @@ impl From<TrackerResponse> for BittorrentValue {
                         IpAddr::V6(ip) => ip.octets().to_vec(),
                     };
                     dict.insert("external ip".to_owned(), BittorrentValue::Bytes(bytes));
+                }
+                if let Some(complete) = info.complete {
+                    dict.insert(
+                        "complete".to_owned(),
+                        BittorrentValue::Integer(complete.into()),
+                    );
+                }
+                if let Some(incomplete) = info.incomplete {
+                    dict.insert(
+                        "incomplete".to_owned(),
+                        BittorrentValue::Integer(incomplete.into()),
+                    );
+                }
+                if let Some(downloaded) = info.downloaded {
+                    dict.insert(
+                        "downloaded".to_owned(),
+                        BittorrentValue::Integer(downloaded.into()),
+                    );
                 }
                 BittorrentValue::Dict(dict)
             }
@@ -585,6 +630,7 @@ mod tests {
             interval: 1800,
             peers: vec![peer1, peer2],
             external_ip: None,
+            ..Default::default()
         };
 
         let response = TrackerResponse::Success(success_info);
@@ -639,6 +685,56 @@ mod tests {
                 assert_eq!(info.peers.len(), 1);
             }
             TrackerResponse::Failed(_) => panic!("Expected Success"),
+        }
+    }
+
+    #[test]
+    fn tracker_response_parses_swarm_counts_without_inventing_missing_values() {
+        let response = TrackerResponse::try_from(BittorrentValue::Dict(BTreeMap::from([
+            ("interval".to_owned(), BittorrentValue::Integer(1800)),
+            ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+            ("complete".to_owned(), BittorrentValue::Integer(12)),
+            ("incomplete".to_owned(), BittorrentValue::Integer(34)),
+            ("downloaded".to_owned(), BittorrentValue::Integer(56)),
+        ])))
+        .unwrap();
+
+        let TrackerResponse::Success(success) = response else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(success.complete, Some(12));
+        assert_eq!(success.incomplete, Some(34));
+        assert_eq!(success.downloaded, Some(56));
+
+        let without_counts = TrackerResponse::try_from(BittorrentValue::Dict(BTreeMap::from([
+            ("interval".to_owned(), BittorrentValue::Integer(1800)),
+            ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+        ])))
+        .unwrap();
+        let TrackerResponse::Success(without_counts) = without_counts else {
+            panic!("expected successful tracker response");
+        };
+        assert_eq!(without_counts.complete, None);
+        assert_eq!(without_counts.incomplete, None);
+        assert_eq!(without_counts.downloaded, None);
+    }
+
+    #[test]
+    fn tracker_response_rejects_invalid_swarm_counts() {
+        for (key, value) in [
+            ("complete", BittorrentValue::Integer(-1)),
+            ("incomplete", BittorrentValue::String("many".to_owned())),
+            (
+                "downloaded",
+                BittorrentValue::Integer(i64::from(u32::MAX) + 1),
+            ),
+        ] {
+            let result = TrackerResponse::try_from(BittorrentValue::Dict(BTreeMap::from([
+                ("interval".to_owned(), BittorrentValue::Integer(1800)),
+                ("peers".to_owned(), BittorrentValue::Bytes(Vec::new())),
+                (key.to_owned(), value),
+            ])));
+            assert!(result.is_err(), "{key} should reject an invalid count");
         }
     }
 
@@ -765,6 +861,7 @@ mod tests {
             interval: 1800,
             peers: vec![peer],
             external_ip: None,
+            ..Default::default()
         };
         let response = TrackerResponse::Success(success_info);
 

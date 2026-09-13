@@ -23,13 +23,6 @@ const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const TEX_CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TRACKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_PENDING_OUTBOUND_PEERS: usize = 4096;
-const PENDING_OUTBOUND_PEERS_PER_SESSION: usize = 4;
-
-fn pending_outbound_peer_capacity(max_outbound_sessions: usize) -> usize {
-    max_outbound_sessions
-        .saturating_mul(PENDING_OUTBOUND_PEERS_PER_SESSION)
-        .clamp(1, MAX_PENDING_OUTBOUND_PEERS)
-}
 
 #[derive(Debug, Eq, PartialEq)]
 enum PeerBatchSendStatus {
@@ -81,6 +74,9 @@ fn clone_tracker_response(response: &TrackerResponse) -> TrackerResponse {
             TrackerResponse::Success(crate::tracker::response::TrackerResponseSuccessInfo {
                 interval: success.interval,
                 peers: success.peers.clone(),
+                complete: success.complete,
+                incomplete: success.incomplete,
+                downloaded: success.downloaded,
                 external_ip: success.external_ip,
             })
         }
@@ -211,6 +207,10 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                     continue;
                 };
                 let mut tiers = [vec![candidate.clone()]];
+                tracker_manager.telemetry().set_source(
+                    &candidate,
+                    crate::tracker::tracker_manager::TrackerTelemetrySource::Tex,
+                );
                 let mut started = std::collections::HashSet::new();
                 let mut request = tracker_request.clone();
                 request.event = None;
@@ -396,15 +396,6 @@ pub struct OutboundPeerFailure {
     pub error: String,
 }
 
-type PendingOutboundPeer = (PeerInfo, Option<std::net::SocketAddr>);
-
-struct PendingOutboundPeerBatches {
-    batches: std::collections::VecDeque<std::collections::VecDeque<PendingOutboundPeer>>,
-    endpoints: std::collections::HashSet<(String, u16)>,
-    len: usize,
-    capacity: usize,
-}
-
 struct OutboundConnectingGuard {
     connecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -424,90 +415,6 @@ impl OutboundConnectingGuard {
 impl Drop for OutboundConnectingGuard {
     fn drop(&mut self) {
         self.set(false);
-    }
-}
-
-impl PendingOutboundPeerBatches {
-    fn new(capacity: usize) -> Self {
-        assert!(
-            capacity > 0,
-            "pending outbound peer capacity must be positive"
-        );
-        Self {
-            batches: std::collections::VecDeque::new(),
-            endpoints: std::collections::HashSet::new(),
-            len: 0,
-            capacity,
-        }
-    }
-
-    fn enqueue_batch(&mut self, candidates: Vec<PendingOutboundPeer>) -> usize {
-        let mut batch = std::collections::VecDeque::new();
-        let mut overflow = 0;
-        for candidate in candidates {
-            let endpoint = (candidate.0.ip.clone(), candidate.0.port);
-            if self.endpoints.contains(&endpoint) {
-                continue;
-            }
-            if self.len == self.capacity
-                && batch.is_empty()
-                && self.evict_from_longest_batch().is_some()
-            {
-                overflow += 1;
-            }
-            if self.len == self.capacity {
-                overflow += 1;
-                continue;
-            }
-            self.endpoints.insert(endpoint);
-            self.len += 1;
-            batch.push_back(candidate);
-        }
-        if !batch.is_empty() {
-            self.batches.push_back(batch);
-        }
-        overflow
-    }
-
-    fn evict_from_longest_batch(&mut self) -> Option<PendingOutboundPeer> {
-        let (index, _) = self
-            .batches
-            .iter()
-            .enumerate()
-            .max_by_key(|(_index, batch)| batch.len())?;
-        let candidate = self.batches.get_mut(index)?.pop_back()?;
-        if self.batches[index].is_empty() {
-            self.batches.remove(index);
-        }
-        self.len -= 1;
-        let endpoint = (candidate.0.ip.clone(), candidate.0.port);
-        self.endpoints.remove(&endpoint);
-        Some(candidate)
-    }
-
-    fn pop_next(&mut self) -> Option<PendingOutboundPeer> {
-        while let Some(mut batch) = self.batches.pop_front() {
-            let candidate = batch.pop_front();
-            if !batch.is_empty() {
-                self.batches.push_back(batch);
-            }
-            if let Some(candidate) = candidate {
-                self.len -= 1;
-                let endpoint = (candidate.0.ip.clone(), candidate.0.port);
-                self.endpoints.remove(&endpoint);
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }
 
@@ -629,14 +536,20 @@ async fn request_tracker_peers_if_below_target_with_mode<C: TrackerHttpClient>(
     let mut request = tracker_request.clone();
     request.event = None;
     let (tracker, response) = if magnet_tracker_lifecycle {
-        request_magnet_tracker_tiers_with_budget(
-            tracker_manager,
-            tracker_tiers,
-            started_trackers,
-            &request,
-            tracker_source_ips,
-        )
-        .await?
+        if tracker_source_ips.is_empty() {
+            tracker_manager
+                .request_public_tiers_for_peers(tracker_tiers, &request, started_trackers)
+                .await?
+        } else {
+            tracker_manager
+                .request_public_tiers_for_peers_from_sources(
+                    tracker_tiers,
+                    tracker_source_ips,
+                    &request,
+                    started_trackers,
+                )
+                .await?
+        }
     } else if tracker_source_ips.is_empty() {
         tracker_manager
             .request_tiers(tracker_tiers, &request, started_trackers)
@@ -721,6 +634,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
         tracker_source_ips,
         false,
         active_sessions,
+        None,
         target_sessions,
         minimum_interval,
         peer_batches,
@@ -739,6 +653,7 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
     tracker_source_ips: Vec<std::net::IpAddr>,
     magnet_tracker_lifecycle: bool,
     mut active_sessions: tokio::sync::watch::Receiver<usize>,
+    progress: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
     target_sessions: usize,
     minimum_interval: Duration,
     peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
@@ -777,7 +692,15 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
         };
         let interval_elapsed = last_request
             .is_none_or(|last: tokio::time::Instant| last.elapsed() >= minimum_interval);
-        let current_active_sessions = *active_sessions.borrow();
+        let mut current_active_sessions = *active_sessions.borrow();
+        if let Some(progress) = &progress {
+            let shared = progress.lock().await;
+            if shared.file_manager.left > 0
+                && shared.last_download_block_at.elapsed() >= Duration::from_secs(60)
+            {
+                current_active_sessions = 0;
+            }
+        }
         let peers = if should_check && interval_elapsed {
             last_request = Some(tokio::time::Instant::now());
             let request = request_tracker_peers_if_below_target_with_mode(
@@ -959,70 +882,6 @@ async fn connect_tracker_peers(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue_outbound_peer_batch(
-    pending: &mut PendingOutboundPeerBatches,
-    batch: Vec<PeerInfo>,
-    local_listener: std::net::SocketAddr,
-    private_tracker_scope: Option<&tokio::sync::watch::Receiver<PrivateTrackerScope>>,
-    retryable_endpoints: &std::collections::HashSet<(String, u16)>,
-    attempted: &mut std::collections::HashSet<(String, u16)>,
-    connecting_endpoints: &std::collections::HashMap<tokio::task::Id, (String, u16)>,
-) -> Vec<OutboundPeerFailure> {
-    let mut candidates = Vec::new();
-    let mut failures = Vec::new();
-    for peer in batch {
-        if !private_tracker_scope_allows_peer(private_tracker_scope, &peer)
-            || is_local_listener_peer(&peer, local_listener)
-        {
-            continue;
-        }
-        let endpoint = (peer.ip.clone(), peer.port);
-        if connecting_endpoints
-            .values()
-            .any(|connecting| connecting == &endpoint)
-            || !should_attempt_peer(&peer, retryable_endpoints, attempted)
-        {
-            continue;
-        }
-        if peer.ip.is_empty() || peer.ip.contains('\0') {
-            if !retryable_endpoints.contains(&endpoint) {
-                attempted.insert(endpoint);
-            }
-            failures.push(OutboundPeerFailure {
-                peer,
-                error: "invalid peer hostname: empty or contains NUL".to_owned(),
-            });
-            continue;
-        }
-        if !crate::magnet::is_usable_magnet_peer(&peer) {
-            if !retryable_endpoints.contains(&endpoint) {
-                attempted.insert(endpoint);
-            }
-            failures.push(OutboundPeerFailure {
-                peer,
-                error: "unusable peer endpoint".to_owned(),
-            });
-            continue;
-        }
-        let address = peer
-            .ip
-            .parse()
-            .ok()
-            .map(|ip| std::net::SocketAddr::new(ip, endpoint.1));
-        candidates.push((peer, address));
-    }
-    let overflow = pending.enqueue_batch(candidates);
-    if overflow > 0 {
-        tracing::debug!(
-            overflow,
-            pending_limit = pending.capacity,
-            "outbound peer candidates dropped because the pending queue is full"
-        );
-    }
-    failures
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn connect_peer_batches(
     file_manager: std::sync::Arc<RuntimeDataManager>,
     connector: OutboundPeerConnector,
@@ -1055,40 +914,39 @@ async fn connect_peer_batches(
     if max_outbound_sessions == 0 {
         return Err("outbound connection concurrency limit must be positive".to_owned());
     }
-    let mut attempted = std::collections::HashSet::new();
+    let mut candidates =
+        crate::peer::candidates::PeerCandidatePool::new(MAX_PENDING_OUTBOUND_PEERS);
     let mut failures = Vec::new();
     let mut failure_indices = std::collections::HashMap::new();
-    let mut pending =
-        PendingOutboundPeerBatches::new(pending_outbound_peer_capacity(max_outbound_sessions));
     let mut tasks = tokio::task::JoinSet::new();
-    let mut connecting_endpoints = std::collections::HashMap::new();
+    let mut retry_tick = tokio::time::interval(Duration::from_secs(1));
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let connecting = OutboundConnectingGuard::new(connecting);
     loop {
-        let busy = !pending.is_empty() || !tasks.is_empty();
-        connecting.set(busy);
+        let now = tokio::time::Instant::now();
+        candidates.reap(now);
+        candidates
+            .retain(|peer| private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), peer));
+        let can_dispatch = candidates.has_ready(now) && tasks.len() < max_outbound_sessions;
+        connecting.set(can_dispatch || !tasks.is_empty());
         if *shutdown.borrow() {
             if let Ok(batch) = peer_batches.try_recv() {
-                let batch_failures = enqueue_outbound_peer_batch(
-                    &mut pending,
-                    batch,
-                    local_listener,
-                    private_tracker_scope.as_ref(),
-                    &retryable_endpoints,
-                    &mut attempted,
-                    &connecting_endpoints,
-                );
-                record_outbound_batch_failures(
-                    &mut failures,
-                    &mut failure_indices,
-                    batch_failures,
-                    true,
-                );
+                for peer in batch {
+                    if let Some(failure) = invalid_outbound_peer(peer) {
+                        record_outbound_batch_failures(
+                            &mut failures,
+                            &mut failure_indices,
+                            vec![failure],
+                            true,
+                        );
+                    }
+                }
             }
             finish_outbound_cache_saves(&mut tasks).await;
             return Ok(failures);
         }
-        let can_dispatch = !pending.is_empty() && tasks.len() < max_outbound_sessions;
         tokio::select! {
+            _ = retry_tick.tick() => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     finish_outbound_cache_saves(&mut tasks).await;
@@ -1096,105 +954,76 @@ async fn connect_peer_batches(
                 }
             }
             batch = peer_batches.recv() => {
-                match batch {
-                    Some(batch) => {
-                        let batch_failures = enqueue_outbound_peer_batch(
-                            &mut pending,
-                            batch,
-                            local_listener,
-                            private_tracker_scope.as_ref(),
-                            &retryable_endpoints,
-                            &mut attempted,
-                            &connecting_endpoints,
-                        );
-                        record_outbound_batch_failures(
-                            &mut failures,
-                            &mut failure_indices,
-                            batch_failures,
-                            *shutdown.borrow(),
-                        );
+                let Some(batch) = batch else {
+                    if *shutdown.borrow() {
+                        finish_outbound_cache_saves(&mut tasks).await;
+                        return Ok(failures);
                     }
-                    None => {
-                        if *shutdown.borrow() {
-                            finish_outbound_cache_saves(&mut tasks).await;
-                            return Ok(failures);
+                    tasks.abort_all();
+                    return Err("outbound peer batch producers closed before shutdown".to_owned());
+                };
+                for peer in batch {
+                    if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer)
+                        || is_local_listener_peer(&peer, local_listener) { continue; }
+                    if let Some(failure) = invalid_outbound_peer(peer.clone()) {
+                        record_outbound_batch_failures(&mut failures, &mut failure_indices,
+                            vec![failure], *shutdown.borrow());
+                    } else {
+                        candidates.insert(peer.clone(), tokio::time::Instant::now());
+                        if retryable_endpoints.contains(&(peer.ip.clone(), peer.port)) {
+                            candidates.set_reconnect_delay(&peer, Duration::ZERO);
                         }
-                        tasks.abort_all();
-                        return Err(
-                            "outbound peer batch producers closed before shutdown".to_owned()
-                        );
                     }
                 }
             }
-            joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
+            joined = tasks.join_next(), if !tasks.is_empty() => {
                 match joined {
-                    Some(Ok((task_id, (peer, result)))) => {
-                        connecting_endpoints.remove(&task_id);
-                        let batch_failures = match result {
-                            Ok(Some(_)) => Vec::new(),
-                            Ok(None) => Vec::new(),
-                            Err(error) => vec![OutboundPeerFailure { peer, error }],
-                        };
-                        record_outbound_batch_failures(
-                            &mut failures,
-                            &mut failure_indices,
-                            batch_failures,
-                            *shutdown.borrow(),
-                        );
-                    }
-                    Some(Err(error)) => {
-                        connecting_endpoints.remove(&error.id());
-                        tracing::error!(%error, "outbound connection task failed");
-                    }
+                    Some(Ok((peer, result))) => match result {
+                        Ok(Some(_)) => candidates.succeeded(&peer),
+                        Ok(None) => {},
+                        Err(error) => {
+                            candidates.failed(&peer, tokio::time::Instant::now());
+                            if retryable_endpoints.contains(&(peer.ip.clone(), peer.port)) {
+                                candidates.retry_after(&peer, tokio::time::Instant::now(), STATIC_PEER_RECONNECT_INTERVAL);
+                            }
+                            record_outbound_batch_failures(&mut failures, &mut failure_indices,
+                                vec![OutboundPeerFailure { peer, error }], *shutdown.borrow());
+                        }
+                    },
+                    Some(Err(error)) => tracing::error!(%error, "outbound connection task failed"),
                     None => {}
                 }
             }
             permit = std::sync::Arc::clone(&session_slots).acquire_owned(), if can_dispatch => {
-                let permit = match permit {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return Err("outbound session semaphore is closed".to_owned());
-                    }
-                };
-                let Some((peer, address)) = pending.pop_next() else {
-                    continue;
-                };
-                if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer) {
-                    continue;
-                }
-                let endpoint = (peer.ip.clone(), peer.port);
-                if !retryable_endpoints.contains(&endpoint) {
-                    attempted.insert(endpoint.clone());
-                }
+                let permit = permit.map_err(|_| "outbound session semaphore is closed")?;
+                let Some((peer, lease)) = candidates.take_ready(tokio::time::Instant::now()) else { continue; };
+                let address = peer.ip.parse().ok().map(|ip| std::net::SocketAddr::new(ip, peer.port));
                 let local_verified_pieces = verified_pieces.snapshot().await;
-                let task = spawn_outbound_connect(
-                    &mut tasks,
-                    file_manager.clone(),
-                    connector.clone(),
-                    peer,
-                    address,
-                    info_hash,
-                    upgraded_info_hash,
-                    local_peer_id,
-                    local_metadata_size,
-                    local_listener,
-                    local_dht_port,
-                    allow_pex,
-                    enable_v2,
-                    private_tracker_scope.clone(),
-                    std::sync::Arc::new(local_verified_pieces),
-                    max_message_length,
-                    connection_timeout,
-                    handshake_timeout,
-                    message_timeout,
-                    connected.clone(),
-                    OutboundSessionPermit::Acquired(permit),
-                    shutdown.clone(),
+                spawn_outbound_connect(
+                    &mut tasks, file_manager.clone(), connector.clone(), peer, address,
+                    info_hash, upgraded_info_hash, local_peer_id, local_metadata_size,
+                    local_listener, local_dht_port, allow_pex, enable_v2,
+                    private_tracker_scope.clone(), std::sync::Arc::new(local_verified_pieces),
+                    max_message_length, connection_timeout, handshake_timeout, message_timeout,
+                    connected.clone(), OutboundSessionPermit::Acquired(permit, lease), shutdown.clone(),
                 );
-                connecting_endpoints.insert(task.id(), endpoint);
             }
         }
     }
+}
+
+fn invalid_outbound_peer(peer: PeerInfo) -> Option<OutboundPeerFailure> {
+    let error = if peer.ip.is_empty() || peer.ip.contains('\0') {
+        "invalid peer hostname: empty or contains NUL"
+    } else if !crate::magnet::is_usable_magnet_peer(&peer) {
+        "unusable peer endpoint"
+    } else {
+        return None;
+    };
+    Some(OutboundPeerFailure {
+        peer,
+        error: error.into(),
+    })
 }
 
 fn record_outbound_batch_failures(
@@ -1235,19 +1064,13 @@ fn record_outbound_batch_failures(
                     "outbound peer failed"
                 );
             }
+            if failures.len() >= MAX_PENDING_OUTBOUND_PEERS {
+                continue;
+            }
             failure_indices.insert(endpoint, failures.len());
             failures.push(failure);
         }
     }
-}
-
-fn should_attempt_peer(
-    peer: &PeerInfo,
-    retryable_endpoints: &std::collections::HashSet<(String, u16)>,
-    attempted: &std::collections::HashSet<(String, u16)>,
-) -> bool {
-    let endpoint = (peer.ip.clone(), peer.port);
-    retryable_endpoints.contains(&endpoint) || !attempted.contains(&endpoint)
 }
 
 async fn watch_static_peer_reconnect(
@@ -1386,7 +1209,7 @@ fn private_tracker_scope_allows_peer(
 enum OutboundSessionPermit {
     #[cfg(test)]
     Wait(std::sync::Arc<tokio::sync::Semaphore>),
-    Acquired(tokio::sync::OwnedSemaphorePermit),
+    Acquired(tokio::sync::OwnedSemaphorePermit, std::sync::Arc<()>),
 }
 
 const PEER_CACHE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1464,14 +1287,14 @@ fn spawn_outbound_connect(
             return (peer, Ok(None));
         }
         #[allow(clippy::infallible_destructuring_match)]
-        let session_permit = match session_permit {
-            OutboundSessionPermit::Acquired(permit) => permit,
+        let (session_permit, endpoint_lease) = match session_permit {
+            OutboundSessionPermit::Acquired(permit, lease) => (permit, lease),
             #[cfg(test)]
             OutboundSessionPermit::Wait(session_slots) => tokio::select! {
                 biased;
                 _ = shutdown.changed() => return (peer, Ok(None)),
                 permit = session_slots.acquire_owned() => match permit {
-                    Ok(permit) => permit,
+                    Ok(permit) => (permit, std::sync::Arc::new(())),
                     Err(_) => return (peer, Ok(None)),
                 },
             },
@@ -1524,7 +1347,11 @@ fn spawn_outbound_connect(
         };
         match result {
             Ok((address, remote_handshake, mut session)) => {
-                if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer) {
+                if !private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer)
+                    || private_tracker_scope
+                        .as_ref()
+                        .is_some_and(|scope| Some(scope.borrow().generation) != tracker_generation)
+                {
                     return (peer, Ok(None));
                 }
                 if let Err(error) = session
@@ -1542,6 +1369,7 @@ fn spawn_outbound_connect(
                 }
                 let remote_peer_id = remote_handshake.peer_id;
                 session.set_admission_permit(session_permit);
+                session.set_endpoint_lease(endpoint_lease);
                 let successful_peer = PeerInfo {
                     peer_id: Some(remote_peer_id),
                     ip: address.ip().to_string(),
@@ -1591,6 +1419,7 @@ pub async fn run_bep03_lifecycle<C, S>(
     tracker_request: &TrackerRequestParam,
     selected_tracker: Option<String>,
     magnet_tracker_lifecycle: bool,
+    public_tracker_discovery: bool,
     initial_tracker_response: TrackerResponse,
     listener: &TcpListener,
     routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
@@ -1769,6 +1598,7 @@ where
     let tracker_peer_batches = peer_batch_sender.clone();
     let tex_peer_batches = peer_batch_sender.clone();
     let tracker_shared_state = std::sync::Arc::clone(&shared_state);
+    let replenishment_shared_state = std::sync::Arc::clone(&shared_state);
     let tracker = async {
         let mut tracker_tiers = tracker_tiers;
         let mut started_trackers = started_trackers;
@@ -1879,8 +1709,9 @@ where
                     replenishment_started,
                     tracker_request.clone(),
                     replenishment_source_ips,
-                    magnet_tracker_lifecycle,
+                    magnet_tracker_lifecycle || public_tracker_discovery,
                     active_sessions_receiver,
+                    Some(replenishment_shared_state),
                     max_outbound_sessions,
                     PEER_REPLENISHMENT_INTERVAL,
                     peer_batch_sender,
@@ -2190,6 +2021,7 @@ pub async fn run_static_peer_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::file_manager::FileDownloadStatus;
     use crate::metainfo::{Metainfo, MetainfoContent, MetainfoFile, MetainfoFileInfo};
     use crate::peer::extension::ExtendedHandshake;
@@ -2675,30 +2507,6 @@ mod tests {
     }
 
     #[test]
-    fn connector_retries_only_configured_static_peer_endpoints() {
-        let static_peer = PeerInfo {
-            peer_id: None,
-            ip: "192.0.2.10".to_string(),
-            port: 6881,
-        };
-        let pex_peer = PeerInfo {
-            peer_id: None,
-            ip: "192.0.2.20".to_string(),
-            port: 6882,
-        };
-        let retryable =
-            std::collections::HashSet::from([(static_peer.ip.clone(), static_peer.port)]);
-        let mut attempted = std::collections::HashSet::new();
-
-        assert!(should_attempt_peer(&static_peer, &retryable, &attempted));
-        attempted.insert((static_peer.ip.clone(), static_peer.port));
-        assert!(should_attempt_peer(&static_peer, &retryable, &attempted));
-        assert!(should_attempt_peer(&pex_peer, &retryable, &attempted));
-        attempted.insert((pex_peer.ip.clone(), pex_peer.port));
-        assert!(!should_attempt_peer(&pex_peer, &retryable, &attempted));
-    }
-
-    #[test]
     fn static_reconnect_requires_no_active_or_connecting_session() {
         assert!(static_peer_reconnect_is_ready(0, false));
         assert!(!static_peer_reconnect_is_ready(1, false));
@@ -2803,6 +2611,85 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn replenishment_queries_full_connections_after_sixty_seconds_without_blocks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileItem {
+            id: "bitmap".to_string(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "file.bin".to_string(),
+                    piece_length: 1,
+                    pieces: vec![Sha1::digest(b"x").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(1)),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(temp_dir.path().to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Downloading,
+            total_size: 1,
+            downloaded: 0,
+            uploaded: 0,
+            left: 1,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        };
+        let shared = Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let manager = TrackerManager::with_client(RecordingStoppedClient { urls: urls.clone() });
+        let (_active_sender, active) = tokio::sync::watch::channel(20);
+        let (batches, mut received) = tokio::sync::mpsc::channel(2);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6882,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        let watcher = watch_tracker_peer_replenishment_with_mode(
+            &manager,
+            vec![vec!["http://tracker.example/announce".into()]],
+            std::collections::HashSet::new(),
+            request,
+            Vec::new(),
+            false,
+            active,
+            Some(shared.clone()),
+            20,
+            Duration::from_secs(30),
+            batches,
+            None,
+            shutdown,
+        );
+        let driver = async {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            assert!(urls.lock().unwrap().is_empty());
+            tokio::time::timeout(Duration::from_secs(31), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(urls.lock().unwrap().len(), 1);
+            shared.lock().await.last_download_block_at = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(urls.lock().unwrap().len(), 1);
+            stop.send_replace(true);
+        };
+        let (result, ()) = tokio::join!(watcher, driver);
+        result.unwrap();
+    }
+
     #[tokio::test]
     async fn verified_piece_source_reads_latest_shared_bitmap() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2892,6 +2779,7 @@ mod tests {
                 ip: String::new(),
                 port: 6881,
             }],
+            ..Default::default()
         });
         let tracker_urls = Arc::new(Mutex::new(Vec::new()));
         let manager = TrackerManager::with_client(RecordingStoppedClient {
@@ -2916,6 +2804,7 @@ mod tests {
             Vec::new(),
             &request,
             Some("http://tracker.example/announce".to_string()),
+            false,
             false,
             initial,
             &listener,
@@ -3030,6 +2919,7 @@ mod tests {
                 port: cached_address.port(),
             }],
             external_ip: None,
+            ..Default::default()
         });
         let (dht_sender, dht_receiver) = tokio::sync::mpsc::channel(1);
         dht_sender
@@ -3090,6 +2980,7 @@ mod tests {
             &request,
             None,
             true,
+            false,
             initial,
             &inbound_listener,
             None,
@@ -3249,6 +3140,7 @@ mod tests {
                 ip: old_address.ip().to_string(),
                 port: old_address.port(),
             }],
+            ..Default::default()
         });
         let urls = Arc::new(Mutex::new(Vec::new()));
         let manager = TrackerManager::with_client(SwitchingTrackerClient {
@@ -3284,6 +3176,7 @@ mod tests {
             Vec::new(),
             &request,
             Some("http://old/announce".to_string()),
+            false,
             false,
             initial,
             &inbound_listener,
@@ -3592,6 +3485,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbound_batch_connector_retries_failed_transport_without_new_batch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(RuntimeDataManager::new(
+            temp_dir
+                .path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (batches, receiver) = tokio::sync::mpsc::channel(1);
+        batches
+            .send(vec![PeerInfo {
+                peer_id: None,
+                ip: address.ip().to_string(),
+                port: address.port(),
+            }])
+            .await
+            .unwrap();
+        let (connected, _sessions) = tokio::sync::mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let connector = connect_peer_batches(
+            files,
+            OutboundPeerConnector::tcp_only(),
+            receiver,
+            "0.0.0.0:0".parse().unwrap(),
+            [1; 20],
+            None,
+            [2; 20],
+            None,
+            None,
+            true,
+            false,
+            None,
+            VerifiedPiecesSource::Snapshot(Vec::new()),
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1,
+            connected,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            std::collections::HashSet::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown,
+        );
+        let peer_flow = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream); // The first handshake fails before any session is delivered.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                    .await
+                    .is_err()
+            );
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(stream);
+            stop.send_replace(true);
+        };
+        let (result, ()) = tokio::join!(connector, peer_flow);
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
     async fn outbound_batch_connector_bounds_repeated_static_peer_failures() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_manager = Arc::new(RuntimeDataManager::new(
@@ -3673,62 +3636,6 @@ mod tests {
                 .count(),
             1
         );
-    }
-
-    #[test]
-    fn pending_outbound_batches_are_bounded_deduplicated_and_round_robin() {
-        let candidate = |octet: u8| {
-            let peer = PeerInfo {
-                peer_id: None,
-                ip: format!("192.0.2.{octet}"),
-                port: 6881,
-            };
-            let address = format!("192.0.2.{octet}:6881").parse().unwrap();
-            (peer, Some(address))
-        };
-        let first = candidate(1);
-        let duplicate_first = candidate(1);
-        let second = candidate(2);
-        let third = candidate(3);
-        let overflow = candidate(4);
-        let mut pending = PendingOutboundPeerBatches::new(3);
-
-        assert_eq!(pending_outbound_peer_capacity(1), 4);
-        assert_eq!(pending_outbound_peer_capacity(usize::MAX), 4096);
-
-        assert_eq!(
-            pending.enqueue_batch(vec![first, duplicate_first, second]),
-            0
-        );
-        assert_eq!(pending.enqueue_batch(vec![third, overflow]), 1);
-        assert_eq!(pending.len(), 3);
-
-        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.1");
-        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.3");
-        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.2");
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn full_pending_queue_gives_a_new_batch_a_retryable_foothold() {
-        let candidate = |octet: u8| {
-            let peer = PeerInfo {
-                peer_id: None,
-                ip: format!("192.0.2.{octet}"),
-                port: 6881,
-            };
-            let address = format!("192.0.2.{octet}:6881").parse().unwrap();
-            (peer, Some(address))
-        };
-        let mut pending = PendingOutboundPeerBatches::new(1);
-
-        assert_eq!(pending.enqueue_batch(vec![candidate(1)]), 0);
-        assert_eq!(pending.enqueue_batch(vec![candidate(2)]), 1);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.2");
-
-        assert_eq!(pending.enqueue_batch(vec![candidate(1)]), 0);
-        assert_eq!(pending.pop_next().unwrap().0.ip, "192.0.2.1");
     }
 
     #[tokio::test]
@@ -4300,6 +4207,7 @@ mod tests {
             interval: 30,
             peers: Vec::new(),
             external_ip: None,
+            ..Default::default()
         });
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
         let supervised = supervise_periodic_tracker(
@@ -4330,6 +4238,7 @@ mod tests {
             interval: 30,
             peers: Vec::new(),
             external_ip: None,
+            ..Default::default()
         });
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
         let supervised = supervise_periodic_tracker(

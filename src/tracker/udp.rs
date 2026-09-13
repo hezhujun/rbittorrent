@@ -100,6 +100,9 @@ impl From<UdpAnnounceResponse> for TrackerResponse {
     fn from(response: UdpAnnounceResponse) -> Self {
         Self::Success(TrackerResponseSuccessInfo {
             interval: i64::from(response.interval),
+            complete: Some(response.seeders),
+            incomplete: Some(response.leechers),
+            downloaded: None,
             external_ip: None,
             peers: response
                 .peers
@@ -1472,6 +1475,9 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                complete: Some(3),
+                incomplete: Some(2),
+                ..Default::default()
             }))
         );
         assert_eq!(results[1].source_ip, source4);
@@ -1790,6 +1796,9 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                complete: Some(3),
+                incomplete: Some(2),
+                ..Default::default()
             })
         );
     }
@@ -1902,6 +1911,9 @@ mod tests {
                     ip: "192.0.2.10".to_string(),
                     port: 6881,
                 }],
+                complete: Some(3),
+                incomplete: Some(2),
+                ..Default::default()
             })
         );
         let requests = transport.requests.lock().unwrap();

@@ -127,7 +127,11 @@ describe('fetchTorrent', () => {
       fileCount: 1,
       private: false,
       protocol: 'v1',
-      trackers: [{ url: 'https://tracker.example', status: 'working' }],
+      trackers: [{
+        url: 'https://tracker.example', status: 'working', source: 'public', tier: 0,
+        seeders: 12, leechers: 34, downloaded: 56, returnedPeers: 8,
+        nextAnnounceAt: 1_700_001_800, message: null,
+      }],
       peers: [{ address: '127.0.0.1:6881', peerId: '00'.repeat(20) }],
       peerDiagnostics: [{
         observedAt: 1_700_000_001,
@@ -148,6 +152,23 @@ describe('fetchTorrent', () => {
     expect(fetcher).toHaveBeenCalledWith('/api/v1/torrents/task%2Fwith%20space', {
       headers: { accept: 'application/json' },
     });
+  });
+
+  it('rejects malformed tracker swarm counters', async () => {
+    const detail = {
+      ...runningTorrent,
+      startedAt: 1_700_000_000,
+      downloadPath: '/downloads/ubuntu.iso',
+      sourceType: 'torrent_file',
+      pieceSize: 256,
+      fileCount: 1,
+      private: false,
+      protocol: 'v1',
+      trackers: [{ url: 'udp://tracker.example:80', status: 'working', seeders: -1 }],
+      peers: [], peerDiagnostics: [], files: [],
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(detail), { status: 200 }));
+    await expect(fetchTorrent('task', fetcher)).rejects.toThrow('Invalid torrent detail response');
   });
 
   it('rejects an invalid detail payload', async () => {

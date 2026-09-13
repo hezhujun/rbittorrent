@@ -1,4 +1,5 @@
 pub mod block;
+pub(crate) mod candidates;
 pub mod download;
 pub mod extension;
 pub mod fast;

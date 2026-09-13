@@ -115,6 +115,7 @@ pub(crate) async fn run_v2_cli(
         );
         if added > 0 {
             tracing::info!(added, "public tracker fallback tier added");
+            prepared.magnet_tracker_bootstrap = true;
         }
         tracker.configure_local_tracker_discovery(network.local_tracker_discovery, private);
         if !private {

@@ -76,6 +76,7 @@ pub async fn bind_peer_services_on_same_port(
 }
 
 const UTP_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const UTP_FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct SharedUtpServiceInner {
     socket: Arc<UdpSocket>,
@@ -241,6 +242,24 @@ pub struct OutboundPeerConnectionEvent {
     pub message: String,
 }
 
+struct ConnectionAttemptGuard<'a> {
+    connector: &'a OutboundPeerConnector,
+    remote: SocketAddr,
+    finished: bool,
+}
+
+impl Drop for ConnectionAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connector.report(
+                self.remote,
+                OutboundPeerConnectionStatus::Failed,
+                "peer connection attempt cancelled or its deadline expired",
+            );
+        }
+    }
+}
+
 impl OutboundPeerConnector {
     pub fn tcp_only() -> Self {
         Self {
@@ -323,18 +342,18 @@ impl OutboundPeerConnector {
         match self.policy {
             OutboundTransportPolicy::TcpOnly => connect_tcp(remote, timeout).await,
             OutboundTransportPolicy::UtpOnly => self.connect_utp(remote, timeout).await,
-            OutboundTransportPolicy::UtpThenTcp => match self
-                .connect_utp(remote, timeout.min(UTP_FALLBACK_PROBE_TIMEOUT))
-                .await
-            {
-                Ok(stream) => Ok(stream),
-                Err(utp_error) => match connect_tcp(remote, timeout).await {
-                    Ok(stream) => Ok(stream),
-                    Err(tcp_error) => Err(std::io::Error::other(format!(
-                        "uTP connect failed: {utp_error}; TCP connect failed: {tcp_error}"
-                    ))),
-                },
-            },
+            OutboundTransportPolicy::UtpThenTcp => tokio::time::timeout(
+                timeout,
+                connect_with_staggered_fallback(
+                    self.connect_utp(remote, timeout.min(UTP_FALLBACK_CONNECT_TIMEOUT)),
+                    connect_tcp(remote, timeout),
+                    UTP_FALLBACK_PROBE_TIMEOUT.min(timeout / 2),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "peer transports timed out")
+            })?,
         }
     }
 
@@ -349,6 +368,11 @@ impl OutboundPeerConnector {
             OutboundPeerConnectionStatus::Connecting,
             "opening peer transport",
         );
+        let mut attempt = ConnectionAttemptGuard {
+            connector: self,
+            remote,
+            finished: false,
+        };
         let result = if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
             self.connect(remote, timeout).await
         } else {
@@ -371,6 +395,7 @@ impl OutboundPeerConnector {
                 }),
             }
         };
+        attempt.finished = true;
         if let Ok(transport) = &result {
             tracing::debug!(
                 peer = %remote,
@@ -605,11 +630,87 @@ impl AsyncWrite for PeerTransport {
     }
 }
 
+// Start TCP after a short head start, without cancelling a slow uTP handshake.
+// Dropping the losing future releases its pending route/socket as usual.
+async fn connect_with_staggered_fallback<T>(
+    utp: impl std::future::Future<Output = std::io::Result<T>>,
+    tcp: impl std::future::Future<Output = std::io::Result<T>>,
+    fallback_delay: Duration,
+) -> std::io::Result<T> {
+    tokio::pin!(utp);
+    let early_error = tokio::select! {
+        result = &mut utp => match result {
+            Ok(stream) => return Ok(stream),
+            Err(error) => Some(error),
+        },
+        _ = tokio::time::sleep(fallback_delay) => None,
+    };
+    let combine = |utp_error, tcp_error| {
+        std::io::Error::other(format!(
+            "uTP connect failed: {utp_error}; TCP connect failed: {tcp_error}"
+        ))
+    };
+    if let Some(error) = early_error {
+        return tcp.await.map_err(|tcp_error| combine(error, tcp_error));
+    }
+    tokio::pin!(tcp);
+    tokio::select! {
+        result = &mut utp => match result {
+            Ok(stream) => Ok(stream),
+            Err(error) => tcp.await.map_err(|tcp_error| combine(error, tcp_error)),
+        },
+        result = &mut tcp => match result {
+            Ok(stream) => Ok(stream),
+            Err(error) => utp.await.map_err(|utp_error| combine(utp_error, error)),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_utp_survives_tcp_fallback_and_first_success_wins() {
+        let start = tokio::time::Instant::now();
+        let result = connect_with_staggered_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Ok::<_, std::io::Error>("utp")
+            },
+            async { Err(std::io::Error::other("tcp refused")) },
+            UTP_FALLBACK_PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "utp");
+        assert_eq!(start.elapsed(), Duration::from_millis(800));
+
+        let start = tokio::time::Instant::now();
+        let result = connect_with_staggered_fallback(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok::<_, std::io::Error>("utp")
+            },
+            async { Ok("tcp") },
+            UTP_FALLBACK_PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "tcp");
+        assert_eq!(start.elapsed(), UTP_FALLBACK_PROBE_TIMEOUT);
+
+        let result = connect_with_staggered_fallback(
+            async { Ok::<_, std::io::Error>("utp") },
+            async { panic!("TCP must not start when uTP succeeds immediately") },
+            UTP_FALLBACK_PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "utp");
+    }
 
     #[tokio::test]
     async fn connector_reports_transport_event_without_blocking() {
@@ -665,6 +766,29 @@ mod tests {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"world");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_connection_reports_terminal_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::channel(8);
+        let connector = OutboundPeerConnector::tcp_only()
+            .with_mse(true)
+            .with_diagnostics(sender);
+        let result = tokio::time::timeout(
+            Duration::from_millis(30),
+            connector.connect_for_torrent(remote, Duration::from_secs(10), [1; 20]),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            events.recv().await.unwrap().status,
+            OutboundPeerConnectionStatus::Connecting
+        );
+        let terminal = events.recv().await.unwrap();
+        assert_eq!(terminal.status, OutboundPeerConnectionStatus::Failed);
+        assert!(terminal.message.contains("deadline"));
     }
 
     #[tokio::test]

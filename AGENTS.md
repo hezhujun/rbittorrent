@@ -1,5 +1,17 @@
 # rbittorrent 协作指南
 
+v1/hybrid 的 manifest 与 sidecar 使用紧凑 JSON，旧 pretty JSON 必须保持可读；只去除排版空白，不改变字段或持久化时机。不得为了优化再次引入每片全量 pretty 序列化。生产 checkpoint 的基准工具为 `checkpoint-bench`，只读 fixture 并写专属临时目录；分离静态元数据/动态进度和跨 piece 预取仍为独立待办。
+
+接收 BEP 11 PEX 的合法空 dictionary 或空联系人列表必须作为无变化处理，不能终止供数 peer。compact 地址先保留原始位置并验证 flags 长度与原始数量限制，再过滤零端口、未指定、广播与多播地址；合法地址与 flags 不得因过滤错位。接收的重复联系人按 endpoint 幂等去重并保留首次 flags，原始数量限制先于去重执行；发送端继续拒绝重复。空结果不进入 session 的发现队列。畸形字节布局、数量超限等错误仍有原有边界，不得一概吞掉所有协议错误。
+
+v1/hybrid 与纯 v2 出站 peer 统一使用最多 4096 项候选池，连接或握手失败按 30/60/120/240/480/600 秒封顶退避，首次尝试的新 endpoint 优先，重复发现不能绕过冷却。连接任务向 session 移交 endpoint lease，正在连接或存活的 endpoint 不可重复入队；成功清除失败计数，成功后断线释放 lease 并延迟 30 秒重新可尝试。显式静态 peer 保留既有快速重试语义。private Tracker 切换必须撤销旧候选及旧 generation 的连接；同一 scope 的临时失败或空响应不清空重试历史。待连接池、失败历史、session 结果历史和磁盘 peer cache 均最多 4096 项，peer cache 输入最多 8 MiB；这些边界不得限制采集目录 hash 入库。
+
+共享下载状态记录最近有效新 block：v1/hybrid 即使连接数已满，60 秒无 block 仍允许按 30 秒周期补充发现；纯 v2 连接尝试最多 16 并发，活动连接不阻断 Tracker/DHT/PEX 候选补充。未完成的 session 在有在途请求且 unchoked 时按既有 60 秒 snub 判定退出，其他连续 180 秒无有效 block 的下载连接也释放 claims；重复 Piece/KeepAlive 不刷新时钟，做种态不淘汰。
+
+下载 Request 窗口初始 16，随有效 block 增长但最多 128，且不得超过远端 BEP 10 `reqq`。未发出的请求不进入 Fast/snub 账本，也不得发送 Cancel；补充 Request 必须在可取消的读取 select 之外执行，避免未来取消丢失已记账但未写出的请求。Fast Cancel 保留迟到 Piece/Reject 的协议账本，累计账本有明确上限。uTP 优先策略给予 500 毫秒先发机会后启动 TCP，uTP 最多保留 3 秒完成重传；先成功传输获胜，整个竞速仍受连接总预算限制。
+
+真实客户端对照必须同时核对任务是否处于做种/运行态，不能以“全部分片已完成”推断其会回应握手。2026-09-13 的 qBittorrent 任务保存了全部 5337 片但 paused=1；可用独立配置、只读数据挂载的临时同版本实例验证互操作，并保留原任务状态。当前验收为 lib 1371、service 78、全部默认测试与集成测试合计 1533 passed / 8 ignored，严格 Clippy 通过；同机隔离实例连续 1663 个 2 MiB 分片及独立 10 片 SHA-1 复核成功，不代表公网 swarm 下载已恢复。
+
 采集目录不得设置记录条数或持久化待处理队列数量上限；网络并发和内存 peer 缓存必须独立有界，不能以缓存容量阻止 hash 入库。原始 metadata 总量默认不限，单份上限默认 4 MiB 且可配置；显式配额不足须持久化暂停领取，不能无限拉取后保存失败。修改配置先停止旧 worker，再原子保存并重启，不重建共享 DHT。失败记录清理仅按显式保留天数删除过期 retry_wait，不删除 ready。未知 20-byte wire hash 不预判版本；按原始 info 校验 v1 SHA-1 或 v2 SHA-256 前缀，保存完整 v2 身份，hybrid 校验两种文件布局并合并别名。目录 ready 仅表示 info 校验完成，v2/hybrid 下载必须由已有 magnet 生命周期补齐 piece layers，不得伪造完整 torrent。
 
 采集器默认关闭；旧 enabled 设置、`--dht-listen` 和 bootstrap 参数不得隐式启动嗅探，来源开关首次全部 false。下载任务和采集器通过惰性共享入口使用同一 DHT 节点；LSD 按地址族共用 socket，下载 router 只分发已注册 hash，采集通过有界广播订阅公告，观察到的 hash 不得自动注册或公告。CollectorManager 的 Stop 只取消并等待采集 worker，释放自己的订阅和服务句柄；下载使用者仍持有句柄时网络服务继续运行，最后一个使用者退出后释放资源。来源变更不得重置共享 DHT 节点及路由表。目录读取不启动网络。公共 Tracker 回退只接受 Manager 已解析为公开 v1/hybrid 的 hash，未知/pending/private 禁止；PEX 只扩充当前 hash 的有界候选。
@@ -91,7 +103,13 @@ Torrent 列表必须保留最后一次成功的 service 快照；后续轮询失
 
 Web 的 peer 数只表示已完成握手且当前仍存活的 session，不得伪装为 Tracker swarm 总量。Tracker 只有本次 torrent 生命周期真实 announce 成功后才显示 working，不能仅因 URL 出现在 metainfo 中就标记成功。v1、hybrid 与 pure-v2 的 Web 瞬时速度统一从共享累计传输计数按真实采样间隔计算；高频详情读取不得把已有速率重置为零。
 
+Tracker 详情中的 seeds/leechers 分别来自 announce 响应的 `complete/incomplete`，returned peers 只表示最近响应携带的 endpoint 数；字段缺失必须显示未知而不是零。DHT、PeX、LSD 与 TEX 只显示该任务的真实配置状态，不得以“enabled”冒充已发现节点或 peer。
+
 Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换任意数量经过校验、去重的 Tracker endpoint；保存数量不得用运行容量截断，读取旧文件时也必须原子回写去重结果。独立的 `maxWorkingTrackers` 设置限制每个新准备或 Restart 的公开 torrent 实际注入最高优先级公共 tier 的数量，默认 32；底层网络并发和超时预算继续独立有界。公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更必须串行停止并等待当前活动任务完成 checkpoint 与 Tracker Stopped，原子保存后通过既有 Restart lifecycle 恢复；保存失败回滚旧设置并恢复已停止任务。该过程不得重建共享 DHT、listener 或缓存，Web 必须用服务端返回的规范化设置和刷新后的任务快照更新页面。
+
+公开 torrent 注入公共 Tracker 后，首次 peer discovery 与连接不足时的 replenishment 必须使用最多 16 个并发的有界滑窗，19 秒内聚合各成功响应，最多保留 4096 个去重候选；合法地址不代表握手成功，首个非空响应不得截断后续候选。自身过滤仅凭相同 peer ID 或 Tracker external ip 与 announce 端口同时匹配，不能排除同公网 IP 的其他端口。取消连接与 Tracker 请求必须收尾诊断状态。周期状态 announce 仍可接受真实空响应；未注入公共 Tracker 的普通 `.torrent` 与 private torrent 继续保持原 BEP 12 tier 顺序语义。
+
+BEP 6 会话的 Choke/Unchoke 不隐式撤销在途 Request，Unchoke 不得重发尚未收到 Piece/Reject 的请求；否则真实客户端可能返回两次 Piece，导致本地 Fast 账本误判未请求响应并断线。非 Fast 会话继续只重发未完成 block。
 
 WebTorrent Tracker 已支持 WS/WSS announce、raw 20-byte info hash/peer ID、每轮最多 5 个 SDP offer、乱序 answer 与远端 offer 回答；Tracker WebSocket 在 interval 返回后继续作为有界后台信令会话，周期 announce 替换旧会话，stopped 与 Manager drop 终止会话。WebRTC ordered reliable DataChannel 适配为 `PeerTransport`，v1、hybrid 与 pure-v2 复用既有 BitTorrent handshake 和 peer scheduler；生产 ICE 包含 host 与公共 STUN 候选，不内置 TURN，因此严格 NAT 下仍可能无法连接。
 
@@ -178,3 +196,6 @@ DHT discovery 诊断必须将本次 bootstrap 与当前路由证据分开：20 �
 CLI 集成测试若要断言 peer cache 的成功 peer ID/时间戳，必须在同一有界等待内确认 payload 内容和缓存条件，再结束子进程；不能以文件可读代替缓存已持久化。超时报告最近缓存内容或读取错误，子进程启用 kill_on_drop 防止断言失败后遗留进程。
 
 Outbound peer 握手完成后，必须在交付 session 前等待 record_successful_peer 返回；该保存接口内部设置 1 秒整体超时（含等待缓存锁）；失败或超时 warning 后继续交付。收到 shutdown 不再交付，已开始的保存尝试在原预算内收尾。成功记录取得缓存锁后，写入任务必须持锁到原子替换结束，调用方超时不能提前释放锁导致迟到写入覆盖后续合并；等待锁阶段可取消。此策略不承诺磁盘故障或强杀时一定保存成功。
+
+
+2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。

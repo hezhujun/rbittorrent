@@ -168,6 +168,28 @@ impl ExtendedHandshake {
         })
     }
 
+    pub fn decode_request_queue_limit(
+        message: &PeerMessage,
+    ) -> Result<Option<usize>, Box<dyn Error>> {
+        let PeerMessage::Extended {
+            extension_id: EXTENDED_HANDSHAKE_ID,
+            payload,
+        } = message
+        else {
+            return Err("expected extended handshake".into());
+        };
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+            return Err("extended handshake payload must be a dictionary".into());
+        };
+        match fields.remove(b"reqq".as_slice()) {
+            None => Ok(None),
+            Some(BencodeValue::Integer(n)) if n > 0 => {
+                Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
+            }
+            Some(_) => Err("extended handshake reqq must be a positive integer".into()),
+        }
+    }
+
     pub fn decode_listen_port(message: &PeerMessage) -> Result<Option<u16>, Box<dyn Error>> {
         let PeerMessage::Extended {
             extension_id,
@@ -222,6 +244,34 @@ impl ExtendedHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_queue_limit_accepts_positive_values_only_and_is_optional() {
+        for (payload, expected) in [
+            (b"de".as_slice(), None),
+            (b"d4:reqqi2ee".as_slice(), Some(2)),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert_eq!(
+                ExtendedHandshake::decode_request_queue_limit(&message).unwrap(),
+                expected
+            );
+        }
+        for payload in [
+            b"d4:reqqi0ee".as_slice(),
+            b"d4:reqqi-1ee".as_slice(),
+            b"d4:reqq1:xe".as_slice(),
+        ] {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            assert!(ExtendedHandshake::decode_request_queue_limit(&message).is_err());
+        }
+    }
 
     #[test]
     fn extended_handshake_encodes_and_decodes_raw_extension_names_and_ids() {

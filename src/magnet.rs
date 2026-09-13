@@ -93,6 +93,9 @@ fn recover_started_announce_after_budget(
         response: TrackerResponse::Success(TrackerResponseSuccessInfo {
             interval: 1,
             peers: Vec::new(),
+            complete: None,
+            incomplete: None,
+            downloaded: None,
             external_ip: None,
         }),
     })

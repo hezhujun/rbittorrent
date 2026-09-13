@@ -1,11 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::bencode::BencodeValue;
-use crate::compact::{
-    decode_ipv4 as decode_compact_ipv4_contact, encode_ipv4 as encode_compact_ipv4_contact,
-};
+use crate::compact::encode_ipv4 as encode_compact_ipv4_contact;
 use crate::peer::message::PeerMessage;
 
 const COMPACT_IPV4_CONTACT_LEN: usize = 6;
@@ -254,30 +252,53 @@ impl PexMessage {
             Some(_) => return Err("PEX added6.f must be a byte string".into()),
         };
         let dropped6 = decode_optional_contacts6(&mut fields, b"dropped6", "PEX dropped6")?;
-        if added_addresses.is_empty()
-            && dropped.is_empty()
-            && added6_addresses.is_empty()
-            && dropped6.is_empty()
-        {
-            return Err("PEX message must contain added or dropped contacts".into());
+        // Apply the wire count limit before filtering, so invalid contacts cannot
+        // bypass the per-update budget. Flags still refer to original positions.
+        if !is_initial && added_addresses.len() + added6_addresses.len() > 50 {
+            return Err("non-initial PEX message must not add more than 50 contacts".into());
+        }
+        if !is_initial && dropped.len() + dropped6.len() > 50 {
+            return Err("non-initial PEX message must not drop more than 50 contacts".into());
         }
 
         let added = added_addresses
             .into_iter()
             .zip(added_flags)
+            .filter(|(address, _)| usable_pex_address((*address).into()))
             .map(|(address, flags)| PexContact { address, flags })
             .collect();
         let added6 = added6_addresses
             .into_iter()
             .zip(added6_flags)
+            .filter(|(address, _)| usable_pex_address((*address).into()))
             .map(|(address, flags)| PexContact6 { address, flags })
             .collect();
-        let message = Self {
+        let mut message = Self {
             added,
-            dropped,
+            dropped: dropped
+                .into_iter()
+                .filter(|a| usable_pex_address((*a).into()))
+                .collect(),
             added6,
-            dropped6,
+            dropped6: dropped6
+                .into_iter()
+                .filter(|a| usable_pex_address((*a).into()))
+                .collect(),
         };
+        // A repeated discovery hint is not a wire-session failure. Preserve the
+        // first flags for each endpoint, just as an already-known peer is ignored.
+        let mut seen4 = HashSet::new();
+        message
+            .added
+            .retain(|contact| seen4.insert(contact.address));
+        seen4.clear();
+        message.dropped.retain(|address| seen4.insert(*address));
+        let mut seen6 = HashSet::new();
+        message
+            .added6
+            .retain(|contact| seen6.insert(contact.address));
+        seen6.clear();
+        message.dropped6.retain(|address| seen6.insert(*address));
         message.validate(is_initial)?;
         Ok(message)
     }
@@ -325,6 +346,13 @@ impl PexMessage {
     }
 }
 
+fn usable_pex_address(address: SocketAddr) -> bool {
+    address.port() != 0
+        && !address.ip().is_unspecified()
+        && !address.ip().is_multicast()
+        && !matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
+}
+
 fn decode_optional_contacts6(
     fields: &mut BTreeMap<Vec<u8>, BencodeValue>,
     key: &[u8],
@@ -356,13 +384,15 @@ fn decode_compact_ipv4(
     if !encoded.len().is_multiple_of(COMPACT_IPV4_CONTACT_LEN) {
         return Err(format!("{field_name} length must be a multiple of 6").into());
     }
-    encoded
+    Ok(encoded
         .chunks_exact(COMPACT_IPV4_CONTACT_LEN)
-        .map(|contact| {
-            decode_compact_ipv4_contact(contact)
-                .map_err(|_| format!("{field_name} contact port must be positive").into())
+        .map(|c| {
+            SocketAddrV4::new(
+                Ipv4Addr::new(c[0], c[1], c[2], c[3]),
+                u16::from_be_bytes([c[4], c[5]]),
+            )
         })
-        .collect()
+        .collect())
 }
 
 fn encode_compact_ipv4(contacts: &[SocketAddrV4]) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -387,9 +417,6 @@ fn decode_compact_ipv6(
         .chunks_exact(COMPACT_IPV6_CONTACT_LEN)
         .map(|contact| {
             let port = u16::from_be_bytes([contact[16], contact[17]]);
-            if port == 0 {
-                return Err(format!("{field_name} contact port must be positive").into());
-            }
             let address: [u8; 16] = contact[..16].try_into()?;
             Ok(SocketAddrV6::new(Ipv6Addr::from(address), port, 0, 0))
         })
@@ -412,6 +439,83 @@ fn encode_compact_ipv6(contacts: &[SocketAddrV6]) -> Result<Vec<u8>, Box<dyn Err
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn pex_duplicate_candidates_are_idempotent_but_wire_budget_is_not_bypassed() {
+        let contact = [192, 0, 2, 1, 0x1a, 0xe1];
+        for count in [2, 51] {
+            let payload = BencodeValue::Dict(BTreeMap::from([
+                (
+                    b"added".to_vec(),
+                    BencodeValue::String(contact.repeat(count)),
+                ),
+                (b"added.f".to_vec(), BencodeValue::String(vec![16; count])),
+            ]))
+            .encode();
+            let result = PexMessage::decode(
+                &PeerMessage::Extended {
+                    extension_id: 7,
+                    payload,
+                },
+                7,
+                false,
+            );
+            if count == 2 {
+                let message = result.unwrap();
+                assert_eq!(message.added.len(), 1);
+                assert_eq!(message.added[0].flags, 16);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("more than 50"));
+            }
+        }
+    }
+
+    #[test]
+    fn pex_empty_updates_are_noops_and_invalid_contacts_preserve_flags() {
+        for payload in [b"de".as_slice(), b"d5:added0:7:added.f0:7:dropped0:e"] {
+            let decoded = PexMessage::decode(
+                &PeerMessage::Extended {
+                    extension_id: 7,
+                    payload: payload.to_vec(),
+                },
+                7,
+                false,
+            )
+            .unwrap();
+            assert!(decoded.added.is_empty() && decoded.dropped.is_empty());
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            b"added".to_vec(),
+            BencodeValue::String(vec![127, 0, 0, 1, 0, 0, 192, 0, 2, 1, 0x1a, 0xe1]),
+        );
+        fields.insert(b"added.f".to_vec(), BencodeValue::String(vec![1, 16]));
+        let mut v6 = Ipv6Addr::LOCALHOST.octets().to_vec();
+        v6.extend_from_slice(&[0, 0]);
+        v6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        v6.extend_from_slice(&6881_u16.to_be_bytes());
+        fields.insert(b"added6".to_vec(), BencodeValue::String(v6));
+        fields.insert(b"added6.f".to_vec(), BencodeValue::String(vec![2, 4]));
+        fields.insert(
+            b"dropped".to_vec(),
+            BencodeValue::String(vec![127, 0, 0, 1, 0, 0]),
+        );
+        let decoded = PexMessage::decode(
+            &PeerMessage::Extended {
+                extension_id: 7,
+                payload: BencodeValue::Dict(fields).encode(),
+            },
+            7,
+            false,
+        )
+        .unwrap();
+        assert_eq!(decoded.added.len(), 1);
+        assert_eq!(decoded.added[0].flags, 16);
+        assert_eq!(decoded.added[0].address.port(), 6881);
+        assert_eq!(decoded.added6.len(), 1);
+        assert_eq!(decoded.added6[0].flags, 4);
+        assert!(decoded.dropped.is_empty());
+    }
 
     #[test]
     fn pex_contacts_encode_and_decode_ipv4_ipv6_addresses_and_flags() {

@@ -26,6 +26,9 @@ use crate::torrent_runner::{
 };
 use crate::tracker::response::PeerInfo;
 use crate::tracker::tracker_manager::TrackerManager;
+use crate::tracker::tracker_manager::{
+    TrackerTelemetry, TrackerTelemetrySource, TrackerTelemetryStatus,
+};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +240,14 @@ pub struct TorrentPeerDiagnosticSnapshot {
 pub struct TorrentTrackerSnapshot {
     pub url: String,
     pub status: &'static str,
+    pub source: &'static str,
+    pub tier: Option<usize>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub downloaded: Option<u32>,
+    pub returned_peers: Option<usize>,
+    pub next_announce_at: Option<u64>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -305,6 +316,7 @@ pub struct TorrentTaskManager {
     stop_reason_store: Option<TaskStopReasonStore>,
     public_trackers: Arc<RwLock<Vec<String>>>,
     max_working_trackers: Arc<RwLock<Option<std::num::NonZeroUsize>>>,
+    tracker_telemetry: Arc<RwLock<HashMap<String, TrackerTelemetry>>>,
 }
 
 impl TorrentTaskManager {
@@ -482,6 +494,7 @@ impl TorrentTaskManager {
             stop_reason_store: None,
             public_trackers: Arc::default(),
             max_working_trackers: Arc::default(),
+            tracker_telemetry: Arc::default(),
         }
     }
 
@@ -497,6 +510,7 @@ impl TorrentTaskManager {
             stop_reason_store: None,
             public_trackers: Arc::default(),
             max_working_trackers: Arc::default(),
+            tracker_telemetry: Arc::default(),
         }
     }
 
@@ -733,12 +747,20 @@ impl TorrentTaskManager {
         let mut prepared = prepare_v2_torrent_file(&source, &download_directory)
             .await
             .map_err(|error| error.to_string())?;
-        prepend_public_tracker_tier(
+        let configured_public_trackers = self.public_trackers().await;
+        let public_trackers_added = prepend_public_tracker_tier(
             &mut prepared.tracker_tiers,
-            &self.public_trackers().await,
+            &configured_public_trackers,
             self.max_working_trackers().await,
             prepared.file_manager.metainfo.private,
         );
+        prepared.magnet_tracker_bootstrap = public_trackers_added > 0;
+        let tracker = Arc::new(TrackerManager::new());
+        tracker.telemetry().configure(
+            &prepared.tracker_tiers,
+            &configured_public_trackers.into_iter().collect(),
+        );
+        let tracker_telemetry = tracker.telemetry();
         let id = prepared.file_manager.file().id.clone();
         let file_manager = prepared.file_manager.checkpoint_copy();
         let identity = prepared.identity;
@@ -748,6 +770,12 @@ impl TorrentTaskManager {
         } else {
             self.download_dht().await?
         };
+        tracker.telemetry().configure_discovery(
+            dht_runtime.is_some(),
+            !prepared.file_manager.metainfo.private,
+            false,
+            !prepared.file_manager.metainfo.private,
+        );
         let peer_listener = self.peer_listener().await?;
         let listener_address = peer_listener
             .local_addr()
@@ -778,8 +806,8 @@ impl TorrentTaskManager {
                 Some(source),
                 move |shared_state, shutdown| {
                     let peer_listener = peer_listener.clone();
+                    let tracker = Arc::clone(&tracker);
                     async move {
-                        let tracker = TrackerManager::new();
                         let result = run_prepared_v2_torrent_with_shared_state(
                             prepared,
                             shared_state,
@@ -810,6 +838,10 @@ impl TorrentTaskManager {
             failed_start_listener.unregister(&wire_info_hash).await;
             return Err(error);
         }
+        self.tracker_telemetry
+            .write()
+            .await
+            .insert(id.clone(), tracker_telemetry);
         let tasks = Arc::clone(&self.tasks);
         let diagnostic_id = id.clone();
         tokio::spawn(async move {
@@ -878,6 +910,7 @@ impl TorrentTaskManager {
     {
         let shared_state = Arc::clone(&prepared.input.shared_state);
         let id = shared_state.lock().await.file_manager.file().id.clone();
+        let tracker_telemetry = prepared.input.tracker.telemetry();
         let info_hash = prepared.input.info_hash;
         let peer_listener = prepared.input.listener.clone();
         let lsd_service = prepared.input.lsd_service.clone();
@@ -922,6 +955,10 @@ impl TorrentTaskManager {
             failed_start_cleanup.cleanup().await;
             return Err(error);
         }
+        self.tracker_telemetry
+            .write()
+            .await
+            .insert(id.clone(), tracker_telemetry);
         Ok(id)
     }
 
@@ -988,11 +1025,23 @@ impl TorrentTaskManager {
             .file()
             .metainfo
             .private;
-        prepend_public_tracker_tier(
+        let configured_public_trackers = self.public_trackers().await;
+        let public_trackers_added = prepend_public_tracker_tier(
             &mut prepared.input.tracker_tiers,
-            &self.public_trackers().await,
+            &configured_public_trackers,
             self.max_working_trackers().await,
             private,
+        );
+        prepared.input.public_tracker_discovery = public_trackers_added > 0;
+        prepared.input.tracker.telemetry().configure(
+            &prepared.input.tracker_tiers,
+            &configured_public_trackers.into_iter().collect(),
+        );
+        prepared.input.tracker.telemetry().configure_discovery(
+            prepared.input.dht_runtime.is_some(),
+            !private,
+            prepared.input.lsd_peers.is_some(),
+            !private,
         );
         self.start_prepared_with_shutdown(
             prepared,
@@ -1763,6 +1812,7 @@ impl TorrentTaskManager {
                 })?;
         }
         tasks.remove(id);
+        self.tracker_telemetry.write().await.remove(id);
         Ok(())
     }
 
@@ -1949,6 +1999,7 @@ impl TorrentTaskManager {
     }
 
     pub async fn get(&self, id: &str) -> Option<TorrentTaskSnapshot> {
+        let tracker_telemetry = self.tracker_telemetry.read().await.get(id).cloned();
         let (status, state, started_at, source_type, stop_reason, peer_diagnostics) = {
             let tasks = self.tasks.lock().await;
             let entry = tasks.get(id)?;
@@ -1970,6 +2021,7 @@ impl TorrentTaskManager {
                 source_type,
                 stop_reason,
                 peer_diagnostics,
+                tracker_telemetry,
             )
             .await,
         )
@@ -2000,6 +2052,7 @@ impl TorrentTaskManager {
     }
 
     pub async fn list(&self) -> Vec<TorrentTaskSnapshot> {
+        let tracker_telemetry = self.tracker_telemetry.read().await.clone();
         let mut entries = {
             let tasks = self.tasks.lock().await;
             tasks
@@ -2020,6 +2073,7 @@ impl TorrentTaskManager {
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let mut snapshots = Vec::with_capacity(entries.len());
         for (id, status, state, started_at, source_type, stop_reason, peer_diagnostics) in entries {
+            let telemetry = tracker_telemetry.get(&id).cloned();
             snapshots.push(
                 task_snapshot(
                     id,
@@ -2029,6 +2083,7 @@ impl TorrentTaskManager {
                     source_type,
                     stop_reason,
                     peer_diagnostics,
+                    telemetry,
                 )
                 .await,
             );
@@ -2070,6 +2125,7 @@ fn saved_pending_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn task_snapshot(
     id: String,
     status: TorrentTaskStatus,
@@ -2078,6 +2134,7 @@ async fn task_snapshot(
     source_type: TorrentTaskSourceType,
     stop_reason: Option<TorrentTaskStopReason>,
     peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
+    tracker_telemetry: Option<TrackerTelemetry>,
 ) -> TorrentTaskSnapshot {
     match state {
         TorrentTaskState::PendingMetadata { name, .. } => TorrentTaskSnapshot {
@@ -2160,9 +2217,16 @@ async fn task_snapshot(
                         "not_contacted"
                     },
                     url: crate::tracker::tracker_manager::redact_tracker_url(&url),
+                    ..empty_tracker_snapshot_fields()
                 })
                 .collect();
             append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
+            apply_tracker_telemetry(&mut snapshot.trackers, tracker_telemetry.as_ref());
+            append_discovery_sources(
+                &mut snapshot.trackers,
+                tracker_telemetry.as_ref(),
+                file.metainfo.private,
+            );
             snapshot.peers = shared_state
                 .active_peers()
                 .into_iter()
@@ -2234,9 +2298,16 @@ async fn task_snapshot(
                         "not_contacted"
                     },
                     url: crate::tracker::tracker_manager::redact_tracker_url(&url),
+                    ..empty_tracker_snapshot_fields()
                 })
                 .collect();
             append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
+            apply_tracker_telemetry(&mut snapshot.trackers, tracker_telemetry.as_ref());
+            append_discovery_sources(
+                &mut snapshot.trackers,
+                tracker_telemetry.as_ref(),
+                file.metainfo.private,
+            );
             snapshot.peers = shared_state
                 .active_peers()
                 .into_iter()
@@ -2352,8 +2423,110 @@ fn append_runtime_trackers(trackers: &mut Vec<TorrentTrackerSnapshot>, verified:
             trackers.push(TorrentTrackerSnapshot {
                 url,
                 status: "working",
+                ..empty_tracker_snapshot_fields()
             });
         }
+    }
+}
+
+fn empty_tracker_snapshot_fields() -> TorrentTrackerSnapshot {
+    TorrentTrackerSnapshot {
+        url: String::new(),
+        status: "not_contacted",
+        source: "torrent",
+        tier: None,
+        seeders: None,
+        leechers: None,
+        downloaded: None,
+        returned_peers: None,
+        next_announce_at: None,
+        message: None,
+    }
+}
+
+fn apply_tracker_telemetry(
+    trackers: &mut Vec<TorrentTrackerSnapshot>,
+    telemetry: Option<&TrackerTelemetry>,
+) {
+    let Some(telemetry) = telemetry else {
+        return;
+    };
+    for observed in telemetry.snapshot() {
+        let url = crate::tracker::tracker_manager::redact_tracker_url(&observed.url);
+        let snapshot = TorrentTrackerSnapshot {
+            url: url.clone(),
+            status: match observed.status {
+                TrackerTelemetryStatus::NotContacted => "not_contacted",
+                TrackerTelemetryStatus::Updating => "updating",
+                TrackerTelemetryStatus::Working => "working",
+                TrackerTelemetryStatus::Empty => "empty",
+                TrackerTelemetryStatus::CoolingDown => "cooling_down",
+                TrackerTelemetryStatus::Rejected => "rejected",
+                TrackerTelemetryStatus::Failed => "failed",
+            },
+            source: match observed.source {
+                TrackerTelemetrySource::Torrent => "torrent",
+                TrackerTelemetrySource::Public => "public",
+                TrackerTelemetrySource::Tex => "tex",
+                TrackerTelemetrySource::Local => "local",
+            },
+            tier: observed.tier,
+            seeders: observed.seeders,
+            leechers: observed.leechers,
+            downloaded: observed.downloaded,
+            returned_peers: observed.returned_peers,
+            next_announce_at: observed.next_announce_at,
+            message: observed.message,
+        };
+        if let Some(existing) = trackers.iter_mut().find(|tracker| tracker.url == url) {
+            *existing = snapshot;
+        } else {
+            trackers.push(snapshot);
+        }
+    }
+}
+
+fn append_discovery_sources(
+    trackers: &mut Vec<TorrentTrackerSnapshot>,
+    telemetry: Option<&TrackerTelemetry>,
+    private: bool,
+) {
+    let Some(telemetry) = telemetry else {
+        return;
+    };
+    for (source, configured) in telemetry.discovery_snapshot() {
+        let url = match source {
+            "dht" => "DHT",
+            "pex" => "PeX",
+            "lsd" => "LSD",
+            "tex" => "TEX",
+            _ => continue,
+        };
+        let enabled = configured && !private;
+        trackers.push(TorrentTrackerSnapshot {
+            url: url.to_owned(),
+            status: if enabled { "enabled" } else { "disabled" },
+            source,
+            message: Some(if private {
+                "Disabled for private torrents".to_owned()
+            } else if !configured {
+                "Unavailable in this task's runtime configuration".to_owned()
+            } else {
+                match source {
+                    "dht" => "Enabled; routing-node and returned-peer totals are not yet exposed"
+                        .to_owned(),
+                    "pex" => {
+                        "Enabled; discovers peers through connected extension peers".to_owned()
+                    }
+                    "lsd" => "Enabled; discovers peers on the local network".to_owned(),
+                    "tex" => {
+                        "Enabled; exchanges tracker candidates with connected peers".to_owned()
+                    }
+                    _ => unreachable!(),
+                }
+            }),
+            ..empty_tracker_snapshot_fields()
+        });
     }
 }
 
@@ -2535,6 +2708,30 @@ mod tests {
             2
         );
         assert_eq!(bounded[0].len(), 2);
+    }
+
+    #[test]
+    fn tracker_snapshot_labels_public_trackers_and_discovery_capabilities() {
+        let telemetry = TrackerTelemetry::default();
+        let public = "udp://public.example:80/announce".to_owned();
+        telemetry.configure(
+            &[vec![public.clone()]],
+            &std::collections::HashSet::from([public]),
+        );
+        telemetry.configure_discovery(false, true, false, true);
+        let mut trackers = Vec::new();
+
+        apply_tracker_telemetry(&mut trackers, Some(&telemetry));
+        append_discovery_sources(&mut trackers, Some(&telemetry), false);
+
+        assert_eq!(trackers[0].source, "public");
+        assert_eq!(trackers[0].status, "not_contacted");
+        assert_eq!(trackers[0].seeders, None);
+        let dht = trackers.iter().find(|item| item.source == "dht").unwrap();
+        assert_eq!(dht.status, "disabled");
+        assert!(dht.message.as_deref().unwrap().contains("Unavailable"));
+        let pex = trackers.iter().find(|item| item.source == "pex").unwrap();
+        assert_eq!(pex.status, "enabled");
     }
     use crate::bencode::BencodeValue;
     use crate::file_manager::{FileDownloadStatus, FileItem, V2FileItem};
@@ -4068,6 +4265,7 @@ mod tests {
                 tracker_source_ips: Vec::new(),
                 bootstrap_response: None,
                 magnet_tracker_lifecycle: false,
+                public_tracker_discovery: false,
                 static_peers: vec![crate::tracker::response::PeerInfo {
                     peer_id: None,
                     ip: "not-an-ip".to_string(),
@@ -4182,6 +4380,7 @@ mod tests {
                 tracker_source_ips: Vec::new(),
                 bootstrap_response: None,
                 magnet_tracker_lifecycle: false,
+                public_tracker_discovery: false,
                 static_peers: Vec::new(),
                 listener,
                 outbound_connector: crate::peer::transport::OutboundPeerConnector::tcp_only(),

@@ -37,7 +37,7 @@ export type TorrentDetail = TorrentSummary & {
   fileCount: number;
   private: boolean;
   protocol: 'v1' | 'v2' | 'hybrid' | 'unknown';
-  trackers: { url: string; status: 'working' | 'not_contacted' }[];
+  trackers: TorrentTracker[];
   peers: { address: string; peerId: string }[];
   peerDiagnostics: {
     observedAt: number;
@@ -47,6 +47,19 @@ export type TorrentDetail = TorrentSummary & {
     message: string;
   }[];
   files: { path: string; size: number }[];
+};
+
+export type TorrentTracker = {
+  url: string;
+  status: 'not_contacted' | 'updating' | 'working' | 'empty' | 'cooling_down' | 'rejected' | 'failed' | 'enabled' | 'disabled';
+  source?: 'torrent' | 'public' | 'tex' | 'local' | 'dht' | 'pex' | 'lsd';
+  tier?: number | null;
+  seeders?: number | null;
+  leechers?: number | null;
+  downloaded?: number | null;
+  returnedPeers?: number | null;
+  nextAnnounceAt?: number | null;
+  message?: string | null;
 };
 
 export type TorrentOverview = {
@@ -347,11 +360,21 @@ function isTorrentDetail(value: unknown): value is TorrentDetail {
     (detail.fileCount as number) >= 0 &&
     typeof detail.private === 'boolean' &&
     ['v1', 'v2', 'hybrid', 'unknown'].includes(detail.protocol as string) &&
-    Array.isArray(detail.trackers) && detail.trackers.every((item) => isRecord(item) && typeof item.url === 'string' && ['working', 'not_contacted'].includes(item.status as string)) &&
+    Array.isArray(detail.trackers) && detail.trackers.every(isTorrentTracker) &&
     Array.isArray(detail.peers) && detail.peers.every((item) => isRecord(item) && typeof item.address === 'string' && typeof item.peerId === 'string') &&
     Array.isArray(detail.peerDiagnostics) && detail.peerDiagnostics.every(isPeerDiagnostic) &&
     Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size))
   );
+}
+
+function isTorrentTracker(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.url !== 'string') return false;
+  if (!['not_contacted', 'updating', 'working', 'empty', 'cooling_down', 'rejected', 'failed', 'enabled', 'disabled'].includes(value.status as string)) return false;
+  if (value.source !== undefined && !['torrent', 'public', 'tex', 'local', 'dht', 'pex', 'lsd'].includes(value.source as string)) return false;
+  for (const key of ['tier', 'seeders', 'leechers', 'downloaded', 'returnedPeers', 'nextAnnounceAt'] as const) {
+    if (value[key] !== undefined && value[key] !== null && !isNonNegativeInteger(value[key])) return false;
+  }
+  return value.message === undefined || value.message === null || typeof value.message === 'string';
 }
 
 function isPeerDiagnostic(value: unknown): boolean {
@@ -371,4 +394,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonNegativeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
 }

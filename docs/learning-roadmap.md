@@ -1,5 +1,37 @@
 # rbittorrent 学习路线与当前状态
 
+## Checkpoint 第一阶段优化（2026-09-13）
+
+- [x] 先测实际 Ubuntu fixture 的生产保存路径：20 次 checkpoint 中位约 176 ms；输出两份 JSON 合计 9.57 MB。
+- [x] v1/hybrid manifest 与 sidecar 改为紧凑 JSON，旧格式兼容、每片可靠保存及并发完成位合并保持；输出降到 2.35 MB，中位约 89 ms。
+- [x] 旧格式/体积/语义回归先失败后通过；文件管理 79、完整 lib 1375、service 78 通过，严格 Clippy 通过。
+- 独立公网 180 秒 1428 片 / 357 MiB，前轮为 781 片 / 195.25 MiB；收尾后独立 SHA-1 校验 1457 片通过。性能比例含公网波动，不视为固定收益。
+- 优化版已在 Debian 原机构建并部署，active/health/三份二进制校验和一致；回滚备份 `backup-checkpoint.oxg90gra`。
+- 独立公网复测与边界见 `docs/checkpoint-performance-2026-09-13.md`。静态元数据分离及跨 piece 请求预取尚未实现。
+
+## PEX 兼容性与串行公网复测（2026-09-13）
+
+- [x] 空 PEX 为 no-op；零端口/未指定/广播/多播联系人按原始 flags 位置配对后过滤，不因无效发现提示终止 session。
+- [x] 接收重复联系人幂等去重，发送端继续严格校验；非首次消息数量上限在过滤和去重前执行。
+- [x] 测试先复现后修复，真实 duplex 流在 PEX no-op 后继续完成 Piece；lib 1374 passed / 3 ignored，service 78 passed，严格 Clippy 通过。
+- Debian 最终版已部署，health/active/三份二进制 SHA-256 一致；回滚 `backup-pexfix.ipw_ow2n`。180 秒旧版 679 片、最终版 781 片、qBittorrent 6443 片；最终版 PEX 致命错误为零，收尾后独立校验 817 片。
+- 串行对照及发现问题清单见 `docs/pex-fix-serial-analysis-2026-09-13.md`；每 session 单 piece 在途及完整 checkpoint 写入放大仍待独立测量/实现，不视为已解决。
+
+## 公开 peer 恢复与 libtorrent 对照修复（2026-09-13）
+
+- [x] v1/hybrid 与纯 v2 使用统一有界候选池，消除永久 attempted/seen 去重；首次 endpoint 优先，失败按 30/60/120/240/480/600 秒退避。
+- [x] endpoint lease 随连接任务移交给 session；成功清零失败次数，退出后可重新调度，存活期间不可双重连接。static/manual 既有快速恢复语义保留。
+- [x] 候选、失败记录、session 结果和持久化 peer 缓存最多 4096 项；缓存文件读取最多 8 MiB。private scope 切换撤销旧 generation，空刷新不误删同 scope 候选。
+- [x] v1/hybrid 在 60 秒无有效 block 时继续补充发现；纯 v2 连接最多 16 并发，活跃 session 不再挡住 Tracker/DHT/PEX refill。
+- [x] 下载 session 的 60 秒 snub / 180 秒无有效 block 退出释放连接和 claims，做种不受影响。
+- [x] BEP 10 `reqq` 与滑动 Request 窗口：初始 16、最多 128；只对真正发出的请求计账和 Cancel，保留 Fast 迟到响应语义。
+- [x] uTP/TCP 错时竞速：500 毫秒后启动 TCP，不立即放弃 uTP；uTP 最多 3 秒，连接总预算独立约束。
+- 验证：完整 lib 1371 passed / 3 ignored，service 78 passed；全部默认 Cargo 与集成测试合计 1533 passed / 8 ignored，严格 Clippy、fmt 和 diff 检查通过。126 个 Rust/Cargo 文件与 Debian 构建副本校验一致。
+- Debian 实战：真实 30/60/120/240 秒退避可观察，采样无 stale connecting/updating。临时同版本 qBittorrent 90 秒连续完成 1663 个 2 MiB 分片，独立重读前 10 片 SHA-1 全部匹配；无 Fast 账本错误。原 qBittorrent 任务实际处于 paused，克隆实例只读挂载数据，验证后删除临时容器并保留原暂停状态。
+- 公网边界：原 Tracker 集合 100 秒仍无有效分片；宿主机可直连 7/9 个 qBittorrent 出站 socket 的公网地址，但不能证明它们属于当前 swarm。不得把同机 3.25 GiB 对照当成公网下载成功。
+- Debian 原机构建并部署完成：systemd active、health ok，构建/安装/运行进程 SHA-256 一致（`f3ed9b4b7a0b4845e718de69d4a26301705e78d0b6117d1ee4bf4bd790848b49`）。备份 `/home/user/.local/opt/rbittorrent/backup-publicfix.rhypv7du`；详细证据见 `docs/public-download-libtorrent-analysis-2026-09-13.md`。未提交 Git。
+- 边界：保守窗口尚不等于 libtorrent 的速率/RTT 调节；piece 领取仍为整片，未新增共享部分 piece、SOCKS/HTTP peer proxy 或 `ut_holepunch`。这些是后续能力设计，不能用本轮互操作通过来宣称公网性能完全等价。
+
 ## 可选采集器（2026-09-12）
 
 - [x] 取消目录记录数与持久化待处理队列的 10,000 条上限；公告 peer 内存缓存保持独立有界，缓存满后已有 hash 仍可更新。
@@ -1301,6 +1333,9 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 
 - [x] Web 页面改为紧凑管理后台：移除顶部宣传标题与底部功能介绍，采用深色侧栏、浅色面板、连续任务行；首屏展示添加入口和任务，服务设置移至下方，保留窄屏导航。78 个前端测试、lint、typecheck 与生产 build 通过。
 - [x] Web 管理台拆成三个独立页面：`/` 只展示 Torrent 添加与列表，`/discovery` 展示 DHT catalogue/collector，`/settings` 展示 service 健康与公共 Tracker 设置；桌面侧栏和移动导航改为页面链接并标记当前页，登录保护继续包裹全部页面。前端 100 项测试、lint、typecheck 与生产 build 通过。
+- [x] 公开 Tracker 发现从首个非空响应竞速改为多响应聚合：最多 16 个并发、19 秒内部预算、4096 个去重候选，保留预算结束前已完成响应。公开 v1/hybrid 的首次发现与公开任务补充发现使用该路径，metadata magnet 竞速保持不变。按 peer ID 或 BEP 24 external ip 加 announce 端口过滤明确自身候选，保留同 NAT 其他端口。peer 连接及 Tracker 竞速取消后收尾诊断状态，service 初始化协议日志以暴露连接和握手失败原因。
+- [x] Debian qBittorrent 对照发现 Fast Extension 在连续 Unchoke 后重复发送在途 Request，首个 2 MiB 分片落盘后迟到的重复 Piece 导致断线；新增 wire 回归复现并修复 Fast 会话恢复逻辑，Unchoke 不再重发仍等待 Piece/Reject 的请求，非 Fast 重发策略不变。
+- [x] 完善任务 Tracker/发现信息：TrackerManager 为 torrent、公共、TEX 与本地 Tracker 保存本次生命周期的 tier、请求状态、最近响应的 `complete/incomplete/downloaded`、返回 endpoint 数和下次 announce 时间，失败信息继续脱敏；service 详情透传并在 Web Trackers 页签与 DHT/PeX/LSD/TEX 的真实配置状态一起展示。Seeds/Leechers 明确表示 Tracker 的完整/未完整 swarm 估算，Returned 才是最近 announce 返回的 endpoint 数，缺失统计显示未知而不是零。
 
 ### DHT / uTP 共用 UDP 端口
 
@@ -1322,3 +1357,6 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - [x] 成功 peer 保存移到 outbound session 交付前；record_successful_peer 内部负责 1 秒超时，覆盖锁等待与写入，交付层只等待保存结果；失败或超时只 warning，不阻断下载。shutdown 后不再交付并有界等待保存收尾。获得缓存锁后的写入由独立任务持锁至完成，避免超时取消造成迟到 rename 覆盖新缓存。覆盖保存先于交付、真实文件系统失败仍交付、超时、预先 shutdown 和保存期间 shutdown。
 - 验证：完整默认并行回归 1465 通过、0 失败、8 ignored；随后将 PEX fixture 的固定 50ms 等待替换为收到 Interested 后再停止，最终 lifecycle 42 项定向回归通过；缓存相关 25 项测试、全目标严格 Clippy、格式和 diff 检查通过。
 - 保存超时归属调整验证：record_successful_peer 内部超时测试通过；lifecycle 42 项通过；完整默认回归 1466 通过、0 失败、8 ignored，全目标严格 Clippy、格式及 diff 检查通过。
+
+
+2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。

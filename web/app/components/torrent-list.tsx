@@ -27,6 +27,7 @@ import {
   type TorrentSummary,
   type TorrentSort,
   type TorrentListState,
+  type TorrentTracker,
 } from '../lib/torrents';
 import { StopTorrentButton } from './stop-torrent-button';
 import { StopAllTorrentsButton } from './stop-all-torrents-button';
@@ -499,7 +500,30 @@ function TorrentDetailPanel({
       <div><dt>Verified pieces</dt><dd>{torrent.verifiedPieces} / {torrent.selectedPieces}</dd></div>
       <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath}</dd></div>
       </dl>}
-      {tab === 'trackers' && <DetailTable headers={['Tracker', 'Status']} rows={torrent.trackers.map((tracker) => [tracker.url, tracker.status === 'working' ? 'Working' : 'Not contacted'])} empty="No trackers" />}
+      {tab === 'trackers' && (
+        <>
+          <p className="torrent-detail-empty">
+            Seeds and leechers are Tracker swarm estimates (complete/incomplete), not the number currently connected. Returned is the peer endpoints in the latest announce.
+          </p>
+          <DetailTable
+            headers={['Source', 'Endpoint', 'Tier', 'Status', 'Seeds', 'Leechers', 'Returned', 'Next announce', 'Message']}
+            rows={torrent.trackers.map((tracker) => [
+              formatTrackerSource(tracker.source),
+              tracker.url,
+              tracker.tier === undefined || tracker.tier === null ? '—' : String(tracker.tier + 1),
+              formatTrackerStatus(tracker.status),
+              formatOptionalCount(tracker.seeders),
+              formatOptionalCount(tracker.leechers),
+              formatOptionalCount(tracker.returnedPeers),
+              tracker.nextAnnounceAt === undefined || tracker.nextAnnounceAt === null
+                ? '—'
+                : new Date(tracker.nextAnnounceAt * 1_000).toLocaleTimeString(),
+              tracker.message ?? '—',
+            ])}
+            empty="No trackers or discovery sources"
+          />
+        </>
+      )}
       {tab === 'peers' && (
         <>
           <form className="torrent-peer-form" onSubmit={(event) => void submitPeer(event)}>
@@ -546,4 +570,25 @@ function formatSourceType(sourceType: TorrentDetail['sourceType']): string {
   if (sourceType === 'http') return 'HTTP URL';
   if (sourceType === 'magnet') return 'Magnet link';
   return 'Unknown';
+}
+
+function formatTrackerSource(source: TorrentTracker['source']): string {
+  const labels: Record<NonNullable<TorrentTracker['source']>, string> = {
+    torrent: 'Torrent',
+    public: 'Public tracker',
+    tex: 'TEX',
+    local: 'Local tracker',
+    dht: 'DHT',
+    pex: 'PeX',
+    lsd: 'LSD',
+  };
+  return source === undefined ? 'Torrent' : labels[source];
+}
+
+function formatTrackerStatus(status: TorrentTracker['status']): string {
+  return status.split('_').map((part) => part[0].toUpperCase() + part.slice(1)).join(' ');
+}
+
+function formatOptionalCount(value: number | null | undefined): string {
+  return value === undefined || value === null ? '—' : value.toLocaleString();
 }

@@ -110,6 +110,7 @@ pub(crate) async fn run_v1_cli(
         );
         if added > 0 {
             tracing::info!(added, "public tracker fallback tier added");
+            prepared.input.public_tracker_discovery = true;
         }
         prepared
             .input
