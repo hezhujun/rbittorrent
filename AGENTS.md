@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+BEP 5 Port（消息 ID 9，两字节端口）也允许在首次 Bitfield/Have All/Have None 前接收；只保持首次库存窗口，不跳过 Port 候选验证或 private 隔离，库存重复与 Have/数据前置限制不变。2026-09-14 新增任务端点实测 Port→Extended(0)→Bitfield，独立回归先失败后通过，194 项会话测试、完整 1567 passed / 8 ignored 与严格 Clippy 通过。当前 Debian SHA-256 `93ec79e4697a5e4d081aa2968af3ac9727c110d04a5887c739aecdb05ffdfdc6`，API/Web 正常；两个目标任务仍有供数停滞，不能沿用历史下载成功样本宣称当前恢复。用户手动停止的大任务不得自动恢复；最终验收见 `docs/dht-port-preamble-2026-09-14.md`。
+
 公开普通 torrent 从磁盘缓存生成连接候选时只复用 endpoint，清除历史 peer_id 约束；保留磁盘历史身份，以及当次 Tracker/显式 peer 的身份校验。缓存仍走有界普通候选退避，private 不加载。
 
 peer（含 Fast）的首次 Bitfield/Have All/Have None 接收可兼容前置 Choke/Unchoke/Interested/NotInterested；Have、库存声明及数据交换关闭首次窗口，重复初始库存仍拒绝。Fast 的 Request 等交换仍必须在库存声明后，Fast 账本与发送端排序不变。uTP 发送等待收到有效 FIN 后必须先交付已收 DATA；乱序 FIN 的缺口补齐后才发布 EOF，不得因 Closed/FinReceived 的写入错误丢弃接收队列。Closed 复用有界 linger 回应重复 FIN，不再发送新 FIN；RESET 仍优先中断。FIN 可以携带 payload 并同时确认本地 DATA；顺序时先交付 payload 再 EOF，乱序时最多缓存一份 FIN payload 并计入接收窗口，缺口补齐后交付；重复 FIN 不得重复交付，RESET 清除待收 FIN payload。STATE/RESET 的原有空载荷限制不变。2026-09-14 最终完整测试 1566 passed / 8 ignored，严格 Clippy 通过；Debian 当前部署 SHA-256 `6aafa9f03ba2cf5c8e6651b68a9a6bbb23ef5681e87c13b42b842e298a7fa9c6`，无 Tracker、合成旧 peer ID 的缓存启动公网测试 556 片独立哈希及冷恢复通过。正式 5 分钟观察两个未完成任务新增 438/6 片，八类目标协议错误为零，API/Web 正常。现场复现与验收见 `docs/peer-connection-final-repair-2026-09-13.md`。

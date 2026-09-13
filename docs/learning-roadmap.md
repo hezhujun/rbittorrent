@@ -1421,3 +1421,9 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 Debian 当前部署 SHA-256 `6aafa9f03ba2cf5c8e6651b68a9a6bbb23ef5681e87c13b42b842e298a7fa9c6`；备份 `backup-peer-accepted-8pwx68lm`，API/Web active、health=ok、Web 200。上述先前 SHA 均为中间版本，最终正式观察结果见 [完整报告](peer-connection-final-repair-2026-09-13.md)。
 
 最终正式 300 秒观察：两个未完成任务分别 2450→2888/5337 与 145→151/1484，八类目标协议错误为零；进程未重启，API/Web active、health=ok、Web 200。公网 reset/截断帧仍可发生，不代表保证所有 peer 供数。
+
+### 2026-09-14 新任务 Port 前置兼容
+
+新任务 cc50…2cd2 能发现 300+ 候选，但 203.0.113.41:23222 的 Port→扩展握手→Bitfield 被首次库存检查拒绝。仅扩展接收端首次库存允许的前置消息，保留 Port 验证与重复库存拒绝；194 项会话测试通过。大任务由用户手动停止，保持停止，不作为故障恢复。验收与持续监控见 [报告](dht-port-preamble-2026-09-14.md)。
+
+本步完整回归 1567 passed / 8 ignored、严格 Clippy 通过。已部署 SHA-256 `93ec79e4697a5e4d081aa2968af3ac9727c110d04a5887c739aecdb05ffdfdc6`；Port 前置真实探针通过。正式 5 分钟两目标任务仍为 0/1439 与 174/1484，不能称为供数恢复；服务正常，大任务手动停止保持，持续监控已启用。

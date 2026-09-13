@@ -1833,6 +1833,7 @@ where
                     | PeerMessage::Unchoke
                     | PeerMessage::Interested
                     | PeerMessage::NotInterested
+                    | PeerMessage::Port { .. }
                     | PeerMessage::Extended {
                         extension_id: EXTENDED_HANDSHAKE_ID,
                         ..
@@ -2163,8 +2164,9 @@ where
                 | PeerMessage::Unchoke
                 | PeerMessage::Interested
                 | PeerMessage::NotInterested
+                | PeerMessage::Port { .. }
         ) {
-            // Some clients send control state before their initial inventory.
+            // Some clients send control state or a DHT port before their initial inventory.
             // Inventory/data messages still close this window, including Fast declarations.
             self.received_peer_message = true;
         }
@@ -8851,6 +8853,11 @@ mod tests {
             session.enable_fast_extension();
         }
         session.configure_piece_availability(1).unwrap();
+        PeerMessage::Port { port: 49001 }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        session.process_next(&mut file).await.unwrap();
         PeerMessage::Extended {
             extension_id: 0,
             payload: b"d1:md6:ut_pexi1e11:ut_metadatai2ee1:pi31943ee".to_vec(),
@@ -13306,6 +13313,32 @@ mod tests {
                 message.write_to(&mut peer).await.unwrap();
                 assert_eq!(session.receive_next().await.unwrap(), message);
             }
+            inventory.write_to(&mut peer).await.unwrap();
+            assert_eq!(session.receive_next().await.unwrap(), inventory);
+            inventory.write_to(&mut peer).await.unwrap();
+            assert!(session.receive_next().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_inventory_accepts_dht_port_preamble() {
+        for (fast, inventory) in [
+            (false, PeerMessage::Bitfield { bytes: vec![0x80] }),
+            (true, PeerMessage::Bitfield { bytes: vec![0x80] }),
+            (true, PeerMessage::HaveAll),
+            (true, PeerMessage::HaveNone),
+        ] {
+            let (client, mut peer) = tokio::io::duplex(128);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+            if fast {
+                session.enable_fast_extension();
+            }
+            session.configure_piece_availability(1).unwrap();
+            let port = PeerMessage::Port { port: 49001 };
+            port.write_to(&mut peer).await.unwrap();
+            assert_eq!(session.receive_next().await.unwrap(), port);
+            assert_eq!(session.received_dht_ports.pop_front(), Some(49001));
             inventory.write_to(&mut peer).await.unwrap();
             assert_eq!(session.receive_next().await.unwrap(), inventory);
             inventory.write_to(&mut peer).await.unwrap();
