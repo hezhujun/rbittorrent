@@ -1,6 +1,16 @@
 # rbittorrent 协作指南
 
-2026-09-13 下载流水优化最终验收：lib 1391、service 78，全部默认与集成测试 1553 passed / 8 ignored，严格 Clippy 通过；Debian 已部署 SHA-256 `8fa06704d0800a98b6b7b85fcb6ed52360d584c7176bbde9ece981626776d9b9`。性能、两次现场收尾问题及回滚状态备份见 `docs/download-pipeline-results-2026-09-13.md`；旧阶段段落中的计数和“待实现”均属历史快照。
+公开普通 torrent 从磁盘缓存生成连接候选时只复用 endpoint，清除历史 peer_id 约束；保留磁盘历史身份，以及当次 Tracker/显式 peer 的身份校验。缓存仍走有界普通候选退避，private 不加载。
+
+peer（含 Fast）的首次 Bitfield/Have All/Have None 接收可兼容前置 Choke/Unchoke/Interested/NotInterested；Have、库存声明及数据交换关闭首次窗口，重复初始库存仍拒绝。Fast 的 Request 等交换仍必须在库存声明后，Fast 账本与发送端排序不变。uTP 发送等待收到有效 FIN 后必须先交付已收 DATA；乱序 FIN 的缺口补齐后才发布 EOF，不得因 Closed/FinReceived 的写入错误丢弃接收队列。Closed 复用有界 linger 回应重复 FIN，不再发送新 FIN；RESET 仍优先中断。FIN 可以携带 payload 并同时确认本地 DATA；顺序时先交付 payload 再 EOF，乱序时最多缓存一份 FIN payload 并计入接收窗口，缺口补齐后交付；重复 FIN 不得重复交付，RESET 清除待收 FIN payload。STATE/RESET 的原有空载荷限制不变。2026-09-14 最终完整测试 1566 passed / 8 ignored，严格 Clippy 通过；Debian 当前部署 SHA-256 `6aafa9f03ba2cf5c8e6651b68a9a6bbb23ef5681e87c13b42b842e298a7fa9c6`，无 Tracker、合成旧 peer ID 的缓存启动公网测试 556 片独立哈希及冷恢复通过。正式 5 分钟观察两个未完成任务新增 438/6 片，八类目标协议错误为零，API/Web 正常。现场复现与验收见 `docs/peer-connection-final-repair-2026-09-13.md`。
+
+BEP 10 扩展握手接收端可兼容顶层与嵌套字典键乱序，但必须拒绝非相邻重复 key，保留整数、字符串长度、结构、字段类型及尾随数据校验。仅 ExtendedHandshake 的五个字段读取入口使用专用 decode_peer_extension；普通 decode、decode_prefix、location_value 和 torrent/metainfo/raw info hash 路径仍严格排序，发送端仍输出规范字典。PEX/TEX、DHT 和 metadata header 不隐式放宽。本段仅描述扩展握手兼容；后续初始库存控制消息前置兼容见上段。2026-09-13 本步完整回归 1558 passed / 8 ignored，严格 Clippy 通过；当时 Debian 部署 SHA-256 `05d7ca7acf97f69d6e434a05656b7b1923b243bdc322aace830cf3540eeae7ff`，隔离公网 11 片独立哈希及冷恢复通过，API/Web 均已恢复。验证与真实端点的后续限制见 `docs/extension-handshake-compatibility-2026-09-13.md`。
+
+公开普通 v1/hybrid `.torrent` 解析确认非 private 后应加载本 hash 已持久化的合法 peer 候选，经有界发现通道进入普通退避池，不得转成显式 static peer；缓存读取错误降级为无缓存，private 不使用此入口。
+
+公开普通 v1/hybrid `.torrent` 即使没有 metainfo `nodes`，也必须查询下载所持有的共享 DHT 路由表；`nodes` 仅作 bootstrap 提示。完成 metainfo/private 检查后后台查询并按 token announce，每轮完成后间隔 60 秒重试以覆盖冷 bootstrap，不阻塞 prepare、不重建共享节点。候选继续进入有界队列、统一 endpoint 过滤和退避调度。合并 LSD/DHT 接收器必须在下游关闭时释放闲置上游，使 Stop/drop 取消查询及间隔等待，不停止其他 DHT 使用者。magnet metadata 隐私规则和纯 v2 路径保持原约束。历史 DHT 修复验收：2026-09-13 本步回归 1555 passed / 8 ignored，严格 Clippy 通过；正式部署 SHA-256 `a3af50126f74667cbe5a1fb6b245a981c1e58e097c75241b193d729fc6cb6547`。现场、部署及证据见 `docs/public-torrent-dht-recovery-2026-09-13.md`。
+
+历史基线：2026-09-13 下载流水优化最终验收：lib 1391、service 78，全部默认与集成测试 1553 passed / 8 ignored，严格 Clippy 通过；Debian 已部署 SHA-256 `8fa06704d0800a98b6b7b85fcb6ed52360d584c7176bbde9ece981626776d9b9`。性能、两次现场收尾问题及回滚状态备份见 `docs/download-pipeline-results-2026-09-13.md`；旧阶段段落中的计数和“待实现”均属历史快照。
 
 v1/hybrid 生产 checkpoint 使用 version 2 动态进度与 `.checkpoint-meta/<SHA-256>.json` 不可变元数据引用，manifest/sidecar 各自邻接元数据目录；旧完整 pretty/compact JSON 必须可读，恢复仍从 payload 重验。blob 先持久化并 sync 目录，再原子发布进度；目录 0700、文件 0600，冷读校验 SHA-256 并拒绝 symlink。元数据内存缓存最多 16 项，移除任务仅删除恢复引用，未引用 blob 暂作为缓存保留，不得误删其他任务共享的 blob。回滚旧二进制必须同时恢复升级前 manifest 与 sidecar。`checkpoint-bench` 只读 fixture 并写专属临时目录，支持 `concurrent split` 测量。
 

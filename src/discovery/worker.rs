@@ -449,7 +449,17 @@ mod tests {
             assert_eq!(handshake.info_hash, key);
             handshake.peer_id = [5; 20];
             handshake.write_to(&mut socket).await.unwrap();
-            PeerMessage::read_from(&mut socket, 1024).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut socket, 1024).await.unwrap(),
+                PeerMessage::HaveNone
+            );
+            assert!(matches!(
+                PeerMessage::read_from(&mut socket, 1024).await.unwrap(),
+                PeerMessage::Extended {
+                    extension_id: 0,
+                    ..
+                }
+            ));
             ExtendedHandshake {
                 extensions: std::collections::BTreeMap::from([(b"ut_pex".to_vec(), 7)]),
                 metadata_size: None,
@@ -480,7 +490,17 @@ mod tests {
             assert_eq!(handshake.info_hash, key);
             handshake.peer_id = [6; 20];
             handshake.write_to(&mut socket).await.unwrap();
-            PeerMessage::read_from(&mut socket, 1024).await.unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut socket, 1024).await.unwrap(),
+                PeerMessage::HaveNone
+            );
+            assert!(matches!(
+                PeerMessage::read_from(&mut socket, 1024).await.unwrap(),
+                PeerMessage::Extended {
+                    extension_id: 0,
+                    ..
+                }
+            ));
             ExtendedHandshake {
                 extensions: std::collections::BTreeMap::from([(b"ut_metadata".to_vec(), 5)]),
                 metadata_size: Some(raw.len() as u64),
@@ -490,7 +510,13 @@ mod tests {
             .write_to(&mut socket)
             .await
             .unwrap();
-            PeerMessage::read_from(&mut socket, 1024).await.unwrap();
+            assert!(matches!(
+                PeerMessage::read_from(&mut socket, 1024).await.unwrap(),
+                PeerMessage::Extended {
+                    extension_id: 5,
+                    ..
+                }
+            ));
             MetadataMessage::Data {
                 piece: 0,
                 total_size: raw.len() as u64,

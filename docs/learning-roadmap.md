@@ -1383,3 +1383,41 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 - 基准与 Debian 实战结果见 [并发 checkpoint 分析](checkpoint-batching-2026-09-13.md)。本步骤不改变每 session 单 active_download，也未实现静态元数据分离。
 - Debian 20 并发 checkpoint 从 1895.3 ms 降至 180.8 ms；180 秒公网有效完成 470 MiB，收尾 1884 个标记分片逐片复验全部正确。同期开新目录串行 qBittorrent 为 1269.75 MiB，仍约快 2.7 倍。
 - 优化版已部署，service active、health 正常，构建/安装/运行进程 SHA-256 一致；回滚目录 `backup-batchcheck.sqlmmf4r`。新优化尚未再次提交。
+
+### 普通 torrent 共享 DHT 发现补全（2026-09-13）
+
+- [x] 修复公开普通 v1/hybrid `.torrent` 没有 metainfo nodes 时未查询共享 DHT 的入口缺口；后台查询不阻塞 prepare，每轮完成后 60 秒重试，覆盖共享节点冷 bootstrap 和 swarm 变化。候选复用原有过滤、缓存、队列与连接退避，private 与 magnet metadata 隐私边界不变。
+- [x] 合并发现队列在下游关闭后释放闲置上游，取消当前下载的 DHT 查询/间隔等待，保留其他共享节点使用者。
+- [x] 先失败后通过的回归覆盖 raw info hash、token announce、候选交付、重复查询及闲置来源取消；runner 53 项通过，完整默认和集成测试 1555 passed / 8 ignored。
+- 现场根因与最新部署结果见 [普通 torrent DHT 恢复报告](public-torrent-dht-recovery-2026-09-13.md)。本步不宣称已解决所有公网连接超时或已追平 qBittorrent；自适应请求窗口、代理与 uTP 性能仍是独立课题。
+
+- [x] 本步严格 Clippy、fmt、diff 检查通过；Debian DHT-only Ubuntu 旧版 0 peer/0片，新版采样峰值7 peers、末次132片，停止后147片全部独立SHA-1和冷恢复通过。修复版已部署，API/Web均active且HTTP健康；正式 `cd56…5394c` 由0片推进至至少3片，其他任务不保证供数。
+- 最终正式现场复查：两个原零片任务 `cd56…5394c`、`cd5f…8005` 均达到5片；API/Web及健康检查正常。
+
+### BEP 10 非规范键顺序接收兼容（2026-09-13）
+
+- [x] 现场乱序 m 映射回归先失败后通过；仅扩展握手五个读取入口放宽字典键顺序，重复 key、畸形内容和严格 metainfo/hash 校验保留。
+- [x] 本地 wire 贯通握手、库存、Unchoke、Request、Piece 哈希落盘；完整测试 1558 passed / 8 ignored，严格 Clippy、fmt、diff 通过。
+- 真实生产库探针已解析原失败端点的扩展握手，随后因远端 Interested → Bitfield 顺序触发现有检查；尚未证明该端点供数，初始化消息顺序兼容作为独立后续步骤。详见 [扩展握手兼容报告](extension-handshake-compatibility-2026-09-13.md)。
+
+本步 Debian 隔离 DHT-only Ubuntu 120 秒测试峰值 4 peers，最后运行态采样 9 片，停止后 11 片独立 SHA-1 与冷恢复通过；这不构成吞吐改善结论。当前部署 SHA-256 `05d7ca7acf97f69d6e434a05656b7b1923b243bdc322aace830cf3540eeae7ff`，新备份 `backup-extension-txxhyx9v`，API/Web active、健康检查正常、Web 200。现场目标 peer 的下一处 Bitfield 顺序兼容仍待独立测试设计，本步不声称其已恢复供数。
+
+### 2026-09-13 继续排查 peer 连接及供数中断
+
+非 Fast Bitfield 允许有限控制消息前置，库存/数据开始后仍禁止重新声明。真实 peer 已能解析完整库存，但保持 choke 后主动关闭，不能宣称其必定供数。进一步用本地真实 uTP fixture 复现发送等待与 FIN 竞态导致尾部接收数据丢失；顺序和乱序 FIN 均先交付 DATA，再 EOF，复用有界关闭路由清理，保留 RESET 语义。最终验收及部署记录见 `docs/peer-connection-final-repair-2026-09-13.md`。
+
+最终完整测试 1561 passed / 8 ignored、严格 Clippy 通过；Debian SHA-256 `df321b50914f482b1557c687cf69da4e20332906ce395d3d88c7a5501140ac52` 已部署。180 秒隔离 DHT-only 下载峰值 7 peers，停止后 204 片独立哈希及冷恢复通过。新备份 `backup-peer-complete-44tjqpag` 保留部署前二进制、checkpoint 及引用元数据；API/Web 均 active，健康检查正常、Web 200。
+
+正式观察继续发现两个 Fast peer 先 Interested 后 Have All，旧 Fast 初始检查仍拒绝，因此继续补测试修复该分支。控制消息前置兼容最终同时覆盖 Fast/非 Fast，但首次库存唯一性、发送顺序及 Fast 请求账本不放宽；这一步的最终测试和部署结果见同一报告末尾，不能沿用上一中间版本验收。
+
+后续真实供数会话又暴露 FIN payload 被错误拒绝，已补顺序/乱序/重复与窗口计数及真实 stream 测试；公开普通 torrent 不加载已持久化 peer 缓存的启动缺口也已补测试修复，缓存走普通有界退避队列，private 不加载。最终试验不再依赖本地 Tracker fixture；结果以报告末尾的最后构建与正式观察为准。
+
+最终验收：1566 passed / 8 ignored、严格 Clippy 通过。无 Tracker 的缓存启动公网测试峰值 19 peers，停止后 1259 片独立哈希和冷恢复通过，七类目标协议错误为 0。Debian 当前部署 SHA-256 `8e20125e2a6cb177ad688e0828aac3ffdc8de604c690bcfca6a91604d52a1ac0`，新备份 `backup-peer-final-k0ir7l8i`，API/Web active、health=ok、Web 200。正式内容、恢复状态和原 qBittorrent 保留。
+
+### 2026-09-14 缓存身份过期修复及最终部署
+
+旧缓存 peer ID 不再约束当前 endpoint 的握手，磁盘历史身份、Tracker 当次身份和显式 peer 校验保留。测试先失败后通过；完整测试 1566 passed / 8 ignored、严格 Clippy 通过。无 Tracker 且注入合成旧 ID 的 90 秒公网测试峰值 13 peers，556 片独立哈希和冷恢复通过，旧 ID 握手失配为 0。停止阶段同一零供数会话有 FIN 诊断，详见报告，未把它写成下载中断根因。
+
+Debian 当前部署 SHA-256 `6aafa9f03ba2cf5c8e6651b68a9a6bbb23ef5681e87c13b42b842e298a7fa9c6`；备份 `backup-peer-accepted-8pwx68lm`，API/Web active、health=ok、Web 200。上述先前 SHA 均为中间版本，最终正式观察结果见 [完整报告](peer-connection-final-repair-2026-09-13.md)。
+
+最终正式 300 秒观察：两个未完成任务分别 2450→2888/5337 与 145→151/1484，八类目标协议错误为零；进程未重启，API/Web active、health=ok、Web 200。公网 reset/截断帧仍可发生，不代表保证所有 peer 供数。

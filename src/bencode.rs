@@ -9,6 +9,12 @@ pub enum BencodeValue {
     Dict(BTreeMap<Vec<u8>, BencodeValue>),
 }
 
+#[derive(Clone, Copy)]
+enum DictionaryOrder {
+    Sorted,
+    Any,
+}
+
 type ByteRange = (usize, usize);
 type DecodedDictEntry = (Vec<u8>, BencodeValue, ByteRange);
 
@@ -40,7 +46,8 @@ impl BencodeValue {
             if index >= end_index {
                 return Err("invalid dict entry".into());
             }
-            let (key, _, (value_start, value_end)) = Self::decode_dict_entry(encoded, &mut index)?;
+            let (key, _, (value_start, value_end)) =
+                Self::decode_dict_entry(encoded, &mut index, DictionaryOrder::Sorted)?;
             if key == target_key {
                 return Ok((value_start, value_end));
             }
@@ -100,11 +107,26 @@ impl BencodeValue {
 
     pub fn decode_prefix(encoded: &[u8]) -> Result<(Self, usize), Box<dyn Error>> {
         let mut index = 0;
-        let value = Self::decode_inner(encoded, &mut index)?;
+        let value = Self::decode_inner(encoded, &mut index, DictionaryOrder::Sorted)?;
         Ok((value, index))
     }
 
-    fn decode_inner(encoded: &[u8], index: &mut usize) -> Result<Self, Box<dyn Error>> {
+    /// Compatibility for peer extension handshakes only. Metainfo and prefix parsing
+    /// retain canonical ordering; duplicate keys remain invalid in every mode.
+    pub(crate) fn decode_peer_extension(encoded: &[u8]) -> Result<Self, Box<dyn Error>> {
+        let mut index = 0;
+        let value = Self::decode_inner(encoded, &mut index, DictionaryOrder::Any)?;
+        if index != encoded.len() {
+            return Err("trailing data after bencode value".into());
+        }
+        Ok(value)
+    }
+
+    fn decode_inner(
+        encoded: &[u8],
+        index: &mut usize,
+        order: DictionaryOrder,
+    ) -> Result<Self, Box<dyn Error>> {
         if *index >= encoded.len() {
             return Err("invalid value".into());
         }
@@ -135,7 +157,7 @@ impl BencodeValue {
                 return Err("unclosed list".into());
             }
             loop {
-                match Self::decode_inner(encoded, &mut list_index) {
+                match Self::decode_inner(encoded, &mut list_index, order) {
                     Ok(item) => {
                         list.push(item);
                         match encoded.get(list_index) {
@@ -163,14 +185,15 @@ impl BencodeValue {
                 return Err("unclosed dict".into());
             }
             loop {
-                let (key, value, _) = Self::decode_dict_entry(encoded, &mut dict_index)?;
-                if let Some(previous_key) = &previous_key {
-                    if key.as_slice() == previous_key.as_slice() {
-                        return Err("duplicate dict key".into());
-                    }
-                    if key.as_slice() < previous_key.as_slice() {
-                        return Err("dict keys are not sorted".into());
-                    }
+                let (key, value, _) = Self::decode_dict_entry(encoded, &mut dict_index, order)?;
+                if dict.contains_key(&key) {
+                    return Err("duplicate dict key".into());
+                }
+                if matches!(order, DictionaryOrder::Sorted)
+                    && let Some(previous_key) = &previous_key
+                    && key.as_slice() < previous_key.as_slice()
+                {
+                    return Err("dict keys are not sorted".into());
                 }
                 previous_key = Some(key.clone());
                 dict.insert(key, value);
@@ -265,15 +288,16 @@ impl BencodeValue {
     fn decode_dict_entry(
         encoded: &[u8],
         index: &mut usize,
+        order: DictionaryOrder,
     ) -> Result<DecodedDictEntry, Box<dyn Error>> {
         if *index > encoded.len() {
             return Err("invalid dict entry".into());
         }
-        let BencodeValue::String(key) = Self::decode_inner(encoded, index)? else {
+        let BencodeValue::String(key) = Self::decode_inner(encoded, index, order)? else {
             return Err("invalid dict key".into());
         };
         let value_start = *index;
-        let value = Self::decode_inner(encoded, index)?;
+        let value = Self::decode_inner(encoded, index, order)?;
         let value_end = *index;
         Ok((key, value, (value_start, value_end)))
     }

@@ -2244,41 +2244,57 @@ async fn spawn_configured_dht_runtime(
     Ok((handle, task))
 }
 
-async fn start_deferred_magnet_dht_discovery(
+async fn start_deferred_dht_discovery(
     source: DhtDiscoverySource,
     runtime_data_manager: &RuntimeDataManager,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
     listener_port: u16,
+    refresh_interval: Option<Duration>,
 ) -> Result<tokio::sync::mpsc::Receiver<PeerInfo>, Box<dyn Error>> {
     let (peers, receiver) = tokio::sync::mpsc::channel(256);
     let peer_cache_path = runtime_data_manager.data_path.clone();
     match source {
         DhtDiscoverySource::Shared(runtime) => {
             tokio::spawn(async move {
-                let discovery = runtime.discover_and_announce(info_hash, listener_port);
-                let result = tokio::select! {
-                    _ = peers.closed() => return,
-                    result = discovery => result,
-                };
-                match result {
-                    Ok(result) => {
-                        let mut candidates =
-                            MagnetDhtDiscovery::from_lookup(result.discovery).peer_candidates;
-                        retain_unique_usable_dht_peers(&mut candidates);
-                        let peer_cache = RuntimeDataManager::new(peer_cache_path);
-                        if let Err(error) =
-                            persist_deferred_dht_peers(&peer_cache, info_hash, &candidates).await
-                        {
-                            tracing::warn!(%error, "failed to persist deferred magnet DHT peers");
-                        }
-                        for peer in candidates {
-                            if peers.send(peer).await.is_err() {
-                                return;
+                let peer_cache = RuntimeDataManager::new(peer_cache_path);
+                loop {
+                    let discovery = runtime.discover_and_announce(info_hash, listener_port);
+                    let result = tokio::select! {
+                        biased;
+                        _ = peers.closed() => return,
+                        result = discovery => result,
+                    };
+                    match result {
+                        Ok(result) => {
+                            let mut candidates =
+                                MagnetDhtDiscovery::from_lookup(result.discovery).peer_candidates;
+                            retain_unique_usable_dht_peers(&mut candidates);
+                            tracing::info!(info_hash = %hex::encode(info_hash),
+                                candidates = candidates.len(), "download DHT discovery finished");
+                            if let Err(error) =
+                                persist_deferred_dht_peers(&peer_cache, info_hash, &candidates)
+                                    .await
+                            {
+                                tracing::warn!(%error, "failed to persist deferred DHT peers");
+                            }
+                            for peer in candidates {
+                                if peers.send(peer).await.is_err() {
+                                    return;
+                                }
                             }
                         }
+                        Err(error) => tracing::warn!(info_hash = %hex::encode(info_hash),
+                            %error, "deferred DHT discovery failed"),
                     }
-                    Err(error) => tracing::warn!(%error, "deferred magnet DHT discovery failed"),
+                    let Some(interval) = refresh_interval else {
+                        return;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = peers.closed() => return,
+                        _ = tokio::time::sleep(interval) => {}
+                    }
                 }
             });
         }
@@ -2373,7 +2389,15 @@ fn merge_discovered_peer_receivers(
     for mut receiver in receivers {
         let peers = peers.clone();
         tokio::spawn(async move {
-            while let Some(peer) = receiver.recv().await {
+            loop {
+                let peer = tokio::select! {
+                    biased;
+                    _ = peers.closed() => return,
+                    peer = receiver.recv() => peer,
+                };
+                let Some(peer) = peer else {
+                    return;
+                };
                 if peers.send(peer).await.is_err() {
                     return;
                 }
@@ -2788,7 +2812,7 @@ async fn prepare_torrent_with_discovery(
         hybrid_v2_info_hash,
         http_seed_urls,
         web_seed_urls,
-        deferred_discovery_peers,
+        mut deferred_discovery_peers,
     ) = if source.starts_with("magnet:") {
         let (magnet, hybrid_v2_topic) = match MagnetDocument::parse(&source)? {
             MagnetDocument::V1(magnet) => (magnet, None),
@@ -2817,12 +2841,13 @@ async fn prepare_torrent_with_discovery(
         let mut deferred_discovery_peers = if cached_fast_path {
             match dht_runtime.take() {
                 Some(source) => Some(
-                    start_deferred_magnet_dht_discovery(
+                    start_deferred_dht_discovery(
                         source,
                         &runtime_data_manager,
                         magnet.info_hash,
                         local_peer_id,
                         listener_address.port(),
+                        None,
                     )
                     .await?,
                 ),
@@ -2979,12 +3004,13 @@ async fn prepare_torrent_with_discovery(
             && let Some(source) = dht_runtime.take()
         {
             deferred_discovery_peers = Some(
-                start_deferred_magnet_dht_discovery(
+                start_deferred_dht_discovery(
                     source,
                     &runtime_data_manager,
                     magnet.info_hash,
                     local_peer_id,
                     listener_address.port(),
+                    None,
                 )
                 .await?,
             );
@@ -3101,6 +3127,26 @@ async fn prepare_torrent_with_discovery(
         shared_dht_runtime = None;
         static_peers.clear();
     }
+    let cached_peer_candidates = if decentralized_discovery && !source.starts_with("magnet:") {
+        match runtime_data_manager.load_peers(info_hash).await {
+            Ok(peers) => peers
+                .into_iter()
+                .map(|cached| {
+                    let mut peer = cached.peer;
+                    // Cached identities can change when a remote client restarts.
+                    // Fresh tracker and explicit-peer constraints stay outside this cache path.
+                    peer.peer_id = None;
+                    peer
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => {
+                tracing::warn!("ignoring unreadable peer cache during torrent preparation");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let local_dht_port = shared_dht_runtime
         .as_ref()
         .map(|handle| handle.local_address().port());
@@ -3195,7 +3241,41 @@ async fn prepare_torrent_with_discovery(
         },
         false => None,
     };
-    let lsd_peers = merge_discovered_peer_receivers([lsd_peers, deferred_discovery_peers]);
+    if !source.starts_with("magnet:")
+        && decentralized_discovery
+        && let Some(runtime) = &shared_dht_runtime
+    {
+        // Metainfo nodes are bootstrap hints, not a prerequisite for using the shared table.
+        // Repeat after cold bootstrap and later swarm changes without delaying prepare.
+        deferred_discovery_peers = Some(
+            start_deferred_dht_discovery(
+                DhtDiscoverySource::Shared(runtime.clone()),
+                &runtime_data_manager,
+                info_hash,
+                local_peer_id,
+                listener_address.port(),
+                Some(Duration::from_secs(60)),
+            )
+            .await?,
+        );
+    }
+    let cached_peers = if cached_peer_candidates.is_empty() {
+        None
+    } else {
+        // Cached endpoints use the same bounded candidate pool and backoff as live discovery.
+        // They are not explicit/static peers and must not acquire its rapid retry semantics.
+        let (sender, receiver) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(async move {
+            for peer in cached_peer_candidates {
+                if sender.send(peer).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some(receiver)
+    };
+    let lsd_peers =
+        merge_discovered_peer_receivers([lsd_peers, deferred_discovery_peers, cached_peers]);
     let magnet_tracker_lifecycle =
         source.starts_with("magnet:") && !tracker_tiers.is_empty() && decentralized_discovery;
 
@@ -4312,6 +4392,7 @@ mod tests {
         seed_socket: &UdpSocket,
         seed_node_id: [u8; 20],
         expected_info_hash: [u8; 20],
+        peer: Option<std::net::SocketAddrV4>,
     ) {
         let mut buffer = [0; 2048];
         let (transaction_id, source) = loop {
@@ -4369,7 +4450,7 @@ mod tests {
                     transaction_id,
                     node_id: seed_node_id,
                     token: b"token".to_vec(),
-                    values: Vec::new(),
+                    values: peer.into_iter().collect(),
                     values6: Vec::new(),
                 }
                 .encode()
@@ -4616,7 +4697,7 @@ mod tests {
                 .private
         );
         assert!(prepared.input.dht_runtime.is_some());
-        answer_dht_discover_and_announce(&dht_spy, seed_node_id, info_hash).await;
+        answer_dht_discover_and_announce(&dht_spy, seed_node_id, info_hash, None).await;
         metadata_task.await.unwrap();
         tracker_task.await.unwrap();
 
@@ -7498,6 +7579,156 @@ mod tests {
                 .unwrap(),
             pieces[1]
         );
+    }
+
+    #[tokio::test]
+    async fn torrent_file_reuses_cached_public_peers_without_leaking_private_peers() {
+        for private in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("cached.torrent");
+            let raw = single_piece_v1_raw_info(b"cache", private);
+            let hash: [u8; 20] = Sha1::digest(&raw).into();
+            tokio::fs::write(
+                &path,
+                [b"d8:announce0:4:info".as_slice(), &raw, b"e"].concat(),
+            )
+            .await
+            .unwrap();
+            let download = directory.path().join("download");
+            let manager = RuntimeDataManager::new(
+                download
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let mut peer = PeerInfo {
+                peer_id: Some([7; 20]),
+                ip: "192.0.2.51".to_owned(),
+                port: 6881,
+            };
+            manager
+                .save_peers(
+                    hash,
+                    &[CachedPeer {
+                        peer: peer.clone(),
+                        source: PeerSource::Dht,
+                        last_successful_at: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            // A persisted identity is only a historical observation of this endpoint.
+            peer.peer_id = None;
+            let listener = SharedPeerListener::bind(
+                "127.0.0.1".parse().unwrap(),
+                &[0],
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let lsd = SharedLsdService::without_socket(listener.local_addr().unwrap().port());
+            let mut prepared = prepare_torrent_with_dht_handle_and_services(
+                path.to_string_lossy().into_owned(),
+                download,
+                None,
+                listener,
+                Some(lsd),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                prepared.input.static_peers.is_empty(),
+                "cache must use normal candidate backoff"
+            );
+            assert_eq!(
+                manager.load_peers(hash).await.unwrap()[0].peer.peer_id,
+                Some([7; 20])
+            );
+            if private {
+                assert!(prepared.input.lsd_peers.is_none());
+            } else {
+                let received = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    prepared.input.lsd_peers.as_mut().unwrap().recv(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(received, peer);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_torrent_without_nodes_queries_shared_dht() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("public.torrent");
+        let raw_info = single_piece_v1_raw_info(b"public", false);
+        let info_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+        tokio::fs::write(
+            &path,
+            [b"d8:announce0:4:info".as_slice(), &raw_info, b"e"].concat(),
+        )
+        .await
+        .unwrap();
+        let (spy, handle, runtime, node_id) = spawn_magnet_dht_spy().await;
+        let listener =
+            SharedPeerListener::bind("127.0.0.1".parse().unwrap(), &[0], Duration::from_secs(1))
+                .await
+                .unwrap();
+        let lsd = SharedLsdService::without_socket(listener.local_addr().unwrap().port());
+        let mut prepared = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_torrent_with_dht_handle_and_services(
+                path.to_string_lossy().into_owned(),
+                directory.path().join("download"),
+                Some(handle.clone()),
+                listener,
+                Some(lsd),
+                None,
+            ),
+        )
+        .await
+        .expect("prepare must not wait for DHT")
+        .unwrap();
+        assert!(prepared.input.initial_dht_candidates.is_empty());
+        let peer = "192.0.2.50:6881".parse().unwrap();
+        answer_dht_discover_and_announce(&spy, node_id, info_hash, Some(peer)).await;
+        let received = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepared.input.lsd_peers.as_mut().unwrap().recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received.ip, peer.ip().to_string());
+        assert_eq!(received.port, peer.port());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        answer_dht_discover_and_announce(&spy, node_id, info_hash, None).await;
+        drop(prepared);
+        // Dropping this download must leave another user's shared DHT handle usable.
+        assert!(handle.node_health(node_id).await.unwrap().is_some());
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(2), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_merged_discovery_cancels_idle_sources() {
+        let (first, first_rx) = tokio::sync::mpsc::channel(1);
+        let (second, second_rx) = tokio::sync::mpsc::channel(1);
+        let receiver = merge_discovered_peer_receivers([Some(first_rx), Some(second_rx)]).unwrap();
+        drop(receiver);
+        tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::join!(first.closed(), second.closed());
+        })
+        .await
+        .expect("idle discovery sources must observe download cancellation");
     }
 
     #[tokio::test]

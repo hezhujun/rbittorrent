@@ -1829,6 +1829,10 @@ where
                 PeerMessage::Bitfield { .. }
                     | PeerMessage::HaveAll
                     | PeerMessage::HaveNone
+                    | PeerMessage::Choke
+                    | PeerMessage::Unchoke
+                    | PeerMessage::Interested
+                    | PeerMessage::NotInterested
                     | PeerMessage::Extended {
                         extension_id: EXTENDED_HANDSHAKE_ID,
                         ..
@@ -2153,7 +2157,15 @@ where
                 extension_id: EXTENDED_HANDSHAKE_ID,
                 ..
             }
+        ) && !matches!(
+            &message,
+            PeerMessage::Choke
+                | PeerMessage::Unchoke
+                | PeerMessage::Interested
+                | PeerMessage::NotInterested
         ) {
+            // Some clients send control state before their initial inventory.
+            // Inventory/data messages still close this window, including Fast declarations.
             self.received_peer_message = true;
         }
         Ok(message)
@@ -8818,6 +8830,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsorted_extension_handshake_continues_through_request_and_verified_piece() {
+        control_preamble_downloads_verified_piece(false).await;
+    }
+
+    #[tokio::test]
+    async fn fast_control_preamble_continues_through_request_and_verified_piece() {
+        control_preamble_downloads_verified_piece(true).await;
+    }
+
+    async fn control_preamble_downloads_verified_piece(fast: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(directory.path(), false);
+        file.left = 5;
+        file.downloaded = 0;
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        if fast {
+            session.enable_fast_extension();
+        }
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::Extended {
+            extension_id: 0,
+            payload: b"d1:md6:ut_pexi1e11:ut_metadatai2ee1:pi31943ee".to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.process_next(&mut file).await.unwrap();
+        PeerMessage::Interested.write_to(&mut peer).await.unwrap();
+        session.process_next(&mut file).await.unwrap();
+        (if fast {
+            PeerMessage::HaveAll
+        } else {
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+        })
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.process_next(&mut file).await.unwrap();
+        PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+        session.process_next(&mut file).await.unwrap();
+        let request = loop {
+            let message = PeerMessage::read_from(&mut peer, 1024).await.unwrap();
+            if matches!(message, PeerMessage::Request { .. }) {
+                break message;
+            }
+        };
+        assert_eq!(
+            request,
+            PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 5
+            }
+        );
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: b"hello".to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        let (_, downloaded, _) = session.process_next(&mut file).await.unwrap();
+        assert!(downloaded);
+        assert!(file.finished_pieces[0]);
+        assert_eq!(
+            &tokio::fs::read(directory.path().join("upload.bin"))
+                .await
+                .unwrap()[..5],
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
     async fn peer_session_applies_incremental_extended_handshake_per_peer() {
         let (client, mut peer) = tokio::io::duplex(256);
         let mut session =
@@ -12811,7 +12899,14 @@ mod tests {
             PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
         session.enable_fast_extension();
         session.configure_piece_availability(1).unwrap();
-        PeerMessage::Unchoke.write_to(&mut mock_peer).await.unwrap();
+        PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 1,
+        }
+        .write_to(&mut mock_peer)
+        .await
+        .unwrap();
 
         assert_eq!(
             session.receive_next().await.unwrap_err().to_string(),
@@ -13188,12 +13283,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_session_rejects_bitfield_after_another_peer_message() {
+    async fn initial_inventory_accepts_control_preamble_but_not_duplicates() {
+        for (fast, inventory) in [
+            (false, PeerMessage::Bitfield { bytes: vec![0x80] }),
+            (true, PeerMessage::Bitfield { bytes: vec![0x80] }),
+            (true, PeerMessage::HaveAll),
+            (true, PeerMessage::HaveNone),
+        ] {
+            let (client, mut peer) = tokio::io::duplex(128);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 128, Duration::from_secs(1));
+            if fast {
+                session.enable_fast_extension();
+            }
+            session.configure_piece_availability(1).unwrap();
+            for message in [
+                PeerMessage::Choke,
+                PeerMessage::Unchoke,
+                PeerMessage::Interested,
+                PeerMessage::NotInterested,
+            ] {
+                message.write_to(&mut peer).await.unwrap();
+                assert_eq!(session.receive_next().await.unwrap(), message);
+            }
+            inventory.write_to(&mut peer).await.unwrap();
+            assert_eq!(session.receive_next().await.unwrap(), inventory);
+            inventory.write_to(&mut peer).await.unwrap();
+            assert!(session.receive_next().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_bitfield_after_have() {
         let (client, mut mock_peer) = tokio::io::duplex(64);
         let mut session =
             PeerSession::new(client, PeerState::default(), 64, Duration::from_secs(1));
         session.configure_piece_availability(1).unwrap();
-        PeerMessage::Interested
+        PeerMessage::Have { piece_index: 0 }
             .write_to(&mut mock_peer)
             .await
             .unwrap();

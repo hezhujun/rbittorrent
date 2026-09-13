@@ -384,6 +384,7 @@ pub struct UtpConnection {
     in_flight_fin: Option<UtpPacket>,
     last_acked_fin_seq_nr: Option<u16>,
     eof_pkt: Option<u16>,
+    pending_fin_payload: Option<Vec<u8>>,
     in_flight_data: VecDeque<UtpPacket>,
     out_of_order_data: Vec<UtpPacket>,
     received_payloads: VecDeque<Vec<u8>>,
@@ -424,6 +425,7 @@ impl UtpConnection {
             in_flight_fin: None,
             last_acked_fin_seq_nr: None,
             eof_pkt: None,
+            pending_fin_payload: None,
             in_flight_data: VecDeque::new(),
             out_of_order_data: Vec::new(),
             received_payloads: VecDeque::new(),
@@ -487,6 +489,7 @@ impl UtpConnection {
             in_flight_fin: None,
             last_acked_fin_seq_nr: None,
             eof_pkt: None,
+            pending_fin_payload: None,
             in_flight_data: VecDeque::new(),
             out_of_order_data: Vec::new(),
             received_payloads: VecDeque::new(),
@@ -720,9 +723,6 @@ impl UtpConnection {
         if fin.header.packet_type != UtpPacketType::Fin {
             return Err("uTP close requires an ST_FIN packet".into());
         }
-        if !fin.payload.is_empty() {
-            return Err("uTP ST_FIN packet must not contain payload".into());
-        }
         if fin.header.connection_id != self.receive_connection_id {
             return Err("uTP FIN packet has wrong connection ID".into());
         }
@@ -788,6 +788,9 @@ impl UtpConnection {
             match sequence_relation {
                 UtpSequenceRelation::Ahead(1) => {
                     self.ack_nr = fin.header.seq_nr;
+                    if !fin.payload.is_empty() {
+                        self.received_payloads.push_back(fin.payload.clone());
+                    }
                     self.phase = if local_fin_pending {
                         UtpConnectionPhase::Closing
                     } else {
@@ -795,6 +798,8 @@ impl UtpConnection {
                     };
                 }
                 UtpSequenceRelation::Ahead(2..=1025) => {
+                    self.pending_fin_payload =
+                        (!fin.payload.is_empty()).then(|| fin.payload.clone());
                     self.phase = if local_fin_pending {
                         UtpConnectionPhase::Closing
                     } else {
@@ -1049,6 +1054,9 @@ impl UtpConnection {
             ) && self.eof_pkt == Some(self.ack_nr.wrapping_add(1))
             {
                 self.ack_nr = self.eof_pkt.expect("checked above");
+                if let Some(payload) = self.pending_fin_payload.take() {
+                    self.received_payloads.push_back(payload);
+                }
                 if self.in_flight_fin.is_none() {
                     self.phase = UtpConnectionPhase::Closed;
                     self.last_acked_fin_seq_nr = None;
@@ -1099,10 +1107,7 @@ impl UtpConnection {
         if !matches!(
             state.header.packet_type,
             UtpPacketType::State | UtpPacketType::Data | UtpPacketType::Fin
-        ) || (matches!(
-            state.header.packet_type,
-            UtpPacketType::State | UtpPacketType::Fin
-        ) && !state.payload.is_empty())
+        ) || (state.header.packet_type == UtpPacketType::State && !state.payload.is_empty())
         {
             return Err("uTP DATA acknowledgement must be ST_STATE, ST_DATA, or ST_FIN".into());
         }
@@ -1274,6 +1279,7 @@ impl UtpConnection {
         self.in_flight_fin = None;
         self.last_acked_fin_seq_nr = None;
         self.eof_pkt = None;
+        self.pending_fin_payload = None;
         self.in_flight_data.clear();
         self.out_of_order_data.clear();
         self.received_payloads.clear();
@@ -1318,6 +1324,7 @@ impl UtpConnection {
             .iter()
             .map(|packet| packet.payload.len())
             .chain(self.received_payloads.iter().map(|payload| payload.len()))
+            .chain(self.pending_fin_payload.iter().map(Vec::len))
             .sum::<usize>();
         configured_window.saturating_sub(u32::try_from(buffered_bytes).unwrap_or(u32::MAX))
     }
@@ -2674,6 +2681,14 @@ where
                 ) {
                     session.pending_receives.push_back(receive);
                 }
+                if session.connection.eof_pkt.is_some()
+                    && matches!(
+                        session.connection.phase,
+                        UtpConnectionPhase::FinReceived | UtpConnectionPhase::Closed
+                    )
+                {
+                    return Err("uTP peer closed during write".into());
+                }
             }
             Ok(None) => return Err("uTP session packet channel has closed".into()),
             Err(_) => {
@@ -2960,7 +2975,12 @@ async fn process_session_packet(
             if duplicate_fin {
                 Ok(UtpSessionReceive::Pending)
             } else if session.connection.eof_pkt == Some(session.connection.ack_nr) {
-                Ok(UtpSessionReceive::Eof)
+                let payloads = session.connection.take_received_payloads();
+                Ok(if payloads.is_empty() {
+                    UtpSessionReceive::Eof
+                } else {
+                    UtpSessionReceive::DataAndEof(payloads)
+                })
             } else {
                 Ok(UtpSessionReceive::Pending)
             }
@@ -3197,74 +3217,78 @@ where
     T: FnMut(u64) -> Duration,
 {
     let close_result = async {
-        let available_receive_window = session.available_receive_window(wnd_size);
-        let fin = session
-            .connection
-            .send_fin(
-                timestamp_microseconds,
-                timestamp_difference_microseconds,
-                available_receive_window,
-            )
-            .map_err(|error| error.to_string())?;
-        let encoded_fin = fin.encode().map_err(|error| error.to_string())?;
-        socket
-            .send_to(&encoded_fin, session.remote)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut retransmissions = 0;
+        // A remote FIN already closes the connection after its preceding DATA.
+        // Keep the route for duplicate FIN acknowledgements without sending another FIN.
+        if session.connection.phase != UtpConnectionPhase::Closed {
+            let available_receive_window = session.available_receive_window(wnd_size);
+            let fin = session
+                .connection
+                .send_fin(
+                    timestamp_microseconds,
+                    timestamp_difference_microseconds,
+                    available_receive_window,
+                )
+                .map_err(|error| error.to_string())?;
+            let encoded_fin = fin.encode().map_err(|error| error.to_string())?;
+            socket
+                .send_to(&encoded_fin, session.remote)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut retransmissions = 0;
 
-        loop {
-            let wait = timeout_duration(session.connection.retransmission_timeout_ms());
-            match tokio::time::timeout(wait, session.packets.recv_timed()).await {
-                Ok(Some(received)) => {
-                    let (now, timestamp_difference_microseconds) =
-                        timing.received_timing(&received, &mut now_microseconds);
-                    let receive = process_session_packet(
-                        socket,
-                        session,
-                        received.packet,
-                        now,
-                        timestamp_difference_microseconds,
-                        wnd_size,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    match receive {
-                        UtpSessionReceive::Eof
-                            if session.connection.phase == UtpConnectionPhase::Closed =>
-                        {
-                            break;
-                        }
-                        UtpSessionReceive::Data(_)
-                        | UtpSessionReceive::DataAndEof(_)
-                        | UtpSessionReceive::Eof => {
-                            session.pending_receives.push_back(receive);
-                        }
-                        UtpSessionReceive::State | UtpSessionReceive::Pending => {}
-                    }
-                }
-                Ok(None) => return Err("uTP session packet channel has closed".into()),
-                Err(_) if retransmissions >= max_retransmissions => {
-                    return Err("uTP FIN acknowledgement timed out".into());
-                }
-                Err(_) => {
-                    retransmissions += 1;
-                    let timestamp_difference_microseconds =
-                        timing.outgoing_reply_microseconds(&session.connection);
-                    let available_receive_window = session.available_receive_window(wnd_size);
-                    let retransmission = session
-                        .connection
-                        .handle_timeout(
-                            now_microseconds(),
+            loop {
+                let wait = timeout_duration(session.connection.retransmission_timeout_ms());
+                match tokio::time::timeout(wait, session.packets.recv_timed()).await {
+                    Ok(Some(received)) => {
+                        let (now, timestamp_difference_microseconds) =
+                            timing.received_timing(&received, &mut now_microseconds);
+                        let receive = process_session_packet(
+                            socket,
+                            session,
+                            received.packet,
+                            now,
                             timestamp_difference_microseconds,
-                            available_receive_window,
+                            wnd_size,
                         )
-                        .ok_or("uTP FIN timeout had no packet to retransmit")?;
-                    let encoded = retransmission.encode().map_err(|error| error.to_string())?;
-                    socket
-                        .send_to(&encoded, session.remote)
                         .await
                         .map_err(|error| error.to_string())?;
+                        match receive {
+                            UtpSessionReceive::Eof
+                                if session.connection.phase == UtpConnectionPhase::Closed =>
+                            {
+                                break;
+                            }
+                            UtpSessionReceive::Data(_)
+                            | UtpSessionReceive::DataAndEof(_)
+                            | UtpSessionReceive::Eof => {
+                                session.pending_receives.push_back(receive);
+                            }
+                            UtpSessionReceive::State | UtpSessionReceive::Pending => {}
+                        }
+                    }
+                    Ok(None) => return Err("uTP session packet channel has closed".into()),
+                    Err(_) if retransmissions >= max_retransmissions => {
+                        return Err("uTP FIN acknowledgement timed out".into());
+                    }
+                    Err(_) => {
+                        retransmissions += 1;
+                        let timestamp_difference_microseconds =
+                            timing.outgoing_reply_microseconds(&session.connection);
+                        let available_receive_window = session.available_receive_window(wnd_size);
+                        let retransmission = session
+                            .connection
+                            .handle_timeout(
+                                now_microseconds(),
+                                timestamp_difference_microseconds,
+                                available_receive_window,
+                            )
+                            .ok_or("uTP FIN timeout had no packet to retransmit")?;
+                        let encoded = retransmission.encode().map_err(|error| error.to_string())?;
+                        socket
+                            .send_to(&encoded, session.remote)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
             }
         }
@@ -3588,19 +3612,33 @@ async fn drive_registered_session_stream(
             } else {
                 tokio::select! {
                     read = stream.read(&mut outgoing),
-                        if session.connection.phase != UtpConnectionPhase::SynReceived => {
+                        if matches!(session.connection.phase, UtpConnectionPhase::Connected | UtpConnectionPhase::FinReceived) => {
                         let length = read?;
                         if length == 0 {
                             close_via_session(&socket, &listener, &mut session, wnd_size).await?;
                             return Ok(());
                         }
-                        send_bytes_via_session(
+                        if session.connection.phase == UtpConnectionPhase::FinReceived {
+                            // Bytes already buffered by the application cannot be sent after FIN.
+                            // Still observe application drop while awaiting missing remote DATA.
+                            continue;
+                        }
+                        let sent = send_bytes_via_session(
                             &socket,
                             &mut session,
                             &outgoing[..length],
                             wnd_size,
                         )
-                        .await?;
+                        .await;
+                        if let Err(error) = sent {
+                            let remote_fin = session.connection.eof_pkt.is_some()
+                                && matches!(session.connection.phase,
+                                    UtpConnectionPhase::FinReceived | UtpConnectionPhase::Closed);
+                            if !remote_fin {
+                                return Err(error);
+                            }
+                            // Drain received DATA and await any gap preceding the remote FIN.
+                        }
                         None
                     }
                     received = session.packets.recv_timed() => {
@@ -3672,6 +3710,10 @@ async fn drive_registered_session_stream(
                     }
                 }
                 UtpSessionReceive::State | UtpSessionReceive::Pending => {}
+            }
+            if remote_eof && session.connection.phase == UtpConnectionPhase::Closed {
+                close_via_session(&socket, &listener, &mut session, wnd_size).await?;
+                return Ok(());
             }
         }
     }
@@ -5413,6 +5455,58 @@ mod tests {
     }
 
     #[test]
+    fn bep29_fin_payload_is_delivered_once_before_eof() {
+        fin_payload_is_delivered_once(false);
+    }
+
+    #[test]
+    fn bep29_reordered_fin_payload_waits_for_gap_and_counts_receive_window() {
+        fin_payload_is_delivered_once(true);
+    }
+
+    fn fin_payload_is_delivered_once(reordered: bool) {
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        let first = sender.send_data(b"first".to_vec(), 20, 0, 4096).unwrap();
+        let ack = receiver
+            .accept_data_and_build_ack(&first, 30, 0, 4096)
+            .unwrap();
+        sender.accept_data_ack(&ack).unwrap();
+        receiver.take_received_payloads();
+        let gap = reordered.then(|| sender.send_data(b"gap".to_vec(), 40, 0, 4096).unwrap());
+        let mut fin = sender.send_fin(50, 0, 4096).unwrap();
+        fin.payload = b"tail".to_vec();
+        let ack = receiver
+            .accept_fin_and_build_ack(&fin, 60, 0, 4096)
+            .unwrap();
+        assert_eq!(ack.header.wnd_size, 4092);
+        receiver
+            .accept_fin_and_build_ack(&fin, 70, 0, 4096)
+            .unwrap();
+        if let Some(gap) = gap {
+            assert_eq!(receiver.phase, UtpConnectionPhase::FinReceived);
+            assert!(receiver.take_received_payloads().is_empty());
+            receiver
+                .accept_data_and_build_ack(&gap, 80, 0, 4096)
+                .unwrap();
+            assert_eq!(
+                receiver.take_received_payloads(),
+                vec![b"gap".to_vec(), b"tail".to_vec()]
+            );
+        } else {
+            assert_eq!(receiver.take_received_payloads(), vec![b"tail".to_vec()]);
+        }
+        assert_eq!(receiver.phase, UtpConnectionPhase::Closed);
+        assert_eq!(receiver.ack_nr, fin.header.seq_nr);
+        receiver
+            .accept_fin_and_build_ack(&fin, 90, 0, 4096)
+            .unwrap();
+        assert!(receiver.take_received_payloads().is_empty());
+        assert_eq!(receiver.available_receive_window(4096), 4096);
+    }
+
+    #[test]
     fn bep29_fin_rejects_invalid_wire_fields() {
         let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
@@ -5425,13 +5519,6 @@ mod tests {
 
         let fin = sender.send_fin(40, 0, 4096).unwrap();
         for (invalid, expected) in [
-            (
-                UtpPacket {
-                    payload: b"not empty".to_vec(),
-                    ..fin.clone()
-                },
-                "uTP ST_FIN packet must not contain payload",
-            ),
             (
                 UtpPacket {
                     header: UtpHeader {
@@ -8573,6 +8660,107 @@ mod tests {
         assert!(handle.unregister_session(session.key).await.unwrap());
         handle.shutdown().await.unwrap();
         listener_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_remote_fin_during_write_preserves_received_payload() {
+        remote_fin_during_write_preserves_payload(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn bep29_reordered_remote_fin_during_write_preserves_received_payload() {
+        remote_fin_during_write_preserves_payload(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn bep29_stream_fin_payload_is_delivered_before_eof() {
+        remote_fin_during_write_preserves_payload(false, true).await;
+        remote_fin_during_write_preserves_payload(true, true).await;
+    }
+
+    async fn remote_fin_during_write_preserves_payload(reordered: bool, fin_payload: bool) {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let address = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (server_handle, mut incoming, server_listener) =
+            spawn_utp_listener(Arc::clone(&server));
+        let (client_handle, _, client_listener) = spawn_utp_listener(Arc::clone(&client));
+        let server_socket = Arc::clone(&server);
+        let handle = server_handle.clone();
+        let mut peer = tokio::spawn(async move {
+            let mut session = accept_via_listener(&server_socket, &handle, &mut incoming, 128)
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive_via_session(&server_socket, &mut session, 128)
+                    .await
+                    .unwrap(),
+                UtpSessionReceive::Data(_)
+            ));
+            if reordered || fin_payload {
+                let data = session
+                    .connection
+                    .send_data(b"final payload".to_vec(), utp_now_microseconds(), 0, 128)
+                    .unwrap();
+                let mut fin = session
+                    .connection
+                    .send_fin(utp_now_microseconds(), 0, 128)
+                    .unwrap();
+                if fin_payload {
+                    fin.payload = b" and FIN payload".to_vec();
+                }
+                let packets = if reordered {
+                    [&fin, &data]
+                } else {
+                    [&data, &fin]
+                };
+                for packet in packets {
+                    server_socket
+                        .send_to(&packet.encode().unwrap(), session.remote)
+                        .await
+                        .unwrap();
+                }
+                while session.connection.phase != UtpConnectionPhase::Closed {
+                    let _ = receive_via_session(&server_socket, &mut session, 128)
+                        .await
+                        .unwrap();
+                }
+            } else {
+                send_bytes_via_session(&server_socket, &mut session, b"final payload", 128)
+                    .await
+                    .unwrap();
+                close_via_session(&server_socket, &handle, &mut session, 128)
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut stream =
+            connect_stream_via_listener(Arc::clone(&client), client_handle.clone(), address, 16384)
+                .await
+                .unwrap();
+        stream.write_all(&vec![1; 8192]).await.unwrap();
+        let mut received = Vec::new();
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut received)).await;
+        let peer_result = tokio::time::timeout(Duration::from_secs(3), &mut peer).await;
+        if peer_result.is_err() {
+            peer.abort();
+            let _ = peer.await;
+        }
+        client_handle.shutdown().await.unwrap();
+        server_handle.shutdown().await.unwrap();
+        client_listener.await.unwrap();
+        server_listener.await.unwrap();
+        peer_result.unwrap().unwrap();
+        result.unwrap().unwrap();
+        assert_eq!(
+            received,
+            if fin_payload {
+                b"final payload and FIN payload".as_slice()
+            } else {
+                b"final payload".as_slice()
+            }
+        );
     }
 
     #[tokio::test]

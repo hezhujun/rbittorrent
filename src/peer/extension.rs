@@ -45,7 +45,7 @@ impl ExtendedHandshake {
         if *extension_id != EXTENDED_HANDSHAKE_ID {
             return Err("extended handshake message id must be 0".into());
         }
-        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode_peer_extension(payload)? else {
             return Err("extended handshake payload must be a dictionary".into());
         };
         match fields.remove(b"upload_only".as_slice()) {
@@ -122,7 +122,7 @@ impl ExtendedHandshake {
             return Err("extended handshake message id must be 0".into());
         }
 
-        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode_peer_extension(payload)? else {
             return Err("extended handshake payload must be a dictionary".into());
         };
         let extensions = match fields.remove(b"m".as_slice()) {
@@ -178,7 +178,7 @@ impl ExtendedHandshake {
         else {
             return Err("expected extended handshake".into());
         };
-        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode_peer_extension(payload)? else {
             return Err("extended handshake payload must be a dictionary".into());
         };
         match fields.remove(b"reqq".as_slice()) {
@@ -201,7 +201,7 @@ impl ExtendedHandshake {
         if *extension_id != EXTENDED_HANDSHAKE_ID {
             return Err("extended handshake message id must be 0".into());
         }
-        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode_peer_extension(payload)? else {
             return Err("extended handshake payload must be a dictionary".into());
         };
         match fields.remove(b"p".as_slice()) {
@@ -227,7 +227,7 @@ impl ExtendedHandshake {
         if *extension_id != EXTENDED_HANDSHAKE_ID {
             return Err("extended handshake message id must be 0".into());
         }
-        let BencodeValue::Dict(mut fields) = BencodeValue::decode(payload)? else {
+        let BencodeValue::Dict(mut fields) = BencodeValue::decode_peer_extension(payload)? else {
             return Err("extended handshake payload must be a dictionary".into());
         };
         match fields.remove(b"tr".as_slice()) {
@@ -244,6 +244,60 @@ impl ExtendedHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_accepts_unsorted_keys_without_relaxing_metainfo_decoder() {
+        let payload = b"d1:pi31943e1:md6:ut_pexi1e11:ut_metadatai2ee4:reqqi16e11:upload_onlyi1ee";
+        assert!(BencodeValue::decode(payload).is_err());
+        assert!(BencodeValue::decode_prefix(payload).is_err());
+        assert!(BencodeValue::location_value(payload, b"m").is_err());
+        let message = PeerMessage::Extended {
+            extension_id: 0,
+            payload: payload.to_vec(),
+        };
+        let handshake = ExtendedHandshake::decode_message(&message).unwrap();
+        assert_eq!(handshake.extensions[b"ut_pex".as_slice()], 1);
+        assert_eq!(handshake.extensions[b"ut_metadata".as_slice()], 2);
+        assert_eq!(
+            ExtendedHandshake::decode_listen_port(&message).unwrap(),
+            Some(31943)
+        );
+        assert_eq!(
+            ExtendedHandshake::decode_request_queue_limit(&message).unwrap(),
+            Some(16)
+        );
+        assert!(ExtendedHandshake::decode_upload_only(&message).unwrap());
+        assert_eq!(
+            ExtendedHandshake::decode_tracker_hash(&message).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn handshake_still_rejects_duplicate_keys_and_malformed_bencode() {
+        for (index, payload) in [
+            b"d1:pi1e1:mde1:pi2ee".as_slice(),
+            b"d1:md6:ut_pexi1e11:ut_metadatai2e6:ut_pexi3eee",
+            b"d1:md6:ut_pexi01eee",
+            b"d1:md6:ut_pexi-0eee",
+            b"d1:md6:ut_pexi1ee",
+            b"d1:md6:ut_pexi1eeetrash",
+            b"d1:md6:ut_pexi256eee",
+            b"d1:md6:ut_pex1:xee",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let message = PeerMessage::Extended {
+                extension_id: 0,
+                payload: payload.to_vec(),
+            };
+            let error = ExtendedHandshake::decode_message(&message).unwrap_err();
+            if index < 2 {
+                assert_eq!(error.to_string(), "duplicate dict key");
+            }
+        }
+    }
 
     #[test]
     fn request_queue_limit_accepts_positive_values_only_and_is_optional() {
