@@ -1,6 +1,14 @@
 # rbittorrent 协作指南
 
-v1/hybrid 的 manifest 与 sidecar 使用紧凑 JSON，旧 pretty JSON 必须保持可读；只去除排版空白，不改变字段或持久化时机。不得为了优化再次引入每片全量 pretty 序列化。生产 checkpoint 的基准工具为 `checkpoint-bench`，只读 fixture 并写专属临时目录；分离静态元数据/动态进度和跨 piece 预取仍为独立待办。
+2026-09-13 下载流水优化最终验收：lib 1391、service 78，全部默认与集成测试 1553 passed / 8 ignored，严格 Clippy 通过；Debian 已部署 SHA-256 `8fa06704d0800a98b6b7b85fcb6ed52360d584c7176bbde9ece981626776d9b9`。性能、两次现场收尾问题及回滚状态备份见 `docs/download-pipeline-results-2026-09-13.md`；旧阶段段落中的计数和“待实现”均属历史快照。
+
+v1/hybrid 生产 checkpoint 使用 version 2 动态进度与 `.checkpoint-meta/<SHA-256>.json` 不可变元数据引用，manifest/sidecar 各自邻接元数据目录；旧完整 pretty/compact JSON 必须可读，恢复仍从 payload 重验。blob 先持久化并 sync 目录，再原子发布进度；目录 0700、文件 0600，冷读校验 SHA-256 并拒绝 symlink。元数据内存缓存最多 16 项，移除任务仅删除恢复引用，未引用 blob 暂作为缓存保留，不得误删其他任务共享的 blob。回滚旧二进制必须同时恢复升级前 manifest 与 sidecar。`checkpoint-bench` 只读 fixture 并写专属临时目录，支持 `concurrent split` 测量。
+
+共享 v1/hybrid/v2 session 的网络发送与 payload I/O 不得持有 torrent shared mutex。piece 用固定 8 路提交锁完成 hash、write/flush/sync_data，相同索引严格同路互斥，不同片有界并行；再短锁逐片增加累计计数及合并 verified/claims/广播，并在后续 wire 动作前 checkpoint；private scope 变更与 Stop 要等待在途提交收尾；最后完成片必须在发布完成前物化空文件、symlink 和 executable 属性。每个 session 最多 active + 一个预取 piece，预取要求两片合计不超过 4 MiB，共用最多 128 及远端 reqq 请求上限；多 peer 初始调度先公平分片，获得有效 block 后才预取。所有退出路径释放本 session 的全部 claims。断线部分 piece 缓存最多 64 片且按完整 piece 容量计最多 32 MiB，仅接收不完整计划，完整坏片不得复用；下个 claimant 只请求缺失 block，最终仍做整片哈希。unchoked 单个请求超过 60 秒也触发退出，其他 block 进展不能掩盖它；非 Fast 重发刷新时间，Fast 不重发。单次 wire 写及 Request 批次最多 10 秒（或更小配置时限），失败后关闭会话，不能在部分帧之后重试。会话退出汇总 accepted/committed bytes、payload 排队/I/O、checkpoint 等待与 transport，uTP 保留有界 driver 原因；不保存每 block 明细。
+
+下载任务从 BEP 5 Port 收到的 DHT 验证候选使用最多 256 个 pending endpoint 的非阻塞通道，去重及结果最多 4096 项；Stop 必须取消当前 ping 等待并丢弃待验证队列，不得等全部超时后才结束任务。此限制仅属于下载辅助验证，不能限制采集目录或停止其他使用者共享的 DHT 节点。
+
+Tracker 的聚合、普通 tier、周期、本地发现和 Completed/Stopped 公告必须共用 attempt guard；批量事件的 guard 要随响应保存到结果处理完成。任一 future 因预算或取消丢弃后不能留下 updating，旧 attempt 的取消不能覆盖较新 attempt 的状态。
 
 接收 BEP 11 PEX 的合法空 dictionary 或空联系人列表必须作为无变化处理，不能终止供数 peer。compact 地址先保留原始位置并验证 flags 长度与原始数量限制，再过滤零端口、未指定、广播与多播地址；合法地址与 flags 不得因过滤错位。接收的重复联系人按 endpoint 幂等去重并保留首次 flags，原始数量限制先于去重执行；发送端继续拒绝重复。空结果不进入 session 的发现队列。畸形字节布局、数量超限等错误仍有原有边界，不得一概吞掉所有协议错误。
 
@@ -199,3 +207,5 @@ Outbound peer 握手完成后，必须在交付 session 前等待 record_success
 
 
 2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。
+
+v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等待的快照，但不得引入定时延迟或脱离任务生命周期的后台保存。最多持有 64 个排队快照，容量在复制前获取，取消请求以弱引用失效；取得全局状态写锁后才能保留批次，避免与精确恢复和 Remove 交错。相同 torrent 继续按完成位并集、累计计数最大值合并，identity/selection 必须一致；manifest 与 sidecar 都可靠保存后才可向相关调用者返回成功。失败或取消不得让 follower 永久等待，也不得复用未确认的内存快照冒充磁盘持久化。

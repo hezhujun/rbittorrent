@@ -3372,13 +3372,17 @@ pub struct UtpStream {
     buffered_bytes: Arc<AtomicUsize>,
     window_updates: mpsc::Sender<()>,
     terminal_state: Arc<AtomicU8>,
+    terminal_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 const UTP_STREAM_OPEN: u8 = 0;
 const UTP_STREAM_CONNECTION_RESET: u8 = 1;
 const UTP_STREAM_CONNECTION_ABORTED: u8 = 2;
 
-fn utp_stream_terminal_error(terminal_state: &AtomicU8) -> Option<std::io::Error> {
+fn utp_stream_terminal_error(
+    terminal_state: &AtomicU8,
+    reason: &std::sync::Mutex<Option<String>>,
+) -> Option<std::io::Error> {
     match terminal_state.load(Ordering::Acquire) {
         UTP_STREAM_OPEN => None,
         UTP_STREAM_CONNECTION_RESET => Some(std::io::Error::new(
@@ -3387,7 +3391,14 @@ fn utp_stream_terminal_error(terminal_state: &AtomicU8) -> Option<std::io::Error
         )),
         UTP_STREAM_CONNECTION_ABORTED => Some(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
-            "uTP byte stream driver stopped",
+            format!(
+                "uTP byte stream driver stopped: {}",
+                reason
+                    .lock()
+                    .expect("uTP terminal reason poisoned")
+                    .as_deref()
+                    .unwrap_or("unknown cause")
+            ),
         )),
         _ => unreachable!("unknown uTP stream terminal state"),
     }
@@ -3400,7 +3411,8 @@ impl AsyncRead for UtpStream {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+        {
             return Poll::Ready(Err(error));
         }
         let filled_before = buffer.filled().len();
@@ -3410,7 +3422,9 @@ impl AsyncRead for UtpStream {
             release_buffered_bytes(&this.buffered_bytes, bytes_read);
             if bytes_read > 0 {
                 let _ = this.window_updates.try_send(());
-            } else if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+            } else if let Some(error) =
+                utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+            {
                 return Poll::Ready(Err(error));
             }
         }
@@ -3425,7 +3439,8 @@ impl AsyncWrite for UtpStream {
         buffer: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+        {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut this.inner).poll_write(cx, buffer)
@@ -3433,7 +3448,8 @@ impl AsyncWrite for UtpStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+        {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -3441,7 +3457,8 @@ impl AsyncWrite for UtpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+        {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -3453,7 +3470,8 @@ impl AsyncWrite for UtpStream {
         buffers: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if let Some(error) = utp_stream_terminal_error(&this.terminal_state) {
+        if let Some(error) = utp_stream_terminal_error(&this.terminal_state, &this.terminal_reason)
+        {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut this.inner).poll_write_vectored(cx, buffers)
@@ -3474,6 +3492,7 @@ struct UtpStreamDriverControl {
     buffered_bytes: Arc<AtomicUsize>,
     window_updates: mpsc::Receiver<()>,
     terminal_state: Arc<AtomicU8>,
+    terminal_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub fn registered_session_into_stream(
@@ -3489,12 +3508,14 @@ pub fn registered_session_into_stream(
     let (stream, driver_stream) = tokio::io::duplex(stream_capacity);
     let buffered_bytes = Arc::new(AtomicUsize::new(0));
     let terminal_state = Arc::new(AtomicU8::new(UTP_STREAM_OPEN));
+    let terminal_reason = Arc::new(std::sync::Mutex::new(None));
     let (window_updates, window_update_receiver) = mpsc::channel(1);
     session.stream_buffered_bytes = Some(Arc::clone(&buffered_bytes));
     let driver_control = UtpStreamDriverControl {
         buffered_bytes: Arc::clone(&buffered_bytes),
         window_updates: window_update_receiver,
         terminal_state: Arc::clone(&terminal_state),
+        terminal_reason: Arc::clone(&terminal_reason),
     };
     tokio::spawn(async move {
         if let Err(error) = drive_registered_session_stream(
@@ -3515,6 +3536,7 @@ pub fn registered_session_into_stream(
         buffered_bytes,
         window_updates,
         terminal_state,
+        terminal_reason,
     }
 }
 
@@ -3546,6 +3568,7 @@ async fn drive_registered_session_stream(
         buffered_bytes,
         mut window_updates,
         terminal_state,
+        terminal_reason,
     } = control;
     let mut outgoing = vec![0_u8; UTP_STREAM_BUFFER_CAPACITY];
     let mut remote_eof = false;
@@ -3653,7 +3676,12 @@ async fn drive_registered_session_stream(
         }
     }
     .await;
-    if result.is_err() {
+    if let Err(error) = &result {
+        let reason: String = error.to_string().chars().take(256).collect();
+        tracing::info!(peer = %session.remote, reason = %reason, "uTP session terminated");
+        *terminal_reason
+            .lock()
+            .expect("uTP terminal reason poisoned") = Some(reason);
         let terminal = if session.connection.phase == UtpConnectionPhase::Reset {
             UTP_STREAM_CONNECTION_RESET
         } else {
@@ -10536,6 +10564,7 @@ mod tests {
             buffered_bytes: Arc::clone(&buffered_bytes),
             window_updates,
             terminal_state,
+            terminal_reason: Arc::new(std::sync::Mutex::new(None)),
         };
         driver.write_all(b"hello").await.unwrap();
 
@@ -10590,6 +10619,15 @@ mod tests {
         assert_eq!(peer_connection.peer_wnd_size(), 5);
     }
 
+    #[test]
+    fn utp_stream_terminal_error_retains_driver_failure_reason() {
+        let terminal = AtomicU8::new(UTP_STREAM_CONNECTION_ABORTED);
+        let reason = std::sync::Mutex::new(Some("retransmission timed out".to_string()));
+        let error = utp_stream_terminal_error(&terminal, &reason).unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(error.to_string().contains("retransmission timed out"));
+    }
+
     #[tokio::test]
     async fn bep29_utp_stream_surfaces_reset_before_buffered_bytes() {
         let buffered_bytes = Arc::new(AtomicUsize::new(5));
@@ -10602,6 +10640,7 @@ mod tests {
             buffered_bytes,
             window_updates,
             terminal_state,
+            terminal_reason: Arc::new(std::sync::Mutex::new(None)),
         };
 
         let mut byte = [0_u8; 1];

@@ -30,6 +30,10 @@ impl PieceAvailabilityCounts {
         }
     }
 
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
     pub(crate) fn update_peer(
         &mut self,
         peer_id: u64,

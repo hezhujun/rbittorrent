@@ -213,11 +213,24 @@ impl TrackerTelemetry {
         update(entry);
     }
 
-    fn updating(&self, tracker: &str) {
+    fn updating(&self, tracker: &str) -> TrackerAttemptGuard {
+        let token = Arc::new(());
+        let mut attempts = self.attempts.lock().unwrap_or_else(|p| p.into_inner());
+        let mut previous = TrackerTelemetryStatus::NotContacted;
         self.update(tracker, |entry| {
+            if entry.status != TrackerTelemetryStatus::Updating {
+                previous = entry.status;
+            }
             entry.status = TrackerTelemetryStatus::Updating;
             entry.message = None;
         });
+        attempts.insert(tracker.to_owned(), token.clone());
+        TrackerAttemptGuard {
+            telemetry: self.clone(),
+            tracker: tracker.to_owned(),
+            previous,
+            token,
+        }
     }
 
     fn cooling_down(&self, tracker: &str) {
@@ -1378,7 +1391,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 entry.source = TrackerTelemetrySource::Local;
                 entry.tier = None;
             });
-            self.telemetry.updating(&tracker);
+            let _attempt = self.telemetry.updating(&tracker);
             let mut local_request = request.clone();
             if matches!(
                 request.event,
@@ -1496,7 +1509,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     ));
                     continue;
                 }
-                self.telemetry.updating(&tracker);
+                let _attempt = self.telemetry.updating(&tracker);
                 let mut candidate_request = request.clone();
                 if matches!(
                     request.event,
@@ -1795,29 +1808,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 error: format!("tracker {tracker_label} is waiting for health retry"),
             };
         }
-        let previous = self
-            .telemetry
-            .snapshot()
-            .into_iter()
-            .find(|entry| entry.url == candidate.tracker)
-            .map(|entry| entry.status)
-            .filter(|status| *status != TrackerTelemetryStatus::Updating)
-            .unwrap_or(TrackerTelemetryStatus::NotContacted);
-        let _attempt = TrackerAttemptGuard {
-            telemetry: self.telemetry.clone(),
-            tracker: candidate.tracker.clone(),
-            previous,
-            token: {
-                let token = Arc::new(());
-                self.telemetry
-                    .attempts
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(candidate.tracker.clone(), token.clone());
-                token
-            },
-        };
-        self.telemetry.updating(&candidate.tracker);
+        let _attempt = self.telemetry.updating(&candidate.tracker);
 
         let mut candidate_request = request.clone();
         if matches!(
@@ -1940,7 +1931,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let mut periodic_request = request.clone();
         periodic_request.event = (request.event == Some(TrackerAnnouncementEvent::Paused))
             .then_some(TrackerAnnouncementEvent::Paused);
-        self.telemetry.updating(tracker);
+        let _attempt = self.telemetry.updating(tracker);
         let response = self.request(tracker, &periodic_request).await;
         match &response {
             Ok(TrackerResponse::Success(success)) => self.telemetry.success(tracker, success),
@@ -2021,7 +2012,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         let requests = eligible_trackers.into_iter().map(|tracker| {
             let event_request = event_request.clone();
             async move {
-                self.telemetry.updating(&tracker);
+                let _attempt = self.telemetry.updating(&tracker);
                 let request_result = match source_ips {
                     Some(source_ips) => {
                         match tracker_protocol(&tracker).map_err(|error| error.to_string()) {
@@ -2041,14 +2032,18 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     }
                     None => self.request(&tracker, &event_request).await,
                 };
-                (tracker, successful_tracker_response(request_result))
+                (
+                    tracker,
+                    successful_tracker_response(request_result),
+                    _attempt,
+                )
             }
         });
         let request_results = futures_util::future::join_all(requests).await;
 
         let mut first_success = None;
         let mut last_error = None;
-        for (tracker, response) in request_results {
+        for (tracker, response, _attempt) in request_results {
             match response {
                 Ok(success) => {
                     self.telemetry.success(&tracker, &success);
@@ -6437,6 +6432,14 @@ mod tests {
             }
             urls.lock().unwrap().len()
         };
+
+        assert!(
+            manager
+                .telemetry
+                .snapshot()
+                .iter()
+                .all(|entry| entry.status != TrackerTelemetryStatus::Updating)
+        );
 
         let second = manager
             .request_stopped(

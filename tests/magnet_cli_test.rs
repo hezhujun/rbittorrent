@@ -3,7 +3,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use rbittorrent::bencode::BencodeValue;
-use rbittorrent::file_manager::{CachedPeer, FileItem, PeerSource};
+use rbittorrent::file_manager::{CachedPeer, FileItem, PeerSource, RuntimeDataManager};
 use rbittorrent::peer::extension::ExtendedHandshake;
 use rbittorrent::peer::handshake::Handshake;
 use rbittorrent::peer::message::PeerMessage;
@@ -12,6 +12,17 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
+
+// CLI instances share the default listener ports and LSD multicast domain.
+// Serialize process fixtures so one test cannot discover another test's peers.
+static CLI_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn read_task_state(path: &std::path::Path) -> Option<FileItem> {
+    RuntimeDataManager::new(path.to_string_lossy().into_owned())
+        .read_file_state(path)
+        .await
+        .ok()
+}
 
 const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
 
@@ -50,6 +61,7 @@ async fn wait_for_payload_and_peer_cache(
 
 #[tokio::test]
 async fn cli_downloads_file_from_x_pe_magnet() {
+    let _isolation = CLI_TEST_LOCK.lock().await;
     let piece = b"hello";
     let raw_info = BencodeValue::Dict(BTreeMap::from([
         (
@@ -169,6 +181,7 @@ async fn cli_downloads_file_from_x_pe_magnet() {
     );
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -195,6 +208,7 @@ async fn cli_downloads_file_from_x_pe_magnet() {
 
 #[tokio::test]
 async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
+    let _isolation = CLI_TEST_LOCK.lock().await;
     use std::net::{Ipv6Addr, SocketAddr};
 
     use rbittorrent::dht::krpc::{KrpcMessage, NodeWant};
@@ -379,6 +393,7 @@ async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
     let magnet = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
     let seed6 = format!("{}@{}", hex::encode(dht_node_id), dht_address);
     let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -423,6 +438,7 @@ async fn cli_downloads_magnet_file_from_ipv6_dht_peer() {
 
 #[tokio::test]
 async fn cli_downloads_magnet_file_from_http_tracker_ipv6_peer() {
+    let _isolation = CLI_TEST_LOCK.lock().await;
     use std::net::{Ipv6Addr, SocketAddr};
 
     let piece = b"world";
@@ -569,6 +585,7 @@ async fn cli_downloads_magnet_file_from_http_tracker_ipv6_peer() {
         urlencoding::encode(&tracker_url)
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -612,6 +629,7 @@ async fn cli_downloads_magnet_file_from_http_tracker_ipv6_peer() {
 
 #[tokio::test]
 async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
+    let _isolation = CLI_TEST_LOCK.lock().await;
     let pieces: [&[u8]; 2] = [b"hello", b"world"];
     let piece_hashes = pieces
         .iter()
@@ -722,12 +740,23 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
             .write_to(&mut first_stream)
             .await
             .unwrap();
-            assert_eq!(
-                PeerMessage::read_from(&mut first_stream, 1024 * 1024)
+            let mut next = PeerMessage::read_from(&mut first_stream, 1024 * 1024)
+                .await
+                .unwrap();
+            // Two-piece pipelining may request the next piece before Have.
+            // Leave it unanswered to exercise partial-download restart.
+            if next
+                == (PeerMessage::Request {
+                    piece_index: 1,
+                    begin: 0,
+                    length: pieces[1].len() as u32,
+                })
+            {
+                next = PeerMessage::read_from(&mut first_stream, 1024 * 1024)
                     .await
-                    .unwrap(),
-                PeerMessage::Have { piece_index: 0 }
-            );
+                    .unwrap();
+            }
+            assert_eq!(next, PeerMessage::Have { piece_index: 0 });
             first_piece_announced.send(()).unwrap();
             drop(first_stream);
 
@@ -789,6 +818,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
         peer_address.port()
     );
     let mut first_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(first_magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -801,8 +831,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
         .join("resume-magnet.bin.rbittorrent");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(encoded) = tokio::fs::read(&task_state_path).await
-                && let Ok(file) = serde_json::from_slice::<FileItem>(&encoded)
+            if let Some(file) = read_task_state(&task_state_path).await
                 && file.verified_pieces == vec![true, false]
             {
                 break;
@@ -821,6 +850,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
 
     let cached_only_magnet = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
     let mut second_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(cached_only_magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -833,15 +863,9 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
         loop {
             let output_completed =
                 tokio::fs::read(&output_path).await.ok().as_deref() == Some(b"helloworld");
-            let state_completed = tokio::fs::read(&task_state_path)
-                .await
-                .ok()
-                .and_then(|encoded| serde_json::from_slice::<FileItem>(&encoded).ok())
-                .is_some_and(|file| {
-                    file.verified_pieces == vec![true, true]
-                        && file.downloaded == 10
-                        && file.left == 0
-                });
+            let state_completed = read_task_state(&task_state_path).await.is_some_and(|file| {
+                file.verified_pieces == vec![true, true] && file.downloaded == 10 && file.left == 0
+            });
             if output_completed && state_completed {
                 break;
             }
@@ -854,8 +878,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
     second_child.wait().await.unwrap();
     peer_task.await.unwrap();
 
-    let restored: FileItem =
-        serde_json::from_slice(&tokio::fs::read(task_state_path).await.unwrap()).unwrap();
+    let restored = read_task_state(&task_state_path).await.unwrap();
     assert_eq!(restored.verified_pieces, vec![true, true]);
     assert_eq!(restored.downloaded, 10);
     assert_eq!(restored.left, 0);
@@ -863,6 +886,7 @@ async fn cli_resumes_magnet_download_on_second_start_from_cached_peer() {
 
 #[tokio::test]
 async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
+    let _isolation = CLI_TEST_LOCK.lock().await;
     let pieces: [&[u8]; 2] = [b"first", b"other"];
     let piece_hashes = pieces
         .iter()
@@ -1047,6 +1071,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
         peer_address.port()
     );
     let mut first_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(first_magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -1065,8 +1090,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
         .join("second.bin");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(encoded) = tokio::fs::read(&task_state_path).await
-                && let Ok(file) = serde_json::from_slice::<FileItem>(&encoded)
+            if let Some(file) = read_task_state(&task_state_path).await
                 && file.selected_pieces == vec![true, false]
                 && file.verified_pieces == vec![true, false]
                 && file.left == 0
@@ -1089,6 +1113,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
 
     let second_magnet = format!("magnet:?xt=urn:btih:{}&so=1", hex::encode(info_hash));
     let mut second_child = Command::new(env!("CARGO_BIN_EXE_rbittorrent"))
+        .kill_on_drop(true)
         .arg(second_magnet)
         .arg(download_directory.path())
         .arg("--no-dht-bootstrap")
@@ -1100,15 +1125,11 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
         loop {
             let output_completed =
                 tokio::fs::read(&second_path).await.ok().as_deref() == Some(pieces[1]);
-            let state_completed = tokio::fs::read(&task_state_path)
-                .await
-                .ok()
-                .and_then(|encoded| serde_json::from_slice::<FileItem>(&encoded).ok())
-                .is_some_and(|file| {
-                    file.selected_pieces == vec![true, true]
-                        && file.verified_pieces == vec![true, true]
-                        && file.left == 0
-                });
+            let state_completed = read_task_state(&task_state_path).await.is_some_and(|file| {
+                file.selected_pieces == vec![true, true]
+                    && file.verified_pieces == vec![true, true]
+                    && file.left == 0
+            });
             if output_completed && state_completed {
                 break;
             }
@@ -1121,8 +1142,7 @@ async fn cli_selects_magnet_files_then_adds_selection_on_second_start() {
     second_child.wait().await.unwrap();
     peer_task.await.unwrap();
 
-    let restored: FileItem =
-        serde_json::from_slice(&tokio::fs::read(task_state_path).await.unwrap()).unwrap();
+    let restored = read_task_state(&task_state_path).await.unwrap();
     assert_eq!(restored.selected_pieces, vec![true, true]);
     assert_eq!(restored.verified_pieces, vec![true, true]);
     assert_eq!(restored.left, 0);

@@ -19,13 +19,47 @@ async fn main() -> Result<(), Box<dyn Error>> {
     file.dir_path = Some(directory.to_string_lossy().into_owned());
     let manifest = directory.join(".rbittorrent/files.json");
     let manager = RuntimeDataManager::new(manifest.to_string_lossy().into_owned());
+    let manager = if std::env::args().any(|arg| arg == "split") {
+        manager.with_split_checkpoints()
+    } else {
+        manager
+    };
     manager.save_file_state(&file).await?;
+    let concurrent = std::env::args().nth(3).as_deref() == Some("concurrent");
+    let wall_start = Instant::now();
     let mut samples = Vec::new();
-    for _ in 0..20 {
-        file.uploaded = file.uploaded.checked_add(1).ok_or("counter overflow")?;
-        let start = Instant::now();
-        manager.save_file_state(&file).await?;
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    let expected_uploaded = file.uploaded.checked_add(20).ok_or("counter overflow")?;
+    if concurrent {
+        let snapshots: Vec<_> = (1..=20)
+            .map(|index| {
+                let mut snapshot = file.clone();
+                snapshot.uploaded += index;
+                snapshot
+            })
+            .collect();
+        let results = futures_util::future::join_all(snapshots.iter().map(|snapshot| async {
+            let start = Instant::now();
+            manager.save_file_state(snapshot).await?;
+            Ok::<_, Box<dyn Error>>(start.elapsed().as_secs_f64() * 1000.0)
+        }))
+        .await;
+        for result in results {
+            samples.push(result?);
+        }
+    } else {
+        for _ in 0..20 {
+            file.uploaded = file.uploaded.checked_add(1).ok_or("counter overflow")?;
+            let start = Instant::now();
+            manager.save_file_state(&file).await?;
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+    let mut restored = RuntimeDataManager::new(manifest.to_string_lossy().into_owned());
+    restored.load_data().await?;
+    let persisted = restored.files;
+    if persisted[&file.id].uploaded != expected_uploaded {
+        return Err("checkpoint lost a cumulative update".into());
     }
     samples.sort_by(f64::total_cmp);
     let sidecar = directory
@@ -34,7 +68,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "{}",
         serde_json::json!({
-            "iterations": samples.len(), "median_ms": samples[10], "min_ms": samples[0],
+            "concurrent": concurrent, "wall_ms": wall_ms, "iterations": samples.len(), "median_ms": samples[10], "min_ms": samples[0],
             "max_ms": samples[19], "total_ms": samples.iter().sum::<f64>(),
             "manifest_bytes": tokio::fs::metadata(manifest).await?.len(),
             "sidecar_bytes": tokio::fs::metadata(sidecar).await?.len(),

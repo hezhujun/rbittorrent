@@ -14,7 +14,7 @@ use rbittorrent::{
         session::SharedPeerListener,
         transport::{OutboundPeerConnector, PeerTransport, SharedUtpService},
     },
-    task_manager::TorrentTaskManager,
+    task_manager::{TorrentTaskManager, TorrentTaskStatus, TorrentTaskStopError},
 };
 use sha2::{Digest, Sha256};
 use tokio::{net::UdpSocket, time::timeout};
@@ -265,7 +265,17 @@ async fn exercise_udp_ports(ipv6: bool, shared: bool) {
         tokio::fs::read(destination.join("udp.bin")).await.unwrap(),
         payload
     );
-    manager.stop(&id).await.unwrap();
+    // Completion may win the race after the verified-bit observation above.
+    match manager.stop(&id).await {
+        Ok(()) => (),
+        Err(TorrentTaskStopError::NotRunning) => {
+            assert_eq!(
+                manager.get(&id).await.unwrap().status,
+                TorrentTaskStatus::Completed
+            );
+        }
+        Err(error) => panic!("failed to stop UDP fixture: {error}"),
+    }
     manager.wait_for_all_terminal().await;
     drop(stream);
     client.shutdown().await.unwrap();

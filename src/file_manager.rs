@@ -1,3 +1,5 @@
+mod checkpoint_codec;
+
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -752,17 +754,51 @@ impl FileItem {
     }
 }
 
+// Weak queue entries disappear with cancelled callers. No background task may
+// outlive the download lifecycle or acknowledge an uncommitted checkpoint.
+const MAX_PENDING_CHECKPOINTS: usize = 64;
+
+struct CheckpointRequest {
+    file: FileItem,
+    result: std::sync::Mutex<Option<Result<(), String>>>,
+}
+
 pub struct RuntimeDataManager {
+    checkpoint_codec: checkpoint_codec::CheckpointCodec,
     pub data_path: String,
     pub files: HashMap<String, FileItem>,
+    checkpoint_slots: tokio::sync::Semaphore,
+    checkpoint_pending: std::sync::Mutex<Vec<std::sync::Weak<CheckpointRequest>>>,
+    checkpoint_writer: tokio::sync::Mutex<()>,
 }
 
 impl RuntimeDataManager {
     pub fn new(data_path: String) -> Self {
         Self {
             data_path,
+            checkpoint_codec: checkpoint_codec::CheckpointCodec::default(),
             files: HashMap::new(),
+            checkpoint_slots: tokio::sync::Semaphore::new(MAX_PENDING_CHECKPOINTS),
+            checkpoint_pending: std::sync::Mutex::new(Vec::new()),
+            checkpoint_writer: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Opt in to compact progress records referencing immutable metadata blobs.
+    /// Reading a versioned checkpoint also preserves this format on later writes.
+    pub fn with_split_checkpoints(self) -> Self {
+        self.checkpoint_codec.enable();
+        self
+    }
+
+    pub async fn read_file_state(
+        &self,
+        path: &Path,
+    ) -> Result<FileItem, Box<dyn std::error::Error>> {
+        prepare_sensitive_file_for_read(path, &path.with_extension("tmp")).await?;
+        self.checkpoint_codec
+            .decode_file(path, &tokio::fs::read(path).await?)
+            .await
     }
 
     pub async fn load_data(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -777,7 +813,7 @@ impl RuntimeDataManager {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut files: HashMap<String, FileItem> = serde_json::from_slice(&data)?;
+        let mut files = self.checkpoint_codec.decode_manifest(path, &data).await?;
         for file in files.values_mut() {
             file.migrate_missing_piece_selection();
         }
@@ -792,7 +828,10 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        let data = serde_json::to_vec(&self.files)?;
+        let data = self
+            .checkpoint_codec
+            .encode_manifest(path, &self.files)
+            .await?;
         write_owner_only_atomic(path, &data).await?;
         Ok(())
     }
@@ -810,7 +849,11 @@ impl RuntimeDataManager {
         prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
             .await?;
         let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
-            Ok(data) => serde_json::from_slice(&data)?,
+            Ok(data) => {
+                self.checkpoint_codec
+                    .decode_manifest(manifest_path, &data)
+                    .await?
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(error) => return Err(error.into()),
         };
@@ -820,12 +863,17 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(manifest_path, &serde_json::to_vec(&files)?).await?;
+        let encoded = self
+            .checkpoint_codec
+            .encode_manifest(manifest_path, &files)
+            .await?;
+        write_owner_only_atomic(manifest_path, &encoded).await?;
 
         let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
         let task_path =
             Path::new(download_directory).join(format!("{}.rbittorrent", file.metainfo.info.name));
-        write_owner_only_atomic(&task_path, &serde_json::to_vec(file)?).await?;
+        let encoded = self.checkpoint_codec.encode_file(&task_path, file).await?;
+        write_owner_only_atomic(&task_path, &encoded).await?;
         Ok(())
     }
 
@@ -833,12 +881,105 @@ impl RuntimeDataManager {
         &self,
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _slot = self.checkpoint_slots.acquire().await?;
+        let request = std::sync::Arc::new(CheckpointRequest {
+            file: file.clone(),
+            result: std::sync::Mutex::new(None),
+        });
+        {
+            let mut pending = self
+                .checkpoint_pending
+                .lock()
+                .expect("checkpoint queue poisoned");
+            pending.retain(|entry| entry.strong_count() != 0);
+            pending.push(std::sync::Arc::downgrade(&request));
+        }
+        let _writer = self.checkpoint_writer.lock().await;
+        if let Some(result) = request
+            .result
+            .lock()
+            .expect("checkpoint result poisoned")
+            .take()
+        {
+            return result.map_err(Into::into);
+        }
+        // Serialize with exact recovery saves and task removal before retaining
+        // other callers. Cancelled requests then cannot resurrect removed tasks.
         let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let mut batch: Vec<_> = self
+            .checkpoint_pending
+            .lock()
+            .expect("checkpoint queue poisoned")
+            .drain(..)
+            .filter_map(|entry| entry.upgrade())
+            .collect();
+        // A cancelled leader may have drained this request without committing it.
+        // Its caller still owns the snapshot and can safely retry under the lock.
+        if !batch
+            .iter()
+            .any(|entry| std::sync::Arc::ptr_eq(entry, &request))
+        {
+            batch.push(request.clone());
+        }
+        let mut groups: HashMap<String, (FileItem, Vec<std::sync::Arc<CheckpointRequest>>)> =
+            HashMap::new();
+        for entry in batch {
+            let validation = Self::validate_completed_file_state(&entry.file);
+            if let Err(error) = validation {
+                *entry.result.lock().expect("checkpoint result poisoned") =
+                    Some(Err(error.to_string()));
+                continue;
+            }
+            if let Some((merged, callers)) = groups.get_mut(&entry.file.id) {
+                if let Err(error) = Self::merge_completed_file_state(merged, &entry.file) {
+                    *entry.result.lock().expect("checkpoint result poisoned") =
+                        Some(Err(error.to_string()));
+                    continue;
+                }
+                callers.push(entry);
+            } else {
+                groups.insert(entry.file.id.clone(), (entry.file.clone(), vec![entry]));
+            }
+        }
+        for (snapshot, callers) in groups.into_values() {
+            let started = tokio::time::Instant::now();
+            let count = callers.len();
+            let result = self
+                .write_completed_file_state(&snapshot)
+                .await
+                .map_err(|error| error.to_string());
+            tracing::debug!(
+                requests = count,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                success = result.is_ok(),
+                "checkpoint batch timing"
+            );
+            for caller in callers {
+                *caller.result.lock().expect("checkpoint result poisoned") = Some(result.clone());
+            }
+        }
+        request
+            .result
+            .lock()
+            .expect("checkpoint result poisoned")
+            .take()
+            .expect("checkpoint batch omitted its caller")
+            .map_err(Into::into)
+    }
+
+    async fn write_completed_file_state(
+        &self,
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let manifest_path = Path::new(&self.data_path);
         prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
             .await?;
         let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
-            Ok(data) => serde_json::from_slice(&data)?,
+            Ok(data) => {
+                self.checkpoint_codec
+                    .decode_manifest(manifest_path, &data)
+                    .await?
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(error) => return Err(error.into()),
         };
@@ -854,12 +995,20 @@ impl RuntimeDataManager {
             .parent()
             .ok_or("file manager data path has no parent directory")?;
         tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(manifest_path, &serde_json::to_vec(&files)?).await?;
+        let encoded = self
+            .checkpoint_codec
+            .encode_manifest(manifest_path, &files)
+            .await?;
+        write_owner_only_atomic(manifest_path, &encoded).await?;
 
         let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
         let task_path = Path::new(download_directory)
             .join(format!("{}.rbittorrent", merged.metainfo.info.name));
-        write_owner_only_atomic(&task_path, &serde_json::to_vec(&merged)?).await?;
+        let encoded = self
+            .checkpoint_codec
+            .encode_file(&task_path, &merged)
+            .await?;
+        write_owner_only_atomic(&task_path, &encoded).await?;
         Ok(())
     }
 
@@ -1281,7 +1430,11 @@ impl RuntimeDataManager {
         let mut restored_from_sidecar = false;
         if download_info_path.exists() {
             let buffer = tokio::fs::read(&download_info_path).await?;
-            let file_item: Result<FileItem, serde_json::Error> = serde_json::from_slice(&buffer);
+            let file_item = self
+                .checkpoint_codec
+                .decode_file(&download_info_path, &buffer)
+                .await
+                .map_err(|error| error.to_string());
             match file_item {
                 Ok(mut file_item) => {
                     file_item.migrate_missing_piece_selection();
@@ -1844,7 +1997,7 @@ impl RuntimeDataManager {
             let path = Path::new(&self.data_path);
             prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
             let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
-                Ok(data) => serde_json::from_slice(&data)?,
+                Ok(data) => self.checkpoint_codec.decode_manifest(path, &data).await?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                 Err(error) => return Err(error.into()),
             };
@@ -1854,7 +2007,8 @@ impl RuntimeDataManager {
                     .parent()
                     .ok_or("file manager data path has no parent directory")?;
                 tokio::fs::create_dir_all(state_directory).await?;
-                write_owner_only_atomic(path, &serde_json::to_vec(&files)?).await?;
+                let encoded = self.checkpoint_codec.encode_manifest(path, &files).await?;
+                write_owner_only_atomic(path, &encoded).await?;
             }
             persisted_file
         };
@@ -2091,7 +2245,7 @@ impl FileManager {
         Ok(())
     }
 
-    async fn materialize_v2_empty_files(
+    pub(crate) async fn materialize_v2_empty_files(
         metainfo: &MetainfoV2,
         download_directory: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2381,6 +2535,14 @@ impl FileManager {
             u64::try_from(piece.len())?,
         )
         .await
+    }
+
+    pub(crate) async fn finish_payload_layout(
+        file: &FileItem,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Self::materialize_empty_files(file).await?;
+        Self::materialize_symlinks(file).await?;
+        Self::apply_executable_permissions(file).await
     }
 
     pub async fn verify_and_write_piece_with_downloaded_bytes(
@@ -3777,6 +3939,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_checkpoint_migrates_legacy_state_and_rejects_corrupt_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("files.json");
+        let file = single_file_item(directory.path(), "data.bin", 5, vec![sha1(b"hello")], 5);
+        RuntimeDataManager::new(path.to_string_lossy().into_owned())
+            .save_file_state(&file)
+            .await
+            .unwrap();
+        let manager =
+            RuntimeDataManager::new(path.to_string_lossy().into_owned()).with_split_checkpoints();
+        let mut newer = file.clone();
+        newer.uploaded = 9;
+        manager.save_file_state(&newer).await.unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        assert!(manifest["test"].get("metainfo").is_none());
+        assert_eq!(manifest["test"]["checkpoint_version"], 2);
+        let mut restored = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        restored.load_data().await.unwrap();
+        assert_eq!(restored.files["test"], newer);
+        let sidecar = directory.path().join("data.bin.rbittorrent");
+        assert_eq!(restored.read_file_state(&sidecar).await.unwrap(), newer);
+        let hash = manifest["test"]["metainfo_blob"].as_str().unwrap();
+        tokio::fs::write(
+            directory
+                .path()
+                .join(".checkpoint-meta")
+                .join(format!("{hash}.json")),
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert!(
+            RuntimeDataManager::new(path.to_string_lossy().into_owned())
+                .load_data()
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn split_checkpoint_rejects_symlink_metadata_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), directory.path().join(".checkpoint-meta"))
+            .unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .with_split_checkpoints();
+        let file = single_file_item(directory.path(), "data.bin", 5, vec![sha1(b"hello")], 5);
+        assert!(manager.save_file_state(&file).await.is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn compact_checkpoint_preserves_legacy_state_and_reduces_written_bytes() {
         let directory = tempfile::tempdir().unwrap();
         let data_path = directory.path().join(".rbittorrent/files.json");
@@ -3809,6 +4032,136 @@ mod tests {
         let mut reloaded = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         reloaded.load_data().await.unwrap();
         assert_eq!(reloaded.files[&file.id], file);
+    }
+
+    #[tokio::test]
+    async fn concurrent_checkpoints_merge_before_acknowledging_all_callers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("files.json");
+        let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        let base = single_file_item(
+            directory.path(),
+            "pieces.bin",
+            5,
+            vec![sha1(b"hello"), sha1(b"world")],
+            10,
+        );
+        let mut first = base.clone();
+        first.finished_pieces[0] = true;
+        first.verified_pieces[0] = true;
+        first.downloaded = 7;
+        let mut second = base;
+        second.finished_pieces[1] = true;
+        second.verified_pieces[1] = true;
+        second.uploaded = 9;
+        let guard = manager.checkpoint_writer.lock().await;
+        let mut one = Box::pin(manager.save_file_state(&first));
+        let mut two = Box::pin(manager.save_file_state(&second));
+        assert!(futures_util::poll!(one.as_mut()).is_pending());
+        assert!(futures_util::poll!(two.as_mut()).is_pending());
+        assert!(!path.exists());
+        drop(guard);
+        one.await.unwrap();
+        // The first acknowledgement already includes the other queued piece.
+        let files: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        assert_eq!(files["test"].verified_pieces, vec![true, true]);
+        assert_eq!(files["test"].downloaded, 7);
+        assert_eq!(files["test"].uploaded, 9);
+        let sidecar = tokio::fs::read(directory.path().join("pieces.bin.rbittorrent"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FileItem>(&sidecar).unwrap(),
+            files["test"]
+        );
+        // An acknowledged follower must not attempt a second disk write.
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+        two.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_checkpoint_leader_does_not_strand_a_waiting_follower() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
+        let writer = manager.checkpoint_writer.lock().await;
+        let disk = TASK_STATE_WRITE_LOCK.lock().await;
+        let mut leader = Box::pin(manager.save_file_state(&file));
+        let mut follower = Box::pin(manager.save_file_state(&file));
+        assert!(futures_util::poll!(leader.as_mut()).is_pending());
+        assert!(futures_util::poll!(follower.as_mut()).is_pending());
+        drop(writer);
+        assert!(futures_util::poll!(leader.as_mut()).is_pending());
+        drop(leader);
+        drop(disk);
+        tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Path::new(&manager.data_path).is_file());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_queue_is_bounded_and_cancelled_snapshots_are_not_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("files.json");
+        let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
+        let writer = manager.checkpoint_writer.lock().await;
+        let mut pending = Vec::new();
+        for _ in 0..MAX_PENDING_CHECKPOINTS + 10 {
+            let mut future = Box::pin(manager.save_file_state(&file));
+            assert!(futures_util::poll!(future.as_mut()).is_pending());
+            pending.push(future);
+        }
+        assert_eq!(manager.checkpoint_slots.available_permits(), 0);
+        assert_eq!(
+            manager.checkpoint_pending.lock().unwrap().len(),
+            MAX_PENDING_CHECKPOINTS
+        );
+        drop(pending);
+        assert_eq!(
+            manager.checkpoint_slots.available_permits(),
+            MAX_PENDING_CHECKPOINTS
+        );
+        let mut other = file.clone();
+        other.id = "other".into();
+        let mut save = Box::pin(manager.save_file_state(&other));
+        assert!(futures_util::poll!(save.as_mut()).is_pending());
+        assert_eq!(manager.checkpoint_pending.lock().unwrap().len(), 1);
+        drop(writer);
+        save.await.unwrap();
+        let files: HashMap<String, FileItem> =
+            serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key("other"));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_batch_failure_is_reported_and_retry_can_succeed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("files.json");
+        tokio::fs::create_dir(&path).await.unwrap();
+        let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
+        let writer = manager.checkpoint_writer.lock().await;
+        let mut first = Box::pin(manager.save_file_state(&file));
+        let mut second = Box::pin(manager.save_file_state(&file));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        drop(writer);
+        assert!(first.await.is_err());
+        assert!(second.await.is_err());
+        tokio::fs::remove_dir(&path).await.unwrap();
+        manager.save_file_state(&file).await.unwrap();
     }
 
     #[tokio::test]

@@ -93,7 +93,9 @@ async fn private_torrent_downloads_only_from_tracker_peer() {
 
     let tracker = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let tracker_address = tracker.local_addr().unwrap();
+    let (completed_announced, completed_seen) = tokio::sync::oneshot::channel();
     let tracker_task = tokio::spawn(async move {
+        let mut completed_announced = Some(completed_announced);
         let connection_id = 0x0102_0304_0506_0708_u64;
         let mut packet = [0; 2048];
         let (length, source) = tracker.recv_from(&mut packet).await.unwrap();
@@ -121,6 +123,9 @@ async fn private_torrent_downloads_only_from_tracker_peer() {
                 response.extend_from_slice(&peer_port.to_be_bytes());
             }
             tracker.send_to(&response, source).await.unwrap();
+            if expected_event == 1 {
+                completed_announced.take().unwrap().send(()).unwrap();
+            }
         }
     });
 
@@ -152,6 +157,12 @@ async fn private_torrent_downloads_only_from_tracker_peer() {
 
     wait_for_file(&download_dir.join("bep27.bin"), piece).await;
     peer_task.await.unwrap();
+    // Payload can be visible before sync/verified/checkpoint and Completed.
+    // Wait for the protocol event before explicitly asking for Stopped.
+    tokio::time::timeout(Duration::from_secs(10), completed_seen)
+        .await
+        .expect("private torrent did not announce Completed")
+        .unwrap();
     manager.stop(&id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

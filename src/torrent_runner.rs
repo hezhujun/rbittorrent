@@ -2765,7 +2765,8 @@ async fn prepare_torrent_with_discovery(
             .join(".rbittorrent/files.json")
             .to_string_lossy()
             .into_owned(),
-    );
+    )
+    .with_split_checkpoints();
     runtime_data_manager.load_data().await?;
     let mut shared_dht_runtime = match &dht_runtime {
         Some(DhtDiscoverySource::Shared(handle)) => Some(handle.clone()),
@@ -3291,7 +3292,7 @@ pub async fn run_torrent_task(
     let mut initial_dht_candidate_failures =
         std::mem::take(&mut input.initial_dht_candidate_failures);
     let (dht_candidates, dht_candidate_collector) =
-        start_dht_candidate_collector(input.dht_runtime.clone());
+        start_dht_candidate_collector(input.dht_runtime.clone(), shutdown.subscribe());
     let lsd_peers = input.lsd_peers.take();
     let has_lsd_peer_source = lsd_peers.is_some();
     let file = input.shared_state.lock().await.file_manager.file().clone();
@@ -3510,44 +3511,71 @@ pub async fn run_torrent_task(
 
 fn start_dht_candidate_collector(
     runtime: Option<DhtRuntimeHandle>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> (
-    Option<tokio::sync::mpsc::UnboundedSender<std::net::SocketAddr>>,
+    Option<tokio::sync::mpsc::Sender<std::net::SocketAddr>>,
     Option<tokio::task::JoinHandle<DhtCandidateCollection>>,
 ) {
     if let Some(runtime) = runtime {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
         let collector = tokio::spawn(async move {
             let mut candidates = Vec::new();
             let mut verified_nodes = Vec::new();
             let mut verified_nodes6 = Vec::new();
             let mut failures = Vec::new();
             let mut seen = HashSet::new();
-            while let Some(candidate) = receiver.recv().await {
-                if !seen.insert(candidate) {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let candidate = tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
+                        continue;
+                    }
+                    candidate = receiver.recv() => match candidate {
+                        Some(candidate) => candidate,
+                        None => break,
+                    },
+                };
+                if seen.len() >= 4096 || !seen.insert(candidate) {
                     continue;
                 }
                 candidates.push(candidate);
-                match candidate {
-                    std::net::SocketAddr::V4(address) => {
-                        match verify_dht_candidate(&runtime, address).await {
-                            Ok(node) => verified_nodes.push(node),
-                            Err(error) => failures.push(DhtCandidateFailure {
-                                address: candidate,
-                                error,
-                            }),
+                let verify = async {
+                    match candidate {
+                        std::net::SocketAddr::V4(address) => {
+                            match verify_dht_candidate(&runtime, address).await {
+                                Ok(node) => verified_nodes.push(node),
+                                Err(error) => failures.push(DhtCandidateFailure {
+                                    address: candidate,
+                                    error,
+                                }),
+                            }
+                        }
+                        std::net::SocketAddr::V6(address) => {
+                            match verify_dht_candidate6(&runtime, address).await {
+                                Ok(node) => verified_nodes6.push(node),
+                                Err(error) => failures.push(DhtCandidateFailure {
+                                    address: candidate,
+                                    error,
+                                }),
+                            }
                         }
                     }
-                    std::net::SocketAddr::V6(address) => {
-                        match verify_dht_candidate6(&runtime, address).await {
-                            Ok(node) => verified_nodes6.push(node),
-                            Err(error) => failures.push(DhtCandidateFailure {
-                                address: candidate,
-                                error,
-                            }),
-                        }
-                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    () = verify => (),
                 }
             }
+            tracing::info!(
+                candidates = candidates.len(),
+                verified = verified_nodes.len() + verified_nodes6.len(),
+                "download DHT candidate verification ended"
+            );
             DhtCandidateCollection {
                 candidates,
                 verified_nodes,
@@ -7675,12 +7703,13 @@ mod tests {
             Vec::new(),
             Duration::from_secs(1),
         );
-        let (sender, collector) = start_dht_candidate_collector(Some(handle.clone()));
+        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (sender, collector) = start_dht_candidate_collector(Some(handle.clone()), stop_rx);
         let sender = sender.unwrap();
-        sender.send(mock_address.into()).unwrap();
-        sender.send(mock_address.into()).unwrap();
-        sender.send(mock_address6.into()).unwrap();
-        sender.send(mock_address6.into()).unwrap();
+        sender.try_send(mock_address.into()).unwrap();
+        sender.try_send(mock_address.into()).unwrap();
+        sender.try_send(mock_address6.into()).unwrap();
+        sender.try_send(mock_address6.into()).unwrap();
         drop(sender);
 
         let collected = collector.unwrap().await.unwrap();
@@ -7713,9 +7742,44 @@ mod tests {
         mock.await.unwrap();
         mock6.await.unwrap();
 
-        let (sender, collector) = start_dht_candidate_collector(None);
+        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (sender, collector) = start_dht_candidate_collector(None, stop_rx);
         assert!(sender.is_none());
         assert!(collector.is_none());
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_candidate_collector_cancels_an_inflight_ping() {
+        let actor = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let blackhole = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (handle, runtime) = crate::dht::runtime::spawn_dht_runtime(
+            actor,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(30),
+        );
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (sender, collector) = start_dht_candidate_collector(Some(handle.clone()), stop_rx);
+        let sender = sender.unwrap();
+        sender.try_send(blackhole.local_addr().unwrap()).unwrap();
+        let mut packet = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(1), blackhole.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_millis(300), collector.unwrap())
+            .await
+            .expect("Stop must not drain slow DHT verification")
+            .unwrap();
+        assert!(result.verified_nodes.is_empty());
+        drop(sender);
         drop(handle);
         runtime.await.unwrap();
     }

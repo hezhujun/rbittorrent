@@ -1,5 +1,19 @@
 # rbittorrent 学习路线与当前状态
 
+## 下载流水与恢复存储改进（2026-09-13）
+
+- [x] 共享锁内仅制定计划、更新 claims/availability；网络背压、上传读取与 payload write/sync 移到锁外。8 路索引分组提交锁避免同片 endgame 重复落盘，并让不同片有界并行，private 切换等待提交和 checkpoint。
+- [x] active + 一个预取 piece，共享 reqq/128 请求上限，预取总容量上限 4 MiB；多 peer 首次领取公平，Fast Cancel/Reject 按 piece 撤销。
+- [x] 断线缓存最多 64 片、32 MiB，后继 peer 只请求缺失 block；完整坏片丢弃。单请求 60 秒超时不会被其他分片进展覆盖。
+- [x] v1/hybrid 静态 metainfo 分离为 SHA-256 引用，动态进度保留每片可靠 checkpoint；兼容旧 JSON、冷读摘要验证和路径/权限检查。
+- [x] 有界 wire 写时限、会话阶段汇总、uTP 实际终止原因和 checkpoint 合并计时。
+- [x] 公网 Stop 暴露的辅助 DHT 验证 backlog：队列 256、结果 4096，取消在途 ping，保留共享 DHT 生命周期。
+- [x] 全 Tracker 生命周期共用取消状态保护，Stopped 预算取消也不会留下 updating。
+- 本地 lib 1391 passed / 3 ignored，service 78；全部默认与集成测试 1553 passed / 8 ignored，严格 Clippy 通过。Debian 实战与部署结果见 `docs/download-pipeline-results-2026-09-13.md`。
+- Debian：180 秒 4990 片 / 1247.5 MiB；收尾 4998 片全量哈希与冷恢复通过。追加诊断修复的部署版本 60 秒 788 片、收尾 803 片，stopped 后 connecting/updating 为零。
+- 已在 Debian 原机构建、备份并部署；active/health/三份 SHA-256 一致（`8fa06704d0800a98b6b7b85fcb6ed52360d584c7176bbde9ece981626776d9b9`）。部署时的回滚 `backup-downloadio._fo67e2g` 包含旧二进制与 4 个旧格式恢复文件；随后按用户要求清理旧测试缓存和备份，该备份不再保留。
+- 这里的 block 恢复是断线后移交缓存，不是多个在线 session 共同写同一 assembler；两片流水也不等于 libtorrent 的速率/RTT 自适应队列。旧版回滚需二进制和旧格式恢复文件一起恢复。
+
 ## Checkpoint 第一阶段优化（2026-09-13）
 
 - [x] 先测实际 Ubuntu fixture 的生产保存路径：20 次 checkpoint 中位约 176 ms；输出两份 JSON 合计 9.57 MB。
@@ -7,7 +21,7 @@
 - [x] 旧格式/体积/语义回归先失败后通过；文件管理 79、完整 lib 1375、service 78 通过，严格 Clippy 通过。
 - 独立公网 180 秒 1428 片 / 357 MiB，前轮为 781 片 / 195.25 MiB；收尾后独立 SHA-1 校验 1457 片通过。性能比例含公网波动，不视为固定收益。
 - 优化版已在 Debian 原机构建并部署，active/health/三份二进制校验和一致；回滚备份 `backup-checkpoint.oxg90gra`。
-- 独立公网复测与边界见 `docs/checkpoint-performance-2026-09-13.md`。静态元数据分离及跨 piece 请求预取尚未实现。
+- 独立公网复测与边界见 `docs/checkpoint-performance-2026-09-13.md`。当时静态元数据分离及跨 piece 请求预取尚未实现；已由本页最新阶段补齐。
 
 ## PEX 兼容性与串行公网复测（2026-09-13）
 
@@ -1360,3 +1374,12 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 
 
 2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。
+
+### 并发 checkpoint 合并（2026-09-13）
+
+- 前轮公网连接、PEX 与紧凑 JSON 等全部已有修改已提交为 `8f50ff7`（`codex/dht-discovery`）。
+- 后续独立步骤：v1/hybrid 将同一管理器中已排队的快照按 torrent 合并，最多 64 个；不添加 debounce，不启动后台写入任务，所有调用者仍等 manifest/sidecar 完成可靠保存。
+- 已覆盖旧快照合并、确认后不重复写、取消恢复、错误传播和队列容量；完整 lib 1379 passed / 3 ignored，service 78 passed，文件管理 83 passed，checkpoint 13 passed，严格 Clippy 通过。
+- 基准与 Debian 实战结果见 [并发 checkpoint 分析](checkpoint-batching-2026-09-13.md)。本步骤不改变每 session 单 active_download，也未实现静态元数据分离。
+- Debian 20 并发 checkpoint 从 1895.3 ms 降至 180.8 ms；180 秒公网有效完成 470 MiB，收尾 1884 个标记分片逐片复验全部正确。同期开新目录串行 qBittorrent 为 1269.75 MiB，仍约快 2.7 倍。
+- 优化版已部署，service active、health 正常，构建/安装/运行进程 SHA-256 一致；回滚目录 `backup-batchcheck.sqlmmf4r`。新优化尚未再次提交。

@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rbittorrent::bencode::BencodeValue;
-use rbittorrent::file_manager::FileItem;
+use rbittorrent::file_manager::RuntimeDataManager;
 use rbittorrent::peer::extension::ExtendedHandshake;
 use rbittorrent::peer::handshake::Handshake;
 use rbittorrent::peer::message::PeerMessage;
@@ -197,12 +197,15 @@ async fn manager_downloads_two_torrents_concurrently_and_preserves_both_states()
     wait_for_stopped(&manager, &first_id).await;
     wait_for_stopped(&manager, &second_id).await;
 
-    let manifest: HashMap<String, FileItem> = serde_json::from_slice(
-        &tokio::fs::read(download_directory.path().join(".rbittorrent/files.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let mut restored = RuntimeDataManager::new(
+        download_directory
+            .path()
+            .join(".rbittorrent/files.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    restored.load_data().await.unwrap();
+    let manifest = restored.files;
     assert_eq!(manifest.len(), 2);
     assert!(manifest[&first_id].verified_pieces[0]);
     assert!(manifest[&second_id].verified_pieces[0]);
