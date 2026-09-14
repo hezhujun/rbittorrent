@@ -197,7 +197,7 @@ impl DiscoveryStore {
     ) -> StoreResult<DiscoveryPage> {
         self.call(move |db| {
             let search=search.trim().to_lowercase();
-            let filter="WHERE status!='excluded' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
+            let filter="WHERE status='ready' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
             let total:i64=db.query_row(&format!("SELECT count(*) FROM torrents {filter}"),[&search],|r|r.get(0)).map_err(|e|e.to_string())?;
             let mut statement=db.prepare(&format!("SELECT {COLUMNS} FROM torrents {filter} ORDER BY last_seen DESC,id ASC LIMIT ?2 OFFSET ?3")).map_err(|e|e.to_string())?;
             let items=statement.query_map(params![search,sql_int(limit.min(100))?,sql_int(offset)?],row).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
@@ -458,7 +458,7 @@ mod tests {
         let id = db.claim(1).await.unwrap().unwrap();
         db.failed(id, 1).await.unwrap();
         db.prune_failed(200000).await.unwrap();
-        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 3);
+        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 0);
         db.set_options(super::super::options::CollectorOptions {
             failed_retention_days: Some(1),
             ..Default::default()
@@ -466,7 +466,7 @@ mod tests {
         .await
         .unwrap();
         db.prune_failed(200000).await.unwrap();
-        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 2);
+        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 0);
     }
 
     #[tokio::test]
@@ -540,11 +540,8 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(
-            store.list("".into(), 0, 1000).await.unwrap().items.len(),
-            100
-        );
-        assert_eq!(store.list("".into(), 0, 100).await.unwrap().total, 10_001);
+        assert_eq!(store.list("".into(), 0, 1000).await.unwrap().items.len(), 0);
+        assert_eq!(store.list("".into(), 0, 100).await.unwrap().total, 0);
         store
             .call(|db| {
                 db.execute(
@@ -558,6 +555,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.claim(3).await.unwrap(), Some(hex::encode([255; 20])));
         assert_eq!(store.claim(3).await.unwrap(), None);
+        assert_eq!(store.list("".into(), 0, 100).await.unwrap().total, 10_000);
     }
     #[cfg(unix)]
     #[tokio::test]

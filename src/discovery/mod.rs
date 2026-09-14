@@ -303,12 +303,10 @@ pub(crate) mod tests {
         };
         db.observe(event.clone()).await.unwrap();
         db.observe(event).await.unwrap();
-        assert_eq!(
-            db.list("".into(), 0, 20).await.unwrap().items[0].observations,
-            2
-        );
+        assert_eq!(db.list("".into(), 0, 20).await.unwrap().total, 0);
         assert_eq!(db.claim(10).await.unwrap(), Some(id.clone()));
         db.failed(id.clone(), 10).await.unwrap();
+        assert_eq!(db.list("".into(), 0, 20).await.unwrap().total, 0);
         assert!(db.claim(10).await.unwrap().is_none());
         assert!(
             db.save_metadata(id.clone(), b"corrupt".to_vec())
@@ -316,6 +314,10 @@ pub(crate) mod tests {
                 .is_err()
         );
         db.save_metadata(id.clone(), raw.clone()).await.unwrap();
+        assert_eq!(
+            db.list("".into(), 0, 20).await.unwrap().items[0].observations,
+            2
+        );
         let detail = db.detail(id.clone(), 0).await.unwrap().unwrap();
         assert_eq!(detail.files[0].length, 1);
         assert_eq!(db.list("TEST".into(), 0, 20).await.unwrap().total, 1);
