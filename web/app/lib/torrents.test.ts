@@ -287,7 +287,7 @@ describe('torrent polling', () => {
   it('polls quickly while an add request may still be registering its task', () => {
     expect(torrentRefreshDelay([], true)).toBe(250);
     expect(torrentRefreshDelay([], false)).toBeNull();
-    expect(torrentRefreshDelay([runningTorrent], false)).toBe(2_000);
+    expect(torrentRefreshDelay([runningTorrent], false)).toBe(1_000);
   });
 
   it('continues while metadata is resolving or a task is running or stopping', () => {

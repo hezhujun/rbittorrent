@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { pollTorrentDetail } from '../lib/poll-torrent-detail';
 import {
   fetchTorrents,
   fetchTorrent,
@@ -91,7 +92,7 @@ export function TorrentList({
       } catch {
         if (!active) return;
         setState(torrentListUnavailable);
-        const refreshDelay = addSubmissionPending ? 250 : 2_000;
+        const refreshDelay = addSubmissionPending ? 250 : 1_000;
         timer = setTimeout(() => void load(), refreshDelay);
       }
     };
@@ -295,6 +296,20 @@ function TorrentRow({
   onChanged: () => void;
 }) {
   const [detail, setDetail] = useState<DetailState>({ kind: 'closed' });
+  const detailRequest = useRef(0);
+  const [detailRefreshError, setDetailRefreshError] = useState<string>();
+  const detailOpen = detail.kind === 'ready';
+  const live = ['running', 'stopping', 'resolving_metadata', 'waiting_for_retry'].includes(torrent.status);
+  useEffect(() => {
+    if (!detailOpen || !live) return;
+    return pollTorrentDetail(
+      () => fetchTorrent(torrent.id),
+      (updated) => { setDetail({ kind: 'ready', torrent: updated }); setDetailRefreshError(undefined); },
+      () => setDetailRefreshError('Could not refresh details; showing the last received data'),
+    );
+  }, [detailOpen, live, torrent.id]);
+  useEffect(() => () => { detailRequest.current += 1; }, []);
+
   const [rowMutationPending, setRowMutationPending] = useState(false);
   const rowMutationsDisabled = mutationsDisabled || rowMutationPending;
   const completedBytes = torrentCompletedBytes(torrent);
@@ -306,14 +321,18 @@ function TorrentRow({
   }
 
   async function toggleDetail() {
+    const request = ++detailRequest.current;
+    setDetailRefreshError(undefined);
     if (detail.kind !== 'closed') {
       setDetail({ kind: 'closed' });
       return;
     }
     setDetail({ kind: 'loading' });
     try {
-      setDetail({ kind: 'ready', torrent: await fetchTorrent(torrent.id) });
+      const updated = await fetchTorrent(torrent.id);
+      if (request === detailRequest.current) setDetail({ kind: 'ready', torrent: updated });
     } catch (error) {
+      if (request !== detailRequest.current) return;
       setDetail({
         kind: 'error',
         message: error instanceof Error ? error.message : 'Could not load torrent details',
@@ -396,6 +415,7 @@ function TorrentRow({
           onDetailChanged={(updated) => setDetail({ kind: 'ready', torrent: updated })}
         />
       )}
+      {detailRefreshError && detail.kind === 'ready' && <p role="status">{detailRefreshError}</p>}
       {detail.kind === 'error' && <p className="torrent-row__detail-error" role="alert">{detail.message}</p>}
       {torrent.error && (
         <p className="torrent-row__error">
@@ -503,7 +523,7 @@ function TorrentDetailPanel({
       {tab === 'trackers' && (
         <>
           <p className="torrent-detail-empty">
-            Seeds and leechers are Tracker swarm estimates (complete/incomplete), not the number currently connected. Returned is the peer endpoints in the latest announce.
+            DHT, PeX, LSD and TEX show discovery activity first. Returned is the latest peer-candidate count, not connected peers. Seeds and leechers are Tracker estimates; a dash means unavailable or not applicable.
           </p>
           <DetailTable
             headers={['Source', 'Endpoint', 'Tier', 'Status', 'Seeds', 'Leechers', 'Returned', 'Next announce', 'Message']}

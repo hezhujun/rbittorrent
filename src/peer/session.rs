@@ -419,6 +419,7 @@ pub struct PeerSession<S> {
     is_outbound: bool,
     received_pex_messages: VecDeque<PexMessage>,
     has_received_pex: bool,
+    pending_pex_observation: bool,
     accepted_pex_ips: HashSet<IpAddr>,
     last_pex_sent_at: Option<tokio::time::Instant>,
     received_tex_messages: VecDeque<TexMessage>,
@@ -537,6 +538,7 @@ pub struct SharedDownloadState {
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
     active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
     transfer_rates: TransferRateSampler,
+    pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
     partial_downloads: PartialPieceCache,
     pub(crate) last_download_block_at: tokio::time::Instant,
@@ -557,6 +559,7 @@ pub struct SharedV2DownloadState {
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
     active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
     transfer_rates: TransferRateSampler,
+    pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
     partial_downloads: PartialPieceCache,
     pub(crate) last_download_block_at: tokio::time::Instant,
@@ -565,21 +568,56 @@ pub struct SharedV2DownloadState {
 }
 
 struct TransferRateSampler {
-    sampled_at: tokio::time::Instant,
+    started_at: tokio::time::Instant,
     downloaded: u64,
     uploaded: u64,
-    download_bytes_per_second: u64,
-    upload_bytes_per_second: u64,
+    initial_rates: (u64, u64),
+    wire_downloads: bool,
+    wire_uploads: bool,
+    buckets: VecDeque<(tokio::time::Instant, u64, u64)>,
 }
 
 impl TransferRateSampler {
     fn new(downloaded: u64, uploaded: u64, download_rate: u64, upload_rate: u64) -> Self {
         Self {
-            sampled_at: tokio::time::Instant::now(),
+            started_at: tokio::time::Instant::now(),
             downloaded,
             uploaded,
-            download_bytes_per_second: download_rate,
-            upload_bytes_per_second: upload_rate,
+            initial_rates: (download_rate, upload_rate),
+            wire_downloads: false,
+            wire_uploads: false,
+            buckets: VecDeque::new(),
+        }
+    }
+
+    fn record_payload(&mut self, downloaded: u64, uploaded: u64) {
+        self.wire_downloads |= downloaded > 0;
+        self.wire_uploads |= uploaded > 0;
+        self.record_at(downloaded, uploaded, tokio::time::Instant::now());
+    }
+
+    fn record_at(&mut self, downloaded: u64, uploaded: u64, now: tokio::time::Instant) {
+        self.expire(now);
+        if downloaded == 0 && uploaded == 0 {
+            return;
+        }
+        if let Some((at, down, up)) = self.buckets.back_mut()
+            && now.duration_since(*at) < Duration::from_millis(250)
+        {
+            *down = down.saturating_add(downloaded);
+            *up = up.saturating_add(uploaded);
+        } else {
+            self.buckets.push_back((now, downloaded, uploaded));
+        }
+    }
+
+    fn expire(&mut self, now: tokio::time::Instant) {
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(at, _, _)| now.duration_since(*at) >= Duration::from_secs(2))
+        {
+            self.buckets.pop_front();
         }
     }
 
@@ -593,17 +631,30 @@ impl TransferRateSampler {
         uploaded: u64,
         now: tokio::time::Instant,
     ) -> (u64, u64) {
-        let elapsed_millis = now.duration_since(self.sampled_at).as_millis();
-        if elapsed_millis >= 500 {
-            self.download_bytes_per_second =
-                rate_per_second(downloaded.saturating_sub(self.downloaded), elapsed_millis);
-            self.upload_bytes_per_second =
-                rate_per_second(uploaded.saturating_sub(self.uploaded), elapsed_millis);
-            self.sampled_at = now;
-            self.downloaded = downloaded;
-            self.uploaded = uploaded;
+        // Non-wire callers retain a cumulative-counter fallback. Peer sessions record payload
+        // immediately, so a later piece commit must not count those bytes a second time.
+        let down = if self.wire_downloads {
+            0
+        } else {
+            downloaded.saturating_sub(self.downloaded)
+        };
+        let up = if self.wire_uploads {
+            0
+        } else {
+            uploaded.saturating_sub(self.uploaded)
+        };
+        self.downloaded = downloaded;
+        self.uploaded = uploaded;
+        self.record_at(down, up, now);
+        let elapsed = now.duration_since(self.started_at).as_millis();
+        if elapsed < 500 {
+            return self.initial_rates;
         }
-        (self.download_bytes_per_second, self.upload_bytes_per_second)
+        let (down, up) = self.buckets.iter().fold((0u64, 0u64), |(d, u), (_, x, y)| {
+            (d.saturating_add(*x), u.saturating_add(*y))
+        });
+        let window = elapsed.min(2000);
+        (rate_per_second(down, window), rate_per_second(up, window))
     }
 }
 
@@ -817,6 +868,7 @@ impl SharedDownloadState {
             active_sessions: None,
             active_peers: BTreeMap::new(),
             transfer_rates,
+            discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),
@@ -919,13 +971,20 @@ impl SharedDownloadState {
     }
 
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
-        self.tex_trackers
+        let promoted = self
+            .tex_trackers
             .as_mut()
-            .map_or(Ok(false), |state| state.record_announce_success(tracker))
+            .map_or(Ok(false), |state| state.record_announce_success(tracker))?;
+        if promoted {
+            self.discovery_telemetry.record_verified_tex();
+        }
+        Ok(promoted)
     }
 
     pub(crate) fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
         if let Some(state) = &mut self.tex_trackers {
+            self.discovery_telemetry
+                .record_discovery("tex", message.added.len());
             state.receive(session_id, message);
         }
     }
@@ -1047,6 +1106,7 @@ impl SharedDownloadState {
             active_sessions: None,
             active_peers: BTreeMap::new(),
             transfer_rates,
+            discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),
@@ -1076,6 +1136,7 @@ impl SharedV2DownloadState {
             tracker_generation: 0,
             candidate_batches: None,
             transfer_rates,
+            discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),
@@ -1131,13 +1192,20 @@ impl SharedV2DownloadState {
     }
 
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
-        self.tex_trackers
+        let promoted = self
+            .tex_trackers
             .as_mut()
-            .map_or(Ok(false), |state| state.record_announce_success(tracker))
+            .map_or(Ok(false), |state| state.record_announce_success(tracker))?;
+        if promoted {
+            self.discovery_telemetry.record_verified_tex();
+        }
+        Ok(promoted)
     }
 
     fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
         if let Some(state) = &mut self.tex_trackers {
+            self.discovery_telemetry
+                .record_discovery("tex", message.added.len());
             state.receive(session_id, message);
         }
     }
@@ -1290,6 +1358,7 @@ where
             is_outbound: false,
             received_pex_messages: VecDeque::new(),
             has_received_pex: false,
+            pending_pex_observation: false,
             accepted_pex_ips: HashSet::new(),
             last_pex_sent_at: None,
             received_tex_messages: VecDeque::new(),
@@ -1921,6 +1990,7 @@ where
         ) {
             let pex = PexMessage::decode(&message, UT_PEX_EXTENSION_ID, !self.has_received_pex)?;
             self.has_received_pex = true;
+            self.pending_pex_observation = true;
             if !pex.added.is_empty()
                 || !pex.dropped.is_empty()
                 || !pex.added6.is_empty()
@@ -3735,7 +3805,15 @@ where
                 }
                 registered_pex_address = Some(address);
             }
+            let pex_received = std::mem::take(&mut self.pending_pex_observation);
             let pex_peers = self.take_received_pex_peers();
+            if pex_received {
+                shared
+                    .lock()
+                    .await
+                    .discovery_telemetry
+                    .record_discovery("pex", pex_peers.len());
+            }
             if !pex_peers.is_empty()
                 && let Some(peer_batches) = peer_batches
                 && !send_pex_peer_batch_until_shutdown(peer_batches, pex_peers, &mut shutdown)
@@ -3752,6 +3830,15 @@ where
             self.respond_to_metadata_request(&message, verified_metadata.as_deref())
                 .await?;
 
+            if self.accepted_piece_block
+                && let PeerMessage::Piece { block, .. } = &message
+            {
+                shared
+                    .lock()
+                    .await
+                    .transfer_rates
+                    .record_payload(block.len() as u64, 0);
+            }
             let completed_index = self.persist_shared_piece(shared).await?;
             let (downloaded, checkpoint) = {
                 let mut shared = shared.lock().await;
@@ -3848,6 +3935,9 @@ where
                 let sent = self.send_next_upload(&mut file).await?;
                 if sent {
                     let mut state = shared.lock().await;
+                    state
+                        .transfer_rates
+                        .record_payload(0, file.uploaded - before);
                     state.file_manager.uploaded = state
                         .file_manager
                         .uploaded
@@ -4049,7 +4139,9 @@ where
                     },
                 };
                 self.fill_download_request_window().await.map_err(|error| error.to_string())?;
+                let pex_received = std::mem::take(&mut self.pending_pex_observation);
                 let pex_peers = self.take_received_pex_peers();
+                if pex_received { shared.lock().await.discovery_telemetry.record_discovery("pex", pex_peers.len()); }
                 if !pex_peers.is_empty() && let Some(sender) = &shared.lock().await.candidate_batches {
                     // Discovery congestion must not stall a live data session.
                     if sender.try_send(pex_peers).is_err() {
@@ -4102,6 +4194,9 @@ where
                         .map_err(|error| error.to_string())?;
                 }
 
+                if self.accepted_piece_block && let PeerMessage::Piece { block, .. } = &message {
+                    shared.lock().await.transfer_rates.record_payload(block.len() as u64, 0);
+                }
                 let downloaded_piece_index = self.persist_shared_v2_piece(shared).await.map_err(|error| error.to_string())?;
                 let (downloaded_piece_index, checkpoint, torrent_completed, super_seed) = {
                     let mut shared = shared.lock().await;
@@ -7840,10 +7935,10 @@ mod tests {
     }
 
     #[test]
-    fn transfer_rate_sampler_uses_elapsed_time_and_ignores_too_frequent_reads() {
+    fn transfer_rate_sampler_uses_rolling_window_and_does_not_double_count_reads() {
         let started_at = tokio::time::Instant::now();
         let mut sampler = TransferRateSampler::new(100, 20, 0, 0);
-        sampler.sampled_at = started_at;
+        sampler.started_at = started_at;
 
         assert_eq!(
             sampler.sample_at(200, 30, started_at + Duration::from_millis(250)),
@@ -7855,7 +7950,7 @@ mod tests {
         );
         assert_eq!(
             sampler.sample_at(1_350, 270, started_at + Duration::from_millis(2_250)),
-            (500, 100)
+            (575, 120)
         );
     }
 
@@ -13321,6 +13416,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_wire_block_updates_speed_before_piece_is_complete() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = vec![7u8; 32768];
+        let mut file = upload_file_item(directory.path(), false);
+        file.metainfo.info.piece_length = 32768;
+        file.metainfo.info.pieces = vec![Sha1::digest(&payload).into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(32768));
+        file.total_size = 32768;
+        file.downloaded = 0;
+        file.left = 32768;
+        file.status = FileDownloadStatus::Downloading;
+        let shared = tokio::sync::Mutex::new(SharedDownloadState::from_file_manager(
+            FileManager::new(file),
+        ));
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 65536, Duration::from_secs(3));
+        session.configure_piece_availability(1).unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let remote = async {
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+            PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+            loop {
+                if let PeerMessage::Request {
+                    piece_index,
+                    begin,
+                    length,
+                } = PeerMessage::read_from(&mut peer, 65536).await.unwrap()
+                {
+                    assert_eq!(length, 16384);
+                    PeerMessage::Piece {
+                        piece_index,
+                        begin,
+                        block: vec![7; length as usize],
+                    }
+                    .write_to(&mut peer)
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut state = shared.lock().await;
+            assert_eq!(state.file_manager.downloaded, 0);
+            assert!(!state.file_manager.finished_pieces[0]);
+            assert!(state.sample_transfer_rates().0 > 0);
+            drop(state);
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            session.run_with_shared_state(&shared, None, shutdown),
+            remote
+        );
+        assert_eq!(result.unwrap().downloaded_pieces, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_rates_update_before_commit_and_decay_without_polling() {
+        let mut rates = TransferRateSampler::new(0, 0, 0, 0);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        rates.record_payload(16384, 8192);
+        assert_eq!(rates.sample(0, 0), (32768, 16384));
+        // Completing the piece must not add those same bytes again.
+        assert_eq!(rates.sample(16384, 8192), (32768, 16384));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(rates.sample(16384, 8192), (0, 0));
+        rates.record_payload(8192, 4096);
+        assert_eq!(rates.sample(16384, 8192), (4096, 2048));
+        assert!(rates.buckets.len() <= 8);
+    }
+
+    #[tokio::test]
     async fn initial_inventory_accepts_dht_port_preamble() {
         for (fast, inventory) in [
             (false, PeerMessage::Bitfield { bytes: vec![0x80] }),
@@ -14097,6 +14267,7 @@ mod tests {
             active_sessions: None,
             active_peers: BTreeMap::new(),
             transfer_rates: TransferRateSampler::new(0, 0, 0, 0),
+            discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),

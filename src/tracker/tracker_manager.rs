@@ -93,11 +93,69 @@ pub struct TrackerTelemetryEntry {
     pub message: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryTelemetryEntry {
+    pub status: Option<&'static str>,
+    pub returned: Option<usize>,
+    pub observations: u64,
+    pub verified: u64,
+    pub observed_at: Option<u64>,
+    generation: u64,
+}
+
+pub struct DiscoveryAttempt {
+    telemetry: TrackerTelemetry,
+    source: &'static str,
+    generation: u64,
+    completed: bool,
+}
+
+impl DiscoveryAttempt {
+    pub fn finish(mut self, returned: Option<usize>) {
+        self.telemetry.update_discovery(self.source, |entry| {
+            if entry.generation == self.generation {
+                entry.status = Some(match returned {
+                    Some(0) => "empty",
+                    Some(_) => "working",
+                    None => "failed",
+                });
+                entry.returned = returned;
+                entry.observations = entry
+                    .observations
+                    .saturating_add(returned.unwrap_or(0) as u64);
+                entry.observed_at = Some(discovery_timestamp());
+            }
+        });
+        self.completed = true;
+    }
+}
+
+impl Drop for DiscoveryAttempt {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.telemetry.update_discovery(self.source, |entry| {
+                if entry.generation == self.generation {
+                    entry.status = Some("enabled");
+                }
+            });
+        }
+    }
+}
+
+fn discovery_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[derive(Clone, Default)]
 pub struct TrackerTelemetry {
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<String, TrackerTelemetryEntry>>>,
     discovery: Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, bool>>>,
     attempts: Arc<std::sync::Mutex<HashMap<String, Arc<()>>>>,
+    discovery_results:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, DiscoveryTelemetryEntry>>>,
 }
 
 struct TrackerAttemptGuard {
@@ -132,6 +190,55 @@ impl Drop for TrackerAttemptGuard {
 }
 
 impl TrackerTelemetry {
+    fn update_discovery(
+        &self,
+        source: &'static str,
+        update: impl FnOnce(&mut DiscoveryTelemetryEntry),
+    ) {
+        if !matches!(source, "dht" | "pex" | "lsd" | "tex") {
+            return;
+        }
+        let mut results = self
+            .discovery_results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        update(results.entry(source).or_default());
+    }
+
+    pub fn begin_discovery(&self, source: &'static str) -> DiscoveryAttempt {
+        let mut generation = 0;
+        self.update_discovery(source, |entry| {
+            entry.generation = entry.generation.wrapping_add(1);
+            generation = entry.generation;
+            entry.status = Some("updating");
+        });
+        DiscoveryAttempt {
+            telemetry: self.clone(),
+            source,
+            generation,
+            completed: false,
+        }
+    }
+
+    pub fn record_discovery(&self, source: &'static str, returned: usize) {
+        self.begin_discovery(source).finish(Some(returned));
+    }
+
+    pub fn record_verified_tex(&self) {
+        self.update_discovery("tex", |entry| {
+            entry.verified = entry.verified.saturating_add(1)
+        });
+    }
+
+    pub fn discovery_result(&self, source: &'static str) -> DiscoveryTelemetryEntry {
+        self.discovery_results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(source)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn configure(&self, tiers: &[Vec<String>], public_trackers: &HashSet<String>) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         for (tier, trackers) in tiers.iter().enumerate() {
@@ -6840,4 +6947,41 @@ fn tracker_telemetry_preserves_source_swarm_counts_and_unknown_values() {
     assert_eq!(original.status, TrackerTelemetryStatus::Empty);
     assert_eq!((original.seeders, original.leechers), (None, None));
     assert_eq!(original.returned_peers, Some(0));
+}
+
+#[cfg(test)]
+mod discovery_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn results_distinguish_unqueried_empty_failed_and_cancelled() {
+        let telemetry = TrackerTelemetry::default();
+        assert_eq!(telemetry.discovery_result("dht").returned, None);
+        telemetry.record_discovery("dht", 14);
+        assert_eq!(telemetry.discovery_result("dht").returned, Some(14));
+        let old = telemetry.begin_discovery("dht");
+        telemetry.record_discovery("dht", 0);
+        drop(old);
+        assert_eq!(telemetry.discovery_result("dht").status, Some("empty"));
+        telemetry.begin_discovery("dht").finish(None);
+        assert_eq!(telemetry.discovery_result("dht").status, Some("failed"));
+        drop(telemetry.begin_discovery("dht"));
+        assert_ne!(telemetry.discovery_result("dht").status, Some("updating"));
+        assert_eq!(telemetry.discovery_result("dht").observations, 14);
+        assert!(telemetry.discovery_result("dht").observed_at.is_some());
+    }
+
+    #[test]
+    fn extension_results_are_task_scoped_and_reconfiguration_preserves_results() {
+        let first = TrackerTelemetry::default();
+        let second = TrackerTelemetry::default();
+        for source in ["pex", "lsd", "tex"] {
+            first.record_discovery(source, 3);
+        }
+        first.record_verified_tex();
+        first.configure_discovery(true, true, true, true);
+        assert_eq!(first.discovery_result("tex").verified, 1);
+        assert_eq!(first.discovery_result("pex").returned, Some(3));
+        assert_eq!(second.discovery_result("pex").returned, None);
+    }
 }

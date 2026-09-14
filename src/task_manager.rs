@@ -2494,6 +2494,7 @@ fn append_discovery_sources(
     let Some(telemetry) = telemetry else {
         return;
     };
+    let mut sources = Vec::new();
     for (source, configured) in telemetry.discovery_snapshot() {
         let url = match source {
             "dht" => "DHT",
@@ -2503,31 +2504,48 @@ fn append_discovery_sources(
             _ => continue,
         };
         let enabled = configured && !private;
-        trackers.push(TorrentTrackerSnapshot {
+        let result = telemetry.discovery_result(source);
+        let message = if private {
+            "Disabled for private torrents".to_owned()
+        } else if !configured {
+            "Unavailable in this task's runtime configuration".to_owned()
+        } else if result.status == Some("failed") {
+            "Last discovery attempt failed; existing peer connections continue".to_owned()
+        } else if source == "tex" && result.returned.is_some() {
+            format!(
+                "Received {} tracker candidates; verified {} during this task",
+                result.observations, result.verified
+            )
+        } else if let Some(count) = result.returned {
+            format!(
+                "Last result: {count} peer candidates; {} observations during this task (may repeat)",
+                result.observations
+            )
+        } else {
+            "Enabled; waiting for the first discovery result".to_owned()
+        };
+        sources.push(TorrentTrackerSnapshot {
             url: url.to_owned(),
-            status: if enabled { "enabled" } else { "disabled" },
-            source,
-            message: Some(if private {
-                "Disabled for private torrents".to_owned()
-            } else if !configured {
-                "Unavailable in this task's runtime configuration".to_owned()
+            status: if enabled {
+                result.status.unwrap_or("enabled")
             } else {
-                match source {
-                    "dht" => "Enabled; routing-node and returned-peer totals are not yet exposed"
-                        .to_owned(),
-                    "pex" => {
-                        "Enabled; discovers peers through connected extension peers".to_owned()
-                    }
-                    "lsd" => "Enabled; discovers peers on the local network".to_owned(),
-                    "tex" => {
-                        "Enabled; exchanges tracker candidates with connected peers".to_owned()
-                    }
-                    _ => unreachable!(),
-                }
-            }),
+                "disabled"
+            },
+            source,
+            returned_peers: (enabled && source != "tex")
+                .then_some(result.returned)
+                .flatten(),
+            message: Some(message),
             ..empty_tracker_snapshot_fields()
         });
     }
+    sources.sort_by_key(|item| match item.source {
+        "dht" => 0,
+        "pex" => 1,
+        "lsd" => 2,
+        _ => 3,
+    });
+    trackers.splice(0..0, sources);
 }
 
 fn unix_timestamp_now() -> u64 {
@@ -2724,15 +2742,48 @@ mod tests {
         apply_tracker_telemetry(&mut trackers, Some(&telemetry));
         append_discovery_sources(&mut trackers, Some(&telemetry), false);
 
-        assert_eq!(trackers[0].source, "public");
-        assert_eq!(trackers[0].status, "not_contacted");
-        assert_eq!(trackers[0].seeders, None);
+        assert_eq!(trackers[0].source, "dht");
+        let public = trackers
+            .iter()
+            .find(|item| item.source == "public")
+            .unwrap();
+        assert_eq!(public.status, "not_contacted");
+        assert_eq!(public.seeders, None);
         let dht = trackers.iter().find(|item| item.source == "dht").unwrap();
         assert_eq!(dht.status, "disabled");
         assert!(dht.message.as_deref().unwrap().contains("Unavailable"));
         let pex = trackers.iter().find(|item| item.source == "pex").unwrap();
         assert_eq!(pex.status, "enabled");
     }
+    #[test]
+    fn discovery_rows_show_results_before_trackers_and_hide_private_results() {
+        let telemetry = TrackerTelemetry::default();
+        telemetry.configure_discovery(true, true, true, true);
+        telemetry.record_discovery("dht", 28);
+        telemetry.record_discovery("pex", 0);
+        telemetry.record_discovery("lsd", 2);
+        telemetry.record_discovery("tex", 3);
+        telemetry.record_verified_tex();
+        for private in [false, true] {
+            let mut rows = Vec::new();
+            append_discovery_sources(&mut rows, Some(&telemetry), private);
+            assert_eq!(
+                rows.iter().map(|x| x.source).collect::<Vec<_>>(),
+                ["dht", "pex", "lsd", "tex"]
+            );
+            assert_eq!(
+                rows[0].returned_peers,
+                if private { None } else { Some(28) }
+            );
+            assert_eq!(rows[1].status, if private { "disabled" } else { "empty" });
+            assert!(
+                rows.iter()
+                    .all(|x| x.seeders.is_none() && x.leechers.is_none())
+            );
+            assert!(rows[3].returned_peers.is_none());
+        }
+    }
+
     use crate::bencode::BencodeValue;
     use crate::file_manager::{FileDownloadStatus, FileItem, V2FileItem};
     use crate::metainfo::{

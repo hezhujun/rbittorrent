@@ -8,3 +8,9 @@
 /tools/bep03-lab/bep15-fixture.torrent
 .codegraph/
 .codegraph-cache/
+
+# Local discovery snapshots and retained backups
+/discovery.sqlite
+/.discovery.sqlite.sync.lock
+/discovery-backup-*/
+/.discovery-local-*/
