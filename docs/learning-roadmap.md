@@ -1,5 +1,11 @@
 # rbittorrent 学习路线与当前状态
 
+## 扩展握手互操作修复（2026-09-16）
+
+- [x] 公开下载首次同时公告 metadata/PEX/TEX；metadata 解析阶段与 private 保持原隐私边界。
+- [x] TEX 摘要、upload_only 复用完整本地公告状态，保留扩展 ID、metadata_size、监听端口及已公告摘要；接收端增量语义不变。
+- 验证结果和 Debian 是否更新以 `docs/qb-lan-discovery-disconnect-2026-09-16.md` 为准，不把本地修复视为正式部署。
+
 ## 下载流水与恢复存储改进（2026-09-13）
 
 - [x] 共享锁内仅制定计划、更新 claims/availability；网络背压、上传读取与 payload write/sync 移到锁外。8 路索引分组提交锁避免同片 endgame 重复落盘，并让不同片有界并行，private 切换等待提交和 checkpoint。

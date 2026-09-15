@@ -18,20 +18,7 @@ impl ExtendedHandshake {
     }
 
     pub fn encode_upload_only_message(&self) -> Result<PeerMessage, Box<dyn Error>> {
-        let mut fields = BTreeMap::from([(b"upload_only".to_vec(), BencodeValue::Integer(1))]);
-        fields.insert(
-            b"m".to_vec(),
-            BencodeValue::Dict(
-                self.extensions
-                    .iter()
-                    .map(|(name, id)| (name.clone(), BencodeValue::Integer(i64::from(*id))))
-                    .collect(),
-            ),
-        );
-        Ok(PeerMessage::Extended {
-            extension_id: EXTENDED_HANDSHAKE_ID,
-            payload: BencodeValue::Dict(fields).encode(),
-        })
+        self.encode_advertisement(None, None, true)
     }
 
     pub fn decode_upload_only(message: &PeerMessage) -> Result<bool, Box<dyn Error>> {
@@ -60,7 +47,7 @@ impl ExtendedHandshake {
         &self,
         listen_port: Option<u16>,
     ) -> Result<PeerMessage, Box<dyn Error>> {
-        self.encode_message_with_options(listen_port, None)
+        self.encode_advertisement(listen_port, None, false)
     }
 
     pub fn encode_message_with_tracker_hash(
@@ -68,13 +55,14 @@ impl ExtendedHandshake {
         listen_port: Option<u16>,
         tracker_hash: Option<[u8; 20]>,
     ) -> Result<PeerMessage, Box<dyn Error>> {
-        self.encode_message_with_options(listen_port, tracker_hash)
+        self.encode_advertisement(listen_port, tracker_hash, false)
     }
 
-    fn encode_message_with_options(
+    pub(crate) fn encode_advertisement(
         &self,
         listen_port: Option<u16>,
         tracker_hash: Option<[u8; 20]>,
+        upload_only: bool,
     ) -> Result<PeerMessage, Box<dyn Error>> {
         let extensions = self
             .extensions
@@ -101,6 +89,9 @@ impl ExtendedHandshake {
         }
         if let Some(tracker_hash) = tracker_hash {
             fields.insert(b"tr".to_vec(), BencodeValue::String(tracker_hash.to_vec()));
+        }
+        if upload_only {
+            fields.insert(b"upload_only".to_vec(), BencodeValue::Integer(1));
         }
         let payload = BencodeValue::Dict(fields).encode();
 
@@ -238,6 +229,25 @@ impl ExtendedHandshake {
             )),
             Some(_) => Err("extended handshake tr must be a byte string".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod advertisement_regression_tests {
+    use super::*;
+
+    #[test]
+    fn upload_only_preserves_metadata_advertisement() {
+        let handshake = ExtendedHandshake {
+            extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 1)]),
+            metadata_size: Some(8180),
+        };
+        let message = handshake.encode_upload_only_message().unwrap();
+        assert_eq!(
+            ExtendedHandshake::decode_message(&message).unwrap(),
+            handshake
+        );
+        assert!(ExtendedHandshake::decode_upload_only(&message).unwrap());
     }
 }
 

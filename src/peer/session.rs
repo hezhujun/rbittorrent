@@ -426,6 +426,10 @@ pub struct PeerSession<S> {
     announced_tex_trackers: BTreeSet<String>,
     last_tex_sent_at: Option<tokio::time::Instant>,
     tex_advertised: bool,
+    local_advertisement: ExtendedHandshake,
+    local_advertised_port: Option<u16>,
+    local_tracker_hash: Option<[u8; 20]>,
+    local_upload_only: bool,
     received_peer_message: bool,
     sent_peer_message: bool,
     receive_buffer: Vec<u8>,
@@ -1365,6 +1369,13 @@ where
             announced_tex_trackers: BTreeSet::new(),
             last_tex_sent_at: None,
             tex_advertised: false,
+            local_advertisement: ExtendedHandshake {
+                extensions: local_extension_ids(false),
+                metadata_size: None,
+            },
+            local_advertised_port: None,
+            local_tracker_hash: None,
+            local_upload_only: false,
             received_peer_message: false,
             sent_peer_message: false,
             receive_buffer: Vec::with_capacity(
@@ -1593,18 +1604,44 @@ where
         if self.tex_advertised {
             return Ok(());
         }
-        let message = ExtendedHandshake {
-            extensions: BTreeMap::from([(b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID)]),
-            metadata_size: None,
-        }
-        .encode_message_with_tracker_hash(
-            None,
-            Some(tracker_list_hash(
-                verified_trackers.iter().map(String::as_str),
-            )),
-        )?;
-        message.write_to(&mut self.stream).await?;
+        self.local_advertisement
+            .extensions
+            .insert(b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID);
+        self.local_tracker_hash = Some(tracker_list_hash(
+            verified_trackers.iter().map(String::as_str),
+        ));
+        self.send_local_advertisement().await?;
         self.tex_advertised = true;
+        Ok(())
+    }
+
+    fn configure_local_advertisement(
+        &mut self,
+        metadata_size: Option<u64>,
+        listen_port: Option<u16>,
+        allow_pex: bool,
+    ) {
+        self.local_advertisement = ExtendedHandshake {
+            extensions: download_extension_ids(allow_pex),
+            metadata_size,
+        };
+        self.local_advertised_port = listen_port;
+    }
+
+    async fn send_local_advertisement(&mut self) -> Result<(), Box<dyn Error>> {
+        let message = self.local_advertisement.encode_advertisement(
+            self.local_advertised_port,
+            self.local_tracker_hash,
+            self.local_upload_only,
+        )?;
+        self.send(&message).await
+    }
+
+    async fn advertise_upload_only(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.local_upload_only {
+            self.local_upload_only = true;
+            self.send_local_advertisement().await?;
+        }
         Ok(())
     }
 
@@ -3761,24 +3798,18 @@ where
                     ..
                 }
             ) {
-                let (trackers, partial_seed, allow_pex) = {
+                let (trackers, partial_seed) = {
                     let state = shared.lock().await;
                     (
                         state.tex_snapshot(),
                         state.file_manager.file().is_partial_seed(),
-                        !state.file_manager.file().metainfo.private,
                     )
                 };
                 if let Some(trackers) = trackers {
                     self.advertise_tex(&trackers).await?;
                 }
                 if partial_seed {
-                    let upload_only = ExtendedHandshake {
-                        extensions: local_extension_ids(allow_pex),
-                        metadata_size: None,
-                    }
-                    .encode_upload_only_message()?;
-                    self.send(&upload_only).await?;
+                    self.advertise_upload_only().await?;
                 }
             }
             while let Some(tex) = self.take_received_tex() {
@@ -4173,13 +4204,7 @@ where
                             .map_err(|error| error.to_string())?;
                     }
                     if partial_seed {
-                        let upload_only = ExtendedHandshake {
-                            extensions: local_extension_ids(true),
-                            metadata_size: None,
-                        }
-                        .encode_upload_only_message()
-                        .map_err(|error| error.to_string())?;
-                        self.send(&upload_only)
+                        self.advertise_upload_only()
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -4625,6 +4650,7 @@ where
         session.enable_fast_extension();
     }
     session.mark_outbound();
+    session.configure_local_advertisement(local_metadata_size, local_listen_port, allow_pex);
     session.configure_piece_availability(local_verified_pieces.len())?;
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
         || remote_handshake.supports_extension_protocol()
@@ -5593,6 +5619,7 @@ where
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.configure_local_advertisement(local_metadata_size, local_listen_port, allow_pex);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5640,6 +5667,7 @@ async fn accept_routed_peer_session(
     )
     .await?;
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.configure_local_advertisement(local_metadata_size, Some(local_listen_port), allow_pex);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -6611,6 +6639,14 @@ fn local_extension_ids(allow_pex: bool) -> BTreeMap<Vec<u8>, u8> {
     extensions
 }
 
+fn download_extension_ids(allow_pex: bool) -> BTreeMap<Vec<u8>, u8> {
+    let mut extensions = local_extension_ids(allow_pex);
+    if allow_pex {
+        extensions.insert(b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID);
+    }
+    extensions
+}
+
 struct PeerHandshakeConfig<'a> {
     info_hash: [u8; 20],
     upgraded_info_hash: Option<[u8; 20]>,
@@ -6683,7 +6719,11 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: local_extension_ids(allow_pex),
+            extensions: if local_verified_pieces.is_some() {
+                download_extension_ids(allow_pex)
+            } else {
+                local_extension_ids(allow_pex)
+            },
             metadata_size: local_metadata_size,
         }
         .encode_message_with_listen_port(local_listen_port)?;
@@ -6728,6 +6768,7 @@ where
         enable_v2,
         local_verified_pieces,
     } = config;
+    let known_metadata = local_verified_pieces.is_some();
     let local_verified_pieces = local_verified_pieces.unwrap_or_default();
     if remote_handshake.info_hash != info_hash {
         return Err("peer handshake info hash does not match torrent".into());
@@ -6761,7 +6802,11 @@ where
     }
     if remote_handshake.supports_extension_protocol() {
         let extended_handshake = ExtendedHandshake {
-            extensions: local_extension_ids(allow_pex),
+            extensions: if known_metadata {
+                download_extension_ids(allow_pex)
+            } else {
+                local_extension_ids(allow_pex)
+            },
             metadata_size: local_metadata_size,
         }
         .encode_message_with_listen_port(local_listen_port)?;
@@ -6935,6 +6980,7 @@ pub async fn prepare_routed_v2_peer_session(
         config.max_message_length,
         config.message_timeout,
     );
+    session.configure_local_advertisement(None, Some(local_listen_port), allow_pex);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -8164,6 +8210,7 @@ mod tests {
             ExtendedHandshake::decode_message(&local_extended).unwrap(),
             ExtendedHandshake {
                 extensions: BTreeMap::from([
+                    (b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID),
                     (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
                     (b"ut_pex".to_vec(), crate::peer::pex::UT_PEX_EXTENSION_ID,),
                 ]),
@@ -8727,6 +8774,7 @@ mod tests {
                 ExtendedHandshake::decode_message(&extended).unwrap(),
                 ExtendedHandshake {
                     extensions: BTreeMap::from([
+                        (b"lt_tex".to_vec(), LT_TEX_EXTENSION_ID),
                         (b"ut_metadata".to_vec(), UT_METADATA_EXTENSION_ID),
                         (b"ut_pex".to_vec(), crate::peer::pex::UT_PEX_EXTENSION_ID,),
                     ]),
@@ -9335,6 +9383,159 @@ mod tests {
             Some(&UT_METADATA_EXTENSION_ID)
         );
         assert!(!private.contains_key(b"ut_pex".as_slice()));
+        assert!(!download_extension_ids(false).contains_key(b"lt_tex".as_slice()));
+        assert!(!local_extension_ids(true).contains_key(b"lt_tex".as_slice()));
+        assert_eq!(
+            download_extension_ids(true).get(b"lt_tex".as_slice()),
+            Some(&LT_TEX_EXTENSION_ID)
+        );
+    }
+
+    #[tokio::test]
+    async fn supplemental_handshakes_preserve_full_local_advertisement() {
+        for allow_pex in [false, true] {
+            let (client, mut peer) = tokio::io::duplex(4096);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+            session.configure_local_advertisement(Some(8180), Some(6882), allow_pex);
+            let expected = session.local_advertisement.clone();
+            if allow_pex {
+                session
+                    .advertise_tex(&["https://tracker.example/announce".to_owned()])
+                    .await
+                    .unwrap();
+                let message = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+                assert_eq!(
+                    ExtendedHandshake::decode_message(&message).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    ExtendedHandshake::decode_listen_port(&message).unwrap(),
+                    Some(6882)
+                );
+            }
+            session.advertise_upload_only().await.unwrap();
+            let message = PeerMessage::read_from(&mut peer, 4096).await.unwrap();
+            assert_eq!(
+                ExtendedHandshake::decode_message(&message).unwrap(),
+                expected
+            );
+            assert_eq!(
+                ExtendedHandshake::decode_listen_port(&message).unwrap(),
+                Some(6882)
+            );
+            assert!(ExtendedHandshake::decode_upload_only(&message).unwrap());
+            assert_eq!(
+                ExtendedHandshake::decode_tracker_hash(&message).unwrap(),
+                session.local_tracker_hash
+            );
+            session.advertise_upload_only().await.unwrap();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(10),
+                    PeerMessage::read_from(&mut peer, 4096)
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly authorized live peer and piece fixture environment"]
+    async fn live_peer_full_advertisement_downloads_verified_piece() {
+        let address: SocketAddr = std::env::var("RB_TEST_PEER").unwrap().parse().unwrap();
+        let info_hash: [u8; 20] = hex::decode(std::env::var("RB_TEST_HASH").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let piece_hash: [u8; 20] = hex::decode(std::env::var("RB_TEST_PIECE_SHA1").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let piece_length: u64 = std::env::var("RB_TEST_PIECE_LENGTH")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let count: usize = std::env::var("RB_TEST_PIECE_COUNT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let metadata_size: u64 = std::env::var("RB_TEST_METADATA_SIZE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(piece_length > 0 && piece_length <= 32 * 1024 * 1024);
+        assert!(count > 0 && count <= 1_000_000);
+        let peer = PeerInfo {
+            ip: address.ip().to_string(),
+            port: address.port(),
+            peer_id: None,
+        };
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let (_, mut session) = connect_peer_session_with_listen_port(
+                &peer,
+                info_hash,
+                LOCAL_PEER_ID,
+                Some(metadata_size),
+                None,
+                &vec![false; count],
+                1024 * 1024,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            while session.remote_extension_id(b"ut_pex").is_none() {
+                session.receive_next().await.unwrap();
+            }
+            session.advertise_tex(&[]).await.unwrap();
+            session
+                .send(&PeerMessage::Extended {
+                    extension_id: session.remote_extension_id(b"ut_pex").unwrap(),
+                    payload: b"de".to_vec(),
+                })
+                .await
+                .unwrap();
+            session.send(&PeerMessage::Interested).await.unwrap();
+            while session.state.peer_choking {
+                session.receive_next().await.unwrap();
+            }
+            let info = MetainfoContent {
+                name: "authorized-peer-probe.bin".into(),
+                piece_length: piece_length as i64,
+                pieces: vec![piece_hash],
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(piece_length)),
+            };
+            session
+                .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+                .await
+                .unwrap();
+            let piece = loop {
+                session.receive_next().await.unwrap();
+                session.fill_download_request_window().await.unwrap();
+                if let Some(piece) = session.take_completed_piece() {
+                    break piece;
+                }
+            };
+            assert_eq!(<[u8; 20]>::from(Sha1::digest(&piece)), piece_hash);
+            let mut file = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut file, &piece).unwrap();
+            file.sync_all().unwrap();
+            std::io::Seek::rewind(&mut file).unwrap();
+            let mut persisted = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut persisted).unwrap();
+            assert_eq!(<[u8; 20]>::from(Sha1::digest(&persisted)), piece_hash);
+            eprintln!(
+                "live peer verified and persisted {} bytes after TEX/PEX in {:?}",
+                piece.len(),
+                started.elapsed()
+            );
+        })
+        .await
+        .expect("live peer trial exceeded five-minute budget");
     }
 
     #[tokio::test]
