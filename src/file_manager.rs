@@ -1321,10 +1321,8 @@ impl RuntimeDataManager {
             }
         }
         let capacity = crate::peer::candidates::MAX_PEER_CANDIDATES;
-        if unique.len() > capacity {
-            unique.sort_by_key(|p| std::cmp::Reverse(p.last_successful_at));
-            unique.truncate(capacity);
-        }
+        unique.sort_by_key(|p| std::cmp::Reverse(p.last_successful_at));
+        unique.truncate(capacity);
         Ok(unique)
     }
 
@@ -4264,6 +4262,43 @@ mod tests {
                 .to_string(),
             "cached metadata does not match the expected info hash"
         );
+    }
+
+    #[test]
+    fn peer_cache_prioritizes_recent_success_below_capacity_stably() {
+        let cached = [None, Some(10), Some(20), Some(20), None]
+            .into_iter()
+            .enumerate()
+            .map(|(index, last_successful_at)| CachedPeer {
+                peer: PeerInfo {
+                    ip: "127.0.0.1".into(),
+                    port: index as u16 + 1,
+                    peer_id: None,
+                },
+                source: PeerSource::Dht,
+                last_successful_at,
+            })
+            .collect();
+        let normalized = RuntimeDataManager::normalize_cached_peers(cached).unwrap();
+        assert_eq!(
+            normalized
+                .iter()
+                .map(|entry| entry.peer.port)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 2, 1, 5]
+        );
+        let now = tokio::time::Instant::now();
+        let mut pool = crate::peer::candidates::PeerCandidatePool::new(5);
+        for entry in normalized {
+            pool.insert(entry.peer, now);
+        }
+        let mut leases = Vec::new();
+        for expected in [3, 4, 2, 1, 5] {
+            let (peer, lease) = pool.take_ready(now).unwrap();
+            assert_eq!(peer.port, expected);
+            leases.push(lease);
+        }
+        assert!(pool.take_ready(now).is_none());
     }
 
     #[test]

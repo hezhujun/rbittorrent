@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::observation::{DhtObservation, observe};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -27,6 +28,23 @@ use super::routing::{
 use super::routing6::RoutingTable6;
 use super::token::TokenManager;
 use super::transaction::TransactionManager;
+
+const GET_PEERS_CONCURRENCY: usize = 3;
+
+async fn stream_lookup_peers(result: &GetPeersResult, sender: Option<&mpsc::Sender<SocketAddr>>) {
+    let Some(sender) = sender else { return };
+    for peer in result
+        .peers
+        .iter()
+        .copied()
+        .map(SocketAddr::V4)
+        .chain(result.peers6.iter().copied().map(SocketAddr::V6))
+    {
+        if sender.send(peer).await.is_err() {
+            return;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DhtRuntimeHandle {
@@ -303,6 +321,12 @@ impl DhtRuntimeHandle {
             .as_ref()
             .map(|owner| owner.bootstrap.clone())
     }
+
+    pub(crate) fn shared_routing_ready(&self) -> Option<watch::Receiver<bool>> {
+        self.shared_owner
+            .as_ref()
+            .map(|owner| owner.routing_ready.clone())
+    }
     pub(crate) fn shared_udp(
         &self,
         address: SocketAddr,
@@ -336,16 +360,38 @@ impl DhtRuntimeHandle {
     }
 
     pub async fn discover(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
+        self.discover_streaming(info_hash, None).await
+    }
+
+    async fn discover_streaming(
+        &self,
+        info_hash: NodeId,
+        peers: Option<&mpsc::Sender<SocketAddr>>,
+    ) -> Result<GetPeersResult, String> {
         let mut seeds = self.seeds.as_ref().clone();
         if seeds.is_empty() {
             seeds = self.routing_seeds(info_hash).await?;
         }
-        Ok(self.get_peers_iterative(info_hash, seeds).await)
+        Ok(self
+            .get_peers_iterative_streaming(info_hash, seeds, peers)
+            .await)
     }
 
     pub async fn discover6(&self, info_hash: NodeId) -> Result<GetPeersResult, String> {
+        self.discover6_streaming(info_hash, None).await
+    }
+
+    async fn discover6_streaming(
+        &self,
+        info_hash: NodeId,
+        peers: Option<&mpsc::Sender<SocketAddr>>,
+    ) -> Result<GetPeersResult, String> {
+        let mut seeds = self.seeds6.as_ref().clone();
+        if seeds.is_empty() {
+            seeds = self.routing_seeds6(info_hash).await?;
+        }
         Ok(self
-            .get_peers_iterative6(info_hash, self.seeds6.iter().copied())
+            .get_peers_iterative6_streaming(info_hash, seeds, peers)
             .await)
     }
 
@@ -354,8 +400,20 @@ impl DhtRuntimeHandle {
         info_hash: NodeId,
         peer_port: u16,
     ) -> Result<DiscoveryAndAnnounceResult, String> {
-        let (discovery4, discovery6) =
-            tokio::join!(self.discover(info_hash), self.discover6(info_hash));
+        self.discover_and_announce_streaming(info_hash, peer_port, None)
+            .await
+    }
+
+    pub(crate) async fn discover_and_announce_streaming(
+        &self,
+        info_hash: NodeId,
+        peer_port: u16,
+        peers: Option<&mpsc::Sender<SocketAddr>>,
+    ) -> Result<DiscoveryAndAnnounceResult, String> {
+        let (discovery4, discovery6) = tokio::join!(
+            self.discover_streaming(info_hash, peers),
+            self.discover6_streaming(info_hash, peers)
+        );
         let discovery =
             super::lookup::merge_get_peers_results(info_hash, [discovery4?, discovery6?]);
         let mut announce = AnnounceResult {
@@ -649,19 +707,37 @@ impl DhtRuntimeHandle {
         info_hash: NodeId,
         seeds: impl IntoIterator<Item = CompactNode>,
     ) -> GetPeersResult {
+        self.get_peers_iterative_streaming(info_hash, seeds, None)
+            .await
+    }
+
+    async fn get_peers_iterative_streaming(
+        &self,
+        info_hash: NodeId,
+        seeds: impl IntoIterator<Item = CompactNode>,
+        peers: Option<&mpsc::Sender<SocketAddr>>,
+    ) -> GetPeersResult {
         let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
         let mut queried = HashSet::new();
         let mut successful_results = Vec::new();
-        while let Some(candidate) =
-            super::lookup::next_lookup_candidate(info_hash, &candidates, &queried)
-        {
-            queried.insert(candidate.id);
-            let Ok(result) = self
-                .get_peers_result_from(candidate.address, info_hash)
-                .await
-            else {
+        let mut pending = FuturesUnordered::new();
+        loop {
+            while pending.len() < GET_PEERS_CONCURRENCY {
+                let Some(candidate) =
+                    super::lookup::next_lookup_candidate(info_hash, &candidates, &queried)
+                else {
+                    break;
+                };
+                queried.insert(candidate.id);
+                pending.push(self.get_peers_result_from(candidate.address, info_hash));
+            }
+            let Some(result) = pending.next().await else {
+                break;
+            };
+            let Ok(result) = result else {
                 continue;
             };
+            stream_lookup_peers(&result, peers).await;
             for node in &result.closest_nodes {
                 candidates.entry(node.id).or_insert(*node);
             }
@@ -686,16 +762,37 @@ impl DhtRuntimeHandle {
         info_hash: NodeId,
         seeds: impl IntoIterator<Item = CompactNode6>,
     ) -> GetPeersResult {
+        self.get_peers_iterative6_streaming(info_hash, seeds, None)
+            .await
+    }
+
+    async fn get_peers_iterative6_streaming(
+        &self,
+        info_hash: NodeId,
+        seeds: impl IntoIterator<Item = CompactNode6>,
+        peers: Option<&mpsc::Sender<SocketAddr>>,
+    ) -> GetPeersResult {
         let mut candidates: HashMap<_, _> = seeds.into_iter().map(|node| (node.id, node)).collect();
         let mut queried = HashSet::new();
         let mut successful_results = Vec::new();
-        while let Some(candidate) =
-            super::lookup::next_lookup_candidate6(info_hash, &candidates, &queried)
-        {
-            queried.insert(candidate.id);
-            let Ok(result) = self.get_peers_from6(candidate.address, info_hash).await else {
+        let mut pending = FuturesUnordered::new();
+        loop {
+            while pending.len() < GET_PEERS_CONCURRENCY {
+                let Some(candidate) =
+                    super::lookup::next_lookup_candidate6(info_hash, &candidates, &queried)
+                else {
+                    break;
+                };
+                queried.insert(candidate.id);
+                pending.push(self.get_peers_from6(candidate.address, info_hash));
+            }
+            let Some(result) = pending.next().await else {
+                break;
+            };
+            let Ok(result) = result else {
                 continue;
             };
+            stream_lookup_peers(&result, peers).await;
             for node in &result.closest_nodes6 {
                 candidates.entry(node.id).or_insert(*node);
             }
@@ -901,6 +998,17 @@ impl DhtRuntimeHandle {
                 now_seconds,
                 response,
             })
+            .await
+            .map_err(|_| "DHT runtime has stopped".to_owned())?;
+        receiver
+            .await
+            .map_err(|_| "DHT runtime stopped before replying".to_owned())
+    }
+
+    pub async fn routing_seeds6(&self, target: NodeId) -> Result<Vec<CompactNode6>, String> {
+        let (response, receiver) = oneshot::channel();
+        self.requests
+            .send(RuntimeRequest::RoutingSeeds6 { target, response })
             .await
             .map_err(|_| "DHT runtime has stopped".to_owned())?;
         receiver
@@ -5472,6 +5580,149 @@ mod tests {
         assert_eq!(state.served_queries, 1);
         assert_eq!(state.pending_response_waiters, 0);
         assert_eq!(state.transactions.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn discover6_uses_verified_live_route_without_static_seeds() {
+        let socket4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let server = UdpSocket::bind("[::1]:0").await.unwrap();
+        let SocketAddr::V6(address) = server.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (handle, runtime) = spawn_dht_runtime_with_ipv6(
+            socket4,
+            socket6,
+            [1; 20],
+            Vec::new(),
+            Duration::from_secs(1),
+        );
+        let mock = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            loop {
+                let (size, source) = server.recv_from(&mut buffer).await.unwrap();
+                let message = KrpcMessage::decode(&buffer[..size]).unwrap();
+                let reply = match message {
+                    KrpcMessage::PingQuery { transaction_id, .. } => KrpcMessage::PingResponse {
+                        transaction_id,
+                        node_id: [2; 20],
+                    },
+                    KrpcMessage::GetPeersQuery { transaction_id, .. } => {
+                        KrpcMessage::GetPeersResponseValues {
+                            transaction_id,
+                            node_id: [2; 20],
+                            token: vec![1],
+                            values: Vec::new(),
+                            values6: vec!["[2001:db8::1]:6881".parse().unwrap()],
+                        }
+                    }
+                    other => panic!("unexpected query: {other:?}"),
+                };
+                server
+                    .send_to(&reply.encode().unwrap(), source)
+                    .await
+                    .unwrap();
+            }
+        });
+        handle.ping6(address).await.unwrap();
+        let result = handle.discover6([7; 20]).await.unwrap();
+        assert_eq!(
+            result.peers6,
+            vec![
+                "[2001:db8::1]:6881"
+                    .parse::<std::net::SocketAddrV6>()
+                    .unwrap()
+            ]
+        );
+        mock.abort();
+        let _ = mock.await;
+        drop(handle);
+        runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_peers_lookup_has_three_in_flight_and_refills() {
+        let actor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut servers = Vec::new();
+        let mut seeds = Vec::new();
+        for id in 1..=4 {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+                unreachable!()
+            };
+            seeds.push(CompactNode {
+                id: [id; 20],
+                address,
+            });
+            servers.push(socket);
+        }
+        let (handle, runtime) =
+            spawn_dht_runtime(actor, [9; 20], Vec::new(), Duration::from_secs(2));
+        let lookup_handle = handle.clone();
+        let (sender, mut early_peers) = mpsc::channel(1);
+        let lookup = tokio::spawn(async move {
+            lookup_handle
+                .get_peers_iterative_streaming([0; 20], seeds, Some(&sender))
+                .await
+        });
+        let mut buffer = [0; 2048];
+        let mut requests = Vec::new();
+        for server in &servers[..3] {
+            let (size, source) =
+                tokio::time::timeout(Duration::from_millis(200), server.recv_from(&mut buffer))
+                    .await
+                    .expect("three requests must start without waiting for a response")
+                    .unwrap();
+            requests.push((
+                KrpcMessage::decode(&buffer[..size])
+                    .unwrap()
+                    .transaction_id()
+                    .to_vec(),
+                source,
+            ));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), servers[3].recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+        // Leave the nearest node silent; a different completion must refill the window.
+        servers[1]
+            .send_to(
+                &KrpcMessage::GetPeersResponseValues {
+                    transaction_id: requests[1].0.clone(),
+                    node_id: [2; 20],
+                    token: vec![1],
+                    values: vec!["192.0.2.50:6881".parse().unwrap()],
+                    values6: Vec::new(),
+                }
+                .encode()
+                .unwrap(),
+                requests[1].1,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            servers[3].recv_from(&mut buffer),
+        )
+        .await
+        .expect("completion must refill the window before the nearest node times out")
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), early_peers.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "192.0.2.50:6881".parse::<SocketAddr>().unwrap()
+        );
+        lookup.abort();
+        let _ = lookup.await;
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(3), runtime)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

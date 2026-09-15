@@ -2,6 +2,8 @@
 
 2026-09-16 BEP 10 发送兼容：确认公开的下载会话首次同时公告 ut_metadata/ut_pex/lt_tex，metadata 解析阶段不额外开启 TEX，private 不公告 PEX/TEX。会话保存本地扩展表、metadata_size、监听端口、Tracker 摘要与 upload_only；后续 TEX 摘要及 upload_only 握手发送完整状态并保持 ID 不变，重复 upload_only 不重发。接收端仍按 BEP 10 增量合并，不为适配 libtorrent 改成覆盖语义。现场原因及验证边界见 `docs/qb-lan-discovery-disconnect-2026-09-16.md`；LSD 多网卡与 MSE 为独立待修项。
 
+2026-09-15 peer 发现延迟：公开下载 DHT 的单响应 peers 经 256 项有界通道即时投递，每轮 endpoint 去重最多 4096，不等待整轮 lookup/announce/cache；IPv4/IPv6 get_peers 各最多 3 路滑窗。共享 DHT 可在惰性 acquire 后恢复已验证路由提示，find_node 重验后才入表，恢复最多 10 秒/3 并发/每族 512 项/输入 1 MiB 检查；缓存 worker 随最后 lease 取消，空表不覆盖旧提示。IPv6 无静态 seeds 时也使用动态路由表。首次空查询可在路由就绪后提前补查一次，距该轮开始至少 5 秒，其余保持正常周期；peer cache 始终按最近成功时间稳定排序，但不绕过普通候选退避、private 隔离或身份清除。实现及验证边界见 `docs/peer-discovery-latency-2026-09-15.md`，不代表公网供数问题已解决。
+
 2026-09-14 发现来源与实时速度：详情按 DHT、PeX、LSD、TEX、普通 Tracker 顺序显示。任务级来源统计最多四项，区分等待、查询中、空结果、成功、失败与禁用；候选观察次数可重复，不等于连接数，TEX 单独统计 Tracker 候选与验证数。private/不可用来源不暴露历史结果；取消查询不得留下 updating 或覆盖较新结果。有效新 block 接收、上传 payload 成功写出后即计入 2 秒滚动速度窗口（250 毫秒桶），整片提交不得重复计速，verified 与 checkpoint 顺序不变。列表与已展开的活跃详情每次请求结束后间隔 1 秒刷新，详情关闭/终态/卸载取消轮询，不为折叠行额外拉取详情。完整测试 1573 passed / 8 ignored，Web 109 tests，严格 Clippy 及 Web lint/typecheck/build 通过；部署与实战见 `docs/discovery-detail-realtime-rates-2026-09-14.md`。下列部署 SHA 与验收数字属于各自历史阶段。
 
 2026-09-14 用户授权 qB 并行对照只证明同一 swarm 两客户端均间歇供数，不作速度胜负结论。rb 同一 BitComet supplier 历史整片哈希失败需独立验证远端数据、部分缓存及组装；不得在抓取/回归前认定根因。证据见 `docs/qb-parallel-comparison-2026-09-14.md`。

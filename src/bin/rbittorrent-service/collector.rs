@@ -27,7 +27,11 @@ impl CollectorManager {
         manager: TorrentTaskManager,
     ) -> Result<Self, String> {
         let store = DiscoveryStore::open(&root).await?;
-        let pool = rbittorrent::dht::shared::SharedDhtPool::new(listen, hosts);
+        let pool = rbittorrent::dht::shared::SharedDhtPool::new(listen, hosts).with_routing_cache(
+            root.join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
         manager.configure_shared_dht(pool.clone()).await;
         Ok(Self {
             store,
@@ -404,11 +408,10 @@ mod tests {
                     .unwrap();
                 if manager
                     .store
-                    .list(String::new(), 0, 50)
+                    .detail(hex::encode([9; 20]), 0)
                     .await
                     .unwrap()
-                    .total
-                    == 1
+                    .is_some()
                 {
                     break;
                 }
@@ -419,11 +422,11 @@ mod tests {
         .unwrap();
         let item = manager
             .store
-            .list(String::new(), 0, 50)
+            .detail(hex::encode([9; 20]), 0)
             .await
             .unwrap()
-            .items
-            .remove(0);
+            .unwrap()
+            .torrent;
         assert_eq!(item.attempts, 0);
         assert_eq!(item.status, "pending");
         let node_id = state.runtime.local_node_id();
@@ -453,7 +456,15 @@ mod tests {
                 .await
                 .unwrap()
                 .total,
-            1
+            0
+        );
+        assert!(
+            manager
+                .store
+                .detail(hex::encode([8; 20]), 0)
+                .await
+                .unwrap()
+                .is_none()
         );
         manager.shutdown().await;
     }

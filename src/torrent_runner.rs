@@ -2296,14 +2296,25 @@ async fn start_deferred_dht_discovery(
         DhtDiscoverySource::Shared(runtime) => {
             tokio::spawn(async move {
                 let peer_cache = RuntimeDataManager::new(peer_cache_path);
+                let mut routing_ready = runtime.shared_routing_ready();
                 loop {
+                    let round_started = tokio::time::Instant::now();
                     let attempt = telemetry.begin_discovery("dht");
-                    let discovery = runtime.discover_and_announce(info_hash, listener_port);
+                    let discovery =
+                        discover_dht_into_peer_queue(&runtime, info_hash, listener_port, &peers);
                     let result = tokio::select! {
                         biased;
                         _ = peers.closed() => return,
                         result = discovery => result,
                     };
+                    let refresh_at =
+                        tokio::time::Instant::now() + refresh_interval.unwrap_or_default();
+                    let empty = result.as_ref().is_ok_and(|result| {
+                        result.discovery.peers.is_empty() && result.discovery.peers6.is_empty()
+                    });
+                    if !empty {
+                        routing_ready = None;
+                    }
                     match result {
                         Ok(result) => {
                             let mut candidates =
@@ -2318,11 +2329,6 @@ async fn start_deferred_dht_discovery(
                             {
                                 tracing::warn!(%error, "failed to persist deferred DHT peers");
                             }
-                            for peer in candidates {
-                                if peers.send(peer).await.is_err() {
-                                    return;
-                                }
-                            }
                         }
                         Err(error) => {
                             attempt.finish(None);
@@ -2330,13 +2336,13 @@ async fn start_deferred_dht_discovery(
                             %error, "deferred DHT discovery failed");
                         }
                     }
-                    let Some(interval) = refresh_interval else {
+                    let Some(_) = refresh_interval else {
                         return;
                     };
                     tokio::select! {
                         biased;
                         _ = peers.closed() => return,
-                        _ = tokio::time::sleep(interval) => {}
+                        _ = wait_for_dht_refresh(refresh_at, round_started, &mut routing_ready) => {}
                     }
                 }
             });
@@ -2355,7 +2361,9 @@ async fn start_deferred_dht_discovery(
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                    let result = handle.discover_and_announce(info_hash, listener_port).await;
+                    let result =
+                        discover_dht_into_peer_queue(&handle, info_hash, listener_port, &peers)
+                            .await;
                     drop(handle);
                     let actor_result = task.await.map_err(|error| error.to_string());
                     let result = result?;
@@ -2378,11 +2386,6 @@ async fn start_deferred_dht_discovery(
                         {
                             tracing::warn!(%error, "failed to persist deferred magnet DHT peers");
                         }
-                        for peer in candidates {
-                            if peers.send(peer).await.is_err() {
-                                return;
-                            }
-                        }
                     }
                     Err(error) => {
                         attempt.finish(None);
@@ -2393,6 +2396,61 @@ async fn start_deferred_dht_discovery(
         }
     }
     Ok(receiver)
+}
+
+async fn wait_for_dht_refresh(
+    refresh_at: tokio::time::Instant,
+    round_started: tokio::time::Instant,
+    routing_ready: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    if let Some(mut ready) = routing_ready.take() {
+        tokio::select! {
+            _ = tokio::time::sleep_until(refresh_at) => return,
+            is_ready = async { ready.wait_for(|ready| *ready).await.is_ok() } => {
+                if is_ready {
+                    tokio::time::sleep_until(refresh_at.min(round_started + Duration::from_secs(5))).await;
+                    return;
+                }
+            }
+        }
+    }
+    tokio::time::sleep_until(refresh_at).await;
+}
+
+async fn discover_dht_into_peer_queue(
+    runtime: &DhtRuntimeHandle,
+    info_hash: [u8; 20],
+    listener_port: u16,
+    peers: &tokio::sync::mpsc::Sender<PeerInfo>,
+) -> Result<crate::dht::runtime::DiscoveryAndAnnounceResult, String> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
+    let discovery =
+        runtime.discover_and_announce_streaming(info_hash, listener_port, Some(&sender));
+    tokio::pin!(discovery);
+    let mut seen = HashSet::new();
+    let mut finished = None;
+    loop {
+        if receiver.is_empty()
+            && let Some(result) = finished.take()
+        {
+            return result;
+        }
+        tokio::select! {
+            biased;
+            _ = peers.closed() => return Err("DHT peer receiver closed".into()),
+            Some(address) = receiver.recv() => {
+                let peer = PeerInfo { peer_id: None, ip: address.ip().to_string(), port: address.port() };
+                if is_usable_magnet_peer(&peer)
+                    && seen.len() < crate::peer::candidates::MAX_PEER_CANDIDATES
+                    && seen.insert(address) {
+                    tracing::debug!(info_hash = %hex::encode(info_hash), peer_ip = %peer.ip, peer_port = peer.port, "DHT peer discovered");
+                    peers.send(peer).await.map_err(|_| "DHT peer receiver closed".to_owned())?;
+                    tracing::debug!(info_hash = %hex::encode(info_hash), peer_ip = %address.ip(), peer_port = address.port(), "DHT peer queued");
+                }
+            }
+            result = &mut discovery, if finished.is_none() => finished = Some(result),
+        }
+    }
 }
 
 fn observe_lsd_peers(
@@ -7762,6 +7820,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_dht_delivers_peer_before_announce_response() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = RuntimeDataManager::new(
+            directory
+                .path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let (spy, handle, runtime, node_id) = spawn_magnet_dht_spy().await;
+        let mut peers = start_deferred_dht_discovery(
+            DhtDiscoverySource::Shared(handle.clone()),
+            &manager,
+            [7; 20],
+            [1; 20],
+            6881,
+            None,
+            crate::tracker::tracker_manager::TrackerTelemetry::default(),
+        )
+        .await
+        .unwrap();
+        let mut buffer = [0; 2048];
+        let (transaction_id, source) = loop {
+            let (size, source) =
+                tokio::time::timeout(Duration::from_secs(2), spy.recv_from(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match KrpcMessage::decode(&buffer[..size]).unwrap() {
+                KrpcMessage::GetPeersQuery { transaction_id, .. } => {
+                    break (transaction_id, source);
+                }
+                KrpcMessage::FindNodeQuery { transaction_id, .. } => {
+                    spy.send_to(
+                        &KrpcMessage::FindNodeResponse {
+                            transaction_id,
+                            node_id,
+                            families: crate::dht::krpc::NodeWant::IPV4,
+                            nodes: Vec::new(),
+                            nodes6: Vec::new(),
+                        }
+                        .encode()
+                        .unwrap(),
+                        source,
+                    )
+                    .await
+                    .unwrap();
+                }
+                message => panic!("unexpected query: {message:?}"),
+            }
+        };
+        spy.send_to(
+            &KrpcMessage::GetPeersResponseValues {
+                transaction_id,
+                node_id,
+                token: vec![1, 2],
+                values: vec!["192.0.2.50:6881".parse().unwrap()],
+                values6: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+            source,
+        )
+        .await
+        .unwrap();
+        let peer = tokio::time::timeout(Duration::from_millis(200), peers.recv())
+            .await
+            .expect("peer must not wait for announce timeout")
+            .unwrap();
+        assert_eq!(peer.ip, "192.0.2.50");
+        drop(peers);
+        assert!(handle.node_health(node_id).await.unwrap().is_some());
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(2), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dht_bootstrap_ready_retries_once_with_five_second_floor() {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let waiting = tokio::spawn(async move {
+            let mut ready = Some(receiver);
+            wait_for_dht_refresh(started + Duration::from_secs(60), started, &mut ready).await;
+            assert!(ready.is_none());
+        });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        sender.send_replace(true);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        waiting.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let started = tokio::time::Instant::now();
+        wait_for_dht_refresh(started + Duration::from_secs(60), started, &mut None).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
     async fn public_torrent_without_nodes_queries_shared_dht() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("public.torrent");
@@ -7805,6 +7964,21 @@ mod tests {
         .unwrap();
         assert_eq!(received.ip, peer.ip().to_string());
         assert_eq!(received.port, peer.port());
+        // Streaming peers may arrive before the round's telemetry is finalized.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while prepared
+                .input
+                .tracker
+                .telemetry()
+                .discovery_result("dht")
+                .returned
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             prepared
                 .input

@@ -10,6 +10,7 @@ pub mod routing6;
 pub mod runtime;
 pub mod service;
 pub mod shared;
+mod shared_cache;
 pub mod token;
 pub mod transaction;
 pub mod udp;
