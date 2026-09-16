@@ -2432,6 +2432,14 @@ fn task_snapshot_from_parts(
         .zip(verified)
         .filter(|(selected, verified)| **selected && **verified)
         .count();
+    let (download_bytes_per_second, upload_bytes_per_second) = if matches!(
+        status,
+        TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
+    ) {
+        (download_bytes_per_second, upload_bytes_per_second)
+    } else {
+        (0, 0)
+    };
     TorrentTaskSnapshot {
         id,
         name,
@@ -3568,6 +3576,36 @@ mod tests {
         assert_eq!(snapshot.file_count, 1);
         assert!(!snapshot.private);
         assert_eq!(snapshot.protocol, "v1");
+    }
+
+    #[tokio::test]
+    async fn stopped_task_does_not_display_residual_smoothed_rates() {
+        let manager = TorrentTaskManager::new();
+        let mut file = file_manager("stopped-rates").file().clone();
+        file.download_speed = 11;
+        file.upload_speed = 3;
+        file.downloaded = 40;
+        file.uploaded = 7;
+        manager
+            .restore_stopped(
+                "stopped-rates".into(),
+                FileManager::new(file),
+                "source".into(),
+            )
+            .await
+            .unwrap();
+        let snapshot = manager.get("stopped-rates").await.unwrap();
+        assert_eq!(
+            (
+                snapshot.download_bytes_per_second,
+                snapshot.upload_bytes_per_second
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (snapshot.downloaded_bytes, snapshot.uploaded_bytes),
+            (40, 7)
+        );
     }
 
     #[tokio::test]

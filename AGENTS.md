@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-17 实时速度平滑：v1/hybrid/v2 的显示采样使用 5 个完整的一秒窗口，权重从旧到新为 1/2/3/4/5，固定除以 15，缺失秒按零；首秒保持初始值；替代历史 2 秒硬移出窗口，避免间歇供数频繁跳零。累计流量、有效 block、整片提交与 checkpoint 记账不变；没有新 payload 最迟 6 秒归零，Stopped/Completed/Failed 快照立即归零。Web 仍在上次请求结束 1 秒后刷新，查询频率不得重置采样或重复计数。验证见 `docs/smoothed-transfer-rates-2026-09-17.md`。
+
 2026-09-16 Tracker/流量/删除：Service 每 5 秒收集已解析公开任务的原始 Tracker 与已验证 TEX，过滤凭据、query/fragment、非公共路径和显式本机/内网 IP，去重原子保存公共库；不得用脱敏 UI URL 反推真实地址，不重启活动任务。Web 显示任务累计流量及 `/api/v1/traffic` 进程 payload 总量，进程计数不从 checkpoint 恢复、不因 Remove 清零。`DELETE ?deleteFiles=true` 仅允许终态任务，默认保留文件；持有路径 reservation 锁校验所有权，按 metainfo 删除 payload/本任务 partial 缓存，拒绝父目录 symlink，仅删除 leaf 链接，只清理空目录，失败保留记录供重试。实现与限制见 `docs/tracker-traffic-removal-2026-09-16.md`。
 
 2026-09-16 peer 成功分级：握手仅记录连接证据，不清零候选失败历史。v1/hybrid/v2 出站 endpoint 租约携带会话结果；无有效新 block 的下载会话退出累计 30/60/120/240/480/600 秒退避，匹配请求的新 block 可恢复普通重连，但整片校验失败不得获得该奖励。shutdown、private scope 切换、做种及本地提交等待/错误不按零供数惩罚，显式 static peer 快速重连保持不变。公开 v1/hybrid 的 peer cache 另存 `last_verified_at`，仅在整片哈希、payload 同步和 checkpoint 后每会话一次更新；排序只使用该字段，旧 `last_successful_at` 保留为握手历史，旧 JSON 缺字段按无供数证据读取。详情见 `docs/peer-supply-evidence-2026-09-16.md`。

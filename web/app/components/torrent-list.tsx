@@ -130,7 +130,7 @@ export function TorrentList({
           <h2 id="transfers-title">Active transfers</h2>
         </div>
         <div className="transfers__tools">
-          {hasLive && !serviceOffline && <span>Live · 2s</span>}
+          {hasLive && !serviceOffline && <span title="Refreshes every second; speeds use five weighted 1-second windows">Live · 1s</span>}
           {hasStoppable && (
             <StopAllTorrentsButton
               disabled={globalControlsDisabled}
