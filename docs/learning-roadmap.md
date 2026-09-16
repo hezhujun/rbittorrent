@@ -22,6 +22,14 @@
 - [x] 活动会话关闭、冷恢复、v2 scheduler、跨类型哈希验证、超过内存缓存限制、路径安全与失败状态回归。
 - 具体限制及验证结果见 `docs/partial-piece-persistence-2026-09-16.md`；本功能尚未部署 Debian。
 
+## 已建立 peer 故障排查（2026-09-16）
+
+- [x] 对立即 RESET 端点做随机 hash 对照，区分握手成功与供数能力。
+- [x] 被动抓包确认一例连续 DATA 后远端 FIN 截断 Piece，转成半帧 EOF 诊断回归。
+- [x] FIN 分发错误补充连接与序号上下文，不改变接收窗口校验；半帧 EOF 不记录内容。
+- [ ] FIN 窗口错误的真实序号根因仍需现场复现，不能以合法 FIN 探针通过宣称修复。
+- 证据、测试与部署结果见 `docs/deployment-peer-session-cases-2026-09-16.md`。
+
 ## 扩展握手互操作修复（2026-09-16）
 
 - [x] 公开下载首次同时公告 metadata/PEX/TEX；metadata 解析阶段与 private 保持原隐私边界。

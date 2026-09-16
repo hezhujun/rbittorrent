@@ -2967,7 +2967,20 @@ async fn process_session_packet(
                 timestamp_microseconds,
                 timestamp_difference_microseconds,
                 wnd_size,
-            )?;
+            ).map_err(|error| -> UtpError {
+                format!(
+                    "{error}: connection_id={} fin_seq={} fin_ack={} receive_ack={} next_send_seq={} phase={:?} eof_seq={:?} out_of_order_packets={} fin_payload_bytes={}",
+                    packet.header.connection_id,
+                    packet.header.seq_nr,
+                    packet.header.ack_nr,
+                    session.connection.ack_nr,
+                    session.connection.next_seq_nr,
+                    session.connection.phase,
+                    session.connection.eof_pkt,
+                    session.connection.out_of_order_data.len(),
+                    packet.payload.len(),
+                ).into()
+            })?;
             let encoded_acknowledgement = acknowledgement.encode()?;
             socket
                 .send_to(&encoded_acknowledgement, session.remote)
@@ -9940,6 +9953,48 @@ mod tests {
         server_handle.shutdown().await.unwrap();
         client_listener.await.unwrap();
         server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_failure_reports_sequence_context_without_changing_state() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut connection, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        connection.complete_initiator_handshake(&state).unwrap();
+        let (_sender, receiver) = mpsc::channel(1);
+        let remote = socket.local_addr().unwrap();
+        let mut session = UtpRegisteredSession {
+            connection,
+            remote,
+            key: UtpRouteKey {
+                remote,
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+        let fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                seq_nr: 39,
+                ..state.header
+            },
+            extensions: Vec::new(),
+            payload: Vec::new(),
+        };
+        let error = process_session_packet(&socket, &mut session, fin, 20, 0, 4096)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("FIN packet is outside"));
+        assert!(error.contains("fin_seq=39"));
+        assert!(error.contains("receive_ack=39"));
+        assert!(error.contains("connection_id=7"));
+        assert!(error.contains("phase=Connected"));
+        assert_eq!(session.connection.ack_nr, 39);
+        assert_eq!(session.connection.eof_pkt, None);
     }
 
     #[tokio::test]

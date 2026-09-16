@@ -2415,9 +2415,17 @@ where
                 })??;
         if read == 0 {
             if !self.receive_buffer.is_empty() {
+                let declared_length = self
+                    .receive_buffer
+                    .get(..4)
+                    .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four-byte prefix")));
+                let message_id = self.receive_buffer.get(4).copied();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "peer message frame ended before its declared length",
+                    format!(
+                        "peer message frame ended before its declared length: buffered_bytes={} declared_length={declared_length:?} message_id={message_id:?}",
+                        self.receive_buffer.len()
+                    ),
                 )
                 .into());
             }
@@ -17176,6 +17184,30 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::UnexpectedEof
         );
+        assert!(error.to_string().contains("buffered_bytes=2"));
+        assert!(error.to_string().contains("declared_length=None"));
+    }
+
+    #[tokio::test]
+    async fn peer_session_truncated_piece_reports_lengths_without_payload() {
+        let (client, mut peer) = tokio::io::duplex(16397);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 32768, Duration::from_secs(1));
+        let mut frame = vec![0x61; 10573];
+        frame[..4].copy_from_slice(&16393u32.to_be_bytes());
+        frame[4] = 7;
+        peer.write_all(&frame).await.unwrap();
+        drop(peer);
+        let error = session.receive_next().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let message = error.to_string();
+        assert!(message.contains("buffered_bytes=10573"));
+        assert!(message.contains("declared_length=Some(16393)"));
+        assert!(message.contains("message_id=Some(7)"));
+        assert!(!message.contains("aaaa"));
     }
 
     fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
