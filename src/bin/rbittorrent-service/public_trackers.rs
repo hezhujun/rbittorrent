@@ -96,7 +96,8 @@ impl PublicTrackerSettings {
             file.flush().await?;
             file.sync_data().await?;
             drop(file);
-            tokio::fs::rename(&temporary, &self.path).await
+            tokio::fs::rename(&temporary, &self.path).await?;
+            tokio::fs::File::open(parent).await?.sync_all().await
         }
         .await;
         if result.is_err() {
@@ -105,6 +106,56 @@ impl PublicTrackerSettings {
         result?;
         Ok(())
     }
+}
+
+// Only conventional public endpoints are eligible for automatic sharing. In
+// particular, a public torrent can still contain a user's private passkey URL.
+pub(crate) fn shareable_tracker(candidate: &str) -> Option<String> {
+    let url = url::Url::parse(candidate).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "udp" | "ws" | "wss")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(
+            url.path(),
+            "" | "/" | "/announce" | "/announce/" | "/announce.php"
+        )
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host == "localhost" || !host.contains('.') && !host.contains(':') {
+        return None;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let public = match ip {
+            std::net::IpAddr::V4(ip) => {
+                !ip.is_private()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !ip.is_documentation()
+            }
+            std::net::IpAddr::V6(ip) => {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local()
+                    && ip.to_ipv4_mapped().is_none()
+            }
+        };
+        if !public {
+            return None;
+        }
+    }
+    let normalized = url.to_string();
+    normalize(vec![normalized.clone()]).ok()?;
+    Some(normalized)
 }
 
 fn normalize(trackers: Vec<String>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -137,6 +188,26 @@ fn validate_max_working_trackers(maximum: usize) -> Result<usize, Box<dyn std::e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_library_excludes_credentials_and_nonstandard_paths() {
+        assert_eq!(
+            shareable_tracker("udp://tracker.example.org:80/announce"),
+            Some("udp://tracker.example.org:80/announce".into())
+        );
+        for url in [
+            "https://tracker.example.org/abc/announce",
+            "https://tracker.example.org/announce?passkey=secret",
+            "https://user:secret@tracker.example.org/announce",
+            "https://tracker.example.org/announce#secret",
+            "http://127.0.0.1/announce",
+            "udp://192.0.2.1:80/announce",
+            "http://[::ffff:127.0.0.1]/announce",
+            "http://localhost/announce",
+        ] {
+            assert_eq!(shareable_tracker(url), None, "{url}");
+        }
+    }
 
     #[tokio::test]
     async fn missing_settings_file_loads_an_empty_list() {

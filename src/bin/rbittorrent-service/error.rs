@@ -225,7 +225,8 @@ impl ApiError {
             },
             TorrentTaskRemoveError::PendingStatePersistenceFailed(_)
             | TorrentTaskRemoveError::StopReasonPersistenceFailed(_)
-            | TorrentTaskRemoveError::PayloadReservationReleaseFailed(_) => Self {
+            | TorrentTaskRemoveError::PayloadReservationReleaseFailed(_)
+            | TorrentTaskRemoveError::PayloadDeletionFailed(_) => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "task_remove_failed",
                 message: error.to_string(),

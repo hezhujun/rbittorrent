@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-16 Tracker/流量/删除：Service 每 5 秒收集已解析公开任务的原始 Tracker 与已验证 TEX，过滤凭据、query/fragment、非公共路径和显式本机/内网 IP，去重原子保存公共库；不得用脱敏 UI URL 反推真实地址，不重启活动任务。Web 显示任务累计流量及 `/api/v1/traffic` 进程 payload 总量，进程计数不从 checkpoint 恢复、不因 Remove 清零。`DELETE ?deleteFiles=true` 仅允许终态任务，默认保留文件；持有路径 reservation 锁校验所有权，按 metainfo 删除 payload/本任务 partial 缓存，拒绝父目录 symlink，仅删除 leaf 链接，只清理空目录，失败保留记录供重试。实现与限制见 `docs/tracker-traffic-removal-2026-09-16.md`。
+
 2026-09-16 peer 成功分级：握手仅记录连接证据，不清零候选失败历史。v1/hybrid/v2 出站 endpoint 租约携带会话结果；无有效新 block 的下载会话退出累计 30/60/120/240/480/600 秒退避，匹配请求的新 block 可恢复普通重连，但整片校验失败不得获得该奖励。shutdown、private scope 切换、做种及本地提交等待/错误不按零供数惩罚，显式 static peer 快速重连保持不变。公开 v1/hybrid 的 peer cache 另存 `last_verified_at`，仅在整片哈希、payload 同步和 checkpoint 后每会话一次更新；排序只使用该字段，旧 `last_successful_at` 保留为握手历史，旧 JSON 缺字段按无供数证据读取。详情见 `docs/peer-supply-evidence-2026-09-16.md`。
 
 2026-09-16 正常停机的未完成 piece 缓存：v1/hybrid/v2 scheduler 在会话全部收尾后，将完整已收 block 写到下载根目录 `.rbittorrent/partial-pieces/<SHA256(task-id)>/<piece-index>.json`；不写入正式 payload、不设置 verified。停机时在途计划不受平时 64 片/32 MiB 缓存淘汰限制，按片串行落盘，文件 0600、新目录 0700、原子替换并同步目录。恢复按需读取、按当前 metainfo 验证长度/ExpectedPieceHash/block 布局与 SHA-256，再消费缓存；补齐仍须整片哈希，损坏或身份不匹配降级重下，不缓存半帧。I/O 不持有 shared mutex；落盘失败保留为任务 Failed，不能被停止状态掩盖。SIGINT/SIGTERM 均等待任务收尾，不再用内部 15 秒截止提前退出；SIGKILL/断电及外部 supervisor 强杀不保证最新缓存。实现与验证见 `docs/partial-piece-persistence-2026-09-16.md`。

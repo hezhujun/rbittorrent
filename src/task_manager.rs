@@ -100,6 +100,7 @@ pub enum TorrentTaskRemoveError {
     PendingStatePersistenceFailed(String),
     StopReasonPersistenceFailed(String),
     PayloadReservationReleaseFailed(String),
+    PayloadDeletionFailed(String),
 }
 
 impl std::fmt::Display for TorrentTaskRemoveError {
@@ -115,6 +116,9 @@ impl std::fmt::Display for TorrentTaskRemoveError {
             }
             Self::StopReasonPersistenceFailed(error) => {
                 write!(formatter, "failed to remove persisted stop reason: {error}")
+            }
+            Self::PayloadDeletionFailed(error) => {
+                write!(formatter, "failed to delete payload files: {error}")
             }
             Self::PayloadReservationReleaseFailed(error) => {
                 write!(formatter, "failed to release payload reservation: {error}")
@@ -361,6 +365,41 @@ impl TorrentTaskManager {
             .read()
             .await
             .map_or(DEFAULT_MAX_WORKING_TRACKERS, std::num::NonZeroUsize::get)
+    }
+
+    /// Raw URLs from resolved public tasks only. Consumers must filter credentials
+    /// before adding these to a public library; UI snapshots are intentionally redacted.
+    pub async fn discovered_tracker_urls(&self) -> Vec<String> {
+        let states = self
+            .tasks
+            .lock()
+            .await
+            .values()
+            .map(|entry| entry.state.clone())
+            .collect::<Vec<_>>();
+        let mut urls = std::collections::BTreeSet::new();
+        for state in states {
+            match state {
+                TorrentTaskState::V1(shared) => {
+                    let shared = shared.lock().await;
+                    let metainfo = &shared.file_manager.metainfo;
+                    if !metainfo.private {
+                        urls.extend(metainfo.tracker_tiers().into_iter().flatten());
+                        urls.extend(shared.tex_verified_trackers());
+                    }
+                }
+                TorrentTaskState::V2(shared) => {
+                    let shared = shared.lock().await;
+                    let metainfo = &shared.file_manager.file().metainfo;
+                    if !metainfo.private {
+                        urls.extend(metainfo.tracker_tiers().into_iter().flatten());
+                        urls.extend(shared.tex_verified_trackers());
+                    }
+                }
+                TorrentTaskState::PendingMetadata { .. } => {}
+            }
+        }
+        urls.into_iter().collect()
     }
 
     pub async fn public_trackers(&self) -> Vec<String> {
@@ -1788,6 +1827,14 @@ impl TorrentTaskManager {
     }
 
     pub async fn remove(&self, id: &str) -> Result<(), TorrentTaskRemoveError> {
+        self.remove_with_files(id, false).await
+    }
+
+    pub async fn remove_with_files(
+        &self,
+        id: &str,
+        delete_files: bool,
+    ) -> Result<(), TorrentTaskRemoveError> {
         let mut tasks = self.tasks.lock().await;
         let entry = tasks.get(id).ok_or(TorrentTaskRemoveError::NotFound)?;
         let status = &entry.status;
@@ -1799,6 +1846,22 @@ impl TorrentTaskManager {
                 | TorrentTaskStatus::Stopping
         ) {
             return Err(TorrentTaskRemoveError::Active);
+        }
+        if delete_files {
+            let result = match &entry.state {
+                TorrentTaskState::V1(shared) => {
+                    let file = shared.lock().await.file_manager.file().clone();
+                    crate::file_manager::payload_delete::delete_v1(&file).await
+                }
+                TorrentTaskState::V2(shared) => {
+                    let file = shared.lock().await.file_manager.file().clone();
+                    crate::file_manager::payload_delete::delete_v2(&file).await
+                }
+                TorrentTaskState::PendingMetadata { .. } => Ok(()),
+            };
+            result.map_err(|error| {
+                TorrentTaskRemoveError::PayloadDeletionFailed(error.to_string())
+            })?;
         }
         if let Some(store) = &self.pending_store {
             store.remove(id).await.map_err(|error| {
@@ -3527,6 +3590,72 @@ mod tests {
         assert_eq!(
             manager.stop("completed").await,
             Err(TorrentTaskStopError::NotRunning)
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_with_files_v2_deletes_payload_and_partial_cache_only() {
+        let root = tempdir().unwrap();
+        let manager = TorrentTaskManager::new();
+        let file = v2_file_manager(root.path().to_path_buf());
+        let id = file.file().id.clone();
+        let payload = root.path().join("payload.bin");
+        tokio::fs::write(&payload, b"x").await.unwrap();
+        use sha2::{Digest as _, Sha256};
+        let cache = root
+            .path()
+            .join(".rbittorrent/partial-pieces")
+            .join(hex::encode(Sha256::digest(id.as_bytes())));
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        tokio::fs::write(cache.join("0.json"), b"cached")
+            .await
+            .unwrap();
+        tokio::fs::write(cache.join("keep.txt"), b"unrelated")
+            .await
+            .unwrap();
+        manager
+            .restore_v2_stopped(id.clone(), file, "source".into())
+            .await
+            .unwrap();
+        manager.remove_with_files(&id, true).await.unwrap();
+        assert!(!payload.exists());
+        assert!(!cache.join("0.json").exists());
+        assert!(cache.join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_with_files_keeps_record_on_failure_and_rejects_active_tasks() {
+        let root = tempdir().unwrap();
+        let manager = TorrentTaskManager::new();
+        let mut file = file_manager("delete").file().clone();
+        file.dir_path = Some(root.path().to_string_lossy().into_owned());
+        let target = root.path().join("delete.bin");
+        tokio::fs::create_dir(&target).await.unwrap();
+        manager
+            .restore_stopped("delete".into(), FileManager::new(file), "source".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.remove_with_files("delete", true).await,
+            Err(TorrentTaskRemoveError::PayloadDeletionFailed(_))
+        ));
+        assert!(manager.get("delete").await.is_some());
+        tokio::fs::remove_dir(&target).await.unwrap();
+        tokio::fs::write(&target, b"x").await.unwrap();
+        manager.remove_with_files("delete", true).await.unwrap();
+        assert!(!target.exists());
+        assert!(manager.get("delete").await.is_none());
+        manager
+            .start(
+                "active-delete".into(),
+                file_manager("active-delete"),
+                |_, _| async { std::future::pending::<Result<(), String>>().await },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.remove_with_files("active-delete", true).await,
+            Err(TorrentTaskRemoveError::Active)
         );
     }
 

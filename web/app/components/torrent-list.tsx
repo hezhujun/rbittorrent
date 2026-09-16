@@ -366,6 +366,8 @@ function TorrentRow({
         <div><dt>Down</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
         <div><dt>Up</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
         <div><dt>ETA</dt><dd>{['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) ? '—' : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond))}</dd></div>
+        <div><dt>Downloaded</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
+        <div><dt>Uploaded</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
       </dl>
       <div className="torrent-row__actions">
         {!['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) && (

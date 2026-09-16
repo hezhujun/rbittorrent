@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
 };
 use rbittorrent::task_manager::{
@@ -370,12 +370,28 @@ fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RemoveOptions {
+    #[serde(default)]
+    delete_files: bool,
+}
+
 pub(crate) async fn remove_torrent(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(options): Query<RemoveOptions>,
 ) -> Result<StatusCode, ApiError> {
     let _managed_task_guard = state.managed_task_lock.lock().await;
-    let manager_removed = match state.torrent_manager.remove(&id).await {
+    // A short-lived task may be removed before the periodic harvest runs.
+    if let Err(error) = state.collect_discovered_trackers().await {
+        tracing::warn!(%error, "failed to save discovered trackers before task removal");
+    }
+    let manager_removed = match state
+        .torrent_manager
+        .remove_with_files(&id, options.delete_files)
+        .await
+    {
         Ok(()) => true,
         Err(TorrentTaskRemoveError::NotFound) => false,
         Err(error) => return Err(ApiError::from_remove_error(error)),

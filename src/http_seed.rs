@@ -211,6 +211,7 @@ async fn download_from_http_seeds_inner(
         let Some(piece) = downloaded else {
             continue;
         };
+        crate::traffic::record(piece.len() as u64, 0);
         FileManager::verify_and_write_piece(file, u64::from(piece_index_wire), &piece).await?;
         if let Some(runtime_data_manager) = runtime_data_manager {
             runtime_data_manager.save_file_state(file).await?;

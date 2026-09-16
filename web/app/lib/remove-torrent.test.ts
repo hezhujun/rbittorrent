@@ -12,6 +12,14 @@ describe('removeTorrent', () => {
     });
   });
 
+  it('sends file deletion only after explicit selection', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    await removeTorrent('done', fetcher, true);
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/torrents/done?deleteFiles=true', {
+      method: 'DELETE', headers: { accept: 'application/json' },
+    });
+  });
+
   it('uses the structured active-task conflict message', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(

@@ -113,6 +113,46 @@ impl AppState {
         Ok(settings)
     }
 
+    pub(crate) async fn collect_discovered_trackers(&self) -> Result<usize, String> {
+        let candidates = self.torrent_manager.discovered_tracker_urls().await;
+        let _guard = self.settings_reload_lock.lock().await;
+        let mut settings = self
+            .public_trackers
+            .load()
+            .await
+            .map_err(|e| e.to_string())?;
+        let before = settings.trackers.len();
+        let mut known = settings
+            .trackers
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        for url in candidates
+            .iter()
+            .filter_map(|url| crate::public_trackers::shareable_tracker(url))
+        {
+            if known.insert(url.clone()) {
+                settings.trackers.push(url);
+            }
+        }
+        let added = settings.trackers.len() - before;
+        if added > 0 {
+            let saved = self
+                .public_trackers
+                .save(
+                    settings.trackers,
+                    settings.max_working_trackers,
+                    settings.auto_resume_interrupted,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            self.torrent_manager
+                .set_public_trackers(saved.trackers)
+                .await;
+        }
+        Ok(added)
+    }
+
     async fn restart_tasks(&self, ids: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut first_error = None;
         for id in ids {
@@ -299,6 +339,49 @@ mod tests {
             ),
         ]))
         .encode()
+    }
+
+    #[tokio::test]
+    async fn discovered_trackers_persist_deduplicate_and_exclude_private_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        for (id, private, url) in [
+            ("public", false, "udp://tracker.example.org:80/announce"),
+            ("private", true, "https://private.example.org/announce"),
+            ("passkey", false, "https://tracker.example.org/key/announce"),
+        ] {
+            let mut item = file(id, root.path());
+            item.metainfo.private = private;
+            item.metainfo.announce = url.into();
+            state
+                .torrent_manager
+                .start(id.into(), FileManager::new(item), |_, _| async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        let shared = state.torrent_manager.shared_state("public").await.unwrap();
+        {
+            let mut shared = shared.lock().await;
+            shared.configure_tex_trackers(false, ["udp://tex.example.org:80/announce"]);
+            shared
+                .promote_tex_tracker("udp://tex.example.org:80/announce")
+                .unwrap();
+        }
+        assert_eq!(state.collect_discovered_trackers().await.unwrap(), 2);
+        assert_eq!(state.collect_discovered_trackers().await.unwrap(), 0);
+        let restarted = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        let settings = restarted.load_settings().await.unwrap();
+        assert_eq!(settings.trackers.len(), 2);
+        assert!(
+            settings
+                .trackers
+                .iter()
+                .all(|url| !url.contains("private") && !url.contains("key"))
+        );
+        assert_eq!(
+            state.torrent_manager.public_trackers().await,
+            settings.trackers
+        );
     }
 
     #[tokio::test]

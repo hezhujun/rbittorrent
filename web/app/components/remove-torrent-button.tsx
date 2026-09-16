@@ -17,6 +17,7 @@ export function RemoveTorrentButton({
   onRemoved: () => void;
 }) {
   const [state, setState] = useState<'idle' | 'confirming' | 'removing'>('idle');
+  const [deleteFiles, setDeleteFiles] = useState(false);
   const [error, setError] = useState<string>();
 
   async function remove() {
@@ -28,7 +29,7 @@ export function RemoveTorrentButton({
     setError(undefined);
     onPendingChange(true);
     try {
-      await removeTorrent(taskId);
+      await removeTorrent(taskId, undefined, deleteFiles);
       onPendingChange(false);
       onRemoved();
     } catch (reason) {
@@ -44,12 +45,20 @@ export function RemoveTorrentButton({
         type="button"
         onClick={() => void remove()}
         disabled={disabled || state === 'removing'}
-        aria-label={`Remove ${taskName} from the task list; downloaded files are kept`}
+        aria-label={`Remove ${taskName} from the task list; ${deleteFiles ? 'downloaded files will be deleted' : 'downloaded files are kept'}`}
       >
         {state === 'idle' ? 'Remove' : state === 'confirming' ? 'Confirm' : 'Removing…'}
       </button>
       {state === 'confirming' && (
-        <span>Task state will be removed. Downloaded files stay on disk.</span>
+        <div>
+          <label>
+            <input type="checkbox" checked={deleteFiles} disabled={disabled}
+              onChange={(event) => setDeleteFiles(event.target.checked)} />
+            Also delete downloaded files
+          </label>
+          <span>{deleteFiles ? 'Downloaded files will be permanently deleted.' : 'Downloaded files stay on disk.'}</span>
+          <button type="button" onClick={() => { setState('idle'); setDeleteFiles(false); }}>Cancel</button>
+        </div>
       )}
       {error && <span role="alert">{error}</span>}
     </div>

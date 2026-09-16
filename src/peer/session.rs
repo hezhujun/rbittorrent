@@ -2302,6 +2302,7 @@ where
                 }
             };
             self.accepted_piece_block = plan.received_bytes() > received_before;
+            crate::traffic::record(plan.received_bytes() - received_before, 0);
             self.accepted_payload_bytes = self
                 .accepted_payload_bytes
                 .saturating_add(plan.received_bytes() - received_before);
@@ -3485,6 +3486,7 @@ where
                     .checked_add(u64::try_from(block.len())?)
                     .ok_or("uploaded byte count overflow")?;
                 self.write_wire(&response).await?;
+                crate::traffic::record(0, block.len() as u64);
                 file.uploaded = uploaded;
                 self.pending_uploads.pop_next();
                 Ok(true)
@@ -7403,6 +7405,7 @@ where
         .ok_or("uploaded byte count overflow")?;
 
     response.write_to(stream).await?;
+    crate::traffic::record(0, block.len() as u64);
     file.uploaded = uploaded;
     Ok(true)
 }

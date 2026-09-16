@@ -269,6 +269,7 @@ async fn download_from_web_seeds_inner(
                     continue;
                 }
             };
+            crate::traffic::record(downloaded_bytes, 0);
             FileManager::verify_and_write_piece_with_downloaded_bytes(
                 file,
                 u64::from(piece_index_wire),

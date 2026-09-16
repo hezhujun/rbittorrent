@@ -1,4 +1,5 @@
 mod checkpoint_codec;
+pub(crate) mod payload_delete;
 
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};

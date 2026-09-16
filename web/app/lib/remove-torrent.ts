@@ -1,7 +1,7 @@
 import { apiFetch, type Fetcher } from './auth';
 
-export async function removeTorrent(taskId: string, fetcher: Fetcher = apiFetch): Promise<void> {
-  const response = await fetcher(`/api/v1/torrents/${encodeURIComponent(taskId)}`, {
+export async function removeTorrent(taskId: string, fetcher: Fetcher = apiFetch, deleteFiles = false): Promise<void> {
+  const response = await fetcher(`/api/v1/torrents/${encodeURIComponent(taskId)}${deleteFiles ? '?deleteFiles=true' : ''}`, {
     method: 'DELETE',
     headers: { accept: 'application/json' },
   });

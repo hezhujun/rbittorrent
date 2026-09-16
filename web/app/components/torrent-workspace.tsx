@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { AddTorrentForm } from './add-torrent-form';
+import { RuntimeTraffic } from './runtime-traffic';
 import { TorrentList } from './torrent-list';
 
 export function TorrentWorkspace() {
@@ -20,6 +21,7 @@ export function TorrentWorkspace() {
         onAdded={() => setRefreshKey((key) => key + 1)}
         onSubmissionPendingChange={setAddSubmissionPending}
       />
+      <RuntimeTraffic />
       <TorrentList
         externalRefreshKey={refreshKey}
         addSubmissionPending={addSubmissionPending}

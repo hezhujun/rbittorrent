@@ -56,10 +56,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     state.managed_sources.cleanup_orphaned_uploads().await?;
+    let (harvest_stop, mut harvest_cancel) = tokio::sync::watch::channel(false);
+    let harvest_state = state.clone();
+    let harvest = tokio::spawn(async move {
+        loop {
+            if let Err(error) = harvest_state.collect_discovered_trackers().await {
+                tracing::warn!(%error, "failed to persist discovered public trackers");
+            }
+            if *harvest_cancel.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                _ = harvest_cancel.changed() => {},
+            }
+        }
+    });
     let result = axum::serve(listener, app::router(state))
         .with_graceful_shutdown(shutdown_signal(torrent_manager, collector.clone()))
         .await;
     collector.shutdown().await;
+    let _ = harvest_stop.send(true);
+    harvest.await?;
     result?;
     Ok(())
 }

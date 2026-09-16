@@ -83,6 +83,15 @@ pub(crate) fn router(state: AppState) -> Router {
             "/api/v1/discovery/{id}/download",
             axum::routing::post(crate::discovery::download),
         )
+        .route(
+            "/api/v1/traffic",
+            get(|| async {
+                let (downloaded, uploaded) = rbittorrent::traffic::process_totals();
+                Json(
+                    serde_json::json!({ "downloadedBytes": downloaded, "uploadedBytes": uploaded }),
+                )
+            }),
+        )
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(settings).put(update_settings))
         .route("/api/v1/torrents", get(list_torrents).post(add_torrent))
@@ -1360,6 +1369,15 @@ mod tests {
 
     #[tokio::test]
     async fn remove_torrent_deletes_completed_task_record() {
+        remove_completed_task(false).await;
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_option_deletes_payload() {
+        remove_completed_task(true).await;
+    }
+
+    async fn remove_completed_task(delete_files: bool) {
         let directory = tempfile::tempdir().unwrap();
         let manager = rbittorrent::task_manager::TorrentTaskManager::new();
         let original = test_file_manager("done");
@@ -1424,7 +1442,11 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/api/v1/torrents/done")
+                    .uri(if delete_files {
+                        "/api/v1/torrents/done?deleteFiles=true"
+                    } else {
+                        "/api/v1/torrents/done"
+                    })
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1447,7 +1469,10 @@ mod tests {
                 .unwrap()
                 .contains_key("done")
         );
-        assert!(tokio::fs::try_exists(downloaded_file).await.unwrap());
+        assert_eq!(
+            tokio::fs::try_exists(downloaded_file).await.unwrap(),
+            !delete_files
+        );
     }
 
     #[tokio::test]
