@@ -78,6 +78,7 @@ Type=simple
 User=$service_user
 Group=$service_user
 WorkingDirectory=$data_directory
+Environment=RUST_LOG=rbittorrent=debug,rbittorrent_service=debug
 ExecStart=$install_directory/rbittorrent-service --listen 127.0.0.1:$http_port --download-directory $data_directory --dht-listen 0.0.0.0:$dht_port
 Restart=on-failure
 RestartSec=5

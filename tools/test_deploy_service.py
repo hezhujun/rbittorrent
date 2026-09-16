@@ -25,6 +25,7 @@ class DeploymentTests(unittest.TestCase):
             "--dht-listen 0.0.0.0:6881", "KillSignal=SIGINT",
             "TimeoutStopSec=90", "UMask=0077", "ProtectSystem=strict",
             "ReadWritePaths=/var/lib/rbittorrent",
+            "Environment=RUST_LOG=rbittorrent=debug,rbittorrent_service=debug",
         ):
             self.assertIn(expected, result.stdout)
 

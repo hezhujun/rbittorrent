@@ -640,7 +640,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         .then(|| peers.first().cloned())
         .flatten();
     let immediate_peer_record = immediate_peer.clone();
-    let immediate_lease = Arc::new(());
+    let immediate_lease = Arc::new(crate::peer::candidates::PeerAttempt::default());
     let mut immediate_outbound_failures = Vec::new();
     let mut immediate_feed_error = None;
     let local_dht_port = (!private)
@@ -1118,7 +1118,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     if let Some(peer) = immediate_peer_record {
         candidates.hold_existing(
             peer,
-            Arc::downgrade(&immediate_lease),
+            Arc::clone(&immediate_lease),
             tokio::time::Instant::now(),
         );
     }
@@ -1231,7 +1231,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                     result = connections.join_next(), if !connections.is_empty() => {
                         if let Some(result) = result {
                             match result {
-                                Ok((peer, Ok(()))) => candidates.succeeded(&peer),
+                                Ok((_, Ok(()))) => {},
                                 Ok((peer, Err(error))) => {
                                     candidates.failed(&peer, tokio::time::Instant::now());
                                     if outbound_failures.len() < 4096 {
@@ -2493,6 +2493,7 @@ async fn persist_deferred_dht_peers(
                 peer,
                 source: PeerSource::Dht,
                 last_successful_at: None,
+                last_verified_at: None,
             }),
         )
         .await?;
@@ -4040,6 +4041,7 @@ mod tests {
                     },
                     source: crate::file_manager::PeerSource::SuccessfulConnection,
                     last_successful_at: Some(1),
+                    last_verified_at: None,
                 }],
             )
             .await
@@ -5002,6 +5004,7 @@ mod tests {
                         },
                         source: crate::file_manager::PeerSource::SuccessfulConnection,
                         last_successful_at: Some(10),
+                        last_verified_at: None,
                     },
                     crate::file_manager::CachedPeer {
                         peer: PeerInfo {
@@ -5011,6 +5014,7 @@ mod tests {
                         },
                         source: crate::file_manager::PeerSource::Dht,
                         last_successful_at: None,
+                        last_verified_at: None,
                     },
                 ],
             )
@@ -5078,6 +5082,7 @@ mod tests {
                 peer: tracker_peer,
                 source: crate::file_manager::PeerSource::Tracker,
                 last_successful_at: None,
+                last_verified_at: None,
             }]
         );
 
@@ -7751,6 +7756,7 @@ mod tests {
                         peer: peer.clone(),
                         source: PeerSource::Dht,
                         last_successful_at: None,
+                        last_verified_at: None,
                     }],
                 )
                 .await

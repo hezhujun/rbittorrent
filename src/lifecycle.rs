@@ -979,8 +979,7 @@ async fn connect_peer_batches(
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 match joined {
                     Some(Ok((peer, result))) => match result {
-                        Ok(Some(_)) => candidates.succeeded(&peer),
-                        Ok(None) => {},
+                        Ok(_) => {},
                         Err(error) => {
                             candidates.failed(&peer, tokio::time::Instant::now());
                             if retryable_endpoints.contains(&(peer.ip.clone(), peer.port)) {
@@ -1209,7 +1208,10 @@ fn private_tracker_scope_allows_peer(
 enum OutboundSessionPermit {
     #[cfg(test)]
     Wait(std::sync::Arc<tokio::sync::Semaphore>),
-    Acquired(tokio::sync::OwnedSemaphorePermit, std::sync::Arc<()>),
+    Acquired(
+        tokio::sync::OwnedSemaphorePermit,
+        std::sync::Arc<crate::peer::candidates::PeerAttempt>,
+    ),
 }
 
 const PEER_CACHE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1294,7 +1296,7 @@ fn spawn_outbound_connect(
                 biased;
                 _ = shutdown.changed() => return (peer, Ok(None)),
                 permit = session_slots.acquire_owned() => match permit {
-                    Ok(permit) => (permit, std::sync::Arc::new(())),
+                    Ok(permit) => (permit, std::sync::Arc::new(crate::peer::candidates::PeerAttempt::default())),
                     Err(_) => return (peer, Ok(None)),
                 },
             },
@@ -1375,6 +1377,9 @@ fn spawn_outbound_connect(
                     ip: address.ip().to_string(),
                     port: address.port(),
                 };
+                if allow_pex {
+                    session.set_supply_cache(file_manager.clone(), info_hash, successful_peer.clone());
+                }
                 let delivered = persist_peer_before_delivery(
                     async {
                         let successful_at = std::time::SystemTime::now()

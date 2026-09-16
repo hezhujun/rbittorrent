@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-16 peer 成功分级：握手仅记录连接证据，不清零候选失败历史。v1/hybrid/v2 出站 endpoint 租约携带会话结果；无有效新 block 的下载会话退出累计 30/60/120/240/480/600 秒退避，匹配请求的新 block 可恢复普通重连，但整片校验失败不得获得该奖励。shutdown、private scope 切换、做种及本地提交等待/错误不按零供数惩罚，显式 static peer 快速重连保持不变。公开 v1/hybrid 的 peer cache 另存 `last_verified_at`，仅在整片哈希、payload 同步和 checkpoint 后每会话一次更新；排序只使用该字段，旧 `last_successful_at` 保留为握手历史，旧 JSON 缺字段按无供数证据读取。详情见 `docs/peer-supply-evidence-2026-09-16.md`。
+
 2026-09-16 正常停机的未完成 piece 缓存：v1/hybrid/v2 scheduler 在会话全部收尾后，将完整已收 block 写到下载根目录 `.rbittorrent/partial-pieces/<SHA256(task-id)>/<piece-index>.json`；不写入正式 payload、不设置 verified。停机时在途计划不受平时 64 片/32 MiB 缓存淘汰限制，按片串行落盘，文件 0600、新目录 0700、原子替换并同步目录。恢复按需读取、按当前 metainfo 验证长度/ExpectedPieceHash/block 布局与 SHA-256，再消费缓存；补齐仍须整片哈希，损坏或身份不匹配降级重下，不缓存半帧。I/O 不持有 shared mutex；落盘失败保留为任务 Failed，不能被停止状态掩盖。SIGINT/SIGTERM 均等待任务收尾，不再用内部 15 秒截止提前退出；SIGKILL/断电及外部 supervisor 强杀不保证最新缓存。实现与验证见 `docs/partial-piece-persistence-2026-09-16.md`。
 
 2026-09-16 BEP 10 发送兼容：确认公开的下载会话首次同时公告 ut_metadata/ut_pex/lt_tex，metadata 解析阶段不额外开启 TEX，private 不公告 PEX/TEX。会话保存本地扩展表、metadata_size、监听端口、Tracker 摘要与 upload_only；后续 TEX 摘要及 upload_only 握手发送完整状态并保持 ID 不变，重复 upload_only 不重发。接收端仍按 BEP 10 增量合并，不为适配 libtorrent 改成覆盖语义。现场原因及验证边界见 `docs/qb-lan-discovery-disconnect-2026-09-16.md`；LSD 多网卡与 MSE 为独立待修项。

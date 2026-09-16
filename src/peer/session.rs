@@ -374,10 +374,18 @@ fn reject_for_request(message: &PeerMessage) -> Option<PeerMessage> {
     }
 }
 
+struct PeerSupplyCache {
+    manager: std::sync::Arc<RuntimeDataManager>,
+    info_hash: [u8; 20],
+    peer: PeerInfo,
+}
+
 pub struct PeerSession<S> {
     stream: S,
     admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    endpoint_lease: Option<std::sync::Arc<()>>,
+    endpoint_lease: Option<std::sync::Arc<crate::peer::candidates::PeerAttempt>>,
+    supply_cache: Option<PeerSupplyCache>,
+    invalid_piece: bool,
     tracker_generation: Option<u64>,
     pub state: PeerState,
     pending_uploads: PendingUploadRequests,
@@ -1353,6 +1361,8 @@ where
             stream,
             admission_permit: None,
             endpoint_lease: None,
+            supply_cache: None,
+            invalid_piece: false,
             tracker_generation: None,
             state,
             pending_uploads: PendingUploadRequests::default(),
@@ -1422,8 +1432,55 @@ where
         }
     }
 
-    pub(crate) fn set_endpoint_lease(&mut self, lease: std::sync::Arc<()>) {
+    pub(crate) fn set_endpoint_lease(
+        &mut self,
+        lease: std::sync::Arc<crate::peer::candidates::PeerAttempt>,
+    ) {
+        lease.handshake_completed();
         self.endpoint_lease = Some(lease);
+    }
+
+    pub(crate) fn set_supply_cache(
+        &mut self,
+        manager: std::sync::Arc<RuntimeDataManager>,
+        info_hash: [u8; 20],
+        peer: PeerInfo,
+    ) {
+        self.supply_cache = Some(PeerSupplyCache {
+            manager,
+            info_hash,
+            peer,
+        });
+    }
+
+    async fn record_verified_supply(&mut self) {
+        // One bounded write per session, only after hash, payload sync and checkpoint.
+        let Some(cache) = self.supply_cache.take() else {
+            return;
+        };
+        if self.accepted_payload_bytes == 0 {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Err(error) = cache
+            .manager
+            .record_verified_peer(cache.info_hash, cache.peer, now)
+            .await
+        {
+            tracing::warn!(%error, "failed to cache verified peer supply");
+        }
+    }
+
+    fn finish_peer_attempt(&self, neutral: bool) {
+        if let Some(attempt) = &self.endpoint_lease {
+            attempt.finish(
+                self.accepted_payload_bytes > 0 && !self.invalid_piece,
+                neutral,
+            );
+        }
     }
 
     pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
@@ -2237,7 +2294,13 @@ where
                 })
         {
             let received_before = plan.received_bytes();
-            let completed = plan.apply_piece_message(&message)?;
+            let completed = match plan.apply_piece_message(&message) {
+                Ok(completed) => completed,
+                Err(error) => {
+                    self.invalid_piece = true;
+                    return Err(error);
+                }
+            };
             self.accepted_piece_block = plan.received_bytes() > received_before;
             self.accepted_payload_bytes = self
                 .accepted_payload_bytes
@@ -4003,6 +4066,9 @@ where
                 self.checkpoint_wait_us = self
                     .checkpoint_wait_us
                     .saturating_add(started.elapsed().as_micros() as u64);
+            }
+            if downloaded {
+                self.record_verified_supply().await;
             }
             if *shutdown.borrow() {
                 if downloaded {
@@ -6108,7 +6174,7 @@ where
                     let session_started = tokio::time::Instant::now();
                     let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                     let result = {
-                        let mut session_shutdown = session_shutdown;
+                        let mut session_shutdown = session_shutdown.clone();
                         let (graceful_stop, stop_receiver) = tokio::sync::watch::channel(*session_shutdown.borrow());
                         let run = async { session.run_with_shared_state_and_pex(
                             &shared,
@@ -6144,6 +6210,11 @@ where
                             }
                         }
                     };
+                    let neutral = *session_shutdown.borrow()
+                        || shared.lock().await.file_manager.left == 0
+                        || tracker_generation.as_ref().is_some_and(|generation| Some(*generation.borrow()) != session_generation)
+                        || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
+                    session.finish_peer_attempt(neutral);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared
                         .lock()
@@ -6286,9 +6357,15 @@ where
                     let session_started = tokio::time::Instant::now();
                     let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                     let result = session
-                        .run_with_shared_v2_state(&shared, session_shutdown, availability_id)
+                        .run_with_shared_v2_state(&shared, session_shutdown.clone(), availability_id)
                         .await
                         .map_err(|error| error.to_string());
+                    let state = shared.lock().await;
+                    let neutral = *session_shutdown.borrow() || state.file_manager.left == 0
+                        || session.tracker_generation.is_some_and(|generation| generation != state.tracker_generation)
+                        || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
+                    drop(state);
+                    session.finish_peer_attempt(neutral);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared.lock().await.remove_tex_session(availability_id);
                     shared.lock().await.active_peers.remove(&availability_id);
@@ -14576,6 +14653,16 @@ mod tests {
             256,
             Duration::from_secs(1),
         );
+        session.set_supply_cache(
+            file_manager.clone(),
+            [4; 20],
+            PeerInfo {
+                ip: "127.0.0.1".into(),
+                port: 6881,
+                peer_id: None,
+            },
+        );
+        assert!(file_manager.load_peers([4; 20]).await.unwrap().is_empty());
         session.configure_piece_availability(1).unwrap();
         session
             .peer_piece_availability
@@ -14626,6 +14713,10 @@ mod tests {
         peer.await.unwrap();
 
         assert_eq!(result.downloaded_pieces, 1);
+        let cached = file_manager.load_peers([4; 20]).await.unwrap();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].last_verified_at.is_some());
+
         let mut restored_manager = RuntimeDataManager::new(file_manager.data_path.clone());
         restored_manager.load_data().await.unwrap();
         let restored = restored_manager.files.get("upload").unwrap();
@@ -16254,6 +16345,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_scheduler_reports_empty_downloads_but_not_seeding_as_failures() {
+        for seeding in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut file = upload_file_item(directory.path(), seeding);
+            if !seeding {
+                file.left = 5;
+                file.downloaded = 0;
+                file.status = FileDownloadStatus::Downloading;
+            }
+            let shared =
+                std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+            let mut pool = crate::peer::candidates::PeerCandidatePool::new(1);
+            let endpoint = PeerInfo {
+                ip: "127.0.0.1".into(),
+                port: 6881,
+                peer_id: None,
+            };
+            let now = tokio::time::Instant::now();
+            pool.insert(endpoint.clone(), now);
+            pool.failed(&endpoint, now);
+            let now = now + Duration::from_secs(30);
+            let (_, lease) = pool.take_ready(now).unwrap();
+            let (stream, remote) = tokio::io::duplex(256);
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+            session.configure_piece_availability(1).unwrap();
+            session.set_endpoint_lease(lease);
+            drop(remote);
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            sender
+                .send((
+                    "127.0.0.1:6881".parse().unwrap(),
+                    Handshake {
+                        reserved: [0; 8],
+                        info_hash: INFO_HASH,
+                        peer_id: REMOTE_PEER_ID,
+                    },
+                    session,
+                ))
+                .await
+                .unwrap();
+            drop(sender);
+            let (active, _) = tokio::sync::watch::channel(0);
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            let results =
+                run_peer_sessions(receiver, shared, 1, active, None, None, None, shutdown)
+                    .await
+                    .unwrap();
+            assert_eq!(results.len(), 1);
+            pool.reap(now);
+            let delay = if seeding { 30 } else { 60 };
+            assert!(
+                pool.take_ready(now + Duration::from_secs(delay - 1))
+                    .is_none()
+            );
+            assert!(pool.take_ready(now + Duration::from_secs(delay)).is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn peer_session_scheduler_rejects_zero_concurrency_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file = upload_file_item(temp_dir.path(), true);
@@ -16576,6 +16727,93 @@ mod tests {
             second_request
         );
         assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_supply_feedback_requires_requested_valid_blocks() {
+        for (wrong_index, corrupt, neutral, expected_delay) in [
+            (true, false, false, 60),
+            (false, false, false, 30),
+            (false, true, false, 60),
+            (true, false, true, 30),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let manager = std::sync::Arc::new(RuntimeDataManager::new(
+                directory.path().join("files.json").to_string_lossy().into(),
+            ));
+            let mut pool = crate::peer::candidates::PeerCandidatePool::new(1);
+            let endpoint = PeerInfo {
+                ip: "127.0.0.1".into(),
+                port: 6881,
+                peer_id: None,
+            };
+            let now = tokio::time::Instant::now();
+            pool.insert(endpoint.clone(), now);
+            pool.failed(&endpoint, now);
+            let now = now + Duration::from_secs(30);
+            let (_, lease) = pool.take_ready(now).unwrap();
+            let bytes = vec![0x41; crate::peer::block::BLOCK_LENGTH as usize + 1];
+            let info = MetainfoContent {
+                name: "supply.bin".into(),
+                piece_length: bytes.len() as i64,
+                pieces: vec![Sha1::digest(&bytes).into()],
+                file_info: MetainfoFile::File(MetainfoFileInfo::new(bytes.len() as u64)),
+            };
+            let (client, mut remote) = tokio::io::duplex(64 * 1024);
+            let mut session = PeerSession::new(
+                client,
+                PeerState {
+                    peer_choking: false,
+                    ..PeerState::default()
+                },
+                64 * 1024,
+                Duration::from_secs(1),
+            );
+            session.set_endpoint_lease(lease);
+            session.set_supply_cache(manager.clone(), [4; 20], endpoint);
+            session
+                .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                PeerMessage::read_from(&mut remote, 64 * 1024)
+                    .await
+                    .unwrap();
+            }
+            PeerMessage::Piece {
+                piece_index: u32::from(wrong_index),
+                begin: 0,
+                block: bytes[..bytes.len() - 1].to_vec(),
+            }
+            .write_to(&mut remote)
+            .await
+            .unwrap();
+            session.receive_next().await.unwrap();
+            if corrupt {
+                PeerMessage::Piece {
+                    piece_index: 0,
+                    begin: (bytes.len() - 1) as u32,
+                    block: vec![0x42],
+                }
+                .write_to(&mut remote)
+                .await
+                .unwrap();
+                assert!(session.receive_next().await.is_err());
+            }
+            // Partial and bad pieces must never be promoted in the disk cache.
+            assert!(manager.load_peers([4; 20]).await.unwrap().is_empty());
+            session.finish_peer_attempt(neutral);
+            drop(session);
+            pool.reap(now);
+            assert!(
+                pool.take_ready(now + Duration::from_secs(expected_delay - 1))
+                    .is_none()
+            );
+            assert!(
+                pool.take_ready(now + Duration::from_secs(expected_delay))
+                    .is_some()
+            );
+        }
     }
 
     #[tokio::test]

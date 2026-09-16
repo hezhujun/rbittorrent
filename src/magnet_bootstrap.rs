@@ -333,6 +333,7 @@ pub async fn bootstrap_magnet_with_dht_and_connector<C: TrackerHttpClient>(
                 peer,
                 source: PeerSource::Tracker,
                 last_successful_at: None,
+                last_verified_at: None,
             }),
     );
     if let Some(discovery) = dht_discovery {
@@ -345,6 +346,7 @@ pub async fn bootstrap_magnet_with_dht_and_connector<C: TrackerHttpClient>(
                     peer,
                     source: PeerSource::Dht,
                     last_successful_at: None,
+                    last_verified_at: None,
                 }),
         );
     }
@@ -361,6 +363,7 @@ pub async fn bootstrap_magnet_with_dht_and_connector<C: TrackerHttpClient>(
                 },
                 source: PeerSource::Explicit,
                 last_successful_at: None,
+                last_verified_at: None,
             }),
     );
     cached_peers.retain(|cached| is_usable_magnet_peer(&cached.peer));
@@ -425,6 +428,7 @@ pub async fn bootstrap_magnet_with_dht_and_connector<C: TrackerHttpClient>(
                 peer,
                 source: PeerSource::Tracker,
                 last_successful_at: None,
+                last_verified_at: None,
             })
             .collect();
         file_manager
@@ -873,6 +877,7 @@ mod tests {
                     peer: cached_peer,
                     source: PeerSource::SuccessfulConnection,
                     last_successful_at: Some(10),
+                    last_verified_at: None,
                 }],
             )
             .await
@@ -954,6 +959,7 @@ mod tests {
                 peer: tracker_peer,
                 source: PeerSource::Tracker,
                 last_successful_at: None,
+                last_verified_at: None,
             }]
         );
     }
@@ -1000,6 +1006,7 @@ mod tests {
                     },
                     source: PeerSource::SuccessfulConnection,
                     last_successful_at: Some(10),
+                    last_verified_at: None,
                 }],
             )
             .await
@@ -1091,6 +1098,7 @@ mod tests {
                     },
                     source: PeerSource::Dht,
                     last_successful_at: Some(10),
+                    last_verified_at: None,
                 }],
             )
             .await

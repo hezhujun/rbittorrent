@@ -1,10 +1,51 @@
 use crate::tracker::response::PeerInfo;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::Duration;
 use tokio::time::Instant;
 
 pub(crate) const MAX_PEER_CANDIDATES: usize = 4096;
+
+/// The pool keeps one reference; connection/session ownership keeps the endpoint busy.
+/// Pending or locally cancelled attempts do not count as remote failures.
+#[derive(Default)]
+pub(crate) struct PeerAttempt(AtomicU8);
+
+impl PeerAttempt {
+    const PENDING: u8 = 0;
+    const NO_PAYLOAD: u8 = 1;
+    const SUPPLIED: u8 = 2;
+    const NEUTRAL: u8 = 3;
+
+    pub(crate) fn handshake_completed(&self) {
+        let _ = self.0.compare_exchange(
+            Self::PENDING,
+            Self::NO_PAYLOAD,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn finish(&self, supplied_payload: bool, neutral: bool) {
+        self.0.store(
+            if supplied_payload {
+                Self::SUPPLIED
+            } else if neutral {
+                Self::NEUTRAL
+            } else {
+                Self::NO_PAYLOAD
+            },
+            Ordering::Release,
+        );
+    }
+}
+
+fn failure_delay(failures: u8) -> Duration {
+    Duration::from_secs((30u64 << failures.saturating_sub(1).min(5)).min(600))
+}
 
 fn key(peer: &PeerInfo) -> (String, u16) {
     (peer.ip.clone(), peer.port)
@@ -14,7 +55,7 @@ struct Candidate {
     peer: PeerInfo,
     failures: u8,
     due: Instant,
-    lease: Option<Weak<()>>,
+    lease: Option<Arc<PeerAttempt>>,
     sequence: u64,
     reconnect_delay: Duration,
     retired: bool,
@@ -80,7 +121,7 @@ impl PeerCandidatePool {
         );
     }
 
-    pub(crate) fn hold_existing(&mut self, peer: PeerInfo, lease: Weak<()>, now: Instant) {
+    pub(crate) fn hold_existing(&mut self, peer: PeerInfo, lease: Arc<PeerAttempt>, now: Instant) {
         self.insert(peer.clone(), now);
         if let Some(entry) = self.entries.get_mut(&key(&peer)) {
             entry.lease = Some(lease);
@@ -93,16 +134,36 @@ impl PeerCandidatePool {
             !e.retired
                 || e.lease
                     .as_ref()
-                    .is_some_and(|lease| lease.strong_count() > 0)
+                    .is_some_and(|lease| Arc::strong_count(lease) > 1)
         });
         for entry in self.entries.values_mut() {
             if entry
                 .lease
                 .as_ref()
-                .is_some_and(|lease| lease.strong_count() == 0)
+                .is_some_and(|lease| Arc::strong_count(lease) == 1)
             {
-                entry.lease = None;
-                entry.due = now + entry.reconnect_delay;
+                let outcome = entry.lease.take().unwrap().0.load(Ordering::Acquire);
+                let delay = match outcome {
+                    PeerAttempt::NO_PAYLOAD => {
+                        entry.failures = entry.failures.saturating_add(1);
+                        if entry.reconnect_delay.is_zero() {
+                            Duration::ZERO
+                        } else {
+                            failure_delay(entry.failures)
+                        }
+                    }
+                    PeerAttempt::SUPPLIED => {
+                        entry.failures = 0;
+                        entry.reconnect_delay
+                    }
+                    _ => entry.reconnect_delay,
+                };
+                entry.due = now + delay;
+                tracing::debug!(peer_ip = %entry.peer.ip, peer_port = entry.peer.port,
+                    supplied_payload = outcome == PeerAttempt::SUPPLIED,
+                    neutral = outcome == PeerAttempt::NEUTRAL || outcome == PeerAttempt::PENDING,
+                    failures = entry.failures, retry_after_seconds = delay.as_secs(),
+                    "peer session released candidate");
             }
         }
     }
@@ -113,7 +174,7 @@ impl PeerCandidatePool {
             .any(|e| !e.retired && e.lease.is_none() && e.due <= now)
     }
 
-    pub(crate) fn take_ready(&mut self, now: Instant) -> Option<(PeerInfo, Arc<()>)> {
+    pub(crate) fn take_ready(&mut self, now: Instant) -> Option<(PeerInfo, Arc<PeerAttempt>)> {
         self.reap(now);
         let endpoint = self
             .entries
@@ -122,9 +183,9 @@ impl PeerCandidatePool {
             .min_by_key(|(_, e)| (e.attempted, e.due, e.sequence))
             .map(|(k, _)| k.clone())?;
         let entry = self.entries.get_mut(&endpoint)?;
-        let lease = Arc::new(());
+        let lease = Arc::new(PeerAttempt::default());
         entry.attempted = true;
-        entry.lease = Some(Arc::downgrade(&lease));
+        entry.lease = Some(Arc::clone(&lease));
         tracing::debug!(peer_ip = %entry.peer.ip, peer_port = entry.peer.port, failures = entry.failures, "dispatching peer candidate");
         Some((entry.peer.clone(), lease))
     }
@@ -132,16 +193,10 @@ impl PeerCandidatePool {
     pub(crate) fn failed(&mut self, peer: &PeerInfo, now: Instant) {
         if let Some(entry) = self.entries.get_mut(&key(peer)) {
             entry.failures = entry.failures.saturating_add(1);
-            let seconds = (30u64 << entry.failures.saturating_sub(1).min(5)).min(600);
+            let seconds = failure_delay(entry.failures).as_secs();
             entry.lease = None;
             entry.due = now + Duration::from_secs(seconds);
             tracing::debug!(peer_ip = %peer.ip, peer_port = peer.port, failures = entry.failures, retry_after_seconds = seconds, "peer entered backoff");
-        }
-    }
-
-    pub(crate) fn succeeded(&mut self, peer: &PeerInfo) {
-        if let Some(entry) = self.entries.get_mut(&key(peer)) {
-            entry.failures = 0;
         }
     }
 
@@ -164,7 +219,7 @@ impl PeerCandidatePool {
                 || entry
                     .lease
                     .as_ref()
-                    .is_some_and(|lease| lease.strong_count() > 0)
+                    .is_some_and(|lease| Arc::strong_count(lease) > 1)
         });
     }
 }
@@ -178,6 +233,24 @@ mod tests {
             ip: "127.0.0.1".into(),
             port,
             peer_id: None,
+        }
+    }
+
+    #[test]
+    fn handshake_only_sessions_accumulate_backoff() {
+        let mut pool = PeerCandidatePool::new(1);
+        let mut now = Instant::now();
+        pool.insert(peer(1), now);
+        for delay in [30, 60, 120, 240, 480, 600] {
+            let (_, lease) = pool.take_ready(now).unwrap();
+            lease.handshake_completed();
+            drop(lease);
+            pool.reap(now);
+            assert!(
+                pool.take_ready(now + Duration::from_secs(delay - 1))
+                    .is_none()
+            );
+            now += Duration::from_secs(delay);
         }
     }
 
@@ -224,7 +297,8 @@ mod tests {
             now += Duration::from_secs(seconds);
         }
         let (_, lease) = pool.take_ready(now).unwrap();
-        pool.succeeded(&peer(1));
+        lease.handshake_completed();
+        lease.finish(true, false);
         pool.insert(peer(1), now);
         assert!(pool.take_ready(now + Duration::from_secs(3600)).is_none());
         drop(lease);
@@ -234,12 +308,35 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_preserves_history_and_static_sessions_keep_fast_retry() {
+        let mut pool = PeerCandidatePool::new(1);
+        let now = Instant::now();
+        pool.insert(peer(1), now);
+        let (_, lease) = pool.take_ready(now).unwrap();
+        pool.failed(&peer(1), now);
+        drop(lease);
+        let now = now + Duration::from_secs(30);
+        let (_, lease) = pool.take_ready(now).unwrap();
+        lease.handshake_completed();
+        lease.finish(false, true);
+        drop(lease);
+        pool.reap(now);
+        assert_eq!(pool.entries[&key(&peer(1))].failures, 1);
+        let now = now + Duration::from_secs(30);
+        let (_, lease) = pool.take_ready(now).unwrap();
+        pool.set_reconnect_delay(&peer(1), Duration::ZERO);
+        lease.finish(false, false);
+        drop(lease);
+        assert!(pool.take_ready(now).is_some());
+    }
+
+    #[test]
     fn bounded_pool_never_evicts_a_live_endpoint_and_scope_removal_does_not_revive_it() {
         let now = Instant::now();
         let mut pool = PeerCandidatePool::new(2);
         pool.insert(peer(1), now);
         let (_, lease) = pool.take_ready(now).unwrap();
-        pool.succeeded(&peer(1));
+        lease.handshake_completed();
         for port in 2..100 {
             pool.insert(peer(port), now);
             assert!(pool.entries.len() <= 2);

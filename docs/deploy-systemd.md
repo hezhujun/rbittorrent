@@ -2,6 +2,8 @@
 
 `tools/deploy-service.sh` 安装 Rust API 和 DHT 发现服务。前端 `web/` 不包含在此脚本中。
 
+启动配置默认设置 `RUST_LOG=rbittorrent=debug,rbittorrent_service=debug`，应用 DEBUG 日志写入 journal。Debian 既有 user service 使用持久的 `~/.config/systemd/user/rbittorrent.service.d/20-debug.conf` 加载 `~/.config/rbittorrent/debug.env`，避免重启机器后丢失 `/run/user` 下的临时日志配置。
+
 ## 安装
 
 在目标 Linux 服务器上准备 Rust 工具链、项目编译依赖和 `curl`，使用普通用户编译，再以 root 权限安装。服务器必须正在运行 systemd，并提供 `systemd-analyze`、`useradd` 和 `groupadd`。

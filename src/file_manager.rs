@@ -148,6 +148,10 @@ pub struct CachedPeer {
     pub peer: PeerInfo,
     pub source: PeerSource,
     pub last_successful_at: Option<u64>,
+    /// Last complete piece verified and committed from this endpoint. Legacy
+    /// handshake timestamps are retained for diagnostics, not supply ranking.
+    #[serde(default)]
+    pub last_verified_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -1257,6 +1261,27 @@ impl RuntimeDataManager {
         peer: PeerInfo,
         successful_at: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.record_peer_evidence(info_hash, peer, successful_at, false)
+            .await
+    }
+
+    pub async fn record_verified_peer(
+        &self,
+        info_hash: [u8; 20],
+        peer: PeerInfo,
+        verified_at: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.record_peer_evidence(info_hash, peer, verified_at, true)
+            .await
+    }
+
+    async fn record_peer_evidence(
+        &self,
+        info_hash: [u8; 20],
+        peer: PeerInfo,
+        observed_at: u64,
+        verified: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             // Waiting for this lock is cancellable. Once held, a separate task keeps
             // it through rename even if the save operation's deadline expires.
@@ -1272,7 +1297,8 @@ impl RuntimeDataManager {
                 peers.push(CachedPeer {
                     peer,
                     source: PeerSource::SuccessfulConnection,
-                    last_successful_at: Some(successful_at),
+                    last_successful_at: (!verified).then_some(observed_at),
+                    last_verified_at: verified.then_some(observed_at),
                 });
                 manager
                     .save_peers_unlocked(info_hash, &peers)
@@ -1315,13 +1341,14 @@ impl RuntimeDataManager {
                 }
                 existing.last_successful_at =
                     existing.last_successful_at.max(cached.last_successful_at);
+                existing.last_verified_at = existing.last_verified_at.max(cached.last_verified_at);
             } else {
                 indices.insert(key, unique.len());
                 unique.push(cached);
             }
         }
         let capacity = crate::peer::candidates::MAX_PEER_CANDIDATES;
-        unique.sort_by_key(|p| std::cmp::Reverse(p.last_successful_at));
+        unique.sort_by_key(|p| std::cmp::Reverse(p.last_verified_at));
         unique.truncate(capacity);
         Ok(unique)
     }
@@ -4265,7 +4292,56 @@ mod tests {
     }
 
     #[test]
-    fn peer_cache_prioritizes_recent_success_below_capacity_stably() {
+    fn handshake_timestamps_do_not_promote_download_candidates() {
+        let peers = [1, 2].map(|port| CachedPeer {
+            peer: PeerInfo {
+                ip: "127.0.0.1".into(),
+                port,
+                peer_id: None,
+            },
+            source: PeerSource::SuccessfulConnection,
+            last_successful_at: Some(u64::from(port)),
+            last_verified_at: None,
+        });
+        let normalized = RuntimeDataManager::normalize_cached_peers(peers.into()).unwrap();
+        assert_eq!(normalized[0].peer.port, 1);
+    }
+
+    #[tokio::test]
+    async fn verified_peer_cache_merges_evidence_and_reads_legacy_handshakes() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager =
+            RuntimeDataManager::new(directory.path().join("files.json").to_string_lossy().into());
+        let hash = [3; 20];
+        let peer = |port| PeerInfo {
+            ip: "127.0.0.1".into(),
+            port,
+            peer_id: None,
+        };
+        let legacy: CachedPeer = serde_json::from_str(r#"{"peer":{"ip":"127.0.0.1","port":1,"peer_id":null},"source":"successful_connection","last_successful_at":1000}"#).unwrap();
+        assert_eq!(legacy.last_verified_at, None);
+        manager.save_peers(hash, &[legacy]).await.unwrap();
+        manager
+            .record_verified_peer(hash, peer(2), 10)
+            .await
+            .unwrap();
+        manager
+            .record_successful_peer(hash, peer(2), 2000)
+            .await
+            .unwrap();
+        manager
+            .record_verified_peer(hash, peer(2), 5)
+            .await
+            .unwrap();
+        let peers = manager.load_peers(hash).await.unwrap();
+        assert_eq!(peers[0].peer.port, 2);
+        assert_eq!(peers[0].last_verified_at, Some(10));
+        assert_eq!(peers[0].last_successful_at, Some(2000));
+        assert_eq!(peers[1].last_verified_at, None);
+    }
+
+    #[test]
+    fn peer_cache_prioritizes_verified_supply_below_capacity_stably() {
         let cached = [None, Some(10), Some(20), Some(20), None]
             .into_iter()
             .enumerate()
@@ -4276,7 +4352,8 @@ mod tests {
                     peer_id: None,
                 },
                 source: PeerSource::Dht,
-                last_successful_at,
+                last_successful_at: None,
+                last_verified_at: last_successful_at,
             })
             .collect();
         let normalized = RuntimeDataManager::normalize_cached_peers(cached).unwrap();
@@ -4312,6 +4389,7 @@ mod tests {
                 },
                 source: PeerSource::Dht,
                 last_successful_at: None,
+                last_verified_at: None,
             })
             .collect::<Vec<_>>();
         peers.push(CachedPeer {
@@ -4322,6 +4400,7 @@ mod tests {
             },
             source: PeerSource::SuccessfulConnection,
             last_successful_at: Some(99),
+            last_verified_at: Some(99),
         });
         let normalized = RuntimeDataManager::normalize_cached_peers(peers).unwrap();
         assert_eq!(normalized.len(), 4096);
@@ -4351,6 +4430,7 @@ mod tests {
                 },
                 source: PeerSource::Tracker,
                 last_successful_at: Some(10),
+                last_verified_at: None,
             },
             CachedPeer {
                 peer: PeerInfo {
@@ -4360,6 +4440,7 @@ mod tests {
                 },
                 source: PeerSource::SuccessfulConnection,
                 last_successful_at: Some(20),
+                last_verified_at: None,
             },
             CachedPeer {
                 peer: PeerInfo {
@@ -4369,6 +4450,7 @@ mod tests {
                 },
                 source: PeerSource::Explicit,
                 last_successful_at: None,
+                last_verified_at: None,
             },
         ];
         tokio::fs::write(&path, serde_json::to_vec(&peers).unwrap())
@@ -4386,6 +4468,7 @@ mod tests {
                     },
                     source: PeerSource::Tracker,
                     last_successful_at: Some(20),
+                    last_verified_at: None,
                 },
                 peers[2].clone(),
             ]
@@ -4410,6 +4493,7 @@ mod tests {
             },
             source: PeerSource::Tracker,
             last_successful_at: None,
+            last_verified_at: None,
         }];
         tokio::fs::write(path, serde_json::to_vec(&invalid).unwrap())
             .await
@@ -4436,6 +4520,7 @@ mod tests {
                 },
                 source: PeerSource::Tracker,
                 last_successful_at: None,
+                last_verified_at: None,
             },
             CachedPeer {
                 peer: PeerInfo {
@@ -4445,6 +4530,7 @@ mod tests {
                 },
                 source: PeerSource::SuccessfulConnection,
                 last_successful_at: Some(30),
+                last_verified_at: None,
             },
         ];
 
@@ -4462,6 +4548,7 @@ mod tests {
                 },
                 source: PeerSource::Tracker,
                 last_successful_at: Some(30),
+                last_verified_at: None,
             }]
         );
     }
@@ -4634,6 +4721,7 @@ mod tests {
             },
             source: PeerSource::Tracker,
             last_successful_at: None,
+            last_verified_at: None,
         }];
         manager.save_peers(info_hash, &valid).await.unwrap();
         let invalid = vec![CachedPeer {
@@ -4644,6 +4732,7 @@ mod tests {
             },
             source: PeerSource::Tracker,
             last_successful_at: None,
+            last_verified_at: None,
         }];
 
         assert_eq!(
@@ -4706,6 +4795,7 @@ mod tests {
                     },
                     source: PeerSource::Tracker,
                     last_successful_at: Some(10),
+                    last_verified_at: None,
                 }],
             )
             .await
@@ -4746,6 +4836,7 @@ mod tests {
                 },
                 source: PeerSource::Tracker,
                 last_successful_at: Some(20),
+                last_verified_at: None,
             }]
         );
     }
@@ -4773,6 +4864,7 @@ mod tests {
                 peer,
                 source: PeerSource::SuccessfulConnection,
                 last_successful_at: Some(30),
+                last_verified_at: None,
             }]
         );
     }
