@@ -46,6 +46,21 @@ pub struct PieceAssembler {
 }
 
 impl PieceAssembler {
+    pub(crate) fn received_blocks(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.blocks.iter().filter_map(|slot| {
+            if !slot.received {
+                return None;
+            }
+            let begin = slot.request.begin as usize;
+            self.piece.as_ref().map(|piece| {
+                (
+                    slot.request.begin,
+                    &piece[begin..begin + slot.request.length as usize],
+                )
+            })
+        })
+    }
+
     pub fn new(piece_index: u32, piece_length: u32) -> Result<Self, Box<dyn Error>> {
         let blocks = split_piece_into_blocks(piece_length)?
             .into_iter()

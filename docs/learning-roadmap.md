@@ -1,5 +1,13 @@
 # rbittorrent 学习路线与当前状态
 
+## 未完成 Piece 停机持久化（2026-09-16）
+
+- [x] v1/hybrid/v2 会话收尾后保存未完成计划，停机在途数据不受常规内存缓存淘汰限制。
+- [x] 独立、owner-only、原子缓存文件；完整 block 布局和校验和验证，按需恢复，正式 payload/verified/checkpoint 顺序不变。
+- [x] 服务 SIGINT/SIGTERM 等待写完，落盘失败不被任务停止状态掩盖。
+- [x] 活动会话关闭、冷恢复、v2 scheduler、跨类型哈希验证、超过内存缓存限制、路径安全与失败状态回归。
+- 具体限制及验证结果见 `docs/partial-piece-persistence-2026-09-16.md`；本功能尚未部署 Debian。
+
 ## 扩展握手互操作修复（2026-09-16）
 
 - [x] 公开下载首次同时公告 metadata/PEX/TEX；metadata 解析阶段与 private 保持原隐私边界。

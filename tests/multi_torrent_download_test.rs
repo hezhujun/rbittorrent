@@ -187,6 +187,17 @@ async fn manager_downloads_two_torrents_concurrently_and_preserves_both_states()
     assert_eq!(manager.list().await.len(), 2);
     for id in [&first_id, &second_id] {
         let shared = manager.shared_state(id).await.unwrap();
+        // Payload becomes readable before the durable commit publishes verified state.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if shared.lock().await.file_manager.left == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verified state was not published");
         let state = shared.lock().await;
         assert_eq!(state.file_manager.left, 0);
         assert_eq!(state.file_manager.verified_pieces, vec![true]);

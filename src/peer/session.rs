@@ -27,6 +27,7 @@ use crate::peer::metadata::{
     MetadataCollector, MetadataInfoHash, MetadataMessage, MetadataRequestPlan,
     UT_METADATA_EXTENSION_ID,
 };
+use crate::peer::partial_store::{PartialPieceStore, restore_partial};
 use crate::peer::pex::{
     PEX_FLAG_OUTGOING, PexEventQueue, PexMessage, PexPeerEvent, UT_PEX_EXTENSION_ID,
 };
@@ -470,14 +471,22 @@ pub struct PeerSessionStats {
 #[derive(Default)]
 struct PartialPieceCache {
     pieces: BTreeMap<u32, PieceDownloadPlan>,
+    store: Option<PartialPieceStore>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    persistence_error: Option<String>,
 }
 
 impl PartialPieceCache {
     fn insert(&mut self, plan: PieceDownloadPlan) {
         const MAX_BYTES: u64 = 32 * 1024 * 1024;
+        let draining = self.store.is_some()
+            && self
+                .shutdown
+                .as_ref()
+                .is_some_and(|shutdown| *shutdown.borrow());
         if plan.received_bytes() == 0
             || plan.received_bytes() >= u64::from(plan.piece_length)
-            || u64::from(plan.piece_length) > MAX_BYTES
+            || (!draining && u64::from(plan.piece_length) > MAX_BYTES)
         {
             return;
         }
@@ -489,14 +498,15 @@ impl PartialPieceCache {
             return;
         }
         self.pieces.remove(&plan.piece_index);
-        while self.pieces.len() >= 64
-            || self
-                .pieces
-                .values()
-                .map(|p| u64::from(p.piece_length))
-                .sum::<u64>()
-                + u64::from(plan.piece_length)
-                > MAX_BYTES
+        while !draining
+            && (self.pieces.len() >= 64
+                || self
+                    .pieces
+                    .values()
+                    .map(|p| u64::from(p.piece_length))
+                    .sum::<u64>()
+                    + u64::from(plan.piece_length)
+                    > MAX_BYTES)
         {
             self.pieces.pop_first();
         }
@@ -513,6 +523,23 @@ impl PartialPieceCache {
             _ => fresh,
         }
     }
+}
+
+async fn persist_partial_cache(cache: PartialPieceCache) -> Result<(), String> {
+    let Some(store) = cache.store else {
+        return Ok(());
+    };
+    let mut failure = None;
+    for plan in cache.pieces.into_values() {
+        if let Err(error) = store.save(&plan).await {
+            let error = error.to_string();
+            tracing::error!(piece_index = plan.piece_index, %error, "failed to persist partial piece");
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), |error| {
+        Err(format!("partial piece persistence failed: {error}"))
+    })
 }
 
 /// Eight independent commit lanes: equal piece indices always share a lane.
@@ -842,6 +869,9 @@ async fn report_download_progress(
 }
 
 impl SharedDownloadState {
+    pub(crate) fn partial_persistence_error(&self) -> Option<String> {
+        self.partial_downloads.persistence_error.clone()
+    }
     pub fn new(file: FileItem) -> Self {
         Self::from_file_manager(FileManager::new(file))
     }
@@ -1119,6 +1149,9 @@ impl SharedDownloadState {
 }
 
 impl SharedV2DownloadState {
+    pub(crate) fn partial_persistence_error(&self) -> Option<String> {
+        self.partial_downloads.persistence_error.clone()
+    }
     pub fn new(file_manager: V2FileManager) -> Self {
         let transfer_rates =
             TransferRateSampler::new(file_manager.downloaded, file_manager.uploaded, 0, 0);
@@ -2937,7 +2970,14 @@ where
                 }
             };
             if let Some(plan) = plan {
-                let plan = { shared.lock().await.partial_downloads.resume(plan) };
+                let (plan, store) = {
+                    let mut state = shared.lock().await;
+                    (
+                        state.partial_downloads.resume(plan),
+                        state.partial_downloads.store.clone(),
+                    )
+                };
+                let plan = restore_partial(store, plan).await;
                 self.start_piece_download(plan).await?;
             }
         }
@@ -2973,7 +3013,14 @@ where
                 }
             };
             if let Some(plan) = plan {
-                let plan = { shared.lock().await.partial_downloads.resume(plan) };
+                let (plan, store) = {
+                    let mut state = shared.lock().await;
+                    (
+                        state.partial_downloads.resume(plan),
+                        state.partial_downloads.store.clone(),
+                    )
+                };
+                let plan = restore_partial(store, plan).await;
                 self.start_prefetched_download(plan).await?;
             }
         }
@@ -3007,7 +3054,14 @@ where
                 )?
             };
             if let Some(plan) = plan {
-                let plan = { shared.lock().await.partial_downloads.resume(plan) };
+                let (plan, store) = {
+                    let mut state = shared.lock().await;
+                    (
+                        state.partial_downloads.resume(plan),
+                        state.partial_downloads.store.clone(),
+                    )
+                };
+                let plan = restore_partial(store, plan).await;
                 self.start_piece_download(plan).await?;
             }
         }
@@ -3033,7 +3087,14 @@ where
                 }
             };
             if let Some(plan) = plan {
-                let plan = { shared.lock().await.partial_downloads.resume(plan) };
+                let (plan, store) = {
+                    let mut state = shared.lock().await;
+                    (
+                        state.partial_downloads.resume(plan),
+                        state.partial_downloads.store.clone(),
+                    )
+                };
+                let plan = restore_partial(store, plan).await;
                 self.start_prefetched_download(plan).await?;
             }
         }
@@ -5966,6 +6027,15 @@ where
     if max_concurrent_sessions == 0 {
         return Err("peer session concurrency limit must be positive".to_string());
     }
+    {
+        let mut state = shared.lock().await;
+        state.partial_downloads.store = state
+            .file_manager
+            .dir_path
+            .as_ref()
+            .map(|root| PartialPieceStore::new(root.into(), &state.file_manager.id));
+        state.partial_downloads.shutdown = Some(shutdown.clone());
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
     let pex_registry = PexPeerRegistry::new();
@@ -6119,6 +6189,12 @@ where
         push_bounded_peer_result(&mut results, result);
         active_sessions.send_replace(tasks.len());
     }
+    let partials = { std::mem::take(&mut shared.lock().await.partial_downloads) };
+    let persistence = persist_partial_cache(partials).await;
+    if let Err(error) = &persistence {
+        shared.lock().await.partial_downloads.persistence_error = Some(error.clone());
+    }
+    persistence?;
     Ok(results)
 }
 
@@ -6144,6 +6220,14 @@ where
 {
     if max_concurrent_sessions == 0 {
         return Err("v2 peer session concurrency limit must be positive".to_owned());
+    }
+    {
+        let mut state = shared.lock().await;
+        state.partial_downloads.store = Some(PartialPieceStore::new(
+            state.file_manager.download_directory.clone(),
+            &state.file_manager.id,
+        ));
+        state.partial_downloads.shutdown = Some(shutdown.clone());
     }
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
@@ -6229,6 +6313,12 @@ where
         push_bounded_peer_result(&mut results, peer_session_task_result(joined));
         active_sessions.send_replace(tasks.len());
     }
+    let partials = { std::mem::take(&mut shared.lock().await.partial_downloads) };
+    let persistence = persist_partial_cache(partials).await;
+    if let Err(error) = &persistence {
+        shared.lock().await.partial_downloads.persistence_error = Some(error.clone());
+    }
+    persistence?;
     Ok(results)
 }
 
@@ -14651,6 +14741,272 @@ mod tests {
         let mut cache = PartialPieceCache::default();
         cache.insert(plan);
         assert!(cache.pieces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_piece_v2_scheduler_persists_and_restores_unverified_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "partial-v2".into(),
+                piece_length: 32768,
+                files: vec![MetainfoV2File {
+                    path: vec!["data.bin".into()],
+                    length: 32768,
+                    pieces_root: calculate_v2_file_root(&vec![7; 32768]),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let mut plan = PieceDownloadPlan::from_v2_metainfo(&metainfo, 0).unwrap();
+        plan.apply_piece_message(&PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![7; 16384],
+        })
+        .unwrap();
+        let file = V2FileItem::new(metainfo.clone(), [7; 32], directory.path().to_owned()).unwrap();
+        let store = PartialPieceStore::new(directory.path().to_owned(), &file.id);
+        let mut state = SharedV2DownloadState::new(V2FileManager::new(file));
+        state.partial_downloads.insert(plan);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (active, _) = tokio::sync::watch::channel(0);
+        let (_stop, shutdown) = tokio::sync::watch::channel(true);
+        run_v2_peer_sessions::<tokio::io::DuplexStream>(
+            receiver,
+            std::sync::Arc::clone(&shared),
+            1,
+            active,
+            shutdown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shared.lock().await.file_manager.finished_pieces,
+            vec![false]
+        );
+        let mut fresh = PieceDownloadPlan::from_v2_metainfo(&metainfo, 0).unwrap();
+        store.restore(&mut fresh).await.unwrap();
+        assert_eq!(fresh.received_bytes(), 16384);
+        assert_eq!(fresh.pending_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_piece_write_failure_is_not_hidden_by_service_shutdown() {
+        use crate::task_manager::{TorrentTaskManager, TorrentTaskStatus};
+        let directory = tempfile::tempdir().unwrap();
+        tokio::fs::write(directory.path().join(".rbittorrent"), b"obstruction")
+            .await
+            .unwrap();
+        let mut file = upload_file_item(directory.path(), false);
+        file.metainfo.info.piece_length = 32768;
+        file.metainfo.info.pieces = vec![[1; 20]];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(32768));
+        let mut plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        plan.apply_piece_message(&PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![7; 16384],
+        })
+        .unwrap();
+        let manager = TorrentTaskManager::new();
+        manager
+            .start(
+                "partial".into(),
+                FileManager::new(file),
+                move |shared, stop| async move {
+                    shared.lock().await.partial_downloads.insert(plan);
+                    let mut shutdown = stop.subscribe();
+                    if !*shutdown.borrow() {
+                        shutdown.changed().await.unwrap();
+                    }
+                    let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+                    let (active, _) = tokio::sync::watch::channel(0);
+                    run_peer_sessions::<tokio::io::DuplexStream>(
+                        receiver, shared, 1, active, None, None, None, shutdown,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        tokio::time::timeout(Duration::from_secs(3), manager.wait_for_all_terminal())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&manager.list().await[0].status, TorrentTaskStatus::Failed { error }
+            if error.contains("partial piece persistence failed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_piece_active_session_shutdown_restores_only_received_block() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(directory.path(), false);
+        file.metainfo.info.piece_length = 32768;
+        file.metainfo.info.pieces = vec![Sha1::digest(vec![7; 32768]).into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(32768));
+        file.total_size = 32768;
+        file.left = 32768;
+        let fresh = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        let store = PartialPieceStore::new(directory.path().to_owned(), &file.id);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
+        let initial = shared.lock().await.last_download_block_at;
+        let (stream, mut peer) = tokio::io::duplex(65536);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 65536, Duration::from_secs(2));
+        session.configure_piece_availability(1).unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .send((
+                "127.0.0.1:6001".parse().unwrap(),
+                Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                },
+                session,
+            ))
+            .await
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (active, _) = tokio::sync::watch::channel(0);
+        let scheduler = run_peer_sessions(
+            receiver,
+            std::sync::Arc::clone(&shared),
+            1,
+            active,
+            None,
+            None,
+            None,
+            shutdown,
+        );
+        let remote = async {
+            PeerMessage::Bitfield { bytes: vec![0x80] }
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+            PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+            loop {
+                if matches!(
+                    PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                    PeerMessage::Request { begin: 0, .. }
+                ) {
+                    break;
+                }
+            }
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: vec![7; 16384],
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            while shared.lock().await.last_download_block_at == initial {
+                tokio::task::yield_now().await;
+            }
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(scheduler, remote)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            shared.lock().await.file_manager.finished_pieces,
+            vec![false]
+        );
+        assert!(!directory.path().join("upload.bin").exists());
+        let mut restored = fresh;
+        store.restore(&mut restored).await.unwrap();
+        assert_eq!(restored.received_bytes(), 16384);
+        assert_eq!(
+            restored.pending_requests(),
+            vec![PeerMessage::Request {
+                piece_index: 0,
+                begin: 16384,
+                length: 16384,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_piece_shutdown_keeps_inflight_plans_above_runtime_cache_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PartialPieceStore::new(directory.path().to_owned(), "hash");
+        let (_stop, shutdown) = tokio::sync::watch::channel(true);
+        let mut cache = PartialPieceCache {
+            store: Some(store.clone()),
+            shutdown: Some(shutdown),
+            ..Default::default()
+        };
+        let info = MetainfoContent {
+            name: "large".into(),
+            piece_length: 16 * 1024 * 1024,
+            pieces: vec![[1; 20]; 3],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(48 * 1024 * 1024)),
+        };
+        for piece_index in 0..3 {
+            let mut plan = PieceDownloadPlan::from_metainfo(&info, piece_index).unwrap();
+            plan.apply_piece_message(&PeerMessage::Piece {
+                piece_index,
+                begin: 0,
+                block: vec![7; 16384],
+            })
+            .unwrap();
+            cache.insert(plan);
+        }
+        assert_eq!(cache.pieces.len(), 3);
+        persist_partial_cache(cache).await.unwrap();
+        for index in 0..3 {
+            let mut fresh = PieceDownloadPlan::from_metainfo(&info, index).unwrap();
+            store.restore(&mut fresh).await.unwrap();
+            assert_eq!(fresh.received_bytes(), 16384);
+            assert_eq!(fresh.pending_requests().len(), 1023);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_piece_shutdown_persists_cached_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = vec![7; 32768];
+        let mut file = upload_file_item(directory.path(), false);
+        file.metainfo.info.piece_length = 32768;
+        file.metainfo.info.pieces = vec![Sha1::digest(&data).into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(32768));
+        let mut plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap();
+        plan.apply_piece_message(&PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: data[..16384].to_vec(),
+        })
+        .unwrap();
+        let mut state = SharedDownloadState::new(file);
+        state.partial_downloads.insert(plan);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (active, _) = tokio::sync::watch::channel(0);
+        let (_stop, shutdown) = tokio::sync::watch::channel(true);
+        run_peer_sessions::<tokio::io::DuplexStream>(
+            receiver, shared, 1, active, None, None, None, shutdown,
+        )
+        .await
+        .unwrap();
+        assert!(
+            directory
+                .path()
+                .join(".rbittorrent/partial-pieces")
+                .is_dir()
+        );
     }
 
     #[tokio::test]

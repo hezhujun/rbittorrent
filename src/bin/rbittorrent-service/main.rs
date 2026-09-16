@@ -68,18 +68,23 @@ async fn shutdown_signal(
     torrent_manager: rbittorrent::task_manager::TorrentTaskManager,
     collector: collector::CollectorManager,
 ) {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to register SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = terminate => {},
+    }
     collector.shutdown().await;
     for (id, error) in torrent_manager.stop_all_for_service_shutdown().await {
         eprintln!("failed to stop torrent task {id}: {error}");
     }
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        torrent_manager.wait_for_all_terminal(),
-    )
-    .await
-    .is_err()
-    {
-        eprintln!("timed out waiting for torrent tasks to stop");
-    }
+    // Partial-piece writes finish after peer sessions return their in-flight plans.
+    torrent_manager.wait_for_all_terminal().await;
 }

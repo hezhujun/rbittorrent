@@ -51,9 +51,13 @@ impl ServiceProcess {
         service
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
+        self.stop_with_signal("-INT").await;
+    }
+
+    async fn stop_with_signal(mut self, signal: &str) {
         let status = std::process::Command::new("kill")
-            .arg("-INT")
+            .arg(signal)
             .arg(self.child.id().unwrap().to_string())
             .status()
             .unwrap();
@@ -139,7 +143,7 @@ async fn service_restart_resumes_a_shutdown_interrupted_task() {
     let first = ServiceProcess::start(directory.path()).await;
     let id = add_resolving_magnet(&first, &tracker).await;
     wait_for_task(&first, &id, "resolving_metadata").await;
-    first.stop().await;
+    first.stop_with_signal("-TERM").await;
 
     let second = ServiceProcess::start(directory.path()).await;
     let task = wait_for_task(&second, &id, "resolving_metadata").await;

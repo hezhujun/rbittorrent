@@ -21,7 +21,7 @@ static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
     tokio::sync::Mutex<HashMap<PathBuf, String>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
-async fn write_owner_only_atomic(
+pub(crate) async fn write_owner_only_atomic(
     path: &Path,
     contents: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {

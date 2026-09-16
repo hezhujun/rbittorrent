@@ -707,13 +707,17 @@ impl TorrentTaskManager {
         let tasks = Arc::clone(&self.tasks);
         let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = task(shared_state, task_shutdown).await;
+            let result = task(Arc::clone(&shared_state), task_shutdown).await;
+            let partial_failure = shared_state.lock().await.partial_persistence_error();
             let mut tasks = tasks.lock().await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
             let cancellation_requested =
                 entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
+            if let Some(error) = partial_failure {
+                entry.terminal_failure_after_shutdown = Some(error);
+            }
             entry.status = match result {
                 _ if cancellation_requested => entry
                     .terminal_failure_after_shutdown
@@ -1596,13 +1600,17 @@ impl TorrentTaskManager {
         let tasks = Arc::clone(&self.tasks);
         let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = task(shared_state, task_shutdown).await;
+            let result = task(Arc::clone(&shared_state), task_shutdown).await;
+            let partial_failure = shared_state.lock().await.partial_persistence_error();
             let mut tasks = tasks.lock().await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
             let cancellation_requested =
                 entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
+            if let Some(error) = partial_failure {
+                entry.terminal_failure_after_shutdown = Some(error);
+            }
             entry.status = match result {
                 _ if cancellation_requested => entry
                     .terminal_failure_after_shutdown

@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-16 正常停机的未完成 piece 缓存：v1/hybrid/v2 scheduler 在会话全部收尾后，将完整已收 block 写到下载根目录 `.rbittorrent/partial-pieces/<SHA256(task-id)>/<piece-index>.json`；不写入正式 payload、不设置 verified。停机时在途计划不受平时 64 片/32 MiB 缓存淘汰限制，按片串行落盘，文件 0600、新目录 0700、原子替换并同步目录。恢复按需读取、按当前 metainfo 验证长度/ExpectedPieceHash/block 布局与 SHA-256，再消费缓存；补齐仍须整片哈希，损坏或身份不匹配降级重下，不缓存半帧。I/O 不持有 shared mutex；落盘失败保留为任务 Failed，不能被停止状态掩盖。SIGINT/SIGTERM 均等待任务收尾，不再用内部 15 秒截止提前退出；SIGKILL/断电及外部 supervisor 强杀不保证最新缓存。实现与验证见 `docs/partial-piece-persistence-2026-09-16.md`。
+
 2026-09-16 BEP 10 发送兼容：确认公开的下载会话首次同时公告 ut_metadata/ut_pex/lt_tex，metadata 解析阶段不额外开启 TEX，private 不公告 PEX/TEX。会话保存本地扩展表、metadata_size、监听端口、Tracker 摘要与 upload_only；后续 TEX 摘要及 upload_only 握手发送完整状态并保持 ID 不变，重复 upload_only 不重发。接收端仍按 BEP 10 增量合并，不为适配 libtorrent 改成覆盖语义。现场原因及验证边界见 `docs/qb-lan-discovery-disconnect-2026-09-16.md`；LSD 多网卡与 MSE 为独立待修项。
 
 2026-09-15 peer 发现延迟：公开下载 DHT 的单响应 peers 经 256 项有界通道即时投递，每轮 endpoint 去重最多 4096，不等待整轮 lookup/announce/cache；IPv4/IPv6 get_peers 各最多 3 路滑窗。共享 DHT 可在惰性 acquire 后恢复已验证路由提示，find_node 重验后才入表，恢复最多 10 秒/3 并发/每族 512 项/输入 1 MiB 检查；缓存 worker 随最后 lease 取消，空表不覆盖旧提示。IPv6 无静态 seeds 时也使用动态路由表。首次空查询可在路由就绪后提前补查一次，距该轮开始至少 5 秒，其余保持正常周期；peer cache 始终按最近成功时间稳定排序，但不绕过普通候选退避、private 隔离或身份清除。实现及验证边界见 `docs/peer-discovery-latency-2026-09-15.md`，不代表公网供数问题已解决。

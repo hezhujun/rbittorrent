@@ -6,6 +6,7 @@ pub mod fast;
 pub mod handshake;
 pub mod message;
 pub mod metadata;
+mod partial_store;
 pub mod peer_id;
 pub mod pex;
 pub mod piece_availability;

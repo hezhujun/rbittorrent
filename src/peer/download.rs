@@ -18,7 +18,7 @@ pub struct PieceDownloadPlan {
     received_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExpectedPieceHash {
     V1([u8; 20]),
     V2FileRoot([u8; 32]),
