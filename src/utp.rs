@@ -1406,6 +1406,20 @@ impl UtpConnection {
             return None;
         }
 
+        self.retransmit_after_timeout(
+            now_microseconds,
+            timestamp_difference_microseconds,
+            wnd_size,
+        )
+    }
+
+    fn retransmit_after_timeout(
+        &mut self,
+        now_microseconds: u32,
+        timestamp_difference_microseconds: u32,
+        wnd_size: u32,
+    ) -> Option<UtpPacket> {
+        let oldest_data_sequence = self.in_flight_data.front().map(|p| p.header.seq_nr);
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
         self.retransmission_timeout_ms = self
             .retransmission_timeout_ms
@@ -1746,10 +1760,6 @@ impl UtpPacketReceiver {
             .try_recv()
             .ok()
             .map(|reset| self.take_reset(reset))
-    }
-
-    async fn recv_reset_timed(&mut self) -> Option<UtpReceivedPacket> {
-        self.resets.recv().await.map(|reset| self.take_reset(reset))
     }
 }
 
@@ -2610,6 +2620,20 @@ where
     Ok(())
 }
 
+// Log only bounded transport metadata; never peer payload or extension content.
+fn report_send_stall(session: &UtpRegisteredSession, stage: &'static str) {
+    let c = &session.connection;
+    tracing::debug!(peer = %session.remote, stage,
+        connection_id = c.receive_connection_id, phase = ?c.phase,
+        peer_window = c.peer_wnd_size, congestion_window = c.max_window,
+        in_flight_packets = c.in_flight_data.len(),
+        pending_receives = session.pending_receives.len(),
+        receive_ack = c.ack_nr, send_ack = c.last_cumulative_data_ack_nr,
+        next_send_seq = c.next_seq_nr, rto_ms = c.retransmission_timeout_ms,
+        consecutive_timeouts = c.consecutive_timeouts,
+        "uTP send stalled");
+}
+
 pub async fn send_batch_via_session_with_clock<F, T>(
     socket: &UdpSocket,
     session: &mut UtpRegisteredSession,
@@ -2692,6 +2716,7 @@ where
             }
             Ok(None) => return Err("uTP session packet channel has closed".into()),
             Err(_) => {
+                report_send_stall(session, "ack_wait");
                 let timestamp_difference_microseconds =
                     timing.outgoing_reply_microseconds(&session.connection);
                 let available_receive_window = session.available_receive_window(wnd_size);
@@ -2750,6 +2775,7 @@ where
     T: FnMut(u64) -> Duration,
 {
     let mut bytes_sent = 0;
+    let mut blocked_deadline = None;
     while bytes_sent < bytes.len() {
         let timestamp_difference_microseconds =
             timing.outgoing_reply_microseconds(&session.connection);
@@ -2762,7 +2788,15 @@ where
         )?;
         if batch.bytes_queued == 0 {
             let wait = timeout_duration(session.connection.retransmission_timeout_ms());
-            match tokio::time::timeout(wait, session.packets.recv_timed()).await {
+            // Inbound DATA/STATE must not restart a blocked sender's recovery clock.
+            let deadline =
+                *blocked_deadline.get_or_insert_with(|| tokio::time::Instant::now() + wait);
+            let received = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(()),
+                received = session.packets.recv_timed() => Ok(received),
+            };
+            match received {
                 Ok(Some(received)) => {
                     let (now, timestamp_difference_microseconds) =
                         timing.received_timing(&received, &mut now_microseconds);
@@ -2786,6 +2820,14 @@ where
                 }
                 Ok(None) => return Err("uTP session packet channel has closed".into()),
                 Err(_) => {
+                    // A queued RESET still wins over timer-based recovery.
+                    if let Some(reset) = session.packets.try_recv_reset_timed() {
+                        return process_priority_reset(socket, session, reset, wnd_size)
+                            .await
+                            .map(|()| bytes_sent);
+                    }
+                    blocked_deadline = None;
+                    report_send_stall(session, "send_window");
                     if session.connection.peer_wnd_size != 0 {
                         if session.connection.recover_idle_send_window_after_timeout() {
                             continue;
@@ -2805,6 +2847,7 @@ where
             }
             continue;
         }
+        blocked_deadline = None;
         send_batch_via_session_with_timing(
             socket,
             session,
@@ -3405,6 +3448,7 @@ pub async fn abort_via_session(
 
 #[derive(Debug)]
 pub struct UtpStream {
+    _application_lifetime: Option<tokio::sync::oneshot::Sender<()>>,
     inner: DuplexStream,
     buffered_bytes: Arc<AtomicUsize>,
     window_updates: mpsc::Sender<()>,
@@ -3554,21 +3598,32 @@ pub fn registered_session_into_stream(
         terminal_state: Arc::clone(&terminal_state),
         terminal_reason: Arc::clone(&terminal_reason),
     };
+    let (application_lifetime, application_dropped) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = drive_registered_session_stream(
+        let driver = drive_registered_session_stream(
             socket,
             listener,
             session,
             driver_stream,
             driver_control,
             effective_wnd_size,
-        )
-        .await
-        {
+        );
+        tokio::pin!(driver);
+        let result = tokio::select! {
+            result = &mut driver => result,
+            _ = application_dropped => {
+                match tokio::time::timeout(Duration::from_secs(5), &mut driver).await {
+                    Ok(result) => result,
+                    Err(_) => Err("uTP application dropped; bounded driver cleanup elapsed".into()),
+                }
+            }
+        };
+        if let Err(error) = result {
             tracing::debug!(%error, "uTP byte stream driver stopped");
         }
     });
     UtpStream {
+        _application_lifetime: Some(application_lifetime),
         inner: stream,
         buffered_bytes,
         window_updates,
@@ -3607,130 +3662,144 @@ async fn drive_registered_session_stream(
         terminal_state,
         terminal_reason,
     } = control;
-    let mut outgoing = vec![0_u8; UTP_STREAM_BUFFER_CAPACITY];
+    // One actor owns protocol state. Application reads, writes and network
+    // packets all make progress independently; no send waits for a whole batch ACK.
+    let (mut app_read, mut app_write) = tokio::io::split(&mut stream);
+    let mut outgoing = vec![0_u8; 64 * 1024];
+    let mut outgoing_range = 0..0;
+    let mut incoming: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut incoming_offset = 0;
     let mut remote_eof = false;
+    let mut eof_delivered = false;
+    let mut app_eof = false;
     let mut window_updates_open = true;
+    let mut retry_deadline = None;
+    let mut stalled_since = None;
+    let mut retries = 0_u32;
     let result = async {
         loop {
             if let Some(reset) = session.packets.try_recv_reset_timed() {
                 return process_priority_reset(&socket, &mut session, reset, wnd_size).await;
             }
-            if window_updates.try_recv().is_ok() {
-                send_receive_window_update(&socket, &mut session, wnd_size).await?;
-            } else if window_updates.is_closed() {
-                window_updates_open = false;
+            while let Some(receive) = session.pending_receives.pop_front() {
+                let (payloads, eof) = match receive {
+                    UtpSessionReceive::Data(payloads) => (payloads, false),
+                    UtpSessionReceive::DataAndEof(payloads) => (payloads, true),
+                    UtpSessionReceive::Eof => (Vec::new(), true),
+                    _ => continue,
+                };
+                for payload in payloads {
+                    if payload.is_empty() { continue; }
+                    if buffered_bytes.load(Ordering::Acquire).saturating_add(payload.len())
+                        > UTP_STREAM_BUFFER_CAPACITY {
+                        return Err("uTP application receive backlog exceeded byte limit".into());
+                    }
+                    buffered_bytes.fetch_add(payload.len(), Ordering::AcqRel);
+                    incoming.push_back(payload);
+                }
+                remote_eof |= eof;
             }
-            let receive = if let Some(receive) = session.pending_receives.pop_front() {
-                Some(receive)
-            } else {
-                tokio::select! {
-                    read = stream.read(&mut outgoing),
-                        if matches!(session.connection.phase, UtpConnectionPhase::Connected | UtpConnectionPhase::FinReceived) => {
-                        let length = read?;
-                        if length == 0 {
-                            close_via_session(&socket, &listener, &mut session, wnd_size).await?;
-                            return Ok(());
-                        }
-                        if session.connection.phase == UtpConnectionPhase::FinReceived {
-                            // Bytes already buffered by the application cannot be sent after FIN.
-                            // Still observe application drop while awaiting missing remote DATA.
-                            continue;
-                        }
-                        let sent = send_bytes_via_session(
-                            &socket,
-                            &mut session,
-                            &outgoing[..length],
-                            wnd_size,
-                        )
-                        .await;
-                        if let Err(error) = sent {
-                            let remote_fin = session.connection.eof_pkt.is_some()
-                                && matches!(session.connection.phase,
-                                    UtpConnectionPhase::FinReceived | UtpConnectionPhase::Closed);
-                            if !remote_fin {
-                                return Err(error);
-                            }
-                            // Drain received DATA and await any gap preceding the remote FIN.
-                        }
-                        None
-                    }
-                    received = session.packets.recv_timed() => {
-                        let received = received.ok_or("uTP session packet channel has closed")?;
-                        let timestamp_difference_microseconds = received
-                            .received_at_microseconds
-                            .wrapping_sub(received.packet.header.timestamp_microseconds);
-                        Some(process_session_packet(
-                            &socket,
-                            &mut session,
-                            received.packet,
-                            received.received_at_microseconds,
-                            timestamp_difference_microseconds,
-                            wnd_size,
-                        ).await?)
-                    }
-                    window_update = window_updates.recv(), if window_updates_open => {
-                        if window_update.is_some() {
-                            send_receive_window_update(&socket, &mut session, wnd_size).await?;
-                        } else {
-                            window_updates_open = false;
-                        }
-                        None
-                    }
-                }
-            };
-            let Some(receive) = receive else {
-                continue;
-            };
-            match receive {
-                UtpSessionReceive::Data(payloads) => {
-                    for payload in payloads {
-                        if let Some(reset) = write_buffered_payload(
-                            &mut stream,
-                            &buffered_bytes,
-                            &mut session.packets,
-                            &payload,
-                        )
-                        .await?
-                        {
-                            return process_priority_reset(&socket, &mut session, reset, wnd_size)
-                                .await;
-                        }
-                    }
-                }
-                UtpSessionReceive::DataAndEof(payloads) => {
-                    for payload in payloads {
-                        if let Some(reset) = write_buffered_payload(
-                            &mut stream,
-                            &buffered_bytes,
-                            &mut session.packets,
-                            &payload,
-                        )
-                        .await?
-                        {
-                            return process_priority_reset(&socket, &mut session, reset, wnd_size)
-                                .await;
-                        }
-                    }
-                    if !remote_eof {
-                        stream.shutdown().await?;
-                        remote_eof = true;
-                    }
-                }
-                UtpSessionReceive::Eof => {
-                    if !remote_eof {
-                        stream.shutdown().await?;
-                        remote_eof = true;
-                    }
-                }
-                UtpSessionReceive::State | UtpSessionReceive::Pending => {}
+            if remote_eof && incoming.is_empty() && !eof_delivered {
+                app_write.shutdown().await?;
+                eof_delivered = true;
             }
-            if remote_eof && session.connection.phase == UtpConnectionPhase::Closed {
+            if session.connection.eof_pkt.is_some() {
+                outgoing_range = 0..0;
+            } else if !outgoing_range.is_empty()
+                && session.connection.phase == UtpConnectionPhase::Connected {
+                let window = session.available_receive_window(wnd_size);
+                let batch = session.connection.queue_bytes(
+                    &outgoing[outgoing_range.clone()], utp_now_microseconds(),
+                    session.connection.reply_microseconds(), window,
+                )?;
+                for packet in batch.packets {
+                    socket.send_to(&packet.encode()?, session.remote).await?;
+                }
+                outgoing_range.start += batch.bytes_queued;
+            }
+            if (app_eof && outgoing_range.is_empty() && session.connection.in_flight_data.is_empty())
+                || (eof_delivered && session.connection.phase == UtpConnectionPhase::Closed) {
                 close_via_session(&socket, &listener, &mut session, wnd_size).await?;
                 return Ok(());
             }
+            let pending_send = !outgoing_range.is_empty() || !session.connection.in_flight_data.is_empty();
+            if pending_send {
+                stalled_since.get_or_insert_with(tokio::time::Instant::now);
+                retry_deadline.get_or_insert_with(|| tokio::time::Instant::now()
+                    + Duration::from_millis(session.connection.retransmission_timeout_ms()));
+            } else {
+                stalled_since = None;
+                retry_deadline = None;
+                retries = 0;
+            }
+            let wake = retry_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(30));
+            let give_up = stalled_since.map(|at| at + Duration::from_secs(30));
+            let wake = give_up.map_or(wake, |limit| wake.min(limit));
+            let payload = incoming.front().map_or(&[][..], |p| &p[incoming_offset..]);
+            tokio::select! {
+                biased;
+                // Check priority RESET again before any timeout action below.
+                _ = tokio::time::sleep_until(wake), if pending_send => {
+                    if let Some(reset) = session.packets.try_recv_reset_timed() {
+                        return process_priority_reset(&socket, &mut session, reset, wnd_size).await;
+                    }
+                    report_send_stall(&session, "stream_send");
+                    if retries >= 6 || give_up.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                        return Err("uTP DATA send exhausted retry or progress deadline".into());
+                    }
+                    retries += 1;
+                    let window = session.available_receive_window(wnd_size);
+                    let now = utp_now_microseconds();
+                    let reply = session.connection.reply_microseconds();
+                    if !session.connection.in_flight_data.is_empty() {
+                        // This actor's absolute deadline is authoritative; unrelated
+                        // inbound DATA must not defer retransmission of lost uploads.
+                        let packet = session.connection.retransmit_after_timeout(now, reply, window)
+                            .ok_or("uTP timeout had no packet to retransmit")?;
+                        socket.send_to(&packet.encode()?, session.remote).await?;
+                    } else if session.connection.peer_wnd_size == 0 {
+                        let probe = session.connection.build_zero_window_probe(now, reply, window)?;
+                        socket.send_to(&probe.encode()?, session.remote).await?;
+                    } else {
+                        session.connection.recover_idle_send_window_after_timeout();
+                    }
+                    retry_deadline = Some(tokio::time::Instant::now()
+                        + Duration::from_millis(session.connection.retransmission_timeout_ms()));
+                }
+                written = app_write.write(payload), if !payload.is_empty() => {
+                    let written = written?;
+                    if written == 0 { return Err("uTP application receive stream closed".into()); }
+                    incoming_offset += written;
+                    if incoming_offset == incoming.front().unwrap().len() {
+                        incoming.pop_front(); incoming_offset = 0;
+                    }
+                }
+                read = app_read.read(&mut outgoing), if !app_eof && outgoing_range.is_empty() => {
+                    let length = read?;
+                    app_eof = length == 0;
+                    outgoing_range = 0..length;
+                }
+                update = window_updates.recv(), if window_updates_open => {
+                    if update.is_some() { send_receive_window_update(&socket, &mut session, wnd_size).await?; }
+                    else { window_updates_open = false; }
+                }
+                received = session.packets.recv_timed() => {
+                    let received = received.ok_or("uTP session packet channel has closed")?;
+                    let before = session.connection.in_flight_data.len();
+                    let difference = received.received_at_microseconds.wrapping_sub(received.packet.header.timestamp_microseconds);
+                    let receive = process_session_packet(&socket, &mut session, received.packet,
+                        received.received_at_microseconds, difference, wnd_size).await?;
+                    session.pending_receives.push_back(receive);
+                    if session.connection.in_flight_data.len() < before {
+                        retries = 0;
+                        stalled_since = Some(tokio::time::Instant::now());
+                        retry_deadline = Some(tokio::time::Instant::now()
+                            + Duration::from_millis(session.connection.retransmission_timeout_ms()));
+                    }
+                }
+            }
         }
-    }
-    .await;
+    }.await;
     if let Err(error) = &result {
         let reason: String = error.to_string().chars().take(256).collect();
         tracing::info!(peer = %session.remote, reason = %reason, "uTP session terminated");
@@ -3769,53 +3838,6 @@ async fn send_receive_window_update(
     )?;
     socket.send_to(&update.encode()?, session.remote).await?;
     Ok(())
-}
-
-async fn write_buffered_payload(
-    stream: &mut DuplexStream,
-    buffered_bytes: &AtomicUsize,
-    packets: &mut UtpPacketReceiver,
-    payload: &[u8],
-) -> Result<Option<UtpReceivedPacket>, UtpError> {
-    let mut written = 0;
-    while written < payload.len() {
-        let remaining = payload.len() - written;
-        buffered_bytes.fetch_add(remaining, Ordering::AcqRel);
-        if let Some(reset) = packets.try_recv_reset_timed() {
-            release_buffered_bytes(buffered_bytes, remaining);
-            return Ok(Some(reset));
-        }
-        if packets.resets.is_closed() {
-            release_buffered_bytes(buffered_bytes, remaining);
-            return Err("uTP session RESET channel has closed".into());
-        }
-        let write = tokio::select! {
-            biased;
-            reset = packets.recv_reset_timed() => {
-                release_buffered_bytes(buffered_bytes, remaining);
-                return match reset {
-                    Some(reset) => Ok(Some(reset)),
-                    None => Err("uTP session RESET channel has closed".into()),
-                };
-            }
-            write = stream.write(&payload[written..]) => write,
-        };
-        match write {
-            Ok(0) => {
-                release_buffered_bytes(buffered_bytes, remaining);
-                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-            }
-            Ok(length) => {
-                release_buffered_bytes(buffered_bytes, remaining - length);
-                written += length;
-            }
-            Err(error) => {
-                release_buffered_bytes(buffered_bytes, remaining);
-                return Err(error.into());
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -8777,6 +8799,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bep29_stalled_stream_releases_route_on_drop_and_progress_deadline() {
+        for drop_application in [true, false] {
+            let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+            let address = server.local_addr().unwrap();
+            let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+            let (sh, mut incoming, sl) = spawn_utp_listener(server.clone());
+            let (ch, _, cl) = spawn_utp_listener(client.clone());
+            let (ready, seen) = oneshot::channel();
+            let (release, held) = oneshot::channel::<()>();
+            let handle = sh.clone();
+            let remote = tokio::spawn(async move {
+                let mut session = accept_via_listener(&server, &handle, &mut incoming, 4096)
+                    .await
+                    .unwrap();
+                let packet = session.packets.recv_timed().await.unwrap();
+                assert_eq!(packet.packet.header.packet_type, UtpPacketType::Data);
+                ready.send(session.connection.send_connection_id).unwrap();
+                let _ = held.await;
+            });
+            let mut stream = connect_stream_via_listener(client, ch.clone(), address, 4096)
+                .await
+                .unwrap();
+            stream.write_all(b"not acknowledged").await.unwrap();
+            let id = seen.await.unwrap();
+            tokio::time::pause();
+            if drop_application {
+                drop(stream);
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(6)).await;
+            } else {
+                tokio::time::advance(Duration::from_secs(31)).await;
+                let error = stream.read_u8().await.unwrap_err();
+                assert!(error.to_string().contains("progress deadline"));
+                drop(stream);
+            }
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !ch.unregister_session(UtpRouteKey {
+                    remote: address,
+                    connection_id: id
+                })
+                .await
+                .unwrap(),
+                "driver must release its route"
+            );
+            tokio::time::resume();
+            let _ = release.send(());
+            remote.await.unwrap();
+            ch.shutdown().await.unwrap();
+            sh.shutdown().await.unwrap();
+            cl.await.unwrap();
+            sl.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bep29_stream_delivers_data_while_its_upload_is_unacknowledged() {
+        let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let client = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+        let (sh, mut incoming, sl) = spawn_utp_listener(server.clone());
+        let (ch, _, cl) = spawn_utp_listener(client.clone());
+        let socket = server.clone();
+        let handle = sh.clone();
+        let remote = tokio::spawn(async move {
+            let mut session = accept_via_listener(&socket, &handle, &mut incoming, 4096)
+                .await
+                .unwrap();
+            // Take the DATA off the demux without acknowledging it.
+            let packet = session.packets.recv_timed().await.unwrap();
+            assert_eq!(packet.packet.header.packet_type, UtpPacketType::Data);
+            let previous_ack = session.connection.ack_nr;
+            session
+                .connection
+                .accept_data_and_build_ack(&packet.packet, utp_now_microseconds(), 0, 4096)
+                .unwrap();
+            let mut data = session
+                .connection
+                .send_data(
+                    b"download still flows".to_vec(),
+                    utp_now_microseconds(),
+                    0,
+                    4096,
+                )
+                .unwrap();
+            data.header.ack_nr = previous_ack;
+            socket
+                .send_to(&data.encode().unwrap(), session.remote)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut stream =
+            connect_stream_via_listener(client, ch.clone(), server.local_addr().unwrap(), 4096)
+                .await
+                .unwrap();
+        stream.write_all(b"upload").await.unwrap();
+        let mut received = [0; 20];
+        let result =
+            tokio::time::timeout(Duration::from_millis(500), stream.read_exact(&mut received))
+                .await;
+        remote.abort();
+        drop(stream);
+        ch.shutdown().await.unwrap();
+        sh.shutdown().await.unwrap();
+        cl.await.unwrap();
+        sl.await.unwrap();
+        result
+            .expect("download must not wait for upload ACK")
+            .unwrap();
+        assert_eq!(&received, b"download still flows");
+    }
+
+    #[tokio::test]
     async fn bep29_registered_session_stream_round_trips_multiple_packets() {
         let server = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
         let server_address = server.local_addr().unwrap();
@@ -10803,6 +10940,7 @@ mod tests {
         let (window_updates, mut window_update_receiver) = mpsc::channel(1);
         let (inner, mut driver) = tokio::io::duplex(8);
         let mut stream = UtpStream {
+            _application_lifetime: None,
             inner,
             buffered_bytes: Arc::clone(&buffered_bytes),
             window_updates,
@@ -10879,6 +11017,7 @@ mod tests {
         let (inner, mut driver) = tokio::io::duplex(8);
         driver.write_all(b"stale").await.unwrap();
         let mut stream = UtpStream {
+            _application_lifetime: None,
             inner,
             buffered_bytes,
             window_updates,
@@ -10961,6 +11100,67 @@ mod tests {
         server_handle.shutdown().await.unwrap();
         client_listener.await.unwrap();
         server_listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bep29_incoming_packets_do_not_postpone_zero_window_recovery() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let (mut sender, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        sender.complete_initiator_handshake(&state).unwrap();
+        sender.max_window = 0;
+        let (packet_sender, packet_receiver) = mpsc::channel(64);
+        let mut session = UtpRegisteredSession {
+            connection: sender,
+            remote: peer.local_addr().unwrap(),
+            key: UtpRouteKey {
+                remote: peer.local_addr().unwrap(),
+                connection_id: 7,
+            },
+            packets: test_packet_receiver(packet_receiver),
+            pending_receives: VecDeque::new(),
+            stream_buffered_bytes: None,
+            route_cleanup: None,
+        };
+        let chatter = tokio::spawn(async move {
+            for _ in 0..200 {
+                if packet_sender
+                    .send(UtpReceivedPacket {
+                        packet: state.clone(),
+                        received_at_microseconds: 100,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let send = send_bytes_via_session_with_clock(
+            &socket,
+            &mut session,
+            b"probe",
+            0,
+            4096,
+            || 100,
+            |_| Duration::from_millis(100),
+        );
+        tokio::pin!(send);
+        let mut buffer = [0; 256];
+        let received = tokio::select! {
+            result = &mut send => panic!("send ended before probe: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer)) => result,
+        };
+        chatter.abort();
+        let (length, _) = received
+            .expect("incoming packets must not postpone recovery")
+            .unwrap();
+        assert_eq!(
+            UtpPacket::decode(&buffer[..length]).unwrap().payload,
+            b"probe"
+        );
     }
 
     #[tokio::test]

@@ -2447,14 +2447,39 @@ where
 
     async fn write_wire(&mut self, message: &PeerMessage) -> Result<(), Box<dyn Error>> {
         self.wait_stage = "wire_write";
-        tokio::time::timeout(
-            self.message_timeout.min(Duration::from_secs(10)),
-            message.write_to(&mut self.stream),
-        )
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "peer wire write timed out")
-        })??;
+        let frame = message.encode();
+        let message_id = frame.get(4).copied();
+        let frame_bytes = frame.len();
+        let timeout = self.message_timeout.min(Duration::from_secs(10));
+        tokio::time::timeout(timeout, async {
+            // Drain the other direction while writing, but never decode/apply a
+            // later frame before this send finishes. Bound read-ahead independently
+            // of peer-provided lengths and preserve the original receive deadline.
+            const MAX_WRITE_READ_AHEAD: usize = 4 * 1024 * 1024;
+            let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+            let write = tokio::io::AsyncWriteExt::write_all(&mut writer, &frame);
+            tokio::pin!(write);
+            let mut read_open = true;
+            let mut buffer = [0_u8; 16 * 1024];
+            loop {
+                let available = MAX_WRITE_READ_AHEAD.saturating_sub(self.receive_buffer.len()).min(buffer.len());
+                tokio::select! {
+                    result = &mut write => return result,
+                    result = reader.read(&mut buffer[..available]), if read_open && available > 0 => {
+                        let read = result?;
+                        if read == 0 { read_open = false; }
+                        else { self.receive_buffer.extend_from_slice(&buffer[..read]); }
+                    }
+                }
+            }
+        })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("peer wire write timed out: message_id={message_id:?} frame_bytes={frame_bytes} timeout_ms={}", timeout.as_millis()),
+                )
+            })??;
         Ok(())
     }
 
@@ -2589,7 +2614,7 @@ where
                 return Err("fast response ledger capacity exhausted".into());
             }
             self.wait_stage = "request_write";
-            tokio::time::timeout_at(deadline, request.write_to(&mut self.stream))
+            tokio::time::timeout_at(deadline, self.write_wire(&request))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(
@@ -15354,6 +15379,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn upload_write_drains_inbound_bytes_without_reordering_frames() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 65536, Duration::from_secs(1));
+        let incoming = PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![0x42; 16384],
+        }
+        .encode();
+        let expected = incoming.clone();
+        let remote = tokio::spawn(async move {
+            peer.write_all(&incoming).await.unwrap();
+            let outgoing = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+            assert!(
+                matches!(outgoing, PeerMessage::Piece { block, .. } if block == vec![0x41; 16384])
+            );
+        });
+        session
+            .write_wire(&PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: vec![0x41; 16384],
+            })
+            .await
+            .unwrap();
+        remote.await.unwrap();
+        assert_eq!(session.receive_buffer, expected);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn blocked_wire_write_has_a_bounded_deadline() {
         let (stream, _peer) = tokio::io::duplex(1);
@@ -15368,7 +15424,14 @@ mod tests {
             result.is_ok(),
             "wire write must time out before an outer task has to abort it"
         );
-        assert!(result.unwrap().is_err());
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(error.to_string().contains("message_id=Some(2)"));
+        assert!(error.to_string().contains("frame_bytes=5"));
+        assert!(error.to_string().contains("timeout_ms=1000"));
     }
 
     #[tokio::test]

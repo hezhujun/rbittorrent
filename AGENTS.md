@@ -1,5 +1,11 @@
 # rbittorrent 协作指南
 
+2026-09-17 peer/uTP 双向阻塞修复：生产 uTP stream 用单一状态 actor 独立推进收包、应用读写和重传，不等待整批 ACK 才交付 DATA。接收 backlog 总字节最多 1 MiB，发送连续重试最多 6 次、30 秒无 ACK 进展退出；应用 drop 后最多 5 秒收尾并释放路由。peer 写入时按原帧顺序保留最多 4 MiB 原始接收字节，不提前应用消息；Request 批次仍有统一截止时间且发送成功后记账。FIN/RESET 严格校验不变。完整验证见 docs/peer-full-duplex-repair-2026-09-17.md；本步尚未部署。
+
+2026-09-17 uTP 零窗口恢复：发送窗口受阻时使用固定 Tokio 截止时间，入站 DATA/STATE 不重置恢复时钟；到期仍先处理排队 RESET。实际成功排队发送或执行恢复/探测后才重建期限，不修改拥塞窗口公式、远端流控和 wire 写时限。
+
+2026-09-17 peer 写阻塞诊断：wire 写超时仅附加 message_id、frame_bytes、timeout_ms，保留 TimedOut 与原期限；uTP ACK/发送窗口等待超时记录连接 ID、窗口、在途包数、待交付队列和序号，不记录 payload。不得将此诊断视为 FIN/RESET 根因修复。
+
 2026-09-17 实时速度平滑：v1/hybrid/v2 的显示采样使用 5 个完整的一秒窗口，权重从旧到新为 1/2/3/4/5，固定除以 15，缺失秒按零；首秒保持初始值；替代历史 2 秒硬移出窗口，避免间歇供数频繁跳零。累计流量、有效 block、整片提交与 checkpoint 记账不变；没有新 payload 最迟 6 秒归零，Stopped/Completed/Failed 快照立即归零。Web 仍在上次请求结束 1 秒后刷新，查询频率不得重置采样或重复计数。验证见 `docs/smoothed-transfer-rates-2026-09-17.md`。
 
 2026-09-16 Tracker/流量/删除：Service 每 5 秒收集已解析公开任务的原始 Tracker 与已验证 TEX，过滤凭据、query/fragment、非公共路径和显式本机/内网 IP，去重原子保存公共库；不得用脱敏 UI URL 反推真实地址，不重启活动任务。Web 显示任务累计流量及 `/api/v1/traffic` 进程 payload 总量，进程计数不从 checkpoint 恢复、不因 Remove 清零。`DELETE ?deleteFiles=true` 仅允许终态任务，默认保留文件；持有路径 reservation 锁校验所有权，按 metainfo 删除 payload/本任务 partial 缓存，拒绝父目录 symlink，仅删除 leaf 链接，只清理空目录，失败保留记录供重试。实现与限制见 `docs/tracker-traffic-removal-2026-09-16.md`。
