@@ -1,5 +1,13 @@
 # rbittorrent 学习路线与当前状态
 
+## 元数据 Tracker 完整遍历（2026-09-18）
+
+- [x] v1/hybrid 未解析任务的 Tracker/peer 队列持久化，单轮到期下轮续接，完整失败后重新遍历。
+- [x] peer 最多 8 路，交替推进 Tracker，重复发现保留进度，超过 4096 项不丢弃。
+- [x] 配置 scope 隔离、重启恢复、端点身份保留与来源缓存回归；完整 1626 passed / 9 ignored，严格 Clippy 通过。
+- [ ] 纯 v2 对齐与 Debian 公网验收；本步不实现长期 Tracker 评分。
+
+
 2026-09-17 metadata 手动 peer：未解析 magnet（resolving_metadata/waiting_for_retry/failed/stopped）的 Details → Peers 可添加地址；规范化去重后写入原始 magnet x.pe，并先持久化 pending store 再更新内存。自动重试逐轮读取最新 source，状态落盘保留新地址；failed/stopped 需 Restart，当前解析不中断。最多 4096 个 x.pe，保持 endpoint 过滤与 private metadata 规则。已解析任务的原有运行态 peer 投递行为不变。定向 task_manager 63 tests、Web add-peer 9 tests 通过。
 
 ## Peer/uTP 双向阻塞修复（2026-09-17）

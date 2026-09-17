@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-18 v1/hybrid magnet 元数据完整遍历：未取得 metadata 时使用 `<hash>.metadata-sweep.sqlite` 保存 Tracker/peer 待尝试与完成记录，记录数不按 peer cache 的 4096 项上限截断。每轮 60 秒、peer 最多 8 路且每项 20 秒，按一批 peer/一个 Tracker 交替推进；Tracker 复用原有单端点预算。只有得到结果才标记完成，轮末取消的在途项下轮重试；全部 Tracker 与 peer 完成后标记周期结束，下一次重试重新遍历。新增 Tracker/显式 peer 保留进度，移除来源时丢弃旧 scope，重复发现不清除 done。数据库 owner-only，I/O 在 blocking pool，无网络事务；保留 Tracker peer 身份约束，旧周期 Tracker 身份不跨周期强制。private 隔离、原始 tier 与公告收尾不变。验证见 docs/metadata-tracker-fallback-2026-09-18.md；仅 v1/hybrid，尚未部署。
+
 2026-09-17 metadata 手动 peer：未解析 magnet（resolving_metadata/waiting_for_retry/failed/stopped）的 Details → Peers 可添加地址；规范化去重后写入原始 magnet x.pe，并先持久化 pending store 再更新内存。自动重试逐轮读取最新 source，状态落盘保留新地址；failed/stopped 需 Restart，当前解析不中断。最多 4096 个 x.pe，保持 endpoint 过滤与 private metadata 规则。已解析任务的原有运行态 peer 投递行为不变。定向 task_manager 63 tests、Web add-peer 9 tests 通过。
 
 2026-09-17 peer/uTP 双向阻塞修复：生产 uTP stream 用单一状态 actor 独立推进收包、应用读写和重传，不等待整批 ACK 才交付 DATA。接收 backlog 总字节最多 1 MiB，发送连续重试最多 6 次、30 秒无 ACK 进展退出；应用 drop 后最多 5 秒收尾并释放路由。peer 写入时按原帧顺序保留最多 4 MiB 原始接收字节，不提前应用消息；Request 批次仍有统一截止时间且发送成功后记账。FIN/RESET 严格校验不变。完整验证见 docs/peer-full-duplex-repair-2026-09-17.md；本步尚未部署。
