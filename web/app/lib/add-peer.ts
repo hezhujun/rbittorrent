@@ -1,3 +1,4 @@
+import type { TorrentDetail } from './torrents';
 import { apiFetch, type Fetcher } from './auth';
 
 export async function addTorrentPeer(
@@ -29,4 +30,10 @@ function readErrorMessage(value: unknown): string | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+export function canAddTorrentPeer(torrent: Pick<TorrentDetail, 'status' | 'protocol' | 'sourceType'>): boolean {
+  return (torrent.status === 'running' && torrent.protocol !== 'v2')
+    || (torrent.protocol === 'unknown' && torrent.sourceType === 'magnet'
+      && ['resolving_metadata', 'waiting_for_retry', 'failed', 'stopped'].includes(torrent.status));
 }

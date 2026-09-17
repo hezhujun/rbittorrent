@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-17 metadata 手动 peer：未解析 magnet（resolving_metadata/waiting_for_retry/failed/stopped）的 Details → Peers 可添加地址；规范化去重后写入原始 magnet x.pe，并先持久化 pending store 再更新内存。自动重试逐轮读取最新 source，状态落盘保留新地址；failed/stopped 需 Restart，当前解析不中断。最多 4096 个 x.pe，保持 endpoint 过滤与 private metadata 规则。已解析任务的原有运行态 peer 投递行为不变。定向 task_manager 63 tests、Web add-peer 9 tests 通过。
+
 2026-09-17 peer/uTP 双向阻塞修复：生产 uTP stream 用单一状态 actor 独立推进收包、应用读写和重传，不等待整批 ACK 才交付 DATA。接收 backlog 总字节最多 1 MiB，发送连续重试最多 6 次、30 秒无 ACK 进展退出；应用 drop 后最多 5 秒收尾并释放路由。peer 写入时按原帧顺序保留最多 4 MiB 原始接收字节，不提前应用消息；Request 批次仍有统一截止时间且发送成功后记账。FIN/RESET 严格校验不变。完整验证见 docs/peer-full-duplex-repair-2026-09-17.md；本步尚未部署。
 
 2026-09-17 uTP 零窗口恢复：发送窗口受阻时使用固定 Tokio 截止时间，入站 DATA/STATE 不重置恢复时钟；到期仍先处理排队 RESET。实际成功排队发送或执行恢复/探测后才重建期限，不修改拥塞窗口公式、远端流控和 wire 写时限。

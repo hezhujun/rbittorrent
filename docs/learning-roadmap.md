@@ -1,5 +1,7 @@
 # rbittorrent 学习路线与当前状态
 
+2026-09-17 metadata 手动 peer：未解析 magnet（resolving_metadata/waiting_for_retry/failed/stopped）的 Details → Peers 可添加地址；规范化去重后写入原始 magnet x.pe，并先持久化 pending store 再更新内存。自动重试逐轮读取最新 source，状态落盘保留新地址；failed/stopped 需 Restart，当前解析不中断。最多 4096 个 x.pe，保持 endpoint 过滤与 private metadata 规则。已解析任务的原有运行态 peer 投递行为不变。定向 task_manager 63 tests、Web add-peer 9 tests 通过。
+
 ## Peer/uTP 双向阻塞修复（2026-09-17）
 
 - [x] 上传期间有界读取、uTP 未获发送 ACK 时继续交付接收数据。

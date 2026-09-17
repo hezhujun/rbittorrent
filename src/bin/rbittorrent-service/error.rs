@@ -262,6 +262,10 @@ impl ApiError {
             TorrentTaskPeerError::InvalidPeerEndpoint(_) => {
                 (StatusCode::BAD_REQUEST, "invalid_peer_endpoint")
             }
+            TorrentTaskPeerError::PersistenceFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "manual_peer_persistence_failed",
+            ),
             TorrentTaskPeerError::PeerQueueClosed => {
                 (StatusCode::SERVICE_UNAVAILABLE, "peer_queue_closed")
             }

@@ -36,7 +36,7 @@ import { RestartAllTorrentsButton } from './restart-all-torrents-button';
 import { RemoveTorrentButton } from './remove-torrent-button';
 import { RestartTorrentButton } from './restart-torrent-button';
 import { updatePendingActionCount } from '../lib/pending-actions';
-import { addTorrentPeer } from '../lib/add-peer';
+import { addTorrentPeer, canAddTorrentPeer } from '../lib/add-peer';
 import { torrentMagnetLink } from '../lib/torrent-magnet-link';
 import { copyText } from '../lib/clipboard';
 
@@ -370,8 +370,7 @@ function TorrentRow({
         <div><dt>Uploaded</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
       </dl>
       <div className="torrent-row__actions">
-        {!['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) && (
-          <button
+        <button
             className="torrent-row__details-button"
             type="button"
             onClick={() => void toggleDetail()}
@@ -379,7 +378,6 @@ function TorrentRow({
           >
             {detail.kind === 'loading' ? 'Loading…' : detail.kind === 'closed' ? 'Details' : 'Close'}
           </button>
-        )}
         {['resolving_metadata', 'waiting_for_retry', 'running'].includes(torrent.status) && (
           <StopTorrentButton
             taskId={torrent.id}
@@ -453,7 +451,8 @@ function TorrentDetailPanel({
   const eta = ['resolving_metadata', 'waiting_for_retry'].includes(torrent.status)
     ? '—'
     : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond));
-  const canAddPeer = torrent.status === 'running' && torrent.protocol !== 'v2';
+  const pendingMetadata = torrent.protocol === 'unknown' && torrent.sourceType === 'magnet';
+  const canAddPeer = canAddTorrentPeer(torrent);
   const peerSubmitDisabled = disabled || peerPending || !canAddPeer || peer.trim() === '';
   const magnetLink = torrentMagnetLink(torrent);
 
@@ -562,6 +561,7 @@ function TorrentDetailPanel({
               {peerPending ? 'Adding…' : 'Add peer'}
             </button>
           </form>
+          {pendingMetadata && <p role="status">Peers are saved for the next metadata attempt. For failed or stopped tasks, click Restart after adding a peer.</p>}
           {peerError && <p className="torrent-peer-form__error" role="alert">{peerError}</p>}
           <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty="No connected peers" />
           <DetailTable

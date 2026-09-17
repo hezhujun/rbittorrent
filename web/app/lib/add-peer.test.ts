@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { addTorrentPeer } from './add-peer';
+import { addTorrentPeer, canAddTorrentPeer } from './add-peer';
 
 describe('addTorrentPeer', () => {
   it('posts a normalized peer endpoint to the encoded task peers endpoint', async () => {
@@ -42,5 +42,20 @@ describe('addTorrentPeer', () => {
     await expect(addTorrentPeer('task', ' ', fetcher)).rejects.toThrow('Peer endpoint is required');
     await expect(addTorrentPeer('', '127.0.0.1:6881', fetcher)).rejects.toThrow('Torrent task id is required');
     expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('manual peer availability', () => {
+  it.each(['resolving_metadata', 'waiting_for_retry', 'failed', 'stopped'] as const)('allows %s magnet metadata tasks', (status) => {
+    expect(canAddTorrentPeer({ status, protocol: 'unknown', sourceType: 'magnet' })).toBe(true);
+  });
+
+  it('preserves restrictions for resolved and non-magnet tasks', () => {
+    expect(canAddTorrentPeer({ status: 'running', protocol: 'v1', sourceType: 'torrent_file' })).toBe(true);
+    expect(canAddTorrentPeer({ status: 'running', protocol: 'v2', sourceType: 'magnet' })).toBe(false);
+    expect(canAddTorrentPeer({ status: 'failed', protocol: 'v1', sourceType: 'magnet' })).toBe(false);
+    expect(canAddTorrentPeer({ status: 'failed', protocol: 'unknown', sourceType: 'http' })).toBe(false);
+    expect(canAddTorrentPeer({ status: 'stopping', protocol: 'unknown', sourceType: 'magnet' })).toBe(false);
   });
 });

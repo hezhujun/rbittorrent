@@ -159,6 +159,7 @@ pub enum TorrentTaskPeerError {
     UnsupportedProtocol,
     InvalidPeerEndpoint(String),
     PeerQueueClosed,
+    PersistenceFailed,
 }
 
 impl std::fmt::Display for TorrentTaskPeerError {
@@ -171,6 +172,7 @@ impl std::fmt::Display for TorrentTaskPeerError {
             }
             Self::InvalidPeerEndpoint(error) => write!(formatter, "invalid peer endpoint: {error}"),
             Self::PeerQueueClosed => formatter.write_str("torrent task peer queue is closed"),
+            Self::PersistenceFailed => formatter.write_str("failed to persist manual peer"),
         }
     }
 }
@@ -1263,8 +1265,15 @@ impl TorrentTaskManager {
             let mut attempt = 1_u32;
             let mut shutdown_open = true;
             loop {
+                let source = {
+                    let tasks = manager.tasks.lock().await;
+                    let Some(entry) = tasks.get(&pending_id) else {
+                        return;
+                    };
+                    entry.source.clone().unwrap_or_else(|| source.clone())
+                };
                 let worker_future =
-                    worker.clone()(manager.clone(), source.clone(), worker_shutdown.clone());
+                    worker.clone()(manager.clone(), source, worker_shutdown.clone());
                 tokio::pin!(worker_future);
                 let result = loop {
                     tokio::select! {
@@ -1325,6 +1334,7 @@ impl TorrentTaskManager {
                             }
                             if let Some(store) = &manager.pending_store {
                                 let mut saved = saved_task.clone();
+                                saved.source = entry.source.clone().unwrap_or(saved.source);
                                 saved.state = SavedPendingTaskStatus::WaitingForRetry {
                                     attempt,
                                     next_retry_at,
@@ -1369,6 +1379,7 @@ impl TorrentTaskManager {
                         }
                         if let Some(store) = &manager.pending_store {
                             let mut saved = saved_task.clone();
+                            saved.source = entry.source.clone().unwrap_or(saved.source);
                             saved.state = SavedPendingTaskStatus::ResolvingMetadata;
                             if let Err(persist_error) = store.upsert(saved).await {
                                 entry.status = TorrentTaskStatus::Failed {
@@ -1395,6 +1406,7 @@ impl TorrentTaskManager {
                         }
                         if let Some(store) = &manager.pending_store {
                             let mut saved = saved_task.clone();
+                            saved.source = entry.source.clone().unwrap_or(saved.source);
                             saved.state = SavedPendingTaskStatus::Failed {
                                 error: error.clone(),
                             };
@@ -2023,6 +2035,66 @@ impl TorrentTaskManager {
         let sender = {
             let mut tasks = self.tasks.lock().await;
             let entry = tasks.get_mut(id).ok_or(TorrentTaskPeerError::NotFound)?;
+            if matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
+                && entry.source_type == TorrentTaskSourceType::Magnet
+            {
+                let state = match &entry.status {
+                    TorrentTaskStatus::ResolvingMetadata => {
+                        SavedPendingTaskStatus::ResolvingMetadata
+                    }
+                    TorrentTaskStatus::WaitingForRetry {
+                        attempt,
+                        next_retry_at,
+                        last_error,
+                    } => SavedPendingTaskStatus::WaitingForRetry {
+                        attempt: *attempt,
+                        next_retry_at: *next_retry_at,
+                        last_error: last_error.clone(),
+                    },
+                    TorrentTaskStatus::Failed { error } => SavedPendingTaskStatus::Failed {
+                        error: error.clone(),
+                    },
+                    TorrentTaskStatus::Stopped => SavedPendingTaskStatus::Stopped,
+                    _ => return Err(TorrentTaskPeerError::NotRunning),
+                };
+                let mut saved = saved_pending_task(entry, id, state)
+                    .ok_or(TorrentTaskPeerError::UnsupportedProtocol)?;
+                let mut source = Url::parse(&saved.source)
+                    .map_err(|_| TorrentTaskPeerError::UnsupportedProtocol)?;
+                let peers = source
+                    .query_pairs()
+                    .filter(|(key, _)| key == "x.pe")
+                    .map(|(_, value)| value.into_owned())
+                    .collect::<Vec<_>>();
+                if peers.iter().any(|value| {
+                    parse_manual_peer_endpoint(value)
+                        .is_ok_and(|existing| format_peer_endpoint(&existing) == endpoint)
+                }) {
+                    return Ok(());
+                }
+                if peers.len() >= 4096 {
+                    return Err(TorrentTaskPeerError::InvalidPeerEndpoint(
+                        "manual peer limit reached".into(),
+                    ));
+                }
+                source.query_pairs_mut().append_pair("x.pe", &endpoint);
+                saved.source = source.into();
+                if let Some(store) = &self.pending_store {
+                    store
+                        .upsert(saved.clone())
+                        .await
+                        .map_err(|_| TorrentTaskPeerError::PersistenceFailed)?;
+                }
+                entry.source = Some(saved.source);
+                entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
+                    observed_at: unix_timestamp_now(),
+                    source: TorrentPeerDiagnosticSource::Manual,
+                    endpoint,
+                    status: TorrentPeerDiagnosticStatus::Queued,
+                    message: "manual peer saved for the next metadata attempt; restart stopped or failed tasks to use it".into(),
+                });
+                return Ok(());
+            }
             if entry.status != TorrentTaskStatus::Running {
                 return Err(TorrentTaskPeerError::NotRunning);
             }
@@ -3057,6 +3129,61 @@ mod tests {
         assert_eq!(snapshot.status, TorrentPeerDiagnosticStatus::Failed);
         assert_eq!(snapshot.endpoint, "127.0.0.1:6881");
         assert_eq!(snapshot.message, "connection refused");
+    }
+
+    #[tokio::test]
+    async fn pending_manual_peer_survives_restore_and_deduplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let source = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let (id, name, source_type) = pending_source_identity(&source).unwrap();
+        manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .upsert(SavedPendingTask {
+                id: id.clone(),
+                name,
+                source: source.clone(),
+                source_type,
+                is_v2: None,
+                created_at: 1,
+                state: SavedPendingTaskStatus::Failed {
+                    error: "metadata unavailable".into(),
+                },
+            })
+            .await
+            .unwrap();
+        manager.restore_pending_tasks().await.unwrap();
+        manager
+            .add_manual_peer(&id, "peer.example:6881")
+            .await
+            .unwrap();
+        manager
+            .add_manual_peer(&id, "peer.example:6881")
+            .await
+            .unwrap();
+        let restored = TorrentTaskManager::with_pending_task_store(directory.path());
+        restored.restore_pending_tasks().await.unwrap();
+        let tasks = restored.tasks.lock().await;
+        let saved_source = tasks[&id].source.as_ref().unwrap();
+        let magnet = Url::parse(saved_source).unwrap();
+        assert_eq!(
+            magnet
+                .query_pairs()
+                .filter(|(key, _)| key == "x.pe")
+                .count(),
+            1
+        );
+        assert!(
+            magnet
+                .query_pairs()
+                .any(|(key, value)| key == "x.pe" && value == "peer.example:6881")
+        );
+        assert!(matches!(
+            tasks[&id].status,
+            TorrentTaskStatus::Failed { .. }
+        ));
     }
 
     #[tokio::test]
@@ -4758,10 +4885,18 @@ mod tests {
         manager
             .add_pending_with(id.clone(), name, source_type, None, source, None, {
                 let attempts = Arc::clone(&attempts);
-                move |_, _, _| {
+                move |_, source, _| {
                     let attempts = Arc::clone(&attempts);
                     async move {
-                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                            assert!(
+                                Url::parse(&source)
+                                    .unwrap()
+                                    .query_pairs()
+                                    .any(|(key, value)| key == "x.pe"
+                                        && value == "peer.example:6881")
+                            );
+                        }
                         Err("early eof".to_owned())
                     }
                 }
@@ -4778,6 +4913,10 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+        manager
+            .add_manual_peer(&id, "peer.example:6881")
+            .await
+            .unwrap();
         tokio::time::advance(std::time::Duration::from_secs(15)).await;
         loop {
             if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2
