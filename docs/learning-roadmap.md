@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## Web 首次访问优化（2026-09-19）
+
+- [x] 补齐生产 API 代理，并实测 GET、带认证头及 Cookie、POST 401、上传与 4 MiB 超限拒绝。
+- [x] Debian Web 使用预编译产物与 NODE_ENV=production；下载服务 PID 不变。
+- [x] 126 Web 单测、生产集成测试、lint/typecheck/build 通过。
+- [ ] 浏览器冷缓存首次可交互时间定量复测。
+
+详见 [生产启动验收](web-production-startup-2026-09-19.md)。
+
 2026-09-19 部署更新：`5d2a1da` 已部署 Debian，API/Web 与 LAN 健康检查通过；登录后流量增长及公网供数观察仍待验证。停机异常与恢复过程见 [部署记录](deployment-priority-traffic-2026-09-19.md)。
 
 ## Web 本次服务运行流量（2026-09-19）

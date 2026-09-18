@@ -1,0 +1,66 @@
+// Run after npm run build, with loopback port 3000 free.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+
+test('production serves compiled pages and preserves API requests and auth responses', async () => {
+  const requests = [];
+  const api = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push({ url: req.url, method: req.method, authorization: req.headers.authorization, body });
+    if (req.url === '/api/v1/auth/login') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid credentials' }));
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'fixture=ok; HttpOnly; SameSite=Strict' });
+      res.end(JSON.stringify({ enabled: true }));
+    }
+  });
+  let child;
+  let exit;
+  try {
+    api.listen(3000, '127.0.0.1');
+    await once(api, 'listening');
+    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', '5188'], {
+      cwd: new URL('..', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    exit = once(child, 'exit');
+    let logs = '';
+    child.stdout.on('data', (chunk) => { logs += chunk; });
+    child.stderr.on('data', (chunk) => { logs += chunk; });
+    const base = 'http://127.0.0.1:5188';
+    let page;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (child.exitCode !== null) throw new Error(logs);
+      try { page = await fetch(base, { signal: AbortSignal.timeout(1000) }); break; } catch { await delay(100); }
+    }
+    assert.equal(page?.status, 200, logs);
+    const html = await page.text();
+    assert.match(html, /Checking access/);
+    assert.doesNotMatch(html, /vite-rsc\/entry-browser|\/@vite\/client/);
+    const status = await fetch(base+'/api/v1/auth/status?fixture=1', { headers: { authorization: 'Bearer fixture' } });
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), { enabled: true });
+    assert.match(status.headers.get('set-cookie'), /fixture=ok/);
+    assert.deepEqual(requests.at(-1), { url:'/api/v1/auth/status?fixture=1', method:'GET', authorization:'Bearer fixture', body:'' });
+    const denied = await fetch(base+'/api/v1/auth/login', { method:'POST', headers:{'content-type':'application/json'}, body:'{"password":"fixture"}' });
+    assert.equal(denied.status, 401, logs);
+    assert.deepEqual(await denied.json(), { error:'Invalid credentials' });
+    assert.equal(requests.at(-1).body, '{"password":"fixture"}');
+    assert.equal(requests.at(-1).method, 'POST');
+    const upload = await fetch(base+'/api/v1/torrents/upload', { method:'POST', body: new Uint8Array([0, 255, 1, 2]) });
+    assert.equal(upload.status, 200);
+    const count = requests.length;
+    const oversized = await fetch(base+'/api/v1/torrents/upload', { method:'POST', body: new Uint8Array(4 * 1024 * 1024 + 1) });
+    assert.equal(oversized.status, 413);
+    assert.equal(requests.length, count);
+  } finally {
+    if (child && child.exitCode === null) { child.kill('SIGTERM'); await exit; }
+    api.closeAllConnections();
+    await new Promise((resolve) => api.close(resolve));
+  }
+});

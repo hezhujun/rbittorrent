@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 Web 首次访问：Debian Web 已从 `vinext dev` 切换为 `vinext build` 产物 + `vinext start`、NODE_ENV=production。升级 Web 必须先构建并同步 dist，不能仅复制 app。生产 `/api/[...path]` 固定转发 loopback API，4 MiB 请求体上限与上传接口一致，保留认证头/Cookie/状态码，不缓存认证与 API 响应。使用 `npm run test:production` 在本地空闲 3000/5188 端口验证生产页面、GET/POST、401 与超限拒绝；126 Web 单测与 lint/typecheck/build 通过。切换未重启下载服务；完整浏览器首次交互耗时尚未测定，见 `docs/web-production-startup-2026-09-19.md`。
+
 2026-09-19 部署：peer 优先级完整遍历及 Web 运行期流量提交 `5d2a1da` 已部署 Debian，运行 SHA-256 `3fe402c2643f13fb89404a51e9fbee8979ae11ee6bdcc7568b0eba8dc91940be`。API/Web active、LAN HTTP 200、停止记录不变、DEBUG 保留。首次旧进程 FD 耗尽导致停机超时强杀，重启后正常切换；不能宣称该故障已修复或公网供数改善。登录后流量增长尚未验收。详见 `docs/deployment-priority-traffic-2026-09-19.md`，替代下列本步“尚未部署”快照。
 
 2026-09-19 Web 运行期流量：任务列表上方以独立“本次服务运行”统计区展示总下载量和总上传量，复用 `/api/v1/traffic` 每次请求完成后间隔 1 秒刷新；不汇总任务历史 checkpoint。删除任务不清零、服务重启清零，仅统计文件 payload；获取失败保留最后快照并标记，首次失败不伪造零值。Web 126 tests、lint/typecheck/build 通过，尚未部署。
