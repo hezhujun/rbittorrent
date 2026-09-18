@@ -117,6 +117,33 @@ describe('fetchTorrents', () => {
 });
 
 describe('fetchTorrent', () => {
+  it.each(['resolving_metadata', 'waiting_for_retry', 'failed', 'stopped'] as const)(
+    'loads %s metadata details without a resolved download path', async (status) => {
+      const detail = {
+        ...runningTorrent, status, startedAt: 1_700_000_000,
+        downloadPath: null, sourceType: 'magnet', protocol: 'unknown',
+        pieceSize: 0, fileCount: 0, private: false,
+        totalBytes: 0, downloadedBytes: 0, uploadedBytes: 0, leftBytes: 0,
+        verifiedPieces: 0, selectedPieces: 0, connectedPeers: 0,
+        trackers: [], peers: [], peerDiagnostics: [], files: [],
+        ...(status === 'failed' ? { error: 'metadata peers exhausted' } : {}),
+      };
+      const fetcher = vi.fn().mockResolvedValue(Response.json(detail));
+      await expect(fetchTorrent('pending-task', fetcher)).resolves.toEqual(detail);
+    },
+  );
+
+  it.each([undefined, '', 123])('rejects invalid downloadPath %s', async (downloadPath) => {
+    const detail = {
+      ...runningTorrent, startedAt: 1_700_000_000, downloadPath,
+      sourceType: 'magnet', protocol: 'unknown', pieceSize: 0,
+      fileCount: 0, private: false, trackers: [], peers: [],
+      peerDiagnostics: [], files: [],
+    };
+    const fetcher = vi.fn().mockResolvedValue(Response.json(detail));
+    await expect(fetchTorrent('task', fetcher)).rejects.toThrow('Invalid torrent detail response');
+  });
+
   it('loads one validated task using an encoded id', async () => {
     const detail = {
       ...runningTorrent,

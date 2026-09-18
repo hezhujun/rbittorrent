@@ -519,7 +519,7 @@ function TorrentDetailPanel({
       <div><dt>Started</dt><dd>{new Date(torrent.startedAt * 1_000).toLocaleString()}</dd></div>
       <div><dt>Source type</dt><dd>{formatSourceType(torrent.sourceType)}</dd></div>
       <div><dt>Verified pieces</dt><dd>{torrent.verifiedPieces} / {torrent.selectedPieces}</dd></div>
-      <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath}</dd></div>
+      <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath ?? 'Metadata is not available'}</dd></div>
       </dl>}
       {tab === 'trackers' && (
         <>

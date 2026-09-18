@@ -31,7 +31,7 @@ export type TorrentSummary = {
 
 export type TorrentDetail = TorrentSummary & {
   startedAt: number;
-  downloadPath: string;
+  downloadPath: string | null;
   sourceType: 'magnet' | 'http' | 'torrent_file' | 'unknown';
   pieceSize: number;
   fileCount: number;
@@ -352,8 +352,8 @@ function isTorrentDetail(value: unknown): value is TorrentDetail {
   return (
     Number.isSafeInteger(detail.startedAt) &&
     (detail.startedAt as number) >= 0 &&
-    typeof detail.downloadPath === 'string' &&
-    detail.downloadPath.length > 0 &&
+    (detail.downloadPath === null ||
+      (typeof detail.downloadPath === 'string' && detail.downloadPath.length > 0)) &&
     ['magnet', 'http', 'torrent_file', 'unknown'].includes(detail.sourceType as string) &&
     isNonNegativeNumber(detail.pieceSize) &&
     Number.isSafeInteger(detail.fileCount) &&
