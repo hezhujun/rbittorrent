@@ -1,6 +1,7 @@
 pub mod block;
 pub(crate) mod candidates;
 pub mod download;
+pub(crate) mod durable_candidates;
 pub mod extension;
 pub mod fast;
 pub mod handshake;

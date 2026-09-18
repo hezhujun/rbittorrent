@@ -259,7 +259,12 @@ button,a { font:inherit; }
   .status-card__meta { grid-column:1/-1; }
 }
 
-.runtime-traffic { margin: 18px 0; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+.runtime-traffic { margin: 18px 0; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: #fff; font-variant-numeric: tabular-nums; }
+.runtime-traffic__heading h2 { margin: 0; font-size: 16px; }
+.runtime-traffic__heading p,.runtime-traffic__status { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+.runtime-traffic__totals { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin: 20px 0; }
+.runtime-traffic__totals dt { color: var(--muted); font-size: 13px; }
+.runtime-traffic__totals dd { margin: 6px 0 0; font-size: clamp(20px,3vw,28px); font-weight: 600; overflow-wrap: anywhere; }
 .torrent-row__rates { display: grid; grid-template-columns: repeat(3, minmax(70px, 1fr)); gap: 12px 16px; }
 .torrent-row__action--remove > div { display: grid; gap: 8px; max-width: 220px; font-size: 14px; }
 .torrent-row__action--remove label { display: flex; align-items: start; gap: 6px; }

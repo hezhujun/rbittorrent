@@ -26,10 +26,26 @@ export function RuntimeTraffic() {
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer); };
   }, []);
   return (
-    <p className="runtime-traffic">
-      Since service start · Downloaded {totals ? formatBytes(totals.downloadedBytes) : '—'}
-      {' · '}Uploaded {totals ? formatBytes(totals.uploadedBytes) : '—'}
-      {offline && ' · Offline (last snapshot)'}
-    </p>
+    <section className="runtime-traffic" aria-label="本次服务运行流量">
+      <div className="runtime-traffic__heading">
+        <h2>本次服务运行</h2>
+        <p>所有任务累计 · 包含已移除任务 · 服务重启后清零</p>
+      </div>
+      <dl className="runtime-traffic__totals">
+        <div>
+          <dt>总下载量</dt>
+          <dd>{totals ? formatBytes(totals.downloadedBytes) : '—'}</dd>
+        </div>
+        <div>
+          <dt>总上传量</dt>
+          <dd>{totals ? formatBytes(totals.uploadedBytes) : '—'}</dd>
+        </div>
+      </dl>
+      <p className="runtime-traffic__status" role="status">
+        {offline
+          ? (totals ? '连接中断，显示上次统计' : '暂时无法获取流量统计')
+          : (totals ? '每秒刷新 · 仅统计文件数据，不含协议开销' : '正在获取流量统计…')}
+      </p>
+    </section>
   );
 }

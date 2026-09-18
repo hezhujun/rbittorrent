@@ -497,6 +497,22 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
         ))?,
     )
     .await?;
+    let priority_cache = files.load_peers(magnet.info_hash).await?;
+    let suppliers = priority_cache
+        .into_iter()
+        .filter(|p| p.last_verified_at.is_some())
+        .map(|p| (p.peer.ip, p.peer.port))
+        .collect();
+    store
+        .configure_priorities(
+            magnet
+                .peers
+                .iter()
+                .map(|p| (p.host.clone(), p.port))
+                .collect(),
+            suppliers,
+        )
+        .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut announce: Option<MagnetTrackerAnnounce> = None;
     loop {
@@ -561,6 +577,7 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                     }
                     Ok(raw_info) => {
                         let metainfo = magnet.metainfo_from_metadata(&raw_info)?;
+                        store.supplied(id).await?;
                         let source = if origin.is_some() || metainfo.private {
                             PeerSource::Tracker
                         } else if magnet

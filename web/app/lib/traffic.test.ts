@@ -13,4 +13,17 @@ describe('runtime traffic', () => {
         .rejects.toThrow('Invalid traffic counters');
     }
   });
+  it('uses each process snapshot directly, including zero after a service restart', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ downloadedBytes: 4096, uploadedBytes: 2048 }))
+      .mockResolvedValueOnce(Response.json({ downloadedBytes: 0, uploadedBytes: 0 }));
+    expect(await fetchTraffic(undefined, fetcher)).toEqual({ downloadedBytes: 4096, uploadedBytes: 2048 });
+    expect(await fetchTraffic(undefined, fetcher)).toEqual({ downloadedBytes: 0, uploadedBytes: 0 });
+  });
+  it('forwards cancellation and reports an unavailable service', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
+    await expect(fetchTraffic(controller.signal, fetcher)).rejects.toThrow('Traffic unavailable');
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/traffic', { signal: controller.signal });
+  });
 });

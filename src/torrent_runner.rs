@@ -307,6 +307,7 @@ pub struct PreparedV2Torrent {
     pub started_trackers: HashSet<String>,
     pub bootstrap_tracker: Option<(String, TrackerResponse)>,
     pub magnet_tracker_bootstrap: bool,
+    pub static_peer_endpoints: HashSet<(String, u16)>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -627,27 +628,87 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     );
     let mut peers = std::mem::take(&mut prepared.initial_peers);
     let private = prepared.file_manager.metainfo.private;
+    let queue_path = prepared
+        .file_manager
+        .file()
+        .download_directory
+        .join(".rbittorrent")
+        .join(format!(
+            "{}.download-sweep.sqlite",
+            hex::encode(prepared.file_manager.file().info_hash)
+        ));
+    peers.sort_by_key(|p| {
+        !prepared
+            .static_peer_endpoints
+            .contains(&(p.ip.clone(), p.port))
+    });
     let magnet_tracker_bootstrap = prepared.magnet_tracker_bootstrap;
     if private {
         peers.clear();
     }
-    let concurrently_feed_initial_peer = !private
-        && !super_seed
-        && magnet_tracker_bootstrap
-        && prepared.bootstrap_tracker.is_none()
-        && !peers.is_empty();
-    let immediate_peer = concurrently_feed_initial_peer
-        .then(|| peers.first().cloned())
-        .flatten();
+    let concurrently_feed_initial_peer =
+        !private && !super_seed && magnet_tracker_bootstrap && prepared.bootstrap_tracker.is_none();
+    let mut immediate_peer = None;
+    let mut immediate_lease = Arc::new(crate::peer::candidates::PeerAttempt::default());
+    let queue = async {
+        let mut candidates =
+            crate::peer::durable_candidates::DurableCandidates::open(queue_path, private, 4096)
+                .await?;
+        candidates
+            .configure_static(prepared.static_peer_endpoints.clone())
+            .await?;
+        candidates
+            .insert_batch(
+                peers
+                    .iter()
+                    .cloned()
+                    .map(|peer| {
+                        let fixed = prepared
+                            .static_peer_endpoints
+                            .contains(&(peer.ip.clone(), peer.port));
+                        (peer, false, fixed)
+                    })
+                    .collect(),
+                tokio::time::Instant::now(),
+            )
+            .await?;
+        if concurrently_feed_initial_peer
+            && let Some((peer, lease)) = candidates.take_ready(tokio::time::Instant::now()).await?
+        {
+            immediate_peer = Some(peer);
+            immediate_lease = lease;
+        }
+        Ok::<_, String>(candidates)
+    }
+    .await;
+    let mut candidates = match queue {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            let stats = TrackerTransferStats {
+                uploaded: prepared.file_manager.uploaded,
+                downloaded: prepared.file_manager.downloaded,
+                left: prepared.file_manager.left,
+            };
+            announce_v2_stopped_bounded(
+                tracker,
+                &mut prepared.tracker_tiers,
+                &mut started_trackers,
+                tracker_source_ips,
+                &request,
+                stats,
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
     let immediate_peer_record = immediate_peer.clone();
-    let immediate_lease = Arc::new(crate::peer::candidates::PeerAttempt::default());
     let mut immediate_outbound_failures = Vec::new();
     let mut immediate_feed_error = None;
     let local_dht_port = (!private)
         .then(|| dht_runtime.map(|runtime| runtime.local_address().port()))
         .flatten();
     let (ready_sender, ready_receiver) = tokio::sync::mpsc::channel(20);
-    let webtorrent_forwarder = if private {
+    let mut webtorrent_forwarder = if private {
         None
     } else {
         tracker
@@ -1060,6 +1121,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         if scheduler_result.is_none() {
             let _ = scheduler.as_mut().await;
         }
+        if let Some(forwarder) = webtorrent_forwarder.take() {
+            forwarder.abort();
+            let _ = forwarder.await;
+        }
         announce_v2_stopped_bounded(
             tracker,
             &mut prepared.tracker_tiers,
@@ -1081,6 +1146,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         if scheduler_result.is_none() {
             let _ = scheduler.as_mut().await;
         }
+        if let Some(forwarder) = webtorrent_forwarder.take() {
+            forwarder.abort();
+            let _ = forwarder.await;
+        }
         announce_v2_stopped_bounded(
             tracker,
             &mut prepared.tracker_tiers,
@@ -1099,6 +1168,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             if scheduler_result.is_none() {
                 let _ = scheduler.as_mut().await;
             }
+            if let Some(forwarder) = webtorrent_forwarder.take() {
+                forwarder.abort();
+                let _ = forwarder.await;
+            }
             announce_v2_stopped_bounded(
                 tracker,
                 &mut prepared.tracker_tiers,
@@ -1111,18 +1184,6 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             return Err(std::io::Error::other(error).into());
         }
     };
-    let mut candidates = crate::peer::candidates::PeerCandidatePool::new(4096);
-    for peer in peers {
-        candidates.insert(peer, tokio::time::Instant::now());
-    }
-    if let Some(peer) = immediate_peer_record {
-        candidates.hold_existing(
-            peer,
-            Arc::clone(&immediate_lease),
-            tokio::time::Instant::now(),
-        );
-    }
-    drop(immediate_lease);
     let mut outbound_failures = immediate_outbound_failures;
     let tex_trackers = started_trackers.iter().cloned().collect::<Vec<_>>();
     shared
@@ -1148,9 +1209,32 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             return Err(std::io::Error::other(error).into());
         }
     }
+    let mut connections = tokio::task::JoinSet::new();
     let feed_sessions = async {
+        if let Some(peer) = &immediate_peer_record {
+            candidates.connected(peer);
+        }
+        for failure in &outbound_failures {
+            candidates
+                .failed(&failure.peer, tokio::time::Instant::now(), None)
+                .await?;
+        }
+        candidates
+            .insert_batch(
+                peers
+                    .into_iter()
+                    .map(|peer| {
+                        let fixed = prepared
+                            .static_peer_endpoints
+                            .contains(&(peer.ip.clone(), peer.port));
+                        (peer, false, fixed)
+                    })
+                    .collect(),
+                tokio::time::Instant::now(),
+            )
+            .await?;
+        drop(immediate_lease);
         let mut attempted_tex_trackers = HashSet::new();
-        let mut connections = tokio::task::JoinSet::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(20));
         let mut wake = tokio::time::interval(Duration::from_secs(1));
         wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1163,12 +1247,16 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             if download_complete {
                 break;
             }
-            candidates.reap(tokio::time::Instant::now());
-            while connections.len() < 16 && candidates.has_ready(tokio::time::Instant::now()) {
+            candidates.reap(tokio::time::Instant::now()).await?;
+            while connections.len() < 16
+                && candidates.has_ready(tokio::time::Instant::now()).await?
+            {
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
                     break;
                 };
-                let Some((peer, lease)) = candidates.take_ready(tokio::time::Instant::now()) else {
+                let Some((peer, lease)) =
+                    candidates.take_ready(tokio::time::Instant::now()).await?
+                else {
                     break;
                 };
                 let connector = connector.clone();
@@ -1225,20 +1313,25 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 tokio::select! {
                     _ = wake.tick() => {}
                     Some(batch) = pex_receiver.recv(), if !private => {
-                        for peer in batch { candidates.insert(peer, tokio::time::Instant::now()); }
+                        candidates.insert_batch(batch.into_iter().map(|p| (p,false,false)).collect(), tokio::time::Instant::now()).await?;
                     }
                     _ = active_session_count.changed() => {}
                     result = connections.join_next(), if !connections.is_empty() => {
                         if let Some(result) = result {
                             match result {
-                                Ok((_, Ok(()))) => {},
+                                Ok((peer, Ok(()))) => { candidates.connected(&peer); },
                                 Ok((peer, Err(error))) => {
-                                    candidates.failed(&peer, tokio::time::Instant::now());
+                                    candidates.failed(&peer, tokio::time::Instant::now(), None).await?;
                                     if outbound_failures.len() < 4096 {
                                         outbound_failures.push(OutboundPeerFailure { peer, error });
                                     }
                                 }
-                                Err(error) => tracing::warn!(%error, "v2 connection task failed"),
+                                Err(error) => {
+                                    tracing::warn!(%error, "v2 connection task failed");
+                                    connections.abort_all();
+                                    while connections.join_next().await.is_some() {}
+                                    candidates.cancel_connecting();
+                                },
                             }
                         }
                     }
@@ -1485,13 +1578,24 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 })
                 .await
                 .map_err(|_| "private v2 sessions did not leave the old tracker scope")??;
-                candidates.retain(|_| false);
+                candidates.restrict(Some(HashSet::new())).await?;
             }
             // A failed/empty refresh within the same tracker scope must not
             // erase retry candidates. Only a scope switch retires the old pool.
-            for peer in refill {
-                candidates.insert(peer, tokio::time::Instant::now());
-            }
+            candidates
+                .insert_batch(
+                    refill
+                        .into_iter()
+                        .map(|peer| {
+                            let fixed = prepared
+                                .static_peer_endpoints
+                                .contains(&(peer.ip.clone(), peer.port));
+                            (peer, false, fixed)
+                        })
+                        .collect(),
+                    tokio::time::Instant::now(),
+                )
+                .await?;
         }
         Ok::<_, Box<dyn Error>>((selected_tracker, outbound_failures))
     };
@@ -1517,7 +1621,26 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         }
     };
     let (feed_result, session_results) = tokio::join!(feed_with_shutdown, finish_scheduler);
-    if let Some(forwarder) = webtorrent_forwarder {
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    let queue_result = async {
+        candidates.cancel_connecting();
+        pex_receiver.close();
+        while let Some(batch) = pex_receiver.recv().await {
+            if !private {
+                candidates
+                    .insert_batch(
+                        batch.into_iter().map(|peer| (peer, false, false)).collect(),
+                        tokio::time::Instant::now(),
+                    )
+                    .await?;
+            }
+        }
+        candidates.reap(tokio::time::Instant::now()).await
+    }
+    .await;
+    let feed_result = feed_result.and_then(|result| queue_result.map(|()| result));
+    if let Some(forwarder) = webtorrent_forwarder.take() {
         forwarder.abort();
         let _ = forwarder.await;
     }
@@ -1735,6 +1858,7 @@ pub async fn prepare_v2_torrent_file(
         initial_peers: Vec::new(),
         started_trackers: HashSet::new(),
         bootstrap_tracker: None,
+        static_peer_endpoints: HashSet::new(),
         magnet_tracker_bootstrap: false,
     })
 }
@@ -2093,6 +2217,15 @@ async fn prepare_v2_magnet_with_connector_inner<C: TrackerHttpClient>(
         // separately and remains the sole peer-discovery input.
         candidates.clear();
     }
+    let static_peer_endpoints = if metainfo.private {
+        HashSet::new()
+    } else {
+        magnet
+            .peers
+            .iter()
+            .map(|p| (p.host.clone(), p.port))
+            .collect()
+    };
     let mut file_manager = V2FileManager::new(V2FileItem::new(
         metainfo,
         magnet.info_hash,
@@ -2110,6 +2243,7 @@ async fn prepare_v2_magnet_with_connector_inner<C: TrackerHttpClient>(
         initial_peers: candidates,
         started_trackers,
         bootstrap_tracker,
+        static_peer_endpoints,
         magnet_tracker_bootstrap: true,
     })
 }
@@ -3261,7 +3395,7 @@ async fn prepare_torrent_with_discovery(
         shared_dht_runtime = None;
         static_peers.clear();
     }
-    let cached_peer_candidates = if decentralized_discovery && !source.starts_with("magnet:") {
+    let mut cached_peer_candidates = if decentralized_discovery && !source.starts_with("magnet:") {
         match runtime_data_manager.load_peers(info_hash).await {
             Ok(peers) => peers
                 .into_iter()
@@ -3312,6 +3446,20 @@ async fn prepare_torrent_with_discovery(
                 .into_iter()
                 .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
         );
+    }
+
+    if decentralized_discovery && source.starts_with("magnet:") {
+        let explicit = crate::magnet::MagnetLink::parse(&source)?.peer_candidates(&[]);
+        let endpoints: HashSet<_> = explicit.iter().map(|p| (p.ip.clone(), p.port)).collect();
+        cached_peer_candidates.extend(
+            static_peers
+                .drain(..)
+                .filter(|p| !endpoints.contains(&(p.ip.clone(), p.port))),
+        );
+        static_peers = explicit;
+    } else if decentralized_discovery {
+        // Bootstrap DHT hints are ordinary candidates, never permanent static peers.
+        cached_peer_candidates.append(&mut static_peers);
     }
 
     let mut file = create_file_item(
@@ -3620,6 +3768,7 @@ pub async fn run_torrent_task(
             let result = run_bep03_lifecycle(
                 input.runtime_data_manager,
                 input.outbound_connector,
+                input.static_peers,
                 &input.tracker,
                 &TokioTrackerSleeper,
                 input.tracker_tiers,
@@ -4062,7 +4211,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(prepared.input.tracker_tiers, [vec![tracker.to_owned()]]);
-        assert_eq!(prepared.input.static_peers[0].peer_id, None);
+        assert!(prepared.input.static_peers.is_empty());
         let Some(TrackerResponse::Success(response)) = &prepared.input.bootstrap_response else {
             panic!("cached peers should enter the tracker lifecycle immediately")
         };
@@ -6658,6 +6807,7 @@ mod tests {
             initial_peers: Vec::new(),
             started_trackers: HashSet::new(),
             bootstrap_tracker: None,
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: false,
         };
         let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
@@ -6792,6 +6942,7 @@ mod tests {
             initial_peers: Vec::new(),
             started_trackers: HashSet::new(),
             bootstrap_tracker: None,
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: true,
         };
 
@@ -7048,6 +7199,7 @@ mod tests {
                 .collect(),
             started_trackers: HashSet::new(),
             bootstrap_tracker: None,
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: true,
         };
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -7161,6 +7313,7 @@ mod tests {
                     ..Default::default()
                 }),
             )),
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: false,
         };
         let tracker_urls = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7376,6 +7529,7 @@ mod tests {
                     ..Default::default()
                 }),
             )),
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: false,
         };
 
@@ -7498,6 +7652,7 @@ mod tests {
             }],
             started_trackers: HashSet::new(),
             bootstrap_tracker: None,
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: false,
         };
         let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -7651,6 +7806,13 @@ mod tests {
                     PeerMessage::Have { piece_index }
                 );
                 barrier.wait().await;
+                // Drain pending Have messages before closing. Closing with unread
+                // TCP data sends RESET and tests teardown timing, not scheduling.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while PeerMessage::read_from(&mut stream, 1024).await.is_ok() {}
+                })
+                .await
+                .expect("completed sessions should close cleanly");
                 piece_index
             }));
         }
@@ -7673,6 +7835,7 @@ mod tests {
             initial_peers: Vec::new(),
             started_trackers: HashSet::new(),
             bootstrap_tracker: None,
+            static_peer_endpoints: HashSet::new(),
             magnet_tracker_bootstrap: false,
         };
 
@@ -7702,6 +7865,11 @@ mod tests {
         }
         assert!(requested == vec![0, 1] || requested == vec![1, 0]);
         assert_eq!(result.file_manager.left, 0);
+        assert!(
+            result.outbound_failures.is_empty(),
+            "unexpected peer failures: {:?}",
+            result.outbound_failures
+        );
         assert_eq!(
             result
                 .peer_stats

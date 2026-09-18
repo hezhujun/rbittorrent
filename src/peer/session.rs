@@ -1485,13 +1485,15 @@ where
         }
     }
 
-    fn finish_peer_attempt(&self, neutral: bool) {
+    async fn finish_peer_attempt(&mut self, neutral: bool) -> Result<(), String> {
         if let Some(attempt) = &self.endpoint_lease {
             attempt.finish(
                 self.accepted_payload_bytes > 0 && !self.invalid_piece,
                 neutral,
             );
+            attempt.persist().await?;
         }
+        Ok(())
     }
 
     pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
@@ -6260,7 +6262,8 @@ where
                         || shared.lock().await.file_manager.left == 0
                         || tracker_generation.as_ref().is_some_and(|generation| Some(*generation.borrow()) != session_generation)
                         || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
-                    session.finish_peer_attempt(neutral);
+                    let persistence = session.finish_peer_attempt(neutral).await;
+                    let result = persistence.and(result);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared
                         .lock()
@@ -6411,7 +6414,8 @@ where
                         || session.tracker_generation.is_some_and(|generation| generation != state.tracker_generation)
                         || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
                     drop(state);
-                    session.finish_peer_attempt(neutral);
+                    let persistence = session.finish_peer_attempt(neutral).await;
+                    let result = persistence.and(result);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared.lock().await.remove_tex_session(availability_id);
                     shared.lock().await.active_peers.remove(&availability_id);
@@ -16514,17 +16518,27 @@ mod tests {
             }
             let shared =
                 std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(file)));
-            let mut pool = crate::peer::candidates::PeerCandidatePool::new(1);
+            let mut pool = crate::peer::durable_candidates::DurableCandidates::open(
+                directory.path().join("queue.sqlite"),
+                false,
+                1,
+            )
+            .await
+            .unwrap();
             let endpoint = PeerInfo {
                 ip: "127.0.0.1".into(),
                 port: 6881,
                 peer_id: None,
             };
             let now = tokio::time::Instant::now();
-            pool.insert(endpoint.clone(), now);
-            pool.failed(&endpoint, now);
-            let now = now + Duration::from_secs(30);
-            let (_, lease) = pool.take_ready(now).unwrap();
+            pool.insert_batch(vec![(endpoint.clone(), false, false)], now)
+                .await
+                .unwrap();
+            pool.failed(&endpoint, now, Some(Duration::ZERO))
+                .await
+                .unwrap();
+            let (_, lease) = pool.take_ready(now).await.unwrap().unwrap();
+            pool.connected(&endpoint);
             let (stream, remote) = tokio::io::duplex(256);
             let mut session =
                 PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
@@ -16552,13 +16566,21 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(results.len(), 1);
-            pool.reap(now);
+            let now = tokio::time::Instant::now();
+            pool.reap(now).await.unwrap();
             let delay = if seeding { 30 } else { 60 };
             assert!(
                 pool.take_ready(now + Duration::from_secs(delay - 1))
+                    .await
+                    .unwrap()
                     .is_none()
             );
-            assert!(pool.take_ready(now + Duration::from_secs(delay)).is_some());
+            assert!(
+                pool.take_ready(now + Duration::from_secs(delay))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
 
@@ -16899,17 +16921,27 @@ mod tests {
             let manager = std::sync::Arc::new(RuntimeDataManager::new(
                 directory.path().join("files.json").to_string_lossy().into(),
             ));
-            let mut pool = crate::peer::candidates::PeerCandidatePool::new(1);
+            let mut pool = crate::peer::durable_candidates::DurableCandidates::open(
+                directory.path().join("queue.sqlite"),
+                false,
+                1,
+            )
+            .await
+            .unwrap();
             let endpoint = PeerInfo {
                 ip: "127.0.0.1".into(),
                 port: 6881,
                 peer_id: None,
             };
             let now = tokio::time::Instant::now();
-            pool.insert(endpoint.clone(), now);
-            pool.failed(&endpoint, now);
-            let now = now + Duration::from_secs(30);
-            let (_, lease) = pool.take_ready(now).unwrap();
+            pool.insert_batch(vec![(endpoint.clone(), false, false)], now)
+                .await
+                .unwrap();
+            pool.failed(&endpoint, now, Some(Duration::ZERO))
+                .await
+                .unwrap();
+            let (_, lease) = pool.take_ready(now).await.unwrap().unwrap();
+            pool.connected(&endpoint);
             let bytes = vec![0x41; crate::peer::block::BLOCK_LENGTH as usize + 1];
             let info = MetainfoContent {
                 name: "supply.bin".into(),
@@ -16960,15 +16992,20 @@ mod tests {
             }
             // Partial and bad pieces must never be promoted in the disk cache.
             assert!(manager.load_peers([4; 20]).await.unwrap().is_empty());
-            session.finish_peer_attempt(neutral);
+            session.finish_peer_attempt(neutral).await.unwrap();
             drop(session);
-            pool.reap(now);
+            let now = tokio::time::Instant::now();
+            pool.reap(now).await.unwrap();
             assert!(
                 pool.take_ready(now + Duration::from_secs(expected_delay - 1))
+                    .await
+                    .unwrap()
                     .is_none()
             );
             assert!(
                 pool.take_ready(now + Duration::from_secs(expected_delay))
+                    .await
+                    .unwrap()
                     .is_some()
             );
         }

@@ -1,5 +1,11 @@
 # rbittorrent 协作指南
 
+2026-09-19 Web 运行期流量：任务列表上方以独立“本次服务运行”统计区展示总下载量和总上传量，复用 `/api/v1/traffic` 每次请求完成后间隔 1 秒刷新；不汇总任务历史 checkpoint。删除任务不清零、服务重启清零，仅统计文件 payload；获取失败保留最后快照并标记，首次失败不伪造零值。Web 126 tests、lint/typecheck/build 通过，尚未部署。
+
+2026-09-19 下载期完整 peer 遍历：v1/hybrid/v2 使用独立 SQLite 候选队列保存高/低分组、连续失败、遍历次数及退避；记录数不按 4096 淘汰，4096 仅约束内存活跃 lease。两组独立遍历、交替调度，同组优先未完成本遍者，失败全部覆盖后继续下一遍；重启释放在途标记并续接，不重置降级。会话退出等待反馈持久化，同次尝试只记一次；连接结果未被 JoinSet 接收前不复用 endpoint。正常停止保存已经进入发现通道的候选。private 历史记录重启先禁用，仅当前 Tracker 确认后再启用；scope 与 endpoint 过滤不放宽。数据库 I/O 不持有 torrent shared mutex，独立锁文件防止同队列并行所有者。此段替代旧“下载候选与失败历史均限 4096、下载分组不持久化”的限制，旧 JSON peer cache 仍保持原上限。完整回归 1634 passed / 9 ignored，严格 Clippy 通过，尚未部署。验证见 `docs/peer-complete-traversal-2026-09-19.md`。
+
+2026-09-18 peer 双优先级调度：v1/hybrid/v2 普通出站候选按高/低两组独立游标遍历，以高先、1:1 交替分配连接机会，无可用候选的一组让出名额。有效供数会话提升并清零连续失败，握手成功不算供数，坏片不提升；连接失败或无供数退出连续五次降为低，取消/停机不计失败。静态 x.pe 固定高，缓存/DHT 候选不得冒充静态来源；冷却、lease 去重、private 隔离和 4096 上限保持。v1/hybrid metadata SQLite 保存分组与失败次数，旧 schema 原位迁移保留进度；下载期分组/失败次数保存在运行池内，v1/hybrid 重建池可由 verified supplier cache 初始化高优先级。完整 1632 passed / 9 ignored、严格 Clippy 通过，尚未部署。细节见 `docs/peer-priority-pools-2026-09-18.md`。
+
 2026-09-18 v1/hybrid magnet 元数据完整遍历：未取得 metadata 时使用 `<hash>.metadata-sweep.sqlite` 保存 Tracker/peer 待尝试与完成记录，记录数不按 peer cache 的 4096 项上限截断。每轮 60 秒、peer 最多 8 路且每项 20 秒，按一批 peer/一个 Tracker 交替推进；Tracker 复用原有单端点预算。只有得到结果才标记完成，轮末取消的在途项下轮重试；全部 Tracker 与 peer 完成后标记周期结束，下一次重试重新遍历。新增 Tracker/显式 peer 保留进度，移除来源时丢弃旧 scope，重复发现不清除 done。数据库 owner-only，I/O 在 blocking pool，无网络事务；保留 Tracker peer 身份约束，旧周期 Tracker 身份不跨周期强制。private 隔离、原始 tier 与公告收尾不变。验证见 docs/metadata-tracker-fallback-2026-09-18.md；仅 v1/hybrid，尚未部署。
 
 2026-09-17 metadata 手动 peer：未解析 magnet（resolving_metadata/waiting_for_retry/failed/stopped）的 Details → Peers 可添加地址；规范化去重后写入原始 magnet x.pe，并先持久化 pending store 再更新内存。自动重试逐轮读取最新 source，状态落盘保留新地址；failed/stopped 需 Restart，当前解析不中断。最多 4096 个 x.pe，保持 endpoint 过滤与 private metadata 规则。已解析任务的原有运行态 peer 投递行为不变。定向 task_manager 63 tests、Web add-peer 9 tests 通过。

@@ -4341,8 +4341,8 @@ mod tests {
         assert_eq!(peers[1].last_verified_at, None);
     }
 
-    #[test]
-    fn peer_cache_prioritizes_verified_supply_below_capacity_stably() {
+    #[tokio::test]
+    async fn peer_cache_prioritizes_verified_supply_below_capacity_stably() {
         let cached = [None, Some(10), Some(20), Some(20), None]
             .into_iter()
             .enumerate()
@@ -4366,17 +4366,30 @@ mod tests {
             vec![3, 4, 2, 1, 5]
         );
         let now = tokio::time::Instant::now();
-        let mut pool = crate::peer::candidates::PeerCandidatePool::new(5);
-        for entry in normalized {
-            pool.insert(entry.peer, now);
-        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut pool = crate::peer::durable_candidates::DurableCandidates::open(
+            directory.path().join("queue.sqlite"),
+            false,
+            5,
+        )
+        .await
+        .unwrap();
+        pool.insert_batch(
+            normalized
+                .into_iter()
+                .map(|e| (e.peer, false, false))
+                .collect(),
+            now,
+        )
+        .await
+        .unwrap();
         let mut leases = Vec::new();
         for expected in [3, 4, 2, 1, 5] {
-            let (peer, lease) = pool.take_ready(now).unwrap();
+            let (peer, lease) = pool.take_ready(now).await.unwrap().unwrap();
             assert_eq!(peer.port, expected);
             leases.push(lease);
         }
-        assert!(pool.take_ready(now).is_none());
+        assert!(pool.take_ready(now).await.unwrap().is_none());
     }
 
     #[test]

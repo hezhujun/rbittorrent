@@ -78,6 +78,10 @@ impl Sweep {
         let store = Self { path };
         store.run(move |c| {
             c.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS trackers (id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, done INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS peers (id INTEGER PRIMARY KEY, host TEXT NOT NULL, port INTEGER NOT NULL, origin TEXT, identity BLOB, done INTEGER NOT NULL DEFAULT 0, UNIQUE(host,port)); CREATE TABLE IF NOT EXISTS cycle (id INTEGER PRIMARY KEY CHECK(id=1), complete INTEGER NOT NULL); INSERT OR IGNORE INTO cycle VALUES(1,0); CREATE TABLE IF NOT EXISTS scope (value TEXT);").map_err(|e|e.to_string())?;
+            let columns=c.prepare("PRAGMA table_info(peers)").map_err(|e|e.to_string())?.query_map([],|r|r.get::<_,String>(1)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            for column in ["high_priority","fixed_high","failures","priority_initialized"] {
+                if !columns.iter().any(|c|c==column) {c.execute_batch(&format!("ALTER TABLE peers ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")).map_err(|e|e.to_string())?;}
+            }
             let tx=c.transaction().map_err(|e|e.to_string())?;
             let previous:Option<String>=tx.query_row("SELECT value FROM scope",[],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
             if previous.as_deref().is_none_or(|old|!scope_extends(old,&scope)) {
@@ -88,21 +92,58 @@ impl Sweep {
             // Reset only at the next invocation after a complete unsuccessful sweep.
             let complete: bool=tx.query_row("SELECT complete FROM cycle WHERE id=1",[],|r|r.get(0)).map_err(|e|e.to_string())?;
             if complete { tx.execute_batch("UPDATE trackers SET done=0; UPDATE peers SET done=0, identity=CASE WHEN origin IS NULL THEN identity ELSE NULL END; UPDATE cycle SET complete=0;").map_err(|e|e.to_string())?; }
+            // Refresh an exhausted high-priority pass at a round boundary while
+            // low-priority traversal continues from its saved position.
+            if !complete { tx.execute_batch("UPDATE peers SET done=0 WHERE high_priority=1 AND NOT EXISTS(SELECT 1 FROM peers WHERE high_priority=1 AND done=0) AND EXISTS(SELECT 1 FROM peers WHERE high_priority=0 AND done=0);").map_err(|e|e.to_string())?; }
             for url in trackers { tx.execute("INSERT OR IGNORE INTO trackers(url) VALUES(?)",[url]).map_err(|e|e.to_string())?; }
             for peer in peers { tx.execute("INSERT OR IGNORE INTO peers(host,port,identity) VALUES(?,?,?)",params![peer.ip,peer.port,peer.peer_id.map(|p|p.to_vec())]).map_err(|e|e.to_string())?; }
             tx.commit().map_err(|e|e.to_string())
         }).await?;
         Ok(store)
     }
+    pub async fn configure_priorities(
+        &self,
+        static_peers: Vec<(String, u16)>,
+        suppliers: Vec<(String, u16)>,
+    ) -> Result<(), String> {
+        self.run(move |c| {
+            let tx=c.transaction().map_err(|e|e.to_string())?;
+            for (ip,port) in suppliers {tx.execute("UPDATE peers SET high_priority=1 WHERE host=? AND port=? AND priority_initialized=0",params![ip,port]).map_err(|e|e.to_string())?;}
+            for (ip,port) in static_peers {tx.execute("UPDATE peers SET high_priority=1,fixed_high=1 WHERE host=? AND port=?",params![ip,port]).map_err(|e|e.to_string())?;}
+            tx.execute("UPDATE peers SET priority_initialized=1",[]).map_err(|e|e.to_string())?;
+            tx.commit().map_err(|e|e.to_string())
+        }).await
+    }
     pub async fn peers(&self) -> Result<Vec<(i64, PeerInfo, Option<String>)>, String> {
         self.run(|c| {
-            let mut stmt=c.prepare("SELECT id,host,port,origin,identity FROM peers WHERE done=0 ORDER BY id LIMIT 8").map_err(|e|e.to_string())?;
-            stmt.query_map([],|r| {
-                let identity:Option<Vec<u8>>=r.get(4)?;
-                let peer_id=identity.map(|v|v.try_into().map_err(|_|rusqlite::Error::InvalidQuery)).transpose()?;
-                Ok((r.get(0)?,PeerInfo{peer_id,ip:r.get(1)?,port:r.get(2)?},r.get(3)?))
-            }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+            let mut groups=Vec::new();
+            for high in [true,false] {
+                let mut stmt=c.prepare("SELECT id,host,port,origin,identity FROM peers WHERE done=0 AND high_priority=? ORDER BY id LIMIT 8").map_err(|e|e.to_string())?;
+                let rows=stmt.query_map([high],|r| {
+                    let identity:Option<Vec<u8>>=r.get(4)?;
+                    let peer_id=identity.map(|v|v.try_into().map_err(|_|rusqlite::Error::InvalidQuery)).transpose()?;
+                    Ok((r.get(0)?,PeerInfo{peer_id,ip:r.get(1)?,port:r.get(2)?},r.get(3)?))
+                }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+                groups.push(std::collections::VecDeque::from(rows));
+            }
+            let mut result=Vec::new();
+            for slot in 0..8 {
+                let preferred=slot%2;
+                if let Some(p)=groups[preferred].pop_front().or_else(||groups[1-preferred].pop_front()) {result.push(p);}
+            }
+            Ok(result)
         }).await
+    }
+    pub async fn supplied(&self, id: i64) -> Result<(), String> {
+        self.run(move |c| {
+            c.execute(
+                "UPDATE peers SET high_priority=1,failures=0,done=1 WHERE id=?",
+                [id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+        .await
     }
     #[cfg(test)]
     pub async fn peer(&self) -> Result<Option<(i64, PeerInfo, Option<String>)>, String> {
@@ -110,7 +151,7 @@ impl Sweep {
     }
     pub async fn finish_peer(&self, id: i64) -> Result<(), String> {
         self.run(move |c| {
-            c.execute("UPDATE peers SET done=1 WHERE id=?", [id])
+            c.execute("UPDATE peers SET done=1,failures=failures+1,high_priority=CASE WHEN fixed_high=1 THEN 1 WHEN failures+1>=5 THEN 0 ELSE high_priority END WHERE id=? AND done=0", [id])
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -265,6 +306,105 @@ mod tests {
             .unwrap();
         assert_eq!(s.peer().await.unwrap().unwrap().1.port, 9);
     }
+    #[tokio::test]
+    async fn mixed_priority_batches_and_five_failure_demotion_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sweep.db");
+        let s = Sweep::open(
+            path.clone(),
+            vec![],
+            (1..=12).map(p).collect(),
+            "same".into(),
+        )
+        .await
+        .unwrap();
+        s.configure_priorities(
+            vec![("127.0.0.1".into(), 1)],
+            (2..=4).map(|port| ("127.0.0.1".into(), port)).collect(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.peers()
+                .await
+                .unwrap()
+                .iter()
+                .map(|(_, p, _)| p.port)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 2, 6, 3, 7, 4, 8]
+        );
+        let id = s
+            .run(|c| {
+                c.query_row("SELECT id FROM peers WHERE port=2", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            s.run(|c| {
+                c.execute("UPDATE peers SET done=0", [])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+            s.finish_peer(id).await.unwrap();
+            s.finish_peer(id).await.unwrap(); // Duplicate feedback must not count twice.
+            s.finish_peer(1).await.unwrap();
+        }
+        drop(s);
+        let s = Sweep::open(path, vec![], vec![], "same".into())
+            .await
+            .unwrap();
+        s.configure_priorities(vec![("127.0.0.1".into(), 1)], vec![("127.0.0.1".into(), 2)])
+            .await
+            .unwrap();
+        let priority: i64 = s
+            .run(move |c| {
+                c.query_row("SELECT high_priority FROM peers WHERE id=?", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(priority, 0);
+        let fixed: i64 = s
+            .run(|c| {
+                c.query_row("SELECT high_priority FROM peers WHERE port=1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixed, 1);
+        s.supplied(id).await.unwrap();
+        let failures: i64 = s
+            .run(move |c| {
+                c.query_row("SELECT failures FROM peers WHERE id=?", [id], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(failures, 0);
+    }
+    #[tokio::test]
+    async fn old_traversal_schema_is_upgraded_without_losing_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sweep.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE peers(id INTEGER PRIMARY KEY,host TEXT NOT NULL,port INTEGER NOT NULL,origin TEXT,identity BLOB,done INTEGER NOT NULL DEFAULT 0,UNIQUE(host,port)); CREATE TABLE scope(value TEXT); INSERT INTO scope VALUES('same'); INSERT INTO peers(host,port,done) VALUES('127.0.0.1',1,1),('127.0.0.1',2,0);").unwrap();
+        }
+        let s = Sweep::open(path, vec![], vec![], "same".into())
+            .await
+            .unwrap();
+        assert_eq!(s.peer().await.unwrap().unwrap().1.port, 2);
+    }
+
     #[tokio::test]
     async fn more_than_cache_limit_is_preserved_on_disk() {
         let dir = tempfile::tempdir().unwrap();
