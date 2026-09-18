@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 部署：peer 优先级完整遍历及 Web 运行期流量提交 `5d2a1da` 已部署 Debian，运行 SHA-256 `3fe402c2643f13fb89404a51e9fbee8979ae11ee6bdcc7568b0eba8dc91940be`。API/Web active、LAN HTTP 200、停止记录不变、DEBUG 保留。首次旧进程 FD 耗尽导致停机超时强杀，重启后正常切换；不能宣称该故障已修复或公网供数改善。登录后流量增长尚未验收。详见 `docs/deployment-priority-traffic-2026-09-19.md`，替代下列本步“尚未部署”快照。
+
 2026-09-19 Web 运行期流量：任务列表上方以独立“本次服务运行”统计区展示总下载量和总上传量，复用 `/api/v1/traffic` 每次请求完成后间隔 1 秒刷新；不汇总任务历史 checkpoint。删除任务不清零、服务重启清零，仅统计文件 payload；获取失败保留最后快照并标记，首次失败不伪造零值。Web 126 tests、lint/typecheck/build 通过，尚未部署。
 
 2026-09-19 下载期完整 peer 遍历：v1/hybrid/v2 使用独立 SQLite 候选队列保存高/低分组、连续失败、遍历次数及退避；记录数不按 4096 淘汰，4096 仅约束内存活跃 lease。两组独立遍历、交替调度，同组优先未完成本遍者，失败全部覆盖后继续下一遍；重启释放在途标记并续接，不重置降级。会话退出等待反馈持久化，同次尝试只记一次；连接结果未被 JoinSet 接收前不复用 endpoint。正常停止保存已经进入发现通道的候选。private 历史记录重启先禁用，仅当前 Tracker 确认后再启用；scope 与 endpoint 过滤不放宽。数据库 I/O 不持有 torrent shared mutex，独立锁文件防止同队列并行所有者。此段替代旧“下载候选与失败历史均限 4096、下载分组不持久化”的限制，旧 JSON peer cache 仍保持原上限。完整回归 1634 passed / 9 ignored，严格 Clippy 通过，尚未部署。验证见 `docs/peer-complete-traversal-2026-09-19.md`。
