@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 服务冷恢复必须包含 files.json 中未登记 managed-sources 的 v1/hybrid 检查点：magnet 解析成功后 pending 记录删除，不能因此从任务列表消失。保留进度和 stop reason，从持久化身份与 Tracker 构造重启来源；private 无 Tracker 或身份不可用时仍显示停止任务但不允许无来源重启。不得从 peer cache/metadata cache 扫描复活任务。启动记录恢复 ID 集合，部署须核对清单，不仅验活。见 `docs/checkpoint-task-recovery-2026-09-19.md`。
+
 2026-09-19 元数据遍历续接：v1/hybrid SQLite sweep 的 60 秒轮次预算耗尽且仍有 Tracker/peer 未完成时，pending worker 保持 ResolvingMetadata，立即续接游标，不增加退避次数；完整遍历失败后才按 15/60/300/900/1800 秒等待并开始下一遍。普通非遍历错误保留原退避，Tracker cleanup 与 Stop 取消边界不变。实现和验证见 `docs/metadata-continuous-traversal-2026-09-19.md`。
 
 2026-09-19 metadata 详情统计：pending 任务在 worker 启动前注册同一 TrackerTelemetry，解析中/等待重试快照也合并真实 Tracker 行；metadata sweep 预注册全部候选并标识公共来源。DHT、PeX、LSD、TEX 固定各一行，缺少配置/telemetry 或 private 禁用时仍显示禁用且不泄露历史数量；metadata 阶段只按实际策略启用 DHT，其余来源保持禁用，查询 guard 表示 updating 并在完成/取消后收尾。详情已有每秒轮询，无需新增 Web 请求。本步尚未部署。

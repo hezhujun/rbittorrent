@@ -1,5 +1,12 @@
 # rbittorrent 学习路线与当前状态
 
+## 已解析磁力任务冷恢复（2026-09-19）
+
+- [x] 补全未进入 managed-sources 的 files.json 任务恢复，保留进度、停止原因及来源类型。
+- [x] Tracker 参数编码、hybrid 身份和 private 无 Tracker 隔离；删除后冷启动不复活。
+- [x] 启动记录恢复任务 ID 清单用于部署验收。
+- 验证及部署见 `docs/checkpoint-task-recovery-2026-09-19.md`。
+
 ## 元数据遍历无间隔续接（2026-09-19）
 
 - [x] 轮次预算耗尽时续接未完成 Tracker/peer 游标，不进入等待、不增加退避次数。

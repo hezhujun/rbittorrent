@@ -43,6 +43,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .restore_pending_tasks()
         .await
         .map_err(std::io::Error::other)?;
+    let restored_ids: Vec<_> = torrent_manager
+        .list()
+        .await
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    tracing::info!(task_count = restored_ids.len(), task_ids = ?restored_ids, "restored service task inventory");
     collector
         .set_running(config.enable_discovery)
         .await

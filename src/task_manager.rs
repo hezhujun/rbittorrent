@@ -561,6 +561,17 @@ impl TorrentTaskManager {
         file_manager: FileManager,
         source: String,
     ) -> Result<(), String> {
+        self.restore_checkpoint_stopped(id, file_manager, Some(source))
+            .await
+    }
+
+    /// Restore the task even when its original restart source is unavailable.
+    pub async fn restore_checkpoint_stopped(
+        &self,
+        id: String,
+        file_manager: FileManager,
+        source: Option<String>,
+    ) -> Result<(), String> {
         if file_manager.file().id != id {
             return Err("restored torrent task id does not match file state".to_owned());
         }
@@ -585,8 +596,11 @@ impl TorrentTaskManager {
                     SharedDownloadState::from_file_manager(file_manager),
                 ))),
                 started_at: unix_timestamp_now(),
-                source_type: TorrentTaskSourceType::TorrentFile,
-                source: Some(source),
+                source_type: source
+                    .as_deref()
+                    .map(classify_source)
+                    .unwrap_or(TorrentTaskSourceType::Unknown),
+                source,
                 stop_reason,
                 manual_peer_sender: None,
                 peer_diagnostics: PeerDiagnostics::default(),

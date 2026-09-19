@@ -221,15 +221,15 @@ impl AppState {
         );
         runtime_data.load_data().await?;
         let mut restored = 0;
-        for (id, relative_path) in sources {
-            let source_path = self.managed_sources.resolve(&relative_path)?;
+        for (id, relative_path) in &sources {
+            let source_path = self.managed_sources.resolve(relative_path)?;
             if !tokio::fs::try_exists(&source_path).await? {
                 continue;
             }
             let source = source_path.to_string_lossy().into_owned();
-            if let Some(file) = runtime_data.files.get(&id).cloned() {
+            if let Some(file) = runtime_data.files.get(id).cloned() {
                 self.torrent_manager
-                    .restore_stopped(id, FileManager::new(file), source)
+                    .restore_stopped(id.clone(), FileManager::new(file), source)
                     .await?;
             } else {
                 let v2_state_path = self
@@ -242,20 +242,74 @@ impl AppState {
                 let encoded = tokio::fs::read(&source_path).await?;
                 let document = MetainfoDocument::parse(&encoded)?;
                 if !matches!(&document, MetainfoDocument::V2 { .. })
-                    || document.identity().persistent_id() != id
+                    || document.identity().persistent_id() != *id
                 {
                     return Err("managed pure v2 source id does not match resume state".into());
                 }
                 let prepared =
                     prepare_v2_torrent_file(&source_path, &self.download_directory).await?;
                 self.torrent_manager
-                    .restore_v2_stopped(id, prepared.file_manager, source)
+                    .restore_v2_stopped(id.clone(), prepared.file_manager, source)
                     .await?;
             }
             restored += 1;
         }
+        // Resolved magnets leave pending-tasks, but never enter managed-sources.
+        // The checkpoint remains the authoritative task record after that handoff.
+        for (id, file) in runtime_data.files {
+            if sources.contains_key(&id) {
+                continue;
+            }
+            let source = checkpoint_restart_source(&file);
+            self.torrent_manager
+                .restore_checkpoint_stopped(id, FileManager::new(file), source)
+                .await?;
+            restored += 1;
+        }
+        tracing::info!(restored, "restored checkpoint tasks");
         Ok(restored)
     }
+}
+
+fn checkpoint_restart_source(file: &rbittorrent::file_manager::FileItem) -> Option<String> {
+    if let Some(path) = &file.metainfo_file_path {
+        return Some(path.clone());
+    }
+    let (v1, v2) = match file.id.split_once('-') {
+        Some((v1, v2)) => (v1, Some(v2)),
+        None => (file.id.as_str(), None),
+    };
+    if v1.len() != 40
+        || !v1.bytes().all(|b| b.is_ascii_hexdigit())
+        || v2.is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let mut trackers = file
+        .metainfo
+        .announce_list
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>();
+    if !file.metainfo.announce.is_empty() && !trackers.contains(&file.metainfo.announce) {
+        trackers.push(file.metainfo.announce.clone());
+    }
+    // A private checkpoint without its Tracker must never become a public magnet.
+    if file.metainfo.private && trackers.is_empty() {
+        return None;
+    }
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("xt", &format!("urn:btih:{v1}"));
+    if let Some(v2) = v2 {
+        query.append_pair("xt", &format!("urn:btmh:1220{v2}"));
+    }
+    for tracker in trackers {
+        query.append_pair("tr", &tracker);
+    }
+    Some(format!("magnet:?{}", query.finish()))
 }
 
 #[cfg(test)]
@@ -381,6 +435,79 @@ mod tests {
         assert_eq!(
             state.torrent_manager.public_trackers().await,
             settings.trackers
+        );
+    }
+
+    #[test]
+    fn checkpoint_magnet_preserves_identity_and_tracker_encoding() {
+        let root = tempfile::tempdir().unwrap();
+        let id = format!("{}-{}", "ab".repeat(20), "cd".repeat(32));
+        let mut saved = file(&id, root.path());
+        saved.metainfo.private = true;
+        assert!(checkpoint_restart_source(&saved).is_none());
+        let tracker = "https://tracker.example/passkey/announce?a=1&b=2";
+        saved.metainfo.announce = tracker.into();
+        let source = checkpoint_restart_source(&saved).unwrap();
+        let parsed = url::Url::parse(&source).unwrap();
+        let pairs = parsed.query_pairs().collect::<Vec<_>>();
+        assert!(pairs.iter().any(|(k, v)| k == "tr" && v == tracker));
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "xt" && v == &format!("urn:btih:{}", "ab".repeat(20)))
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "xt" && v == &format!("urn:btmh:1220{}", "cd".repeat(32)))
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_magnet_checkpoint_does_not_reappear_on_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        let runtime = RuntimeDataManager::new(
+            root.path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let id = "2977312862496cd7e596e431f6b71de92ef0b150";
+        runtime
+            .save_file_state(&file(id, root.path()))
+            .await
+            .unwrap();
+        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
+        state.torrent_manager.remove(id).await.unwrap();
+        state.cleanup_removed_managed_task(id).await.unwrap();
+        let restarted = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        assert_eq!(restarted.restore_managed_tasks().await.unwrap(), 0);
+        assert!(restarted.torrent_manager.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restores_magnet_checkpoints_missing_from_managed_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        let runtime = RuntimeDataManager::new(
+            root.path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let id = "2977312862496cd7e596e431f6b71de92ef0b150";
+        let mut saved = file(id, root.path());
+        saved.downloaded = 123;
+        saved.metainfo.announce = "https://tracker.example/secret/announce?key=a&b=c".into();
+        runtime.save_file_state(&saved).await.unwrap();
+        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
+        let task = state.torrent_manager.get(id).await.unwrap();
+        assert_eq!(task.status, TorrentTaskStatus::Stopped);
+        assert_eq!(task.downloaded_bytes, 123);
+        assert_eq!(
+            task.source_type,
+            rbittorrent::task_manager::TorrentTaskSourceType::Magnet
         );
     }
 
