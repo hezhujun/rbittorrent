@@ -16,4 +16,10 @@
 
 新增来源分类测试、公共 Tracker 提前取得 metadata 的真实 TCP fixture、private 返回后及再次重试的拒绝、DHT 缓存存在时新 peer 取得 metadata，以及生产 prepare 路径的真实 UDP get_peers/announce 与 TCP metadata 联合测试。已有显式 Tracker/private 测试继续验证未扩大 DHT 回退范围。
 
-元数据 bootstrap 24 项、metadata 相关 69 项定向测试通过。最终全量回归 1640 passed / 0 failed / 9 ignored（30 个结果组），严格 all-target Clippy、cargo fmt 与 git diff --check 通过。尚未提交或部署本步，未宣称目标公网任务已恢复。
+元数据 bootstrap 24 项、metadata 相关 69 项定向测试通过。最终全量回归 1640 passed / 0 failed / 9 ignored（30 个结果组），严格 all-target Clippy、cargo fmt 与 git diff --check 通过。
+
+## Debian 部署验收
+
+2026-09-19 12:47（UTC+8），提交 `f0004a9` 已完成 Debian 原生 release 构建并部署。运行 SHA-256：`1dbb45b7f6803c8f0fdf274bc219035ca22f209113ca7e680d3e2a69260fe0c3`；API PID 843153，Web PID 843154，两者 active、NRestarts=0，API/Web 代理健康与 LAN 页面均 HTTP 200，DEBUG 保留。Web 仍使用原生产构建。本次正常停机，恢复快照位于 `/home/user/.local/opt/rbittorrent/backup-public-metadata-f0004a9-rt9nlzj3`。一条手动停止记录完整保留，三个 service_shutdown 标记在正常恢复后清除。
+
+目标 `213bb2d74ba2ccd0424eb2a35436a1548c49176a` 的新日志确认再次执行 DHT 查询；本轮 DHT 返回 0 个新候选，缓存 2 个旧候选，同时 metadata sweep 加入 349 个公共 Tracker。第一轮完成 13 个 Tracker，剩余 336 个保留；peer 从 2 个增加到 4 个，均已尝试。轮末状态 waiting_for_retry、attempt=1，错误为 `metadata traversal round expired; active tracker retained`。证明公共 Tracker 提前接入及 DHT 补查已启用，不代表元数据或 payload 已下载成功。

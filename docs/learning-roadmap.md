@@ -7,7 +7,7 @@
 - [x] private 身份确认后停止公共发现；显式 Tracker/x.pe 隔离不变。
 - [x] 本地真实 UDP/TCP fixture 验证新查询和元数据成功返回。
 - [x] 全量 1640 passed / 9 ignored、严格 Clippy、格式与 diff 检查通过。
-- [ ] Debian 部署。
+- [x] Debian 部署 `f0004a9`；目标任务已启用 DHT 补查与 349 个公共 Tracker 遍历，尚未取得 metadata。
 
 详细规则见 [元数据公共发现](metadata-public-discovery-2026-09-19.md)。
 

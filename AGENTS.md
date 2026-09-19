@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 元数据公共发现已部署：`f0004a9`，Debian SHA-256 `1dbb45b7f6803c8f0fdf274bc219035ca22f209113ca7e680d3e2a69260fe0c3`。目标 213bb2d74ba2ccd0424eb2a35436a1548c49176a 实际重新查询 DHT（本轮零新候选）并加入 349 公共 Tracker，首轮已遍历 13、余 336；peer 2→4，仍等待重试，尚未取得 metadata。API/Web 健康、手动停止保留。本段更新下方“尚未部署”的阶段快照，详见 `docs/metadata-public-discovery-2026-09-19.md`。
+
 2026-09-19 元数据公共发现修复：v1/hybrid 无显式 tr/x.pe 且合法缓存均为 DHT 来源时，缓存不再阻断后续 DHT 查询；Manager 全局公共 Tracker 在 metadata 前进入原 SQLite sweep，原磁力链接保持不变。来源判断发生在加入自动 Tracker 前，不因公共 Tracker 关闭本轮 DHT；当前顺序仍是 DHT lookup 后 metadata sweep。公共入口返回 private 元数据时保存身份并拒绝交接，下次重试禁止公共查询、要求显式 Tracker。显式/非 DHT 来源缓存与已知 private 继续隔离，纯 v2 独立入口不变。此段替代旧“任何缓存阻止 DHT、公共 Tracker 一律等 metadata”的约束。详见 `docs/metadata-public-discovery-2026-09-19.md`，本步尚未部署。
 
 2026-09-19 Web 首次访问：Debian Web 已从 `vinext dev` 切换为 `vinext build` 产物 + `vinext start`、NODE_ENV=production。升级 Web 必须先构建并同步 dist，不能仅复制 app。生产 `/api/[...path]` 固定转发 loopback API，4 MiB 请求体上限与上传接口一致，保留认证头/Cookie/状态码，不缓存认证与 API 响应。使用 `npm run test:production` 在本地空闲 3000/5188 端口验证生产页面、GET/POST、401 与超限拒绝；126 Web 单测与 lint/typecheck/build 通过。切换未重启下载服务；完整浏览器首次交互耗时尚未测定，见 `docs/web-production-startup-2026-09-19.md`。
