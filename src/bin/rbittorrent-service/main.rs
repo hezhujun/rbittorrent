@@ -2,6 +2,7 @@ mod app;
 mod auth;
 mod collector;
 mod config;
+mod dht;
 mod discovery;
 mod error;
 mod managed_sources;
@@ -25,10 +26,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let torrent_manager =
         rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(&download_directory);
-    let collector = collector::CollectorManager::new(
+    let pool =
+        rbittorrent::dht::shared::SharedDhtPool::new(config.dht_listen, config.dht_bootstrap)
+            .with_routing_cache(
+                download_directory
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+    torrent_manager.configure_shared_dht(pool.clone()).await;
+    let dht = dht::ServiceDht::new(pool.clone());
+    let collector = collector::CollectorManager::with_pool(
         download_directory.clone(),
-        config.dht_listen,
-        config.dht_bootstrap,
+        pool,
         torrent_manager.clone(),
     )
     .await
@@ -36,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth = auth::AuthState::load(&download_directory, config.auth_password).await?;
     let mut state = state::AppState::new(torrent_manager.clone(), download_directory);
     state.auth = auth;
+    state.dht = Some(dht.clone());
     state.collector = Some(collector.clone());
     let settings = state.load_settings().await?;
     state.restore_managed_tasks().await?;
@@ -83,6 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown_signal(torrent_manager, collector.clone()))
         .await;
     collector.shutdown().await;
+    dht.shutdown().await;
     let _ = harvest_stop.send(true);
     harvest.await?;
     result?;

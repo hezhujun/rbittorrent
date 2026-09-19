@@ -1,10 +1,9 @@
 use crate::discovery::{DiscoveryState, RunningDht};
-use rbittorrent::{
-    dht::bootstrap::DhtBootstrapHost, discovery::store::DiscoveryStore,
-    task_manager::TorrentTaskManager,
-};
-use std::{net::SocketAddrV4, path::PathBuf, sync::Arc};
+use rbittorrent::{discovery::store::DiscoveryStore, task_manager::TorrentTaskManager};
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
+#[cfg(test)]
+use {rbittorrent::dht::bootstrap::DhtBootstrapHost, std::net::SocketAddrV4};
 
 #[derive(Clone)]
 pub(crate) struct CollectorManager {
@@ -20,19 +19,27 @@ struct Inner {
     closed: bool,
 }
 impl CollectorManager {
+    #[cfg(test)]
     pub async fn new(
         root: PathBuf,
         listen: SocketAddrV4,
         hosts: Vec<DhtBootstrapHost>,
         manager: TorrentTaskManager,
     ) -> Result<Self, String> {
-        let store = DiscoveryStore::open(&root).await?;
         let pool = rbittorrent::dht::shared::SharedDhtPool::new(listen, hosts).with_routing_cache(
             root.join(".rbittorrent/files.json")
                 .to_string_lossy()
                 .into_owned(),
         );
         manager.configure_shared_dht(pool.clone()).await;
+        Self::with_pool(root, pool, manager).await
+    }
+    pub async fn with_pool(
+        root: PathBuf,
+        pool: rbittorrent::dht::shared::SharedDhtPool,
+        manager: TorrentTaskManager,
+    ) -> Result<Self, String> {
+        let store = DiscoveryStore::open(&root).await?;
         Ok(Self {
             store,
             inner: Arc::new(Mutex::new(Inner {

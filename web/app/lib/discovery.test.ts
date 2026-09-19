@@ -61,7 +61,7 @@ describe('discovery API', () => {
   it('adds a node using JSON and only accepts a verified node response', async () => {
     const fetcher = vi.fn(async () => Response.json({ address: '[::1]:6881', nodeId: id }));
     expect((await addDhtNode(' [::1]:6881 ', fetcher)).nodeId).toBe(id);
-    expect(fetcher).toHaveBeenCalledWith('/api/v1/discovery/nodes', expect.objectContaining({ method: 'POST', body: '{"address":"[::1]:6881"}', headers: { 'content-type': 'application/json' } }));
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/dht/nodes', expect.objectContaining({ method: 'POST', body: '{"address":"[::1]:6881"}', headers: { 'content-type': 'application/json' } }));
     await expect(addDhtNode(' ', fetcher)).rejects.toThrow('Enter a DHT node');
     await expect(addDhtNode('node.example:6881', async () => Response.json({ address: 'node.example:6881', nodeId: 'bad' }))).rejects.toThrow('Invalid DHT node response');
     await expect(addDhtNode('node.example:6881', async () => Response.json({ error: { message: 'Node did not respond' } }, { status: 422 }))).rejects.toThrow('Node did not respond');

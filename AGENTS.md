@@ -1,5 +1,9 @@
 # rbittorrent 协作指南
 
+2026-09-20 DHT 配置与采集器解耦：服务层初始化同一 SharedDhtPool 并传给下载 Manager 与 Collector；手动节点入口 /api/v1/dht/nodes（旧 discovery/nodes 兼容）独立持有惰性 lease，添加后直到服务关闭才释放，不启动采集。4 路验证并发、原 endpoint/DNS/find_node 校验保持；Collector Stop/选项变更不销毁手动 DHT lease。Web 独立 DHT settings 同时位于 Settings 与 Discovery，不受目录轮询/采集状态禁用。节点不保存为静态 bootstrap；验证与部署见 docs/dht-independent-settings-2026-09-20.md。
+
+2026-09-19 Web 导航兼容：用户报告左侧 Discovery 点击不切换；三个控制台入口及品牌链接改为原生 a 文档导航，避开客户端路由，切换会重新加载页面。lint/typecheck/build 和 test:production 通过，已备份并部署 Debian Web，下载服务 PID 910113 未变。页面/RSC/静态资源原先均 HTTP 200，未证明框架内部根因；浏览器工具超时/空白，实际点击验收未完成。见 `docs/web-navigation-2026-09-19.md`。
+
 2026-09-19 服务冷恢复必须包含 files.json 中未登记 managed-sources 的 v1/hybrid 检查点：magnet 解析成功后 pending 记录删除，不能因此从任务列表消失。保留进度和 stop reason，从持久化身份与 Tracker 构造重启来源；private 无 Tracker 或身份不可用时仍显示停止任务但不允许无来源重启。不得从 peer cache/metadata cache 扫描复活任务。启动记录恢复 ID 集合，部署须核对清单，不仅验活。见 `docs/checkpoint-task-recovery-2026-09-19.md`。
 
 2026-09-19 元数据遍历续接：v1/hybrid SQLite sweep 的 60 秒轮次预算耗尽且仍有 Tracker/peer 未完成时，pending worker 保持 ResolvingMetadata，立即续接游标，不增加退避次数；完整遍历失败后才按 15/60/300/900/1800 秒等待并开始下一遍。普通非遍历错误保留原退避，Tracker cleanup 与 Stop 取消边界不变。实现和验证见 `docs/metadata-continuous-traversal-2026-09-19.md`。

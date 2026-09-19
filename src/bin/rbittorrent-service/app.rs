@@ -75,7 +75,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/discovery", get(crate::discovery::list))
         .route(
             "/api/v1/discovery/nodes",
-            axum::routing::post(crate::discovery::add_node)
+            axum::routing::post(crate::dht::add_node)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/v1/dht/nodes",
+            axum::routing::post(crate::dht::add_node)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route("/api/v1/discovery/{id}", get(crate::discovery::detail))

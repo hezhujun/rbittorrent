@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
+import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
 import { formatBytes } from '../lib/torrents';
 import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } from '../lib/discovery';
 import { copyText } from '../lib/clipboard';
@@ -11,8 +11,6 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const [nodeAddress, setNodeAddress] = useState('');
-  const [nodePending, setNodePending] = useState(false);
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
@@ -79,23 +77,6 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       </details>}
     </div>}
     {snapshot?.status.error && <p role="status">{snapshot.status.error}</p>}
-    <form className="discovery-search" onSubmit={event => {
-      event.preventDefault();
-      if (disabled || !nodeAddress.trim()) return;
-      void mutate(async () => {
-        setNodePending(true);
-        try {
-          const node = await addDhtNode(nodeAddress);
-          setMessage(`Verified node ${node.address} · ${node.nodeId}. Added to the running DHT routing table.`);
-          setNodeAddress('');
-        } finally { setNodePending(false); }
-      });
-    }}>
-      <label htmlFor="discovery-node">Add DHT node</label>
-      <input id="discovery-node" aria-describedby="discovery-node-help" placeholder="host:6881 or [IPv6]:6881" maxLength={320} value={nodeAddress} disabled={pending} onChange={event => setNodeAddress(event.target.value)} />
-      <button type="submit" disabled={disabled || !snapshot?.status.enabled || !nodeAddress.trim()}>{nodePending ? 'Verifying node…' : 'Add node'}</button>
-    </form>
-    <p id="discovery-node-help">Enter the node’s UDP port. Verified nodes join the current routing table without restarting; this does not save a startup bootstrap address.</p>
     <form className="discovery-search" onSubmit={event => { event.preventDefault(); setQuery(search.trim()); setOffset(0); }}>
       <label htmlFor="discovery-search">Search name or hash</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
       <button type="submit">Search</button>

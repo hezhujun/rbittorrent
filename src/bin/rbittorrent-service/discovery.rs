@@ -50,7 +50,6 @@ pub(crate) struct DiscoveryState {
     pub control: DiscoveryControl,
     pub runtime: DhtRuntimeHandle,
     bootstrap: watch::Receiver<BootstrapDiagnostics>,
-    node_additions: std::sync::Arc<tokio::sync::Semaphore>,
 }
 pub(crate) struct RunningDht {
     pub state: DiscoveryState,
@@ -75,7 +74,6 @@ impl RunningDht {
                 control: DiscoveryControl::default(),
                 runtime,
                 bootstrap,
-                node_additions: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             },
             runtime_task: None,
             bootstrap_task: None,
@@ -123,7 +121,6 @@ impl RunningDht {
                 control,
                 runtime,
                 bootstrap,
-                node_additions: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             },
             runtime_task: Some(runtime_task),
             bootstrap_task: Some(bootstrap_task),
@@ -461,26 +458,6 @@ pub(crate) async fn download(
     crate::torrents::upload_torrent(State(state), headers, body.into()).await
 }
 
-#[derive(Deserialize)]
-pub(crate) struct AddNodeRequest {
-    address: String,
-}
-
-pub(crate) async fn add_node(
-    State(state): State<AppState>,
-    Json(request): Json<AddNodeRequest>,
-) -> Result<Json<rbittorrent::dht::manual_node::AddedNode>, ApiError> {
-    let discovery = discovery(&state).await?;
-    let _permit = discovery
-        .node_additions
-        .try_acquire()
-        .map_err(|_| ApiError::dht_node_busy())?;
-    rbittorrent::dht::manual_node::add_node(&discovery.runtime, &request.address)
-        .await
-        .map(Json)
-        .map_err(ApiError::from_add_node_error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +478,122 @@ mod tests {
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn manual_node_works_without_collector_and_survives_collector_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = TorrentTaskManager::new();
+        let pool =
+            rbittorrent::dht::shared::SharedDhtPool::new("127.0.0.1:0".parse().unwrap(), vec![]);
+        tasks.configure_shared_dht(pool.clone()).await;
+        let collector = crate::collector::CollectorManager::with_pool(
+            root.path().into(),
+            pool.clone(),
+            tasks.clone(),
+        )
+        .await
+        .unwrap();
+        let mut state = AppState::new(tasks, root.path().into());
+        state.dht = Some(crate::dht::ServiceDht::new(pool.clone()));
+        // No collector installed: DHT must work independently of the catalogue.
+        let router = crate::app::router(state.clone());
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            let (size, source) = peer.recv_from(&mut buffer).await.unwrap();
+            let KrpcMessage::FindNodeQuery { transaction_id, .. } =
+                KrpcMessage::decode(&buffer[..size]).unwrap()
+            else {
+                panic!("find_node")
+            };
+            peer.send_to(
+                &KrpcMessage::FindNodeResponse {
+                    transaction_id,
+                    node_id: [42; 20],
+                    families: rbittorrent::dht::krpc::NodeWant::IPV4,
+                    nodes: vec![],
+                    nodes6: vec![],
+                }
+                .encode()
+                .unwrap(),
+                source,
+            )
+            .await
+            .unwrap();
+        });
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dht/nodes")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!("{{\"address\":\"{address}\"}}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        responder.await.unwrap();
+        assert!(collector.state().await.is_none());
+        assert!(!collector.store.enabled().await.unwrap());
+        let runtime = pool.acquire().await.unwrap();
+        assert!(
+            runtime
+                .routing_seeds(runtime.local_node_id())
+                .await
+                .unwrap()
+                .iter()
+                .any(|node| node.id == [42; 20])
+        );
+        let identity = runtime.local_node_id();
+        drop(runtime);
+        collector.set_running(true).await.unwrap();
+        assert_eq!(
+            collector.state().await.unwrap().runtime.local_node_id(),
+            identity
+        );
+        collector.set_running(false).await.unwrap();
+        let runtime = pool.acquire().await.unwrap();
+        assert_eq!(runtime.local_node_id(), identity);
+        assert!(
+            runtime
+                .routing_seeds(identity)
+                .await
+                .unwrap()
+                .iter()
+                .any(|node| node.id == [42; 20])
+        );
+        drop(runtime);
+        state.collector = Some(collector.clone());
+        let response = crate::app::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/discovery/nodes")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"address\":\"0.0.0.0:0\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The compatibility endpoint reaches node validation even with a stopped collector.
+        assert_eq!(response.status(), 400);
+        state.dht.as_ref().unwrap().shutdown().await;
+        let response = crate::app::router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dht/nodes")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"address\":\"127.0.0.1:1\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        collector.shutdown().await;
+    }
 
     #[tokio::test]
     async fn bootstrap_status_does_not_overwrite_worker_errors() {
@@ -543,11 +636,11 @@ mod tests {
     #[tokio::test]
     async fn manual_node_api_verifies_admission_and_guards_writes() {
         let root = tempfile::tempdir().unwrap();
-        let mut dht = RunningDht::start(root.path(), "127.0.0.1:0".parse().unwrap(), vec![])
-            .await
-            .unwrap();
+        let pool =
+            rbittorrent::dht::shared::SharedDhtPool::new("127.0.0.1:0".parse().unwrap(), vec![]);
+        let dht = crate::dht::ServiceDht::new(pool);
         let mut state = AppState::new(TorrentTaskManager::new(), root.path().into());
-        state.discovery = Some(dht.state.clone());
+        state.dht = Some(dht.clone());
         let router = crate::app::router(state);
         let request = |body: &str, json: bool| {
             let request = Request::builder()
@@ -613,7 +706,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["nodeId"], hex::encode([42; 20]));
         responder.await.unwrap();
-        let permits = dht.state.node_additions.acquire_many(4).await.unwrap();
+        let permits = dht.additions.acquire_many(4).await.unwrap();
         assert_eq!(
             router
                 .oneshot(request("{\"address\":\"127.0.0.1:1\"}", true))
@@ -623,7 +716,7 @@ mod tests {
             429
         );
         drop(permits);
-        dht.stop().await;
+        dht.shutdown().await;
     }
 
     #[tokio::test]

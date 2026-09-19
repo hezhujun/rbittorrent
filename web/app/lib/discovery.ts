@@ -104,7 +104,7 @@ export async function downloadDiscovery(id: string, fetcher: Fetcher = apiFetch)
 export async function addDhtNode(address: string, fetcher: Fetcher = apiFetch): Promise<{ address: string; nodeId: string }> {
   const normalized = address.trim();
   if (!normalized || normalized.length > 320) throw new Error('Enter a DHT node address and UDP port (up to 320 characters)');
-  const value = await request('/api/v1/discovery/nodes', fetcher, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: normalized }) });
+  const value = await request('/api/v1/dht/nodes', fetcher, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: normalized }) });
   if (!record(value) || typeof value.address !== 'string' || !value.address || !hash(value.nodeId, 40)) throw new Error('Invalid DHT node response');
   return { address: value.address, nodeId: value.nodeId };
 }

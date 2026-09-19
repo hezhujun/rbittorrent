@@ -14,6 +14,7 @@ use rbittorrent::{
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) dht: Option<crate::dht::ServiceDht>,
     pub(crate) collector: Option<crate::collector::CollectorManager>,
     pub(crate) discovery: Option<crate::discovery::DiscoveryState>,
     pub(crate) auth: crate::auth::AuthState,
@@ -31,6 +32,7 @@ impl AppState {
         let managed_sources = ManagedSourceRegistry::new(&download_directory);
         let public_trackers = PublicTrackerSettings::new(&download_directory);
         Self {
+            dht: None,
             collector: None,
             discovery: None,
             auth: crate::auth::AuthState::disabled(),

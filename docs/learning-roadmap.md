@@ -1602,3 +1602,8 @@ DHT、PeX、LSD、TEX 已接入任务级真实观测并排在普通 Tracker 前�
 逐项处理 DHT 即时投递、IPv4/IPv6 三路滑窗、共享路由缓存恢复与首次空查询就绪补查，以及近期成功 peer 缓存优先。保留 BEP 5 token、private、Stop、统一 endpoint 候选和退避边界；仅减少本地等待，不将连接成功等同于远端供数。定向回归及最终验收见 [报告](peer-discovery-latency-2026-09-15.md)。
 
 完整 Rust 回归 1583 passed / 8 ignored，严格 Clippy、格式及 diff 检查通过。补齐旧采集测试对 ready-only 列表的断言，不改回过滤逻辑。本轮尚未提交或部署，未改动生产任务状态；公网速度提升仍需部署后独立对照。
+
+
+2026-09-19 Web 导航兼容：用户报告左侧 Discovery 点击不切换；三个控制台入口及品牌链接改为原生 a 文档导航，避开客户端路由，切换会重新加载页面。lint/typecheck/build 和 test:production 通过，已备份并部署 Debian Web，下载服务 PID 910113 未变。页面/RSC/静态资源原先均 HTTP 200，未证明框架内部根因；浏览器工具超时/空白，实际点击验收未完成。见 `docs/web-navigation-2026-09-19.md`。
+
+2026-09-20 DHT 配置与采集器解耦：服务层初始化同一 SharedDhtPool 并传给下载 Manager 与 Collector；手动节点入口 /api/v1/dht/nodes（旧 discovery/nodes 兼容）独立持有惰性 lease，添加后直到服务关闭才释放，不启动采集。4 路验证并发、原 endpoint/DNS/find_node 校验保持；Collector Stop/选项变更不销毁手动 DHT lease。Web 独立 DHT settings 同时位于 Settings 与 Discovery，不受目录轮询/采集状态禁用。节点不保存为静态 bootstrap；验证与部署见 docs/dht-independent-settings-2026-09-20.md。
