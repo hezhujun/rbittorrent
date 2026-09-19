@@ -1,5 +1,13 @@
 # rbittorrent 学习路线与当前状态
 
+## 元数据遍历无间隔续接（2026-09-19）
+
+- [x] 轮次预算耗尽时续接未完成 Tracker/peer 游标，不进入等待、不增加退避次数。
+- [x] 完整遍历失败后再递增重试间隔；保留普通错误退避及 Stop 取消。
+- [x] 定向 metadata 测试 72 项通过；新回归已验证修改前失败、修改后通过。
+- [x] 完整回归 1644 passed / 9 ignored，严格 Clippy 通过。
+- 验证记录见 `docs/metadata-continuous-traversal-2026-09-19.md`。
+
 ## 元数据阶段 Tracker 详情（2026-09-19）
 
 - [x] pending worker 启动前关联实时 telemetry，详情展示已注册 Tracker 与返回结果。
@@ -7,7 +15,7 @@
 - [x] 元数据公共 Tracker 注册完整列表，DHT 显示 updating/结果状态。
 - [x] task_manager 65 项定向回归通过。
 - [x] 全量 1642 passed / 9 ignored、严格 Clippy 通过；API 固定来源契约已更新。
-- [ ] 提交与部署。
+- [x] 已提交 `173598a`；尚未部署。
 
 ## 元数据公共发现续查（2026-09-19）
 

@@ -1330,6 +1330,23 @@ impl TorrentTaskManager {
                         if let Some(cleanup) = &tracker_cleanup {
                             cleanup.cleanup().await;
                         }
+                        if crate::magnet_bootstrap::metadata_traversal_needs_continuation(&error) {
+                            // The SQLite sweep retains the unfinished cursor. This is
+                            // another bounded slice of the same traversal, not a failed pass.
+                            let tasks = manager.tasks.lock().await;
+                            if *shutdown_receiver.borrow()
+                                || !tasks.get(&pending_id).is_some_and(|entry| {
+                                    entry.status == TorrentTaskStatus::ResolvingMetadata
+                                })
+                            {
+                                return;
+                            }
+                            drop(tasks);
+                            tracing::debug!(task_id = %pending_id, attempt,
+                                "continuing unfinished metadata traversal without retry delay");
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
                         let delay = metadata_retry_delay(attempt);
                         let next_retry_at = unix_timestamp_now().saturating_add(delay.as_secs());
                         {
@@ -4959,6 +4976,87 @@ mod tests {
         assert_eq!(
             http,
             pending_source_identity("https://example.test/files/linux.torrent").unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_metadata_sweeps_continue_without_delay_or_backoff_increment() {
+        let manager = TorrentTaskManager::new();
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213".to_owned();
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        let started = tokio::time::Instant::now();
+        manager.add_pending_with(id.clone(), name, kind, None, source, None, {
+            let calls = calls.clone();
+            move |_, _, _| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    Err(if n % 4 == 3 {
+                        "all metadata trackers and peers exhausted; next retry starts a new traversal"
+                    } else {
+                        ["metadata traversal round expired; unfinished candidates retained",
+                         "metadata traversal round expired; active peers retained",
+                         "metadata traversal round expired; active tracker retained"][(n % 4) as usize]
+                    }.to_owned())
+                }
+            }
+        }).await.unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(matches!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::WaitingForRetry { attempt: 1, .. }
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(14)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert!(matches!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::WaitingForRetry { attempt: 2, .. }
+        ));
+        manager.stop(&id).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuous_metadata_rounds_remain_cancellable() {
+        let manager = TorrentTaskManager::new();
+        let source = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213".to_owned();
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        manager
+            .add_pending_with(
+                id.clone(),
+                name,
+                kind,
+                None,
+                source,
+                None,
+                |_, _, _| async {
+                    Err("metadata traversal round expired; active peers retained".into())
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::ResolvingMetadata
+        );
+        manager.stop(&id).await.unwrap();
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Stopped
         );
     }
 

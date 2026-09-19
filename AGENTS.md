@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 元数据遍历续接：v1/hybrid SQLite sweep 的 60 秒轮次预算耗尽且仍有 Tracker/peer 未完成时，pending worker 保持 ResolvingMetadata，立即续接游标，不增加退避次数；完整遍历失败后才按 15/60/300/900/1800 秒等待并开始下一遍。普通非遍历错误保留原退避，Tracker cleanup 与 Stop 取消边界不变。实现和验证见 `docs/metadata-continuous-traversal-2026-09-19.md`。
+
 2026-09-19 metadata 详情统计：pending 任务在 worker 启动前注册同一 TrackerTelemetry，解析中/等待重试快照也合并真实 Tracker 行；metadata sweep 预注册全部候选并标识公共来源。DHT、PeX、LSD、TEX 固定各一行，缺少配置/telemetry 或 private 禁用时仍显示禁用且不泄露历史数量；metadata 阶段只按实际策略启用 DHT，其余来源保持禁用，查询 guard 表示 updating 并在完成/取消后收尾。详情已有每秒轮询，无需新增 Web 请求。本步尚未部署。
 
 2026-09-19 元数据公共发现已部署：`f0004a9`，Debian SHA-256 `1dbb45b7f6803c8f0fdf274bc219035ca22f209113ca7e680d3e2a69260fe0c3`。目标 213bb2d74ba2ccd0424eb2a35436a1548c49176a 实际重新查询 DHT（本轮零新候选）并加入 349 公共 Tracker，首轮已遍历 13、余 336；peer 2→4，仍等待重试，尚未取得 metadata。API/Web 健康、手动停止保留。本段更新下方“尚未部署”的阶段快照，详见 `docs/metadata-public-discovery-2026-09-19.md`。
