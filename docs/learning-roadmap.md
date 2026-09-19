@@ -6,6 +6,7 @@
 - [x] 完整遍历失败后再递增重试间隔；保留普通错误退避及 Stop 取消。
 - [x] 定向 metadata 测试 72 项通过；新回归已验证修改前失败、修改后通过。
 - [x] 完整回归 1644 passed / 9 ignored，严格 Clippy 通过。
+- [x] 提交 `39affe2` 并部署 Debian，API/Web 健康检查通过。
 - 验证记录见 `docs/metadata-continuous-traversal-2026-09-19.md`。
 
 ## 元数据阶段 Tracker 详情（2026-09-19）
@@ -15,7 +16,7 @@
 - [x] 元数据公共 Tracker 注册完整列表，DHT 显示 updating/结果状态。
 - [x] task_manager 65 项定向回归通过。
 - [x] 全量 1642 passed / 9 ignored、严格 Clippy 通过；API 固定来源契约已更新。
-- [x] 已提交 `173598a`；尚未部署。
+- [x] 已提交 `173598a`；随 `39affe2` 部署 Debian。
 
 ## 元数据公共发现续查（2026-09-19）
 

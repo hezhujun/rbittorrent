@@ -14,4 +14,14 @@ v1/hybrid 元数据发现使用 SQLite 保存 Tracker 与 peer 遍历游标，�
 - metadata 定向回归：72 passed。
 - 完整回归：1644 passed / 0 failed / 9 ignored；严格 all-target Clippy 通过，格式及 diff 检查通过。
 
-本次调度修改尚未提交或部署；此前详情统计修复已提交 173598a。
+调度修改已提交 `39affe2`，包含此前详情统计修复 `173598a`，已部署 Debian。
+
+部署验收：
+
+- 运行二进制 SHA-256：`811c694f7721696db58c5b581f259349a4560f8e07a77b249ddadc3ddfa75ac2`。
+- API PID 903230、Web PID 903231，均 active，NRestarts 为 0；API 与 Web 健康检查通过。
+- 正常停止后保存状态，手动停止标记保持，DEBUG 日志仍开启，未认证接口仍返回 401。
+- 回滚备份：`/home/user/.local/opt/rbittorrent/backup-continuous-metadata-39affe2-gldpc5uu`。
+
+
+线上行为验证：2026-09-19 07:34:40 UTC，任务 `213bb2d74ba2ccd0424eb2a35436a1548c49176a` 出现 `continuing unfinished metadata traversal without retry delay`，`attempt=1`。这证明不完整轮次进入即时续接分支，不代表已获取元数据或恢复供数。
