@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## 元数据阶段 Tracker 详情（2026-09-19）
+
+- [x] pending worker 启动前关联实时 telemetry，详情展示已注册 Tracker 与返回结果。
+- [x] DHT、PeX、LSD、TEX 固定显示；不可用/private 来源明确禁用并隐藏历史数量。
+- [x] 元数据公共 Tracker 注册完整列表，DHT 显示 updating/结果状态。
+- [x] task_manager 65 项定向回归通过。
+- [x] 全量 1642 passed / 9 ignored、严格 Clippy 通过；API 固定来源契约已更新。
+- [ ] 提交与部署。
+
 ## 元数据公共发现续查（2026-09-19）
 
 - [x] v1/hybrid DHT 缓存保留原来源，后续重试继续查询新 peer。

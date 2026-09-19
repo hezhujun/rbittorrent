@@ -1259,6 +1259,13 @@ impl TorrentTaskManager {
             return Err(format!("failed to persist pending torrent task: {error}"));
         }
 
+        if let Some(cleanup) = &tracker_cleanup {
+            self.tracker_telemetry
+                .write()
+                .await
+                .insert(id.clone(), cleanup.tracker().telemetry());
+        }
+
         let manager = self.clone();
         let pending_id = id.clone();
         tokio::spawn(async move {
@@ -2302,7 +2309,12 @@ async fn task_snapshot(
             file_count: 0,
             private: false,
             protocol: "unknown",
-            trackers: Vec::new(),
+            trackers: {
+                let mut rows = Vec::new();
+                apply_tracker_telemetry(&mut rows, tracker_telemetry.as_ref());
+                append_discovery_sources(&mut rows, tracker_telemetry.as_ref(), false);
+                rows
+            },
             peers: Vec::new(),
             peer_diagnostics,
             files: Vec::new(),
@@ -2643,11 +2655,14 @@ fn append_discovery_sources(
     telemetry: Option<&TrackerTelemetry>,
     private: bool,
 ) {
-    let Some(telemetry) = telemetry else {
-        return;
-    };
+    let fallback = TrackerTelemetry::default();
+    let telemetry = telemetry.unwrap_or(&fallback);
+    let configured_sources = telemetry.discovery_snapshot();
     let mut sources = Vec::new();
-    for (source, configured) in telemetry.discovery_snapshot() {
+    for source in ["dht", "pex", "lsd", "tex"] {
+        let configured = configured_sources
+            .iter()
+            .any(|(name, enabled)| *name == source && *enabled);
         let url = match source {
             "dht" => "DHT",
             "pex" => "PeX",
@@ -2907,6 +2922,77 @@ mod tests {
         let pex = trackers.iter().find(|item| item.source == "pex").unwrap();
         assert_eq!(pex.status, "enabled");
     }
+    #[tokio::test]
+    async fn pending_task_publishes_same_telemetry_before_worker_finishes() {
+        let manager = TorrentTaskManager::new();
+        let tracker = Arc::new(TrackerManager::new());
+        let telemetry = tracker.telemetry();
+        let cleanup = TrackerPreparationCleanup::new(tracker, [1; 20], [2; 20]);
+        manager
+            .add_pending_with(
+                "pending".into(),
+                "pending".into(),
+                TorrentTaskSourceType::Magnet,
+                None,
+                "magnet:?xt=urn:btih:0101010101010101010101010101010101010101".into(),
+                Some(cleanup),
+                |_, _, _| async { std::future::pending::<Result<String, String>>().await },
+            )
+            .await
+            .unwrap();
+        telemetry.configure(
+            &[vec!["https://tracker.example/announce".into()]],
+            &std::collections::HashSet::new(),
+        );
+        telemetry.configure_discovery(true, false, false, false);
+        telemetry.record_discovery("dht", 7);
+        let snapshot = manager.get("pending").await.unwrap();
+        assert_eq!(snapshot.trackers.len(), 5);
+        assert_eq!(snapshot.trackers[0].returned_peers, Some(7));
+        assert_eq!(snapshot.trackers[4].status, "not_contacted");
+        manager.stop("pending").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_metadata_snapshot_shows_fixed_sources_and_live_trackers() {
+        for with_telemetry in [false, true] {
+            let telemetry = TrackerTelemetry::default();
+            telemetry.configure(
+                &[vec!["https://tracker.example/announce".into()]],
+                &std::collections::HashSet::new(),
+            );
+            telemetry.configure_discovery(true, false, false, false);
+            telemetry.record_discovery("dht", 2);
+            let snapshot = task_snapshot(
+                "pending".into(),
+                TorrentTaskStatus::ResolvingMetadata,
+                TorrentTaskState::PendingMetadata {
+                    name: "pending".into(),
+                    is_v2: None,
+                },
+                0,
+                TorrentTaskSourceType::Magnet,
+                None,
+                vec![],
+                with_telemetry.then_some(telemetry),
+            )
+            .await;
+            assert_eq!(
+                snapshot.trackers[..4]
+                    .iter()
+                    .map(|t| t.source)
+                    .collect::<Vec<_>>(),
+                ["dht", "pex", "lsd", "tex"]
+            );
+            assert_eq!(snapshot.trackers.len(), if with_telemetry { 5 } else { 4 });
+            assert_eq!(
+                snapshot.trackers[0].returned_peers,
+                with_telemetry.then_some(2)
+            );
+            assert_eq!(snapshot.trackers[1].status, "disabled");
+        }
+    }
+
     #[test]
     fn discovery_rows_show_results_before_trackers_and_hide_private_results() {
         let telemetry = TrackerTelemetry::default();

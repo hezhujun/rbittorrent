@@ -355,6 +355,14 @@ pub(crate) async fn bootstrap_magnet_with_public_trackers<C: TrackerHttpClient>(
         if using_public_trackers {
             discovery_magnet.trackers = public_trackers.to_vec();
         }
+        tracker_manager.telemetry().configure(
+            &discovery_magnet.tracker_tiers(),
+            &if using_public_trackers {
+                public_trackers.iter().cloned().collect()
+            } else {
+                Default::default()
+            },
+        );
         tracing::info!(info_hash = %hex::encode(magnet.info_hash),
             public_tracker_count = if using_public_trackers { public_trackers.len() } else { 0 },
             cached_peer_count = cached_candidates.len(),

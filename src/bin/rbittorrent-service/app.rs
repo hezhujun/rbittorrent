@@ -1314,7 +1314,13 @@ mod tests {
                 "fileCount": 1,
                 "private": false,
                 "protocol": "v1",
-                "trackers": [],
+                "trackers": ([("dht", "DHT"), ("pex", "PeX"), ("lsd", "LSD"), ("tex", "TEX")]
+                    .map(|(source, url)| serde_json::json!({
+                        "source": source, "url": url, "status": "disabled", "tier": null,
+                        "seeders": null, "leechers": null, "downloaded": null,
+                        "returnedPeers": null, "nextAnnounceAt": null,
+                        "message": "Unavailable in this task's runtime configuration",
+                    }))),
                 "peers": [],
                 "peerDiagnostics": [],
                 "files": [{"path": "active.bin", "size": 1}]

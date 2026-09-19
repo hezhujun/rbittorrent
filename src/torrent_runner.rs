@@ -3102,6 +3102,14 @@ async fn prepare_torrent_with_discovery(
                 &magnet,
                 &cached_metadata_peers,
             );
+        tracker.telemetry().configure_discovery(
+            dht_runtime.is_some()
+                && !cached_private_metadata
+                && (!metadata_is_fresh || !has_non_dht_metadata_source),
+            false,
+            false,
+            false,
+        );
         let mut deferred_discovery_peers = if cached_fast_path {
             match dht_runtime.take() {
                 Some(source) => Some(
@@ -3133,6 +3141,9 @@ async fn prepare_torrent_with_discovery(
                     "trackerless magnet has no non-DHT metadata source; continuing DHT discovery"
                 );
             }
+            let mut discovery_attempt = dht_runtime
+                .as_ref()
+                .map(|_| tracker.telemetry().begin_discovery("dht"));
             match dht_runtime.take() {
                 Some(DhtDiscoverySource::Direct(runtime)) => {
                     let persisted_seeds = runtime_data_manager.load_dht_routing_snapshot().await?;
@@ -3162,9 +3173,9 @@ async fn prepare_torrent_with_discovery(
                         );
                     }
                     let discovery = MagnetDhtDiscovery::from_lookup(result.discovery);
-                    tracker
-                        .telemetry()
-                        .record_discovery("dht", discovery.peer_candidates.len());
+                    if let Some(attempt) = discovery_attempt.take() {
+                        attempt.finish(Some(discovery.peer_candidates.len()));
+                    }
                     let persistence = persist_dht_routing_snapshot(&handle, &runtime_data_manager)
                         .await
                         .map_err(|error| error.to_string());
@@ -3196,9 +3207,9 @@ async fn prepare_torrent_with_discovery(
                         );
                     }
                     let discovery = MagnetDhtDiscovery::from_lookup(result.discovery);
-                    tracker
-                        .telemetry()
-                        .record_discovery("dht", discovery.peer_candidates.len());
+                    if let Some(attempt) = discovery_attempt.take() {
+                        attempt.finish(Some(discovery.peer_candidates.len()));
+                    }
                     Some(discovery)
                 }
                 None => None,

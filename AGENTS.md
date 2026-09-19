@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 metadata 详情统计：pending 任务在 worker 启动前注册同一 TrackerTelemetry，解析中/等待重试快照也合并真实 Tracker 行；metadata sweep 预注册全部候选并标识公共来源。DHT、PeX、LSD、TEX 固定各一行，缺少配置/telemetry 或 private 禁用时仍显示禁用且不泄露历史数量；metadata 阶段只按实际策略启用 DHT，其余来源保持禁用，查询 guard 表示 updating 并在完成/取消后收尾。详情已有每秒轮询，无需新增 Web 请求。本步尚未部署。
+
 2026-09-19 元数据公共发现已部署：`f0004a9`，Debian SHA-256 `1dbb45b7f6803c8f0fdf274bc219035ca22f209113ca7e680d3e2a69260fe0c3`。目标 213bb2d74ba2ccd0424eb2a35436a1548c49176a 实际重新查询 DHT（本轮零新候选）并加入 349 公共 Tracker，首轮已遍历 13、余 336；peer 2→4，仍等待重试，尚未取得 metadata。API/Web 健康、手动停止保留。本段更新下方“尚未部署”的阶段快照，详见 `docs/metadata-public-discovery-2026-09-19.md`。
 
 2026-09-19 元数据公共发现修复：v1/hybrid 无显式 tr/x.pe 且合法缓存均为 DHT 来源时，缓存不再阻断后续 DHT 查询；Manager 全局公共 Tracker 在 metadata 前进入原 SQLite sweep，原磁力链接保持不变。来源判断发生在加入自动 Tracker 前，不因公共 Tracker 关闭本轮 DHT；当前顺序仍是 DHT lookup 后 metadata sweep。公共入口返回 private 元数据时保存身份并拒绝交接，下次重试禁止公共查询、要求显式 Tracker。显式/非 DHT 来源缓存与已知 private 继续隔离，纯 v2 独立入口不变。此段替代旧“任何缓存阻止 DHT、公共 Tracker 一律等 metadata”的约束。详见 `docs/metadata-public-discovery-2026-09-19.md`，本步尚未部署。
