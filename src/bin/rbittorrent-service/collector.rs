@@ -12,7 +12,6 @@ pub(crate) struct CollectorManager {
 }
 
 struct Inner {
-    root: PathBuf,
     pool: rbittorrent::dht::shared::SharedDhtPool,
     manager: TorrentTaskManager,
     running: Option<RunningDht>,
@@ -43,7 +42,6 @@ impl CollectorManager {
         Ok(Self {
             store,
             inner: Arc::new(Mutex::new(Inner {
-                root,
                 pool,
                 manager,
                 running: None,
@@ -65,7 +63,7 @@ impl CollectorManager {
             return Err("collector is shutting down".into());
         }
         if enabled && inner.running.is_none() {
-            let mut running = RunningDht::start_shared(&inner.root, &inner.pool).await?;
+            let mut running = RunningDht::start_shared(self.store.clone(), &inner.pool).await?;
             self.store.set_enabled(true).await?;
             running.start_workers(inner.manager.clone()).await?;
             inner.running = Some(running);
@@ -139,7 +137,7 @@ mod tests {
         let options = rbittorrent::discovery::options::CollectorOptions {
             max_metadata_bytes: 8 * 1024 * 1024,
             metadata_storage_bytes: Some(1024 * 1024 * 1024),
-            failed_retention_days: Some(30),
+            failed_retention_days: Some(2),
             ..Default::default()
         };
         let response = router

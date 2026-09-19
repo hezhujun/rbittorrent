@@ -112,20 +112,18 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
 
 function CollectorLimits({ options, disabled, onSave }: { options: CollectorOptions; disabled: boolean; onSave: (options: CollectorOptions) => Promise<void> }) {
   const [unlimited, setUnlimited] = useState(options.metadataStorageBytes === null);
-  const [keepFailed, setKeepFailed] = useState(options.failedRetentionDays === null);
   return <form onSubmit={event => {
     event.preventDefault();
     if (disabled) return;
     const values = new FormData(event.currentTarget);
     void onSave({ ...options, maxMetadataBytes: Number(values.get('maxMetadataBytes')),
       metadataStorageBytes: unlimited ? null : Number(values.get('metadataStorageBytes')),
-      failedRetentionDays: keepFailed ? null : Number(values.get('failedRetentionDays')) });
+      failedRetentionDays: 2 });
   }}><fieldset className="discovery-limits" disabled={disabled}><legend>Collection storage</legend>
     <label>Maximum metadata bytes<input name="maxMetadataBytes" type="number" min="1" max="268435456" step="1" required defaultValue={options.maxMetadataBytes} /></label>
     <label><input type="checkbox" checked={unlimited} onChange={event => setUnlimited(event.target.checked)} />Unlimited metadata storage</label>
     <label>Metadata storage quota (bytes)<input name="metadataStorageBytes" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" required disabled={unlimited} defaultValue={options.metadataStorageBytes ?? ''} /></label>
-    <label><input type="checkbox" checked={keepFailed} onChange={event => setKeepFailed(event.target.checked)} />Keep failed records</label>
-    <label>Failed record retention (days)<input name="failedRetentionDays" type="number" min="1" max="4294967295" step="1" required disabled={keepFailed} defaultValue={options.failedRetentionDays ?? 30} /></label>
+    <p>Records without metadata are deleted 2 days after first discovery. Repeated observations do not extend this period. Ready records are retained.</p>
     <button type="submit">Save limits</button>
   </fieldset></form>;
 }

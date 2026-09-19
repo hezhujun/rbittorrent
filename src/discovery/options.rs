@@ -10,6 +10,7 @@ pub struct CollectorOptions {
     pub public_tracker: bool,
     pub max_metadata_bytes: usize,
     pub metadata_storage_bytes: Option<u64>,
+    /// Legacy API field; the store normalizes retention to two days.
     pub failed_retention_days: Option<u32>,
 }
 
@@ -23,7 +24,7 @@ impl Default for CollectorOptions {
             public_tracker: false,
             max_metadata_bytes: 4 * 1024 * 1024,
             metadata_storage_bytes: None,
-            failed_retention_days: None,
+            failed_retention_days: Some(2),
         }
     }
 }
@@ -62,7 +63,7 @@ mod tests {
     fn storage_is_unlimited_by_default_and_invalid_limits_are_rejected() {
         let mut options = CollectorOptions::default();
         assert_eq!(options.metadata_storage_bytes, None);
-        assert_eq!(options.failed_retention_days, None);
+        assert_eq!(options.failed_retention_days, Some(2));
         assert!(options.validate().is_ok());
         options.max_metadata_bytes = 0;
         assert!(options.validate().is_err());

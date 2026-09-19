@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-20 采集目录两天过期：未获得 raw metadata 的 pending/fetching/retry_wait 按 first_seen 满 48 小时删除，last_seen 更新不延期；ready 和 private excluded 标记保留。每批最多 5000 条，积压每秒续批、空闲每分钟检查；删除别名、取消对应在途 job 与内存 peer，迟到结果不重建无主别名。旧 failedRetentionDays 字段兼容接受但规范为 2，不再允许无限保留。Collector 与 worker 共用一个 DiscoveryStore 连接，写事务用 Immediate，领取/过期/别名反查专用索引；无配额时不扫描全库统计 raw bytes。此段替代旧“仅显式保留天数清理 retry_wait”的限制。Oracle 已部署，历史过期积压清空，原 5999 条 ready 哈希核对通过；见 docs/oracle-discovery-retention-2026-09-20.md。
+
 2026-09-20 DHT 配置与采集器解耦：服务层初始化同一 SharedDhtPool 并传给下载 Manager 与 Collector；手动节点入口 /api/v1/dht/nodes（旧 discovery/nodes 兼容）独立持有惰性 lease，添加后直到服务关闭才释放，不启动采集。4 路验证并发、原 endpoint/DNS/find_node 校验保持；Collector Stop/选项变更不销毁手动 DHT lease。Web 独立 DHT settings 同时位于 Settings 与 Discovery，不受目录轮询/采集状态禁用。节点不保存为静态 bootstrap；验证与部署见 docs/dht-independent-settings-2026-09-20.md。
 
 2026-09-19 Web 导航兼容：用户报告左侧 Discovery 点击不切换；三个控制台入口及品牌链接改为原生 a 文档导航，避开客户端路由，切换会重新加载页面。lint/typecheck/build 和 test:production 通过，已备份并部署 Debian Web，下载服务 PID 910113 未变。页面/RSC/静态资源原先均 HTTP 200，未证明框架内部根因；浏览器工具超时/空白，实际点击验收未完成。见 `docs/web-navigation-2026-09-19.md`。

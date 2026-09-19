@@ -60,10 +60,9 @@ pub(crate) struct RunningDht {
 }
 impl RunningDht {
     pub async fn start_shared(
-        root: &std::path::Path,
+        store: DiscoveryStore,
         pool: &rbittorrent::dht::shared::SharedDhtPool,
     ) -> Result<Self, String> {
-        let store = DiscoveryStore::open(root).await?;
         let runtime = pool.acquire().await?;
         let bootstrap = runtime
             .shared_bootstrap()

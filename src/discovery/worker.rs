@@ -279,7 +279,8 @@ pub async fn run_with_shared_lsd(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut enabled = store.enabled().await.unwrap_or(false);
     let mut storage_failed = false;
-    let mut last_prune = 0;
+    let mut next_prune = 0;
+    let mut job_abort = HashMap::<String, tokio::task::AbortHandle>::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -291,22 +292,33 @@ pub async fn run_with_shared_lsd(
                 control.active.store(jobs.len() as u64,Ordering::Relaxed);
                 match result {
                     Ok((id,result))=> {
+                        job_abort.remove(&id);
                         if control.private_hashes.read().await.contains(&id) {if let Err(error)=store.exclude(id).await{*control.error.write().await=Some(error);}continue;}
                         let saved=match result {Ok(raw)=>store.save_metadata(id.clone(),raw).await,Err(_)=>store.failed(id.clone(),now()).await};
                         if let Err(error)=saved { *control.error.write().await=Some(format!("Metadata storage paused: {error}"));storage_failed=true;let _=store.reset_fetching().await; }
                     }
-                    Err(error)=>{*control.error.write().await=Some(error.to_string());}
+                    Err(error) if error.is_cancelled()=>{},
+                    Err(error)=>{job_abort.retain(|_,handle|handle.id()!=error.id());*control.error.write().await=Some(error.to_string());}
                 }
             },
             _=tick.tick()=>{
                 if runtime.is_closed() {*control.error.write().await=Some("DHT runtime closed unexpectedly".into());break;}
                 match store.enabled().await {Ok(value)=>enabled=value,Err(error)=>{enabled=false;*control.error.write().await=Some(error);}}
                 if !enabled {
-                    jobs.abort_all();while jobs.join_next().await.is_some(){} control.active.store(0,Ordering::Relaxed);
+                    jobs.abort_all();while jobs.join_next().await.is_some(){} job_abort.clear(); control.active.store(0,Ordering::Relaxed);
                     if let Err(error)=store.reset_fetching().await{*control.error.write().await=Some(error);} peers.clear(); continue;
                 }
                 peers.retain(|_,(seen,_)|now().saturating_sub(*seen)<600);
-                if now().saturating_sub(last_prune)>=3600 {last_prune=now();if let Err(error)=store.prune_failed(now()).await{*control.error.write().await=Some(error);}}
+                if now()>=next_prune {
+                    match store.prune_failed(now()).await {
+                        Ok(ids)=>{
+                            next_prune=now()+if ids.len()==super::store::PRUNE_BATCH_SIZE {1} else {60};
+                            if !ids.is_empty() {tracing::info!(deleted=ids.len(), "pruned expired unresolved discovery records");}
+                            for id in ids {if let Some(job)=job_abort.remove(&id){job.abort();} peers.remove(&id);}
+                        }
+                        Err(error)=>{next_prune=now()+5;*control.error.write().await=Some(error);}
+                    }
+                }
                 while options.metadata_fetch && !storage_failed && jobs.len()<4 {
                     let id=match store.claim(now()).await {Ok(Some(id))=>id,Ok(None)=>break,Err(error)=>{*control.error.write().await=Some(error);break;}};
                     if control.private_hashes.read().await.contains(&id) {if let Err(error)=store.exclude(id).await{*control.error.write().await=Some(error);}continue;}
@@ -314,7 +326,8 @@ pub async fn run_with_shared_lsd(
                     let candidates=peers.get(&id).map(|(_,peers)|peers.clone()).unwrap_or_default();
                     let runtime=runtime.clone();let connector=connector.clone();let options=options.clone();
                     let control=control.clone();
-                    jobs.spawn(async move {let result=tokio::time::timeout(Duration::from_secs(30),async {
+                    let job_id=id.clone();
+                    let abort=jobs.spawn(async move {let result=tokio::time::timeout(Duration::from_secs(30),async {
                         let tracker_eligible=options.public_tracker && public_tracker_total(&control,key).await.is_some();
                         let source_budget=if tracker_eligible {18} else {30};
                         let result=tokio::time::timeout(Duration::from_secs(source_budget),collect_with_options(&runtime,&connector,key,candidates,&options)).await.unwrap_or_else(|_|Err("discovery budget exhausted".into()));
@@ -328,6 +341,7 @@ pub async fn run_with_shared_lsd(
                         }
                         result
                     }).await.unwrap_or_else(|_|Err("metadata job timed out".into()));(id,result)});
+                    job_abort.insert(job_id,abort);
                 }
                 control.active.store(jobs.len() as u64,Ordering::Relaxed);
             },
@@ -374,6 +388,53 @@ mod tests {
     use super::*;
     use crate::peer::session::download_metadata_from_peer_with_limit;
     use crate::peer::{extension::ExtendedHandshake, handshake::Handshake, message::PeerMessage};
+    #[tokio::test]
+    async fn worker_prunes_expired_records_without_enabling_metadata_fetch() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DiscoveryStore::open(root.path()).await.unwrap();
+        store
+            .observe(crate::dht::observation::DhtObservation {
+                key: [1; 20],
+                peer: None,
+                seen_at: now() - 172800,
+            })
+            .await
+            .unwrap();
+        store.set_enabled(true).await.unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, task) =
+            crate::dht::runtime::spawn_dht_runtime(socket, [2; 20], vec![], Duration::from_secs(1));
+        let (stop, cancel) = watch::channel(false);
+        let control = DiscoveryControl::default();
+        let worker = tokio::spawn(run_with_shared_lsd(
+            store.clone(),
+            runtime.clone(),
+            OutboundPeerConnector::tcp_only(),
+            control.clone(),
+            cancel,
+            Default::default(),
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store
+                .detail(hex::encode([1; 20]), 0)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(control.active.load(Ordering::Relaxed), 0);
+        assert!(control.error.read().await.is_none());
+        stop.send_replace(true);
+        worker.await.unwrap();
+        runtime.shutdown().await;
+        task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn tracker_fallback_requires_positive_public_metadata_evidence() {
         let control = DiscoveryControl::default();

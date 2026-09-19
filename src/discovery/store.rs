@@ -6,6 +6,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub const UNRESOLVED_RETENTION_SECONDS: u64 = 2 * 86400;
+pub const PRUNE_BATCH_SIZE: usize = 5000;
+const PRUNE_QUERY: &str = "SELECT id FROM torrents INDEXED BY discovery_expiry WHERE raw_info IS NULL AND status IN ('pending','fetching','retry_wait') AND first_seen<=?1 ORDER BY first_seen,id LIMIT ?2";
+
 pub const MAX_METADATA: usize = 4 * 1024 * 1024;
 pub type StoreResult<T> = Result<T, String>;
 
@@ -102,11 +106,14 @@ impl DiscoveryStore {
                   source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
                   next_retry_at INTEGER NOT NULL DEFAULT 0, error TEXT, raw_info BLOB, files TEXT NOT NULL DEFAULT '[]');
                 CREATE INDEX IF NOT EXISTS work ON torrents(status,next_retry_at);
+                CREATE INDEX IF NOT EXISTS discovery_claim ON torrents(next_retry_at,first_seen,id) WHERE status IN ('pending','retry_wait');
+                CREATE INDEX IF NOT EXISTS discovery_expiry ON torrents(first_seen,id) WHERE raw_info IS NULL AND status IN ('pending','fetching','retry_wait');
                 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);
                 INSERT OR IGNORE INTO settings VALUES (1,0);
                 CREATE TABLE IF NOT EXISTS collector_options (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
                 INSERT OR IGNORE INTO collector_options VALUES (1,'{}');
                 CREATE TABLE IF NOT EXISTS discovery_aliases (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS discovery_alias_target ON discovery_aliases(canonical);
                 CREATE TABLE IF NOT EXISTS storage_pause (id INTEGER PRIMARY KEY CHECK(id=1), reason TEXT);
                 INSERT OR IGNORE INTO storage_pause VALUES (1,NULL);
                 UPDATE torrents SET status='pending' WHERE status='fetching';").map_err(|e|e.to_string())?;
@@ -142,20 +149,18 @@ impl DiscoveryStore {
         .await
     }
     pub async fn options(&self) -> StoreResult<super::options::CollectorOptions> {
-        self.call(|db| {
-            let value: String = db
-                .query_row("SELECT value FROM collector_options WHERE id=1", [], |r| {
-                    r.get(0)
-                })
-                .map_err(|e| e.to_string())?;
-            serde_json::from_str(&value).map_err(|e| e.to_string())
-        })
-        .await
+        self.call(|db| read_options(db)).await
     }
-    pub async fn set_options(&self, options: super::options::CollectorOptions) -> StoreResult<()> {
+    pub async fn set_options(
+        &self,
+        mut options: super::options::CollectorOptions,
+    ) -> StoreResult<()> {
         options.validate()?;
+        options.failed_retention_days = Some(2);
         self.call(move |db| {
-            let tx = db.transaction().map_err(|e| e.to_string())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
             let value = serde_json::to_string(&options).map_err(|e| e.to_string())?;
             tx.execute("UPDATE collector_options SET value=?1 WHERE id=1", [value])
                 .map_err(|e| e.to_string())?;
@@ -179,7 +184,7 @@ impl DiscoveryStore {
     }
     pub async fn observe_source(&self, event: DhtObservation, local: bool) -> StoreResult<bool> {
         self.call(move |db| {
-            let tx=db.transaction().map_err(|e|e.to_string())?;
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
             let id=resolve_id(&tx, &hex::encode(event.key))?;
             let source=if local {"lsd"} else if event.peer.is_some(){"announce_peer"}else{"get_peers"};
             let updated=tx.execute("UPDATE torrents SET last_seen=max(last_seen,?2),observations=min(observations+1,9007199254740991),source=CASE WHEN ?3='announce_peer' THEN ?3 ELSE source END WHERE id=?1", params![id,sql_int(event.seen_at)?,source]).map_err(|e|e.to_string())?;
@@ -235,7 +240,7 @@ impl DiscoveryStore {
     }
     pub async fn claim(&self, now: u64) -> StoreResult<Option<String>> {
         self.call(move |db| {
-            let tx=db.transaction().map_err(|e|e.to_string())?;
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
             let paused: Option<String> = tx.query_row("SELECT reason FROM storage_pause WHERE id=1", [], |r| r.get(0)).map_err(|e|e.to_string())?;
             if let Some(reason) = paused { return Err(reason); }
             let options = read_options(&tx)?;
@@ -243,7 +248,7 @@ impl DiscoveryStore {
                 let used: i64 = tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents", [], |r| r.get(0)).map_err(|e|e.to_string())?;
                 if used as u64 >= limit { return Err("Metadata storage quota reached; increase or disable the quota to resume".into()); }
             }
-            let id:Option<String>=tx.query_row("SELECT id FROM torrents WHERE status IN ('pending','retry_wait') AND next_retry_at<=?1 ORDER BY next_retry_at,first_seen,id LIMIT 1",[sql_int(now)?],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+            let id:Option<String>=tx.query_row("SELECT id FROM torrents INDEXED BY discovery_claim WHERE status IN ('pending','retry_wait') AND next_retry_at<=?1 AND first_seen>?2 ORDER BY next_retry_at,first_seen,id LIMIT 1",params![sql_int(now)?, sql_int(now)?.saturating_sub(UNRESOLVED_RETENTION_SECONDS as i64)],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
             if let Some(id)=&id { tx.execute("UPDATE torrents SET status='fetching',attempts=attempts+1 WHERE id=?1",[id]).map_err(|e|e.to_string())?; }
             tx.commit().map_err(|e|e.to_string())?; Ok(id)
         }).await
@@ -269,8 +274,10 @@ impl DiscoveryStore {
         let options = self.options().await?;
         let parsed = super::validate_metadata_with_limit(&id, &raw, options.max_metadata_bytes)?;
         self.call(move |db| {
-            let tx=db.transaction().map_err(|e|e.to_string())?;
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
             let original = resolve_id(&tx, &id)?;
+            // Cleanup may have removed an in-flight job. Do not recreate rows or aliases.
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM torrents WHERE id=?1)", [&original], |r| r.get::<_, bool>(0)).map_err(|e|e.to_string())? { return Ok(()); }
             let mut aliases = vec![id, original.clone(), parsed.id.clone()];
             aliases.extend(parsed.v1_hash.clone());
             if let Some(v2) = &parsed.v2_hash { aliases.extend([v2.clone(), v2[..40].to_owned()]); }
@@ -297,7 +304,9 @@ impl DiscoveryStore {
                 return Ok(());
             }
             let options = read_options(&tx)?;
-            let used:i64=tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents WHERE id!=?1",[&parsed.id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            let used:i64=if options.metadata_storage_bytes.is_some() {
+                tx.query_row("SELECT coalesce(sum(length(raw_info)),0) FROM torrents WHERE id!=?1",[&parsed.id],|r|r.get(0)).map_err(|e|e.to_string())?
+            } else { 0 };
             if options.metadata_storage_bytes.is_some_and(|limit| used as u64 + raw.len() as u64 > limit) {
                 // Roll back identity changes before pausing so the original queued key stays usable.
                 tx.rollback().map_err(|e|e.to_string())?;
@@ -324,19 +333,26 @@ impl DiscoveryStore {
         .await
     }
 
-    pub async fn prune_failed(&self, now: u64) -> StoreResult<()> {
+    /// Delete one bounded batch; recent observations do not extend unresolved lifetime.
+    pub async fn prune_failed(&self, now: u64) -> StoreResult<Vec<String>> {
         self.call(move |db| {
-            if let Some(days) = read_options(db)?.failed_retention_days {
-                let cutoff = now.saturating_sub(u64::from(days) * 86400);
-                db.execute(
-                    "DELETE FROM torrents WHERE status='retry_wait' AND last_seen<?1",
-                    [sql_int(cutoff)?],
-                )
-                .map_err(|e| e.to_string())?;
+            let Some(cutoff) = now.checked_sub(UNRESOLVED_RETENTION_SECONDS) else { return Ok(vec![]); };
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+            let ids = {
+                let mut select = tx.prepare(PRUNE_QUERY).map_err(|e|e.to_string())?;
+                select.query_map(params![sql_int(cutoff)?, PRUNE_BATCH_SIZE as i64], |r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+            };
+            {
+                let mut aliases=tx.prepare("DELETE FROM discovery_aliases WHERE canonical=?1 OR alias=?1").map_err(|e|e.to_string())?;
+                let mut records=tx.prepare("DELETE FROM torrents WHERE id=?1").map_err(|e|e.to_string())?;
+                for id in &ids {
+                    aliases.execute([id]).map_err(|e|e.to_string())?;
+                    records.execute([id]).map_err(|e|e.to_string())?;
+                }
             }
-            Ok(())
-        })
-        .await
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok(ids)
+        }).await
     }
 }
 
@@ -358,9 +374,10 @@ fn read_options(db: &Connection) -> StoreResult<super::options::CollectorOptions
             r.get(0)
         })
         .map_err(|e| e.to_string())?;
-    let options: super::options::CollectorOptions =
+    let mut options: super::options::CollectorOptions =
         serde_json::from_str(&value).map_err(|e| e.to_string())?;
     options.validate()?;
+    options.failed_retention_days = Some(2);
     Ok(options)
 }
 
@@ -443,30 +460,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optional_retention_only_removes_old_failed_records() {
+    async fn retention_is_batched_and_claim_skips_expired_work_without_sorting() {
         let root = tempfile::tempdir().unwrap();
         let db = DiscoveryStore::open(root.path()).await.unwrap();
-        for key in [[1; 20], [2; 20], [3; 20]] {
-            db.observe(DhtObservation {
-                key,
-                peer: None,
-                seen_at: 1,
-            })
-            .await
-            .unwrap();
-        }
-        let id = db.claim(1).await.unwrap().unwrap();
-        db.failed(id, 1).await.unwrap();
-        db.prune_failed(200000).await.unwrap();
-        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 0);
+        db.call(|db| {
+            db.execute_batch("WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<5000) INSERT INTO torrents(id,first_seen,last_seen,source) SELECT printf('%040x',x),0,0,'get_peers' FROM n;").map_err(|e|e.to_string())?;
+            let mut stmt=db.prepare("EXPLAIN QUERY PLAN SELECT id FROM torrents INDEXED BY discovery_claim WHERE status IN ('pending','retry_wait') AND next_retry_at<=?1 AND first_seen>?2 ORDER BY next_retry_at,first_seen,id LIMIT 1").unwrap();
+            let plan=stmt.query_map(params![200000,27200],|r|r.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert!(plan.iter().any(|s|s.contains("discovery_claim")));
+            assert!(!plan.iter().any(|s|s.contains("TEMP B-TREE")));
+            let mut stmt=db.prepare(&format!("EXPLAIN QUERY PLAN {PRUNE_QUERY}")).unwrap();
+            let plan=stmt.query_map(params![27200,5000],|r|r.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert!(plan.iter().any(|s|s.contains("discovery_expiry")),"{plan:?}");
+            assert!(!plan.iter().any(|s|s.contains("TEMP B-TREE")),"{plan:?}");
+            Ok(())
+        }).await.unwrap();
+        assert!(db.claim(200000).await.unwrap().is_none());
+        assert_eq!(db.prune_failed(200000).await.unwrap().len(), 5000);
+        assert_eq!(db.prune_failed(200000).await.unwrap().len(), 1);
+        assert!(db.prune_failed(200000).await.unwrap().is_empty());
         db.set_options(super::super::options::CollectorOptions {
-            failed_retention_days: Some(1),
+            failed_retention_days: None,
             ..Default::default()
         })
         .await
         .unwrap();
-        db.prune_failed(200000).await.unwrap();
-        assert_eq!(db.list("".into(), 0, 50).await.unwrap().total, 0);
+        assert_eq!(db.options().await.unwrap().failed_retention_days, Some(2));
+    }
+
+    #[tokio::test]
+    async fn retention_deletes_unresolved_at_two_days_even_when_recently_observed() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        db.call(|db| {
+            for (id, status, first, raw) in [
+                ("pending", "pending", 100, None), ("fetching", "fetching", 100, None),
+                ("retry", "retry_wait", 100, None), ("young", "pending", 101, None),
+                ("ready", "ready", 1, Some(vec![1u8])),
+                ("excluded", "excluded", 1, None), ("has_raw", "retry_wait", 1, Some(vec![2u8])),
+            ] {
+                db.execute("INSERT INTO torrents(id,status,first_seen,last_seen,source,raw_info) VALUES(?1,?2,?3,172900,'get_peers',?4)",params![id,status,first,raw]).map_err(|e|e.to_string())?;
+            }
+            db.execute("INSERT INTO discovery_aliases VALUES('alias','retry')",[]).map_err(|e|e.to_string())?;
+            db.execute("UPDATE collector_options SET value='{}'",[]).map_err(|e|e.to_string())?;
+            Ok(())
+        }).await.unwrap();
+        db.prune_failed(172900).await.unwrap();
+        for id in ["pending", "fetching", "retry"] {
+            assert!(db.detail(id.into(), 0).await.unwrap().is_none(), "{id}");
+        }
+        for id in ["young", "ready", "has_raw"] {
+            assert!(db.detail(id.into(), 0).await.unwrap().is_some(), "{id}");
+        }
+        db.call(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM torrents WHERE id='excluded'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM discovery_aliases WHERE alias='alias'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_metadata_cannot_leave_aliases_for_a_deleted_record() {
+        let root = tempfile::tempdir().unwrap();
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let raw = crate::discovery::tests::fixture(false);
+        let key = Sha1::digest(&raw).into();
+        let id = hex::encode(key);
+        db.observe(DhtObservation {
+            key,
+            peer: None,
+            seen_at: 1,
+        })
+        .await
+        .unwrap();
+        db.claim(1).await.unwrap();
+        db.prune_failed(172801).await.unwrap();
+        db.save_metadata(id.clone(), raw).await.unwrap();
+        assert!(db.detail(id, 0).await.unwrap().is_none());
+        db.call(|db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM discovery_aliases", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
