@@ -5,6 +5,7 @@
 - [x] 补全未进入 managed-sources 的 files.json 任务恢复，保留进度、停止原因及来源类型。
 - [x] Tracker 参数编码、hybrid 身份和 private 无 Tracker 隔离；删除后冷启动不复活。
 - [x] 启动记录恢复任务 ID 清单用于部署验收。
+- [x] 1647 passed / 9 ignored，严格 Clippy 通过；`212fbf6` 已部署，5 个任务 ID 全部恢复。
 - 验证及部署见 `docs/checkpoint-task-recovery-2026-09-19.md`。
 
 ## 元数据遍历无间隔续接（2026-09-19）
