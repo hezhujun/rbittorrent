@@ -1058,6 +1058,7 @@ impl TorrentTaskManager {
             Some(utp_service),
             tracker,
             local_peer_id,
+            self.public_trackers().await,
         )
         .await
         .map_err(|error| error.to_string())?;

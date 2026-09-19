@@ -1,5 +1,16 @@
 # rbittorrent 学习路线与当前状态
 
+## 元数据公共发现续查（2026-09-19）
+
+- [x] v1/hybrid DHT 缓存保留原来源，后续重试继续查询新 peer。
+- [x] 合适的 trackerless magnet 在 metadata 前使用 Manager 公共 Tracker，并保持原跨轮遍历。
+- [x] private 身份确认后停止公共发现；显式 Tracker/x.pe 隔离不变。
+- [x] 本地真实 UDP/TCP fixture 验证新查询和元数据成功返回。
+- [x] 全量 1640 passed / 9 ignored、严格 Clippy、格式与 diff 检查通过。
+- [ ] Debian 部署。
+
+详细规则见 [元数据公共发现](metadata-public-discovery-2026-09-19.md)。
+
 ## Web 首次访问优化（2026-09-19）
 
 - [x] 补齐生产 API 代理，并实测 GET、带认证头及 Cookie、POST 401、上传与 4 MiB 超限拒绝。

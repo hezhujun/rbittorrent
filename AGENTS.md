@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-19 元数据公共发现修复：v1/hybrid 无显式 tr/x.pe 且合法缓存均为 DHT 来源时，缓存不再阻断后续 DHT 查询；Manager 全局公共 Tracker 在 metadata 前进入原 SQLite sweep，原磁力链接保持不变。来源判断发生在加入自动 Tracker 前，不因公共 Tracker 关闭本轮 DHT；当前顺序仍是 DHT lookup 后 metadata sweep。公共入口返回 private 元数据时保存身份并拒绝交接，下次重试禁止公共查询、要求显式 Tracker。显式/非 DHT 来源缓存与已知 private 继续隔离，纯 v2 独立入口不变。此段替代旧“任何缓存阻止 DHT、公共 Tracker 一律等 metadata”的约束。详见 `docs/metadata-public-discovery-2026-09-19.md`，本步尚未部署。
+
 2026-09-19 Web 首次访问：Debian Web 已从 `vinext dev` 切换为 `vinext build` 产物 + `vinext start`、NODE_ENV=production。升级 Web 必须先构建并同步 dist，不能仅复制 app。生产 `/api/[...path]` 固定转发 loopback API，4 MiB 请求体上限与上传接口一致，保留认证头/Cookie/状态码，不缓存认证与 API 响应。使用 `npm run test:production` 在本地空闲 3000/5188 端口验证生产页面、GET/POST、401 与超限拒绝；126 Web 单测与 lint/typecheck/build 通过。切换未重启下载服务；完整浏览器首次交互耗时尚未测定，见 `docs/web-production-startup-2026-09-19.md`。
 
 2026-09-19 部署：peer 优先级完整遍历及 Web 运行期流量提交 `5d2a1da` 已部署 Debian，运行 SHA-256 `3fe402c2643f13fb89404a51e9fbee8979ae11ee6bdcc7568b0eba8dc91940be`。API/Web active、LAN HTTP 200、停止记录不变、DEBUG 保留。首次旧进程 FD 耗尽导致停机超时强杀，重启后正常切换；不能宣称该故障已修复或公网供数改善。登录后流量增长尚未验收。详见 `docs/deployment-priority-traffic-2026-09-19.md`，替代下列本步“尚未部署”快照。

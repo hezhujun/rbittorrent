@@ -31,9 +31,7 @@ use crate::lsd::SharedLsdService;
 use crate::magnet::{
     MAGNET_TRACKER_BOOTSTRAP_BUDGET, MagnetDocument, V2MagnetLink, is_usable_magnet_peer,
 };
-use crate::magnet_bootstrap::{
-    MagnetDhtDiscovery, bootstrap_magnet_with_dht_and_connector, load_cached_magnet_bootstrap,
-};
+use crate::magnet_bootstrap::{MagnetDhtDiscovery, load_cached_magnet_bootstrap};
 use crate::metainfo::{
     Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, MetainfoV2,
     TokioMetainfoNodeResolver, TorrentIdentity, validate_hybrid_file_alignment,
@@ -2820,6 +2818,7 @@ pub async fn prepare_torrent_with_dht_and_tracker_sources_and_mse_using_tracker(
         None,
         tracker,
         local_peer_id,
+        Vec::new(),
     )
     .await
 }
@@ -2857,6 +2856,7 @@ pub async fn prepare_torrent_with_dht_handle_using_tracker(
         None,
         tracker,
         local_peer_id,
+        Vec::new(),
     )
     .await
 }
@@ -2895,6 +2895,7 @@ pub async fn prepare_torrent_with_dht_handle_and_services(
         utp_service,
         Arc::new(TrackerManager::new()),
         create_peer_id(),
+        Vec::new(),
     )
     .await
 }
@@ -2909,6 +2910,7 @@ pub async fn prepare_torrent_with_dht_handle_and_services_using_tracker(
     utp_service: Option<SharedUtpService>,
     tracker: Arc<TrackerManager>,
     local_peer_id: [u8; 20],
+    metadata_public_trackers: Vec<String>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     prepare_torrent_with_discovery_and_cleanup(
         source,
@@ -2921,6 +2923,7 @@ pub async fn prepare_torrent_with_dht_handle_and_services_using_tracker(
         utp_service,
         tracker,
         local_peer_id,
+        metadata_public_trackers,
     )
     .await
 }
@@ -2942,6 +2945,7 @@ async fn prepare_torrent_with_discovery_and_cleanup(
     shared_utp_service: Option<SharedUtpService>,
     tracker: Arc<TrackerManager>,
     local_peer_id: [u8; 20],
+    metadata_public_trackers: Vec<String>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     let cleanup =
         TrackerPreparationCleanup::for_source(&source, Arc::clone(&tracker), local_peer_id)?;
@@ -2956,6 +2960,7 @@ async fn prepare_torrent_with_discovery_and_cleanup(
         shared_utp_service,
         tracker,
         local_peer_id,
+        metadata_public_trackers,
     )
     .await
     .map_err(|error| error.to_string());
@@ -2981,6 +2986,7 @@ async fn prepare_torrent_with_discovery(
     shared_utp_service: Option<SharedUtpService>,
     tracker: Arc<TrackerManager>,
     local_peer_id: [u8; 20],
+    metadata_public_trackers: Vec<String>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     tracing::info!(
         source = %redact_source_for_log(&source),
@@ -3089,14 +3095,13 @@ async fn prepare_torrent_with_discovery(
         let cached_private_metadata = cached_bootstrap
             .as_ref()
             .is_some_and(|bootstrap| bootstrap.metainfo.private);
-        let has_cached_metadata_peer = runtime_data_manager
-            .load_peers(magnet.info_hash)
-            .await?
-            .iter()
-            .any(|cached| is_usable_magnet_peer(&cached.peer));
+        let cached_metadata_peers = runtime_data_manager.load_peers(magnet.info_hash).await?;
         let metadata_is_fresh = cached_bootstrap.is_none();
         let has_non_dht_metadata_source =
-            !magnet.trackers.is_empty() || !magnet.peers.is_empty() || has_cached_metadata_peer;
+            !crate::magnet_bootstrap::metadata_allows_public_discovery(
+                &magnet,
+                &cached_metadata_peers,
+            );
         let mut deferred_discovery_peers = if cached_fast_path {
             match dht_runtime.take() {
                 Some(source) => Some(
@@ -3125,7 +3130,7 @@ async fn prepare_torrent_with_discovery(
             if metadata_is_fresh && dht_runtime.is_some() {
                 tracing::warn!(
                     info_hash = %hex::encode(magnet.info_hash),
-                    "trackerless magnet has no cached or explicit metadata peer; privacy is unknown before DHT bootstrap"
+                    "trackerless magnet has no non-DHT metadata source; continuing DHT discovery"
                 );
             }
             match dht_runtime.take() {
@@ -3202,7 +3207,7 @@ async fn prepare_torrent_with_discovery(
         let bootstrap = match cached_bootstrap {
             Some(bootstrap) if cached_fast_path => bootstrap,
             Some(_) | None => {
-                bootstrap_magnet_with_dht_and_connector(
+                crate::magnet_bootstrap::bootstrap_magnet_with_public_trackers(
                     &magnet,
                     &tracker,
                     &runtime_data_manager,
@@ -3215,6 +3220,7 @@ async fn prepare_torrent_with_discovery(
                     Duration::from_secs(15),
                     Duration::from_secs(10),
                     Duration::from_secs(60),
+                    &metadata_public_trackers,
                 )
                 .await?
             }
@@ -4927,6 +4933,99 @@ mod tests {
         drop(prepared);
         drop(dht_handle);
         dht_runtime.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dht_cache_does_not_block_next_metadata_lookup() {
+        metadata_public_discovery_runner_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn trackerless_metadata_uses_public_tracker_and_dht() {
+        metadata_public_discovery_runner_fixture(true).await;
+    }
+
+    async fn metadata_public_discovery_runner_fixture(public_tracker: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let raw_info = single_piece_v1_raw_info(b"discovery-refill", false);
+        let hash: [u8; 20] = Sha1::digest(&raw_info).into();
+        let (peer, peer_task) =
+            spawn_magnet_metadata_peer(raw_info, hash, hash, false, None, None).await;
+        let (tracker_url, tracker_task) = spawn_http_tracker_with_peer(peer).await;
+        let (spy, handle, runtime, seed_id) = spawn_magnet_dht_spy().await;
+        let root = directory.path().join("download");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let files = RuntimeDataManager::new(
+            root.join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        files
+            .save_peers(
+                hash,
+                &[crate::file_manager::CachedPeer {
+                    peer: PeerInfo {
+                        ip: "127.0.0.1".into(),
+                        port: 1,
+                        peer_id: None,
+                    },
+                    source: PeerSource::Dht,
+                    last_successful_at: None,
+                    last_verified_at: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let source = format!("magnet:?xt=urn:btih:{}", hex::encode(hash));
+        let prepare = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                prepare_torrent_with_discovery_and_cleanup(
+                    source,
+                    root,
+                    Some(DhtDiscoverySource::Shared(handle)),
+                    vec![],
+                    false,
+                    None,
+                    None,
+                    None,
+                    Arc::new(TrackerManager::new()),
+                    create_peer_id(),
+                    if public_tracker {
+                        vec![tracker_url]
+                    } else {
+                        vec![]
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+        });
+        let std::net::SocketAddr::V4(peer) = peer else {
+            unreachable!()
+        };
+        answer_dht_discover_and_announce(
+            &spy,
+            seed_id,
+            hash,
+            if public_tracker { None } else { Some(peer) },
+        )
+        .await;
+        let prepared = tokio::time::timeout(Duration::from_secs(10), prepare)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(!prepared.input.tracker_tiers.is_empty(), public_tracker);
+        peer_task.await.unwrap();
+        if public_tracker {
+            tracker_task.await.unwrap();
+        } else {
+            tracker_task.abort();
+        }
+        drop(prepared);
+        drop(handle);
+        runtime.await.unwrap();
     }
 
     #[tokio::test]
