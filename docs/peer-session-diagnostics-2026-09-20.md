@@ -27,4 +27,16 @@ uTP DATA 校验拒绝时记录连接 ID、包序号/ACK、本地接收 ACK、序
 
 ## 验证
 
-新增日志捕获回归验证两个独立任务的 JoinSet 收尾上下文不串行污染；定向测试通过。完整 cargo test --locked：1659 passed / 9 ignored / 0 failed；cargo clippy --locked --all-targets -- -D warnings 通过，两个 Rust 改动文件 rustfmt 检查通过。本步尚未部署。
+新增日志捕获回归验证两个独立任务的 JoinSet 收尾上下文不串行污染；定向测试通过。完整 cargo test --locked：1659 passed / 9 ignored / 0 failed；cargo clippy --locked --all-targets -- -D warnings 通过，两个 Rust 改动文件 rustfmt 检查通过。本步已于 2026-09-21 部署，见下节。
+
+
+## Debian 部署（2026-09-21）
+
+- 代码提交：`f4aee59`。保留线上 4fe05fc 基线及已部署 WebRTC 生命周期修复，仅叠加 src/peer/session.rs 与 src/utp.rs。
+- Debian 原生 release 构建成功，日志归属定向回归 1 passed；未在 Debian 重跑完整测试。
+- 二进制 SHA-256：`77aa329b7eabdb81b5f455ff222b373a63e60eee7ec9b733d1c93557159c8fee`。
+- 备份：`/home/user/.local/opt/rbittorrent/backup-diagnostics-h2imcefi`；部署记录在构建目录 deployment-diagnostics.json。
+- 原 PID 1609121 正常停止，新 API PID 1621497，Web PID 1621550。FD 起始 24；soft/hard 1024/524288 未改。
+- API health 正常、Web HTTP 200、匿名受保护 API 401；5 个恢复 ID、已有分片、下载计数、手动停止和认证哈希核对通过。
+- 用户已授权仅运行 6394… 做受控观察；既有 service.env 启动密码登录返回 401，未重置认证。已请求用户通过 Web 启动，等待运行态后采样；尚无新下载验收结论。
+- 只读 10 分钟采样脚本已准备在构建目录 observe-diagnostics.py，尚未启动。
