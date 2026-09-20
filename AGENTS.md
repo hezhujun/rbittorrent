@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-20 peer 诊断：已建立 v1/hybrid/v2 会话日志保留 task_id、wire_info_hash、session_id、peer、transport，JoinSet 收尾须携带相同 span；uTP DATA 拒收仅增加序号/窗口状态日志，不放宽校验。历史窗口错误集中于实际供数的单一远端，不能归因于 FD 或指定 torrent；本步尚未部署，见 docs/peer-session-diagnostics-2026-09-20.md。
+
 2026-09-20 WebTorrent 资源生命周期：PeerConnection 默认 Drop 不关闭 driver，必须由独占 owner 的清理 worker 执行 close；取消库 build 的调用者也要等 worker 拿到连接后关闭。全进程 WebRTC 连接（含构造/协商/活跃/关闭）最多 32；未应答 offer 与 DataChannel 等待 30 秒过期，answer 子任务随 Tracker continuation 取消。Stopped 先撤销本地协商再联系远端，stream Drop 取消其 I/O task。保留手动停止及缺少 stop reason 的保守恢复规则，不从旧 Downloading checkpoint 推断自动续下。完整回归 1658 passed / 9 ignored，严格 Clippy 通过；已在 Debian 4fe05fc 基线上叠加部署本步修复，正常停机与 5 个任务/进度/认证核对通过；Web 的 Requires 依赖会随 API 停止，切换及回滚后须显式恢复 Web。验证记录见 docs/webrtc-resource-lifecycle-2026-09-20.md。
 
 2026-09-20 采集目录两天过期：未获得 raw metadata 的 pending/fetching/retry_wait 按 first_seen 满 48 小时删除，last_seen 更新不延期；ready 和 private excluded 标记保留。每批最多 5000 条，积压每秒续批、空闲每分钟检查；删除别名、取消对应在途 job 与内存 peer，迟到结果不重建无主别名。旧 failedRetentionDays 字段兼容接受但规范为 2，不再允许无限保留。Collector 与 worker 共用一个 DiscoveryStore 连接，写事务用 Immediate，领取/过期/别名反查专用索引；无配额时不扫描全库统计 raw bytes。此段替代旧“仅显式保留天数清理 retry_wait”的限制。Oracle 已部署，历史过期积压清空，原 5999 条 ready 哈希核对通过；见 docs/oracle-discovery-retention-2026-09-20.md。

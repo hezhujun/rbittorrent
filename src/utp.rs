@@ -2928,12 +2928,27 @@ async fn process_session_packet(
                         .await?;
                 }
             }
-            let acknowledgement = session.connection.accept_data_and_build_ack(
-                &packet,
-                timestamp_microseconds,
-                timestamp_difference_microseconds,
-                wnd_size,
-            )?;
+            let acknowledgement = session
+                .connection
+                .accept_data_and_build_ack(
+                    &packet,
+                    timestamp_microseconds,
+                    timestamp_difference_microseconds,
+                    wnd_size,
+                )
+                .inspect_err(|error| {
+                    let c = &session.connection;
+                    tracing::info!(peer = %session.remote, %error,
+                    connection_id = c.receive_connection_id,
+                    packet_connection_id = packet.header.connection_id,
+                    packet_seq = packet.header.seq_nr, packet_ack = packet.header.ack_nr,
+                    receive_ack = c.ack_nr,
+                    sequence_relation = ?compare_utp_sequence(c.ack_nr, packet.header.seq_nr),
+                    phase = ?c.phase, eof_seq = ?c.eof_pkt,
+                    out_of_order_packets = c.out_of_order_data.len(),
+                    payload_bytes = packet.payload.len(),
+                    "uTP DATA rejected");
+                })?;
             let encoded_acknowledgement = acknowledgement.encode()?;
             socket
                 .send_to(&encoded_acknowledgement, session.remote)

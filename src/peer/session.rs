@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
+use tracing::Instrument;
 
 use crate::encryption::accept_mse;
 use crate::file_manager::{
@@ -6141,7 +6142,7 @@ where
     if max_concurrent_sessions == 0 {
         return Err("peer session concurrency limit must be positive".to_string());
     }
-    {
+    let task_id = {
         let mut state = shared.lock().await;
         state.partial_downloads.store = state
             .file_manager
@@ -6149,7 +6150,8 @@ where
             .as_ref()
             .map(|root| PartialPieceStore::new(root.into(), &state.file_manager.id));
         state.partial_downloads.shutdown = Some(shutdown.clone());
-    }
+        state.file_manager.id.clone()
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
     let pex_registry = PexPeerRegistry::new();
@@ -6172,7 +6174,7 @@ where
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
-                        let result = peer_session_task_result(joined);
+                        let result = peer_session_task_result(joined, &task_id);
                         push_bounded_peer_result(&mut results, result);
                         active_sessions.send_replace(tasks.len());
                     }
@@ -6214,13 +6216,17 @@ where
                         .map(|generation| *generation.borrow())
                 });
                 let pex_registry = pex_registry.clone();
+                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
+                let span = tracing::info_span!("peer_session", task_id = %task_id,
+                    wire_info_hash = %hex::encode(handshake.info_hash),
+                    session_id = availability_id, peer = %remote_address, transport = %transport);
+                let result_span = span.clone();
                 tasks.spawn(async move {
                     let pex_address = session.pex_address(remote_address);
                     let pex_context = tracker_generation
                         .is_none()
                         .then(|| (remote_address, pex_registry.clone()));
                     let session_started = tokio::time::Instant::now();
-                    let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                     let result = {
                         let mut session_shutdown = session_shutdown.clone();
                         let (graceful_stop, stop_receiver) = tokio::sync::watch::channel(*session_shutdown.borrow());
@@ -6264,7 +6270,6 @@ where
                         || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
                     let persistence = session.finish_peer_attempt(neutral).await;
                     let result = persistence.and(result);
-                    session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared
                         .lock()
                         .await
@@ -6281,22 +6286,23 @@ where
                         Ok(()) => result,
                         Err(error) => Err(error.to_string()),
                     };
+                    session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     if let Some(address) = pex_address {
                         pex_registry.unregister(address).await;
                     } else if let Some(address) = session.pex_address(remote_address) {
                         pex_registry.unregister(address).await;
                     }
-                    PeerSessionTaskResult {
+                    (result_span, PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
                         result,
-                    }
-                });
+                    })
+                }.instrument(span));
                 active_sessions.send_replace(tasks.len());
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(joined) = joined {
-                    let result = peer_session_task_result(joined);
+                    let result = peer_session_task_result(joined, &task_id);
                     push_bounded_peer_result(&mut results, result);
                     active_sessions.send_replace(tasks.len());
                 }
@@ -6305,7 +6311,7 @@ where
     }
 
     while let Some(joined) = tasks.join_next().await {
-        let result = peer_session_task_result(joined);
+        let result = peer_session_task_result(joined, &task_id);
         push_bounded_peer_result(&mut results, result);
         active_sessions.send_replace(tasks.len());
     }
@@ -6341,14 +6347,15 @@ where
     if max_concurrent_sessions == 0 {
         return Err("v2 peer session concurrency limit must be positive".to_owned());
     }
-    {
+    let task_id = {
         let mut state = shared.lock().await;
         state.partial_downloads.store = Some(PartialPieceStore::new(
             state.file_manager.download_directory.clone(),
             &state.file_manager.id,
         ));
         state.partial_downloads.shutdown = Some(shutdown.clone());
-    }
+        state.file_manager.id.clone()
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = Vec::new();
     let mut upload_slot_interval = tokio::time::interval(UPLOAD_SLOT_RESELECT_INTERVAL);
@@ -6370,7 +6377,7 @@ where
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
-                        push_bounded_peer_result(&mut results, peer_session_task_result(joined));
+                        push_bounded_peer_result(&mut results, peer_session_task_result(joined, &task_id));
                         active_sessions.send_replace(tasks.len());
                     }
                 }
@@ -6402,9 +6409,13 @@ where
                     .active_peers
                     .insert(availability_id, (remote_address, handshake.peer_id));
                 let session_shutdown = shutdown.clone();
+                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
+                let span = tracing::info_span!("peer_session", task_id = %task_id,
+                    wire_info_hash = %hex::encode(handshake.info_hash),
+                    session_id = availability_id, peer = %remote_address, transport = %transport);
+                let result_span = span.clone();
                 tasks.spawn(async move {
                     let session_started = tokio::time::Instant::now();
-                    let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                     let result = session
                         .run_with_shared_v2_state(&shared, session_shutdown.clone(), availability_id)
                         .await
@@ -6419,17 +6430,17 @@ where
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared.lock().await.remove_tex_session(availability_id);
                     shared.lock().await.active_peers.remove(&availability_id);
-                    PeerSessionTaskResult {
+                    (result_span, PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
                         result,
-                    }
-                });
+                    })
+                }.instrument(span));
                 active_sessions.send_replace(tasks.len());
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(joined) = joined {
-                    push_bounded_peer_result(&mut results, peer_session_task_result(joined));
+                    push_bounded_peer_result(&mut results, peer_session_task_result(joined, &task_id));
                     active_sessions.send_replace(tasks.len());
                 }
             }
@@ -6437,7 +6448,7 @@ where
     }
 
     while let Some(joined) = tasks.join_next().await {
-        push_bounded_peer_result(&mut results, peer_session_task_result(joined));
+        push_bounded_peer_result(&mut results, peer_session_task_result(joined, &task_id));
         active_sessions.send_replace(tasks.len());
     }
     let partials = { std::mem::take(&mut shared.lock().await.partial_downloads) };
@@ -6450,16 +6461,21 @@ where
 }
 
 fn peer_session_task_result(
-    joined: Result<PeerSessionTaskResult, tokio::task::JoinError>,
+    joined: Result<(tracing::Span, PeerSessionTaskResult), tokio::task::JoinError>,
+    task_id: &str,
 ) -> PeerSessionTaskResult {
-    let result = match joined {
+    let (span, result) = match joined {
         Ok(result) => result,
-        Err(error) => PeerSessionTaskResult {
-            remote_address: SocketAddr::from(([0, 0, 0, 0], 0)),
-            remote_peer_id: [0; 20],
-            result: Err(format!("peer session task failed: {error}")),
-        },
+        Err(error) => (
+            tracing::info_span!("peer_session_join", %task_id),
+            PeerSessionTaskResult {
+                remote_address: SocketAddr::from(([0, 0, 0, 0], 0)),
+                remote_peer_id: [0; 20],
+                result: Err(format!("peer session task failed: {error}")),
+            },
+        ),
     };
+    let _entered = span.enter();
     match &result.result {
         Ok(stats) => tracing::info!(
             peer = %result.remote_address,
@@ -7545,6 +7561,55 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_result_logs_keep_each_task_context_after_join() {
+        #[derive(Clone)]
+        struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = LogWriter(bytes.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // Spans are created before either result is consumed, as with concurrent tasks.
+            let spans = ["task-a", "task-b"]
+                .map(|task_id| tracing::info_span!("peer_session", task_id, session_id = 7));
+            for (span, error) in spans.into_iter().zip(["failure-a", "failure-b"]) {
+                let result = peer_session_task_result(
+                    Ok((
+                        span,
+                        PeerSessionTaskResult {
+                            remote_address: "127.0.0.1:6881".parse().unwrap(),
+                            remote_peer_id: [0; 20],
+                            result: Err(error.into()),
+                        },
+                    )),
+                    "unused-fallback",
+                );
+                assert!(result.result.is_err());
+            }
+        });
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert!(lines[0].contains("task-a") && lines[0].contains("failure-a"));
+        assert!(!lines[0].contains("task-b"));
+        assert!(lines[1].contains("task-b") && lines[1].contains("failure-b"));
+        assert!(!lines[1].contains("task-a"));
+    }
+
     use crate::file_manager::{
         FileDownloadStatus, V2FileItem, V2FileManager, lock_task_state_writes_for_test,
         lock_v2_task_state_writes_for_test,

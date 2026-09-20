@@ -1,5 +1,12 @@
 # rbittorrent 学习路线与当前状态
 
+## Peer 会话诊断（2026-09-20）
+
+- [x] 下载会话与收尾日志保留任务身份，补充 uTP DATA 拒收序号上下文。
+- [x] 历史错误按会话去重，确认窗口异常端点曾有效供数。
+- [ ] 部署后复现窗口错误并完成运行态下载对照。
+- 证据与验证见 `docs/peer-session-diagnostics-2026-09-20.md`。
+
 ## WebRTC socket 生命周期（2026-09-20）
 
 - [x] 真实本机 ICE fixture 复现 offer 丢弃后 socket 未释放。
