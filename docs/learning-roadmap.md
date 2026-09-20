@@ -1,5 +1,12 @@
 # rbittorrent 学习路线与当前状态
 
+## Metadata Fast 提示（2026-09-21）
+
+- [x] 真实 seed 定位 Allowed Fast 导致 metadata-only 会话提前失败。
+- [x] 离线先失败后通过，保留协商/下载索引边界；完整 1661 passed / 9 ignored，严格 Clippy 通过。
+- [x] 修复后 Rust 入口现场 2.053 秒取得匹配 hash 的 metadata。
+- 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
+
 ## Peer 会话诊断（2026-09-20）
 
 - [x] 下载会话与收尾日志保留任务身份，补充 uTP DATA 拒收序号上下文。

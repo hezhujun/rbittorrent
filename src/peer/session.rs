@@ -2154,6 +2154,10 @@ where
             self.received_dht_ports.push_back(*port);
         }
         match &message {
+            // Metadata-only sessions do not know the payload's piece count and are
+            // discarded after returning raw info. Do not retain unvalidated hints.
+            PeerMessage::AllowedFast { .. } | PeerMessage::SuggestPiece { .. }
+                if self.defer_piece_availability => {}
             PeerMessage::AllowedFast { piece_index }
             | PeerMessage::SuggestPiece { piece_index } => {
                 let piece_count = self
@@ -10664,6 +10668,103 @@ mod tests {
             MetadataMessage::decode(&response, 9).unwrap(),
             Some(MetadataMessage::Reject { piece: 3 })
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_download_ignores_fast_hints_without_piece_inventory() {
+        let (client, mut peer) = tokio::io::duplex(2048);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        session.enable_fast_extension();
+        session.defer_piece_availability = true;
+        let metadata = b"d4:name5:hello7:privatei0ee".to_vec();
+        let info_hash = Sha1::digest(&metadata).into();
+        let expected = metadata.clone();
+        let server = tokio::spawn(async move {
+            PeerMessage::HaveAll.write_to(&mut peer).await.unwrap();
+            // Before metadata is known, no trustworthy piece-index bound exists.
+            for hint in [
+                PeerMessage::AllowedFast {
+                    piece_index: u32::MAX,
+                },
+                PeerMessage::SuggestPiece {
+                    piece_index: u32::MAX,
+                },
+            ] {
+                hint.write_to(&mut peer).await.unwrap();
+            }
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 6)]),
+                metadata_size: Some(metadata.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(6)
+            );
+            // The same hints may also arrive while collecting metadata responses.
+            for hint in [
+                PeerMessage::AllowedFast { piece_index: 1288 },
+                PeerMessage::SuggestPiece { piece_index: 1099 },
+            ] {
+                hint.write_to(&mut peer).await.unwrap();
+            }
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: metadata.len() as u64,
+                block: metadata,
+            }
+            .encode(UT_METADATA_EXTENSION_ID)
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        });
+        while session.remote_metadata_size().is_none() {
+            session.receive_next().await.unwrap();
+        }
+        assert_eq!(
+            session.download_metadata(info_hash).await.unwrap(),
+            expected
+        );
+        assert!(session.peer_piece_availability.is_none());
+        assert!(session.remote_allowed_fast.is_empty());
+        assert!(session.suggested_pieces.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_fast_hints_still_require_negotiation_and_download_indices_are_checked() {
+        for hint in [
+            PeerMessage::AllowedFast { piece_index: 1 },
+            PeerMessage::SuggestPiece { piece_index: 1 },
+        ] {
+            let (client, mut peer) = tokio::io::duplex(256);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+            session.defer_piece_availability = true;
+            hint.write_to(&mut peer).await.unwrap();
+            assert_eq!(
+                session.receive_next().await.unwrap_err().to_string(),
+                "peer sent a fast extension message without negotiation"
+            );
+
+            let (client, mut peer) = tokio::io::duplex(256);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 256, Duration::from_secs(1));
+            session.enable_fast_extension();
+            session.configure_piece_availability(1).unwrap();
+            PeerMessage::HaveAll.write_to(&mut peer).await.unwrap();
+            session.receive_next().await.unwrap();
+            hint.write_to(&mut peer).await.unwrap();
+            assert_eq!(
+                session.receive_next().await.unwrap_err().to_string(),
+                "fast extension piece index is out of range"
+            );
+        }
     }
 
     #[tokio::test]

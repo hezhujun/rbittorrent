@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-21 metadata Fast 提示：尚无 piece_count 的 metadata-only 会话忽略 Allowed Fast/Suggest Piece，不保存提示索引；保持 Fast 协商、wire 长度、普通下载索引与 metadata hash/大小校验。真实 seed 复现旧错误，修复后 Rust 入口 2.053 秒获得 213bb2… 的 28,815 字节元数据；完整 1661 passed / 9 ignored，严格 Clippy 通过。部署状态见 docs/metadata-fast-hints-2026-09-21.md。
+
 2026-09-20 peer 诊断：已建立 v1/hybrid/v2 会话日志保留 task_id、wire_info_hash、session_id、peer、transport，JoinSet 收尾须携带相同 span；uTP DATA 拒收仅增加序号/窗口状态日志，不放宽校验。历史窗口错误集中于实际供数的单一远端，不能归因于 FD 或指定 torrent；2026-09-21 已部署 f4aee59 的诊断改动，API/Web、5 个任务与进度/认证核对通过；目标下载待 Web 认证启动后观察，见 docs/peer-session-diagnostics-2026-09-20.md。
 
 2026-09-20 WebTorrent 资源生命周期：PeerConnection 默认 Drop 不关闭 driver，必须由独占 owner 的清理 worker 执行 close；取消库 build 的调用者也要等 worker 拿到连接后关闭。全进程 WebRTC 连接（含构造/协商/活跃/关闭）最多 32；未应答 offer 与 DataChannel 等待 30 秒过期，answer 子任务随 Tracker continuation 取消。Stopped 先撤销本地协商再联系远端，stream Drop 取消其 I/O task。保留手动停止及缺少 stop reason 的保守恢复规则，不从旧 Downloading checkpoint 推断自动续下。完整回归 1658 passed / 9 ignored，严格 Clippy 通过；已在 Debian 4fe05fc 基线上叠加部署本步修复，正常停机与 5 个任务/进度/认证核对通过；Web 的 Requires 依赖会随 API 停止，切换及回滚后须显式恢复 Web。验证记录见 docs/webrtc-resource-lifecycle-2026-09-20.md。
