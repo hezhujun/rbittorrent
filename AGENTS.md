@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-21 metadata Fast 提示：尚无 piece_count 的 metadata-only 会话忽略 Allowed Fast/Suggest Piece，不保存提示索引；保持 Fast 协商、wire 长度、普通下载索引与 metadata hash/大小校验。真实 seed 复现旧错误，修复后 Rust 入口 2.053 秒获得 213bb2… 的 28,815 字节元数据；完整 1661 passed / 9 ignored，严格 Clippy 通过。部署状态见 docs/metadata-fast-hints-2026-09-21.md。
+2026-09-21 metadata Fast 提示：尚无 piece_count 的 metadata-only 会话忽略 Allowed Fast/Suggest Piece，不保存提示索引；保持 Fast 协商、wire 长度、普通下载索引与 metadata hash/大小校验。真实 seed 复现旧错误，修复后 Rust 入口 2.053 秒获得 213bb2… 的 28,815 字节元数据；完整 1661 passed / 9 ignored，严格 Clippy 通过。12f0d8e 已部署，213bb2… 由正常 worker 取得 metadata 并初始化；文件供数仍为零，另发现 metadata 保存早于 Tracker handoff/供应者缓存导致的候选缺失边界，尚未修复。详见 docs/metadata-fast-hints-2026-09-21.md。
 
 2026-09-20 peer 诊断：已建立 v1/hybrid/v2 会话日志保留 task_id、wire_info_hash、session_id、peer、transport，JoinSet 收尾须携带相同 span；uTP DATA 拒收仅增加序号/窗口状态日志，不放宽校验。历史窗口错误集中于实际供数的单一远端，不能归因于 FD 或指定 torrent；2026-09-21 已部署 f4aee59 的诊断改动，API/Web、5 个任务与进度/认证核对通过；目标下载待 Web 认证启动后观察，见 docs/peer-session-diagnostics-2026-09-20.md。
 

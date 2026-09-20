@@ -20,7 +20,18 @@ BEP 6 定义这些消息为 advisory；Allowed Fast 为 ID 17 + 4 字节大端 p
 - metadata_ 定向 76 passed。首次沙箱运行的 22 项本机 socket fixture 因 PermissionDenied 失败，允许本机网络后全通过。
 - 完整 cargo test --locked：1661 passed / 9 ignored；严格 Clippy、改动文件 rustfmt 通过。
 - Debian 原生构建后，使用修复后的公开 Rust metadata 下载入口直连同一 seed，2.053 秒取得 28,815 字节，SHA-1 再次匹配。探针不写生产状态。
-- 生产部署待完成后记录。
+- 已提交并部署 `12f0d8e`。Debian SHA-256 `d7e712b42f241953080051689c506916df38f8c981109dffb17494071d459470`，新 PID 1652231，Web PID 1652265；备份 `/home/user/.local/opt/rbittorrent/backup-metadata-fast-_hnkim_l`。
+- 正常停机，5 个任务、已有进度、手动停止与认证核对通过。6394… 按原 auto_resume_interrupted=true 自动恢复。API/Web active。
+- 生产 worker 正常遍历中由 203.0.113.38:44037 成功取得 metadata（sweep 标记 high_priority=1、failures=0）。01:30:28 HKT 目标初始化，pending 记录移除；metadata 缓存 28,815 字节，SHA-1 独立复核匹配。没有人工向生产写入 metadata 或改任务 source。
+- 最后只读核对 02:29:54 HKT：213bb2… 为 0/1430 verified、downloaded=0；6394… 已 126/831，downloaded=528482304；FD 91。元数据解析恢复不等于文件供数恢复。
+
+## 新发现：供应者在交接后缺失（尚未修复）
+
+成功 metadata seed 未出现在 `.peers.json` 或下载期 SQLite 队列；后者检查时只有 5 个候选。metadata cache 存在，所以后续重试绕过 sweep，但只加载旧 peer cache。
+
+代码顺序存在明确缺口：bootstrap_metadata_sweep 先标记 supplied 并保存 raw metadata，再等待 origin Tracker handoff，最后才保存 public supplier cache。handoff 的错误/预算退出会留下 metadata、却跳过 supplier cache；下一轮命中 metadata cache 后不再取得该 supplier。这与本轮“metadata 已保存、supplier 高优先级、随后从缓存初始化且下载队列缺失 seed”的证据一致，但 journal 没打印该轮具体 handoff 错误，不能断言是哪个 Tracker 错误。
+
+下一小步应先补充 handoff 失败/取消的回归，再保证已验证公开 metadata 的 supplier 在此边界前持久化；private 仍须当前 Tracker 确认。现有任务的候选恢复也需单独验证。本步未改这段逻辑，未把 metadata 供给冒充已校验文件供数。
 
 ## 6394… 同期观察
 

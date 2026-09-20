@@ -5,6 +5,8 @@
 - [x] 真实 seed 定位 Allowed Fast 导致 metadata-only 会话提前失败。
 - [x] 离线先失败后通过，保留协商/下载索引边界；完整 1661 passed / 9 ignored，严格 Clippy 通过。
 - [x] 修复后 Rust 入口现场 2.053 秒取得匹配 hash 的 metadata。
+- [x] 12f0d8e 已部署，生产正常取得 metadata 并移出 pending。
+- [ ] 下载仍 0/1430；调查并修复 Tracker handoff 失败时供应者候选未持久化的缺口。
 - 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
 
 ## Peer 会话诊断（2026-09-20）
