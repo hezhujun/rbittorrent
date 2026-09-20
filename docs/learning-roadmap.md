@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## WebRTC socket 生命周期（2026-09-20）
+
+- [x] 真实本机 ICE fixture 复现 offer 丢弃后 socket 未释放。
+- [x] 独占生命周期 owner、异步 close、构造取消清理与全进程 32 个连接上限。
+- [x] 未应答协商期限、Tracker 子任务取消、离线 Stop 和 stream I/O task 清理。
+- [x] 完整 Rust 回归 1658 passed / 9 ignored、严格 Clippy 通过；本步文件格式通过，全库既有格式差异见记录。
+- [x] 用户授权后完成 Debian 原生构建、两组定向回归与部署；5 个任务、进度和手动停止标记保留。
+- 证据与边界见 `docs/webrtc-resource-lifecycle-2026-09-20.md`。
+
 ## 已解析磁力任务冷恢复（2026-09-19）
 
 - [x] 补全未进入 managed-sources 的 files.json 任务恢复，保留进度、停止原因及来源类型。

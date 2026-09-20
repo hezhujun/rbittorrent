@@ -999,7 +999,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     ),
                 )
             })?,
-            TrackerProtocol::WebSocket => Box::pin(self.request_websocket(tracker, request)).await,
+            TrackerProtocol::WebSocket => tokio::time::timeout(
+                WEBTORRENT_TRACKER_TIMEOUT,
+                Box::pin(self.request_websocket(tracker, request)),
+            )
+            .await
+            .map_err(|_| "WebTorrent tracker request timed out")?,
         }
     }
 
@@ -1008,6 +1013,19 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
+        let key = (TrackerSessionKey::from_request(request), tracker.to_owned());
+        // Stop local negotiation even if the tracker is offline or its final
+        // announcement times out. A successful response is not a cleanup guard.
+        if request.event == Some(TrackerAnnouncementEvent::Stopped)
+            && let Some(previous) = self
+                .webtorrent_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key)
+        {
+            previous.abort();
+        }
+        let mut answers = tokio::task::JoinSet::new();
         let (mut socket, _) = tokio::time::timeout(
             WEBTORRENT_TRACKER_TIMEOUT,
             tokio_tungstenite::connect_async(tracker),
@@ -1040,6 +1058,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             ))
             .await?;
         loop {
+            while answers.try_join_next().is_some() {}
             let message = tokio::time::timeout(WEBTORRENT_TRACKER_TIMEOUT, socket.next())
                 .await
                 .map_err(|_| "WebTorrent tracker response timed out")?
@@ -1064,6 +1083,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                                 socket,
                                 worker_request,
                                 pending_offers,
+                                answers,
                                 sender,
                             )
                             .await;
@@ -1120,6 +1140,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     offer_id,
                     offer,
                 } => {
+                    if answers.len() >= WEBTORRENT_OFFERS_PER_ANNOUNCE {
+                        continue;
+                    }
                     let pending_answer = crate::tracker::webtorrent::accept_offer(offer)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -1135,19 +1158,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                             .into(),
                         ))
                         .await?;
-                    let sender = self.webtorrent_session_sender.clone();
-                    tokio::spawn(async move {
-                        let transport = match pending_answer.wait_transport().await {
-                            Ok(transport) => transport,
-                            Err(error) => {
-                                tracing::debug!(%error, "WebTorrent answer transport failed");
-                                return;
-                            }
-                        };
-                        let _ = sender
-                            .send(NegotiatedWebTorrentPeer { peer_id, transport })
-                            .await;
-                    });
+                    spawn_webtorrent_answer(
+                        &mut answers,
+                        pending_answer,
+                        peer_id,
+                        self.webtorrent_session_sender.clone(),
+                    );
                 }
             }
         }
@@ -2574,11 +2590,27 @@ async fn continue_webtorrent_session(
     >,
     request: TrackerRequestParam,
     mut pending_offers: HashMap<[u8; 20], crate::tracker::webtorrent::PendingOffer>,
+    mut answers: tokio::task::JoinSet<()>,
     sender: tokio::sync::mpsc::Sender<NegotiatedWebTorrentPeer>,
 ) {
-    while let Some(message) = socket.next().await {
-        let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = message else {
-            continue;
+    let offer_deadline =
+        tokio::time::Instant::now() + crate::tracker::webtorrent::NEGOTIATION_TIMEOUT;
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(offer_deadline), if !pending_offers.is_empty() => {
+                pending_offers.clear();
+                continue;
+            }
+            _ = answers.join_next(), if !answers.is_empty() => { continue; }
+            message = socket.next() => message,
+        };
+        let Some(Ok(message)) = message else {
+            break;
+        };
+        let text = match message {
+            tokio_tungstenite::tungstenite::Message::Text(text) => text,
+            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+            _ => continue,
         };
         let Ok(parsed) = crate::tracker::webtorrent::parse_message(&text) else {
             continue;
@@ -2608,7 +2640,14 @@ async fn continue_webtorrent_session(
                 offer_id,
                 offer,
             } => {
-                let Ok(pending_answer) = crate::tracker::webtorrent::accept_offer(offer).await
+                if answers.len() >= WEBTORRENT_OFFERS_PER_ANNOUNCE {
+                    continue;
+                }
+                let Ok(Ok(pending_answer)) = tokio::time::timeout(
+                    crate::tracker::webtorrent::NEGOTIATION_TIMEOUT,
+                    crate::tracker::webtorrent::accept_offer(offer),
+                )
+                .await
                 else {
                     continue;
                 };
@@ -2628,15 +2667,7 @@ async fn continue_webtorrent_session(
                 {
                     return;
                 }
-                let sender = sender.clone();
-                tokio::spawn(async move {
-                    let Ok(transport) = pending_answer.wait_transport().await else {
-                        return;
-                    };
-                    let _ = sender
-                        .send(NegotiatedWebTorrentPeer { peer_id, transport })
-                        .await;
-                });
+                spawn_webtorrent_answer(&mut answers, pending_answer, peer_id, sender.clone());
             }
             crate::tracker::webtorrent::WebTorrentTrackerMessage::Failure(reason) => {
                 tracing::debug!(%reason, "WebTorrent tracker session failed");
@@ -2645,6 +2676,29 @@ async fn continue_webtorrent_session(
             _ => {}
         }
     }
+}
+
+fn spawn_webtorrent_answer(
+    answers: &mut tokio::task::JoinSet<()>,
+    pending_answer: crate::tracker::webtorrent::PendingAnswer,
+    peer_id: [u8; 20],
+    sender: tokio::sync::mpsc::Sender<NegotiatedWebTorrentPeer>,
+) {
+    answers.spawn(async move {
+        let _ = tokio::time::timeout(
+            crate::tracker::webtorrent::NEGOTIATION_TIMEOUT,
+            async move {
+                let transport = match pending_answer.wait_transport().await {
+                    Ok(transport) => transport,
+                    Err(_) => return,
+                };
+                let _ = sender
+                    .send(NegotiatedWebTorrentPeer { peer_id, transport })
+                    .await;
+            },
+        )
+        .await;
+    });
 }
 
 fn unix_time_now() -> u64 {
@@ -2741,6 +2795,171 @@ mod tests {
             tracker_protocol("wss://tracker.example/announce").unwrap(),
             TrackerProtocol::WebSocket
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_cancelled_announce_releases_offers() {
+        use crate::tracker::webtorrent::tests::{assert_candidates_released, candidate_addresses};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("ws://{}", listener.local_addr().unwrap());
+        let (offered, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            let sdp = value["offers"][0]["offer"]["sdp"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            offered
+                .send(candidate_addresses(
+                    &crate::tracker::webtorrent::SignalDescription {
+                        kind: "offer".into(),
+                        sdp,
+                    },
+                ))
+                .unwrap();
+            // Deliberately never send the interval response.
+            let _ = socket.next().await;
+        });
+        let manager = TrackerManager::new();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut announcing = Box::pin(manager.request(&tracker, &request));
+        let addresses = tokio::select! {
+            addresses = received => addresses.unwrap(),
+            result = &mut announcing => panic!("announce ended prematurely: {result:?}"),
+        };
+        drop(announcing);
+        assert_candidates_released(&addresses).await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_stop_releases_offers_even_when_tracker_is_offline() {
+        use crate::tracker::webtorrent::tests::{assert_candidates_released, candidate_addresses};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("ws://{}", listener.local_addr().unwrap());
+        let (offered, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            let sdp = value["offers"][0]["offer"]["sdp"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            offered
+                .send(candidate_addresses(
+                    &crate::tracker::webtorrent::SignalDescription {
+                        kind: "offer".into(),
+                        sdp,
+                    },
+                ))
+                .unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    r#"{"action":"announce","interval":120}"#.into(),
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+        });
+        let manager = TrackerManager::new();
+        let mut request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        manager.request(&tracker, &request).await.unwrap();
+        let addresses = received.await.unwrap();
+        request.event = Some(TrackerAnnouncementEvent::Stopped);
+        assert!(manager.request(&tracker, &request).await.is_err());
+        assert_candidates_released(&addresses).await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_unanswered_offers_expire_while_tracker_stays_connected() {
+        use crate::tracker::webtorrent::tests::{assert_candidates_released, candidate_addresses};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("ws://{}", listener.local_addr().unwrap());
+        let (offered, received) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            let sdp = value["offers"][0]["offer"]["sdp"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            offered
+                .send(candidate_addresses(
+                    &crate::tracker::webtorrent::SignalDescription {
+                        kind: "offer".into(),
+                        sdp,
+                    },
+                ))
+                .unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    r#"{"action":"announce","interval":120}"#.into(),
+                ))
+                .await
+                .unwrap();
+            let _ = finished.await;
+            drop(socket);
+        });
+        let manager = TrackerManager::new();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        manager.request(&tracker, &request).await.unwrap();
+        let addresses = received.await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(
+            crate::tracker::webtorrent::NEGOTIATION_TIMEOUT + Duration::from_secs(1),
+        )
+        .await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert_candidates_released(&addresses).await;
+        assert!(
+            manager
+                .webtorrent_tasks
+                .lock()
+                .unwrap()
+                .values()
+                .all(|task| !task.is_finished())
+        );
+        let _ = finish.send(());
+        server.await.unwrap();
     }
 
     #[tokio::test]

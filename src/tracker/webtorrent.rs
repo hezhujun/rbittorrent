@@ -25,10 +25,81 @@ fn rtc_configuration() -> RTCConfiguration {
     builder.build()
 }
 
+// Includes construction, negotiation, live streams and asynchronous close. Each ICE
+// connection binds a socket per interface, so abandoned offers must not accumulate.
+const MAX_WEBRTC_CONNECTIONS: usize = 32;
+static WEBRTC_CONNECTIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_WEBRTC_CONNECTIONS);
+pub(crate) const NEGOTIATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) struct WebRtcConnection {
+    inner: Arc<dyn PeerConnection>,
+    // The close worker owns the only other connection reference. Dropping this
+    // sender requests close even when an enclosing timeout/abort drops a future.
+    _release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl std::ops::Deref for WebRtcConnection {
+    type Target = dyn PeerConnection;
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref()
+    }
+}
+
+impl WebRtcConnection {
+    async fn build(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let permit = WEBRTC_CONNECTIONS
+            .try_acquire()
+            .map_err(|_| "WebTorrent connection limit reached")?;
+        let runtime = default_runtime().ok_or("WebRTC runtime is unavailable")?;
+        let mut media = MediaEngine::default();
+        media.register_default_codecs()?;
+        let registry = register_default_interceptors(Registry::new(), &mut media)?;
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        // Do not cancel the library's build midway: it starts a driver before
+        // returning its handle. The worker closes it if the caller disappeared.
+        tokio::spawn(async move {
+            let built = PeerConnectionBuilder::new()
+                .with_configuration(rtc_configuration())
+                .with_media_engine(media)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_runtime(runtime)
+                .with_udp_addrs(vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()])
+                .build()
+                .await;
+            match built {
+                Ok(connection) => {
+                    let connection: Arc<dyn PeerConnection> = Arc::new(connection);
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    let _ = result.send(Ok(Self {
+                        inner: Arc::clone(&connection),
+                        _release: release,
+                    }));
+                    let _ = released.await;
+                    if let Err(error) = connection.close().await {
+                        tracing::warn!(%error, "WebTorrent connection close failed");
+                    }
+                }
+                Err(error) => {
+                    let _ = result.send(Err(error.to_string()));
+                }
+            }
+            drop(permit);
+        });
+        receiver
+            .await
+            .map_err(|_| "WebTorrent connection worker stopped")?
+            .map_err(Into::into)
+    }
+}
+
 pub struct PendingOffer {
     pub description: SignalDescription,
-    pub connection: Arc<dyn PeerConnection>,
-    pub channel: Arc<dyn DataChannel>,
+    connection: WebRtcConnection,
+    channel: Arc<dyn DataChannel>,
 }
 
 impl PendingOffer {
@@ -76,7 +147,7 @@ impl PeerConnectionEventHandler for AnswerHandler {
 
 pub struct PendingAnswer {
     pub description: SignalDescription,
-    connection: Arc<dyn PeerConnection>,
+    connection: WebRtcConnection,
     channel: webrtc::runtime::Receiver<Arc<dyn DataChannel>>,
 }
 
@@ -84,10 +155,9 @@ impl PendingAnswer {
     pub async fn wait_transport(
         mut self,
     ) -> Result<crate::peer::transport::PeerTransport, Box<dyn std::error::Error>> {
-        let data_channel = self
-            .channel
-            .recv()
+        let data_channel = tokio::time::timeout(NEGOTIATION_TIMEOUT, self.channel.recv())
             .await
+            .map_err(|_| "WebTorrent data channel negotiation timed out")?
             .ok_or("remote WebTorrent data channel was not created")?;
         Ok(crate::peer::transport::PeerTransport::WebTorrent(
             crate::peer::webtorrent_stream::WebTorrentStream::new(data_channel, self.connection),
@@ -101,26 +171,13 @@ pub async fn accept_offer(
     if offer.kind != "offer" {
         return Err("WebTorrent offer has an invalid SDP type".into());
     }
-    let runtime = default_runtime().ok_or("WebRTC runtime is unavailable")?;
     let (complete, mut completed) = channel(1);
     let (channel_sender, channel_receiver) = channel(1);
-    let mut media = MediaEngine::default();
-    media.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let connection: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::new()
-            .with_configuration(rtc_configuration())
-            .with_media_engine(media)
-            .with_interceptor_registry(registry)
-            .with_handler(Arc::new(AnswerHandler {
-                complete,
-                channel: channel_sender,
-            }))
-            .with_runtime(runtime)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()])
-            .build()
-            .await?,
-    );
+    let connection = WebRtcConnection::build(Arc::new(AnswerHandler {
+        complete,
+        channel: channel_sender,
+    }))
+    .await?;
     let remote = serde_json::from_value(json!({ "type": "offer", "sdp": offer.sdp }))?;
     connection.set_remote_description(remote).await?;
     let answer = connection.create_answer(None).await?;
@@ -150,22 +207,8 @@ impl PeerConnectionEventHandler for GatheringHandler {
 }
 
 pub async fn create_offer() -> Result<PendingOffer, Box<dyn std::error::Error>> {
-    let runtime = default_runtime().ok_or("WebRTC runtime is unavailable")?;
     let (complete, mut completed) = channel(1);
-    let mut media = MediaEngine::default();
-    media.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let connection: Arc<dyn PeerConnection> = Arc::new(
-        PeerConnectionBuilder::new()
-            .with_configuration(rtc_configuration())
-            .with_media_engine(media)
-            .with_interceptor_registry(registry)
-            .with_handler(Arc::new(GatheringHandler { complete }))
-            .with_runtime(runtime)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_owned(), "127.0.0.1:0".to_owned()])
-            .build()
-            .await?,
-    );
+    let connection = WebRtcConnection::build(Arc::new(GatheringHandler { complete })).await?;
     let channel = connection
         .create_data_channel(
             "data",
@@ -354,7 +397,7 @@ fn decode_binary_string(value: &str) -> Result<Vec<u8>, Box<dyn std::error::Erro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tracker::request_param::TrackerAnnouncementEvent;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -370,6 +413,107 @@ mod tests {
             left: 3,
             event: Some(TrackerAnnouncementEvent::Started),
         }
+    }
+
+    pub(crate) fn candidate_addresses(
+        description: &SignalDescription,
+    ) -> Vec<std::net::SocketAddr> {
+        description
+            .sdp
+            .lines()
+            .filter_map(|line| {
+                let fields = line
+                    .strip_prefix("a=candidate:")?
+                    .split_whitespace()
+                    .collect::<Vec<_>>();
+                if fields.get(2)?.eq_ignore_ascii_case("udp") && *fields.get(7)? == "host" {
+                    Some(std::net::SocketAddr::new(
+                        fields.get(4)?.parse().ok()?,
+                        fields.get(5)?.parse().ok()?,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) async fn assert_candidates_released(addresses: &[std::net::SocketAddr]) {
+        assert!(
+            !addresses.is_empty(),
+            "fixture must allocate real ICE sockets"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if addresses
+                    .iter()
+                    .all(|address| std::net::UdpSocket::bind(address).is_ok())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("abandoned WebRTC connection retained its ICE sockets");
+    }
+
+    #[tokio::test]
+    async fn abandoned_offer_releases_ice_sockets() {
+        // More than the connection budget: both sockets and admission permits
+        // must be returned rather than accumulating across metadata retries.
+        for _ in 0..MAX_WEBRTC_CONNECTIONS + 1 {
+            let offer = create_offer().await.unwrap();
+            let addresses = candidate_addresses(&offer.description);
+            drop(offer);
+            assert_candidates_released(&addresses).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_answer_releases_ice_sockets() {
+        let offer = create_offer().await.unwrap();
+        let addresses = candidate_addresses(&offer.description);
+        assert!(
+            offer
+                .accept_answer(SignalDescription {
+                    kind: "offer".into(),
+                    sdp: String::new()
+                })
+                .await
+                .is_err()
+        );
+        assert_candidates_released(&addresses).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_answer_wait_releases_ice_sockets() {
+        let offer = create_offer().await.unwrap();
+        let answer = accept_offer(offer.description.clone()).await.unwrap();
+        let addresses = candidate_addresses(&answer.description);
+        let wait = answer.wait_transport();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), wait)
+                .await
+                .is_err()
+        );
+        assert_candidates_released(&addresses).await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_data_channel_has_a_deadline_and_releases_sockets() {
+        let offer = create_offer().await.unwrap();
+        let answer = accept_offer(offer.description.clone()).await.unwrap();
+        let addresses = candidate_addresses(&answer.description);
+        tokio::time::pause();
+        let wait = answer.wait_transport();
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(NEGOTIATION_TIMEOUT).await;
+        let error = wait.await.unwrap_err().to_string();
+        tokio::time::resume();
+        assert!(error.contains("timed out"), "{error}");
+        assert_candidates_released(&addresses).await;
     }
 
     #[test]
@@ -410,6 +554,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let mut addresses = candidate_addresses(&offer.description);
+        addresses.extend(candidate_addresses(&answer.description));
         let answer_description = answer.description.clone();
         let (initiator, responder) = tokio::join!(
             offer.accept_answer(answer_description),
@@ -428,5 +574,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&received, b"peer-wire");
+        drop(initiator);
+        drop(responder);
+        assert_candidates_released(&addresses).await;
     }
 }

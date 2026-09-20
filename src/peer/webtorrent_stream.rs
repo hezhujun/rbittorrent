@@ -11,16 +11,15 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::PollSender;
-use webrtc::{
-    data_channel::{DataChannel, DataChannelEvent},
-    peer_connection::PeerConnection,
-};
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
 pub struct WebTorrentStream {
     incoming: mpsc::Receiver<io::Result<BytesMut>>,
     outgoing: PollSender<BytesMut>,
     buffered: VecDeque<u8>,
-    _connection: Arc<dyn PeerConnection>,
+    _connection: crate::tracker::webtorrent::WebRtcConnection,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
 }
 impl std::fmt::Debug for WebTorrentStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,11 +27,14 @@ impl std::fmt::Debug for WebTorrentStream {
     }
 }
 impl WebTorrentStream {
-    pub fn new(channel: Arc<dyn DataChannel>, connection: Arc<dyn PeerConnection>) -> Self {
+    pub(crate) fn new(
+        channel: Arc<dyn DataChannel>,
+        connection: crate::tracker::webtorrent::WebRtcConnection,
+    ) -> Self {
         let (it, incoming) = mpsc::channel(64);
         let (ot, mut or) = mpsc::channel(64);
         let reader = channel.clone();
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             while let Some(event) = reader.poll().await {
                 match event {
                     DataChannelEvent::OnMessage(m) => {
@@ -45,7 +47,7 @@ impl WebTorrentStream {
                 }
             }
         });
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(data) = or.recv().await {
                 if channel.send(data).await.is_err() {
                     break;
@@ -57,7 +59,15 @@ impl WebTorrentStream {
             outgoing: PollSender::new(ot),
             buffered: VecDeque::new(),
             _connection: connection,
+            reader,
+            writer,
         }
+    }
+}
+impl Drop for WebTorrentStream {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
     }
 }
 impl AsyncRead for WebTorrentStream {
