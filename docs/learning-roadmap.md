@@ -1,5 +1,11 @@
 # rbittorrent 学习路线与当前状态
 
+## PEX 冲突隔离（2026-09-21）
+
+- [x] 专用错误分类、每会话前两次整条丢弃、第三次退出；23 项定向回归、完整 1667 passed / 9 ignored 及严格 Clippy 通过。
+- [x] 核查 libtorrent RC_2_0 与 rqbit 固定提交窗口策略，见 [报告](pex-conflict-isolation-2026-09-21.md)。
+- [ ] 生产部署与供数验收；请求窗口仍待独立实现。
+
 ## Metadata Fast 提示（2026-09-21）
 
 - [x] 真实 seed 定位 Allowed Fast 导致 metadata-only 会话提前失败。

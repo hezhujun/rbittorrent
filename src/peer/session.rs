@@ -429,6 +429,7 @@ pub struct PeerSession<S> {
     is_outbound: bool,
     received_pex_messages: VecDeque<PexMessage>,
     has_received_pex: bool,
+    conflicting_pex_count: u8,
     pending_pex_observation: bool,
     accepted_pex_ips: HashSet<IpAddr>,
     last_pex_sent_at: Option<tokio::time::Instant>,
@@ -1417,6 +1418,7 @@ where
             is_outbound: false,
             received_pex_messages: VecDeque::new(),
             has_received_pex: false,
+            conflicting_pex_count: 0,
             pending_pex_observation: false,
             accepted_pex_ips: HashSet::new(),
             last_pex_sent_at: None,
@@ -2129,15 +2131,36 @@ where
                 ..
             }
         ) {
-            let pex = PexMessage::decode(&message, UT_PEX_EXTENSION_ID, !self.has_received_pex)?;
+            let pex =
+                match PexMessage::decode(&message, UT_PEX_EXTENSION_ID, !self.has_received_pex) {
+                    Ok(pex) => Some(pex),
+                    Err(error) if error.is::<crate::peer::pex::ConflictingPexContacts>() => {
+                        // Discard the entire hint, including otherwise valid contacts.
+                        // The lifetime budget is deliberately not reset by valid PEX.
+                        self.conflicting_pex_count = self.conflicting_pex_count.saturating_add(1);
+                        if self.conflicting_pex_count >= 3 {
+                            return Err("PEX conflicting contact limit reached".into());
+                        }
+                        tracing::warn!(
+                            conflict_count = self.conflicting_pex_count,
+                            disconnect_at = 3,
+                            "discarded PEX with conflicting added/dropped contacts"
+                        );
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+            // Even a discarded message consumes the initial-message exemption.
             self.has_received_pex = true;
-            self.pending_pex_observation = true;
-            if !pex.added.is_empty()
-                || !pex.dropped.is_empty()
-                || !pex.added6.is_empty()
-                || !pex.dropped6.is_empty()
-            {
-                self.received_pex_messages.push_back(pex);
+            if let Some(pex) = pex {
+                self.pending_pex_observation = true;
+                if !pex.added.is_empty()
+                    || !pex.dropped.is_empty()
+                    || !pex.added6.is_empty()
+                    || !pex.dropped6.is_empty()
+                {
+                    self.received_pex_messages.push_back(pex);
+                }
             }
         }
         if matches!(
@@ -7565,6 +7588,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bencode::BencodeValue;
 
     #[test]
     fn session_result_logs_keep_each_task_context_after_join() {
@@ -9554,6 +9578,126 @@ mod tests {
             .unwrap_err();
 
         assert!(queue.prepare(true).is_some());
+    }
+
+    fn conflicting_pex_fixture(ipv6: bool) -> PeerMessage {
+        let (added, dropped, contacts) = if ipv6 {
+            (
+                b"added6".to_vec(),
+                b"dropped6".to_vec(),
+                [vec![0x20, 1], vec![0; 13], vec![1, 0x1a, 0xe1]].concat(),
+            )
+        } else {
+            (
+                b"added".to_vec(),
+                b"dropped".to_vec(),
+                vec![192, 0, 2, 1, 0x1a, 0xe1],
+            )
+        };
+        let mut extra = contacts.clone();
+        extra[1] ^= 1;
+        let all = [contacts.clone(), extra].concat();
+        PeerMessage::Extended {
+            extension_id: UT_PEX_EXTENSION_ID,
+            payload: BencodeValue::Dict(BTreeMap::from([
+                (added, BencodeValue::String(all)),
+                (dropped, BencodeValue::String(contacts)),
+            ]))
+            .encode(),
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_pex_is_discarded_without_interrupting_piece() {
+        let data = vec![7; 16384];
+        let info = MetainfoContent {
+            name: "pex.bin".into(),
+            piece_length: data.len() as i64,
+            pieces: vec![Sha1::digest(&data).into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(data.len() as u64)),
+        };
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..Default::default()
+            },
+            65536,
+            Duration::from_secs(1),
+        );
+        session
+            .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+            .await
+            .unwrap();
+        PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+        for ipv6 in [false, true] {
+            conflicting_pex_fixture(ipv6)
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+            session.receive_next().await.unwrap();
+            assert!(session.take_received_pex().is_none());
+            assert!(!session.pending_pex_observation);
+            assert!(session.has_received_pex);
+            assert_eq!(session.sent_download_requests.len(), 1);
+        }
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: data.clone(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.take_completed_piece(), Some(data));
+        // Valid PEX must not reset the lifetime violation budget.
+        PeerMessage::Extended {
+            extension_id: UT_PEX_EXTENSION_ID,
+            payload: b"de".to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        conflicting_pex_fixture(false)
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.receive_next().await.unwrap_err().to_string(),
+            "PEX conflicting contact limit reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_pex_consumes_initial_budget_and_keeps_structural_errors() {
+        for payload in [
+            BencodeValue::Dict(BTreeMap::from([(
+                b"added".to_vec(),
+                BencodeValue::String(vec![1; 51 * 6]),
+            )]))
+            .encode(),
+            b"d5:added1:xe".to_vec(),
+        ] {
+            let (client, mut peer) = tokio::io::duplex(4096);
+            let mut session =
+                PeerSession::new(client, PeerState::default(), 4096, Duration::from_secs(1));
+            conflicting_pex_fixture(false)
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+            session.receive_next().await.unwrap();
+            PeerMessage::Extended {
+                extension_id: UT_PEX_EXTENSION_ID,
+                payload,
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            assert!(session.receive_next().await.is_err());
+        }
     }
 
     #[tokio::test]

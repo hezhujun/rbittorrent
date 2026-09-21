@@ -11,6 +11,18 @@ const COMPACT_IPV6_CONTACT_LEN: usize = 18;
 pub const UT_PEX_EXTENSION_ID: u8 = 2;
 pub const PEX_FLAG_OUTGOING: u8 = 0x10;
 
+/// A well-formed PEX message contains contradictory discovery hints.
+#[derive(Debug)]
+pub(crate) struct ConflictingPexContacts;
+
+impl std::fmt::Display for ConflictingPexContacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PEX contact must not be added and dropped in the same message")
+    }
+}
+
+impl Error for ConflictingPexContacts {}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PexPeerEvent {
     Connected(SocketAddr, u8),
@@ -324,7 +336,7 @@ impl PexMessage {
             return Err("PEX dropped contacts must not contain duplicates".into());
         }
         if !added.is_disjoint(&dropped) {
-            return Err("PEX contact must not be added and dropped in the same message".into());
+            return Err(ConflictingPexContacts.into());
         }
 
         let added6 = self
@@ -340,7 +352,7 @@ impl PexMessage {
             return Err("PEX dropped6 contacts must not contain duplicates".into());
         }
         if !added6.is_disjoint(&dropped6) {
-            return Err("PEX contact must not be added and dropped in the same message".into());
+            return Err(ConflictingPexContacts.into());
         }
         Ok(())
     }

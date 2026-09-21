@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-21 PEX 冲突隔离：added/dropped 相交仍由编解码器拒绝，下载 session 仅识别专用冲突错误；每会话前两次丢弃整条消息并有界告警，第三次退出，合法消息不重置次数。丢弃首包也消耗 initial 数量豁免，不泄漏非冲突候选；其他结构错误和发送端严格性保持。23 项 PEX 定向回归、完整 1667 passed / 9 ignored 及严格 Clippy 通过，尚未部署；窗口未改，开源策略比较见 docs/pex-conflict-isolation-2026-09-21.md。
+
 2026-09-21 公开 metadata 供应者交接：校验身份/private 后，先原子保留公开供应者，再保存 metadata 和 supplied 状态，最后恢复 Tracker 公告；失败/取消不得留下新 metadata 却丢失供应者。满 4096 项缓存须预留供应者位置，不伪造 last_verified_at；private 仍须当前 Tracker 确认。34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过，已在 Debian 原生 34 项回归后部署，SHA-256 abd0f59b805b8cfec0e9f3b28f1f33a1abdc9165df06de8f67284b3bbf753ce4，五个任务/进度/认证/手动停止记录保留。213bb2… 候选补回并由用户启动后实际供数 1,392,640 字节；85 秒因 stalled 退出，重连又因 PEX added/dropped 同联系人退出，整片尚未验收。缺少 service_shutdown 标记仍不自动恢复；见 docs/metadata-supplier-handoff-2026-09-21.md。
 
 2026-09-21 metadata Fast 提示：尚无 piece_count 的 metadata-only 会话忽略 Allowed Fast/Suggest Piece，不保存提示索引；保持 Fast 协商、wire 长度、普通下载索引与 metadata hash/大小校验。真实 seed 复现旧错误，修复后 Rust 入口 2.053 秒获得 213bb2… 的 28,815 字节元数据；完整 1661 passed / 9 ignored，严格 Clippy 通过。12f0d8e 已部署，213bb2… 由正常 worker 取得 metadata 并初始化；文件供数仍为零，另发现 metadata 保存早于 Tracker handoff/供应者缓存导致的候选缺失边界，尚未修复。详见 docs/metadata-fast-hints-2026-09-21.md。
