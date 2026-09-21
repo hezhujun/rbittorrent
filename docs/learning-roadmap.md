@@ -9,7 +9,8 @@
 - [x] 修复 Tracker handoff 失败/取消时公开供应者候选未持久化的缺口；34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过。
 - [x] Debian 部署供应者交接修复并补回已有 metadata 任务的候选，五个任务及进度/认证/手动停止记录核对通过。
 - [x] 用户启动后确认补回供应者实际供数 1,392,640 字节。
-- [ ] 尚未完成整片：继续调查持续供数时请求停滞退出，以及重连后的 PEX added/dropped 冲突。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
+- [x] 现场完成首片（1/1430，4 MiB）；时间线定位慢速供数与增长窗口触发单请求超时，独立 wire 复现远端 PEX added/dropped 交集。
+- [ ] 按供数能力约束请求窗口，并设计单类冲突 PEX 的有界隔离策略；尚未修改。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
 - 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
 
 ## Peer 会话诊断（2026-09-20）
