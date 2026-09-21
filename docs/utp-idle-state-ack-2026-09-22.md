@@ -22,6 +22,16 @@ process_session_packet 对处于 Connected/FinSent/FinReceived/Closing 且没有
 
 随后可单独修复已确证的迟到 ACK 路径：普通 Connected、空 DATA 队列、报文类型/连接 ID/扩展均合法、ACK 明确为 Behind 时丢弃整包，不回退 window，不刷新活跃/重传计时，不改变累计 ACK。Ahead、半圈 Ambiguous、畸形扩展继续拒绝；FIN/RESET 保持现有约束。测试需覆盖 65535→0 环绕、Ahead/半圈、旧 ACK 恶意 window、错误 ID/扩展及后续 DATA 继续收发。是否与本次公网事件相同仍须数值日志核对。本轮仅分析和本地复现，没有修改生产代码。
 
+## 迟到 ACK 修复与 DEBUG 日志
+
+用户要求对已确证问题修复后，本步在 accept_zero_window_update 中先执行报文类型、连接 ID 和扩展校验；仅 Connected、无在途 DATA/FIN、环形序号关系为 Behind 时直接丢弃，不更新连接任何字段。Equal 保持窗口更新原逻辑；Ahead/Ambiguous 及 FIN 各阶段仍拒绝。DATA 拒收边界及 RESET 路径没有修改。
+
+实际会话的空发送队列 STATE 处理分支新增 DEBUG `uTP idle STATE ACK disposition`，action 区分 rejected/ignored_stale，包含 peer、预期/收到 connection_id、packet seq/ack、send_ack、next_send_seq、环形关系、phase、在途 DATA/FIN、已 ACK FIN、原/报文窗口与超时次数。只记录固定结构元数据和错误原因，不记录 payload 或扩展内容；报错不包装、不改变原错误文本。
+
+新增三项回归：普通与 65535→0 环绕的迟到 ACK 被丢弃且整个 UtpConnection 前后完全相等，随后继续发包并获 ACK；未来/半圈 ACK、错误连接 ID、非空 STATE、错误 packet type、畸形 SACK、FIN 三阶段均拒绝且状态不变；通过真实 process_session_packet 路径接收迟到 STATE 后仍能交付后续 DATA。修复前 1 passed / 2 failed，失败均为原 wrong ACK 错误。最终 `cargo test --locked --lib utp::tests` 141 passed；完整 `cargo test --locked` 1674 passed / 9 ignored；严格 Clippy、rustfmt 与 diff 检查通过。
+
+本步尚未部署。已修复的是可重复触发的本地错误；原公网报文是否确为 Behind，仍需新日志证实。
+
 ## 临时复现源码
 
 ```rust
