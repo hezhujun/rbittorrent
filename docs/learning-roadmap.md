@@ -4,7 +4,8 @@
 
 - [x] 三秒有界启动增长与三个完整秒 payload 采样；慢速整片、快速窗口及 reqq 定向验证通过。
 - [x] 完整回归 1671 passed / 9 ignored，严格 Clippy 通过。
-- [ ] Debian 部署/公网验收：源码上传被自动审批阻止，等待具体目的地授权，见 [报告](adaptive-request-window-2026-09-22.md)。
+- [x] Debian 已授权源码上传、398 passed / 1 ignored 原生测试及 release 构建通过。
+- [ ] 部署/公网验收：自动审批要求额外部署脚本的具体授权，服务未切换，见 [报告](adaptive-request-window-2026-09-22.md)。
 
 ## PEX 冲突隔离（2026-09-21）
 

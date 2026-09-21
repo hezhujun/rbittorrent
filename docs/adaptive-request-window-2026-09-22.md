@@ -17,3 +17,11 @@
 ## 部署
 
 计划与已提交 PEX 冲突隔离 a10a476 一并部署。只读预检：运行 SHA abd0f59b805b8cfec0e9f3b28f1f33a1abdc9165df06de8f67284b3bbf753ce4，API/Web active，213bb2… 5 片、6394… 281 片，原 user_stopped 记录保留。自动审批要求具体源码上传授权，已向用户确认；此时未上传或切换。
+
+## Debian 原生构建完成，切换待授权
+
+用户明确授权四个 Rust 源文件发送到既有 Debian 构建目录后，已上传 session.rs、pex.rs、mod.rs、request_window.rs。原生 `cargo test --locked --offline --lib peer::` 398 passed / 1 ignored，离线 release 构建通过。候选二进制 SHA-256 `fe62d5a66d1a328c6abc6604af3a922739c4f2ecf9fbec5a88a9fbd8c84151c2`，位于 `/home/user/rbittorrent-build-212fbf6/target/release/rbittorrent-service`。
+
+2026-09-22 00:16:34（Asia/Shanghai）切换前观察：213bb2… 6 片、25,165,824 bytes；6394… 285 片、1,195,376,640 bytes；最近五分钟日志出现 4 次 peer download stalled、0 次 PEX 相交错误、0 次 FD 耗尽。该计数是服务范围，不等于同一个 task 的计数。
+
+自动审批认可四个文件授权，但因额外的 `/tmp/rb-deploy-window.py` 未单独列入授权，拒绝组合上传命令。随后仅上传已授权四个文件并构建，没有变通上传脚本；已向用户请求该脚本上传至同一目录 deploy-window.py 并执行的具体授权。构建结束时安装 SHA 仍为 abd0f59b…，API/Web active，未切换、未重启。本段替代前文“源码尚未上传”的阶段状态。
