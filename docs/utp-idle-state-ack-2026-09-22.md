@@ -30,7 +30,7 @@ process_session_packet 对处于 Connected/FinSent/FinReceived/Closing 且没有
 
 新增三项回归：普通与 65535→0 环绕的迟到 ACK 被丢弃且整个 UtpConnection 前后完全相等，随后继续发包并获 ACK；未来/半圈 ACK、错误连接 ID、非空 STATE、错误 packet type、畸形 SACK、FIN 三阶段均拒绝且状态不变；通过真实 process_session_packet 路径接收迟到 STATE 后仍能交付后续 DATA。修复前 1 passed / 2 failed，失败均为原 wrong ACK 错误。最终 `cargo test --locked --lib utp::tests` 141 passed；完整 `cargo test --locked` 1674 passed / 9 ignored；严格 Clippy、rustfmt 与 diff 检查通过。
 
-本步尚未部署。已修复的是可重复触发的本地错误；原公网报文是否确为 Behind，仍需新日志证实。
+本步已部署 Debian 与 Oracle，见 [双机部署记录](deployment-idle-ack-2026-09-22.md)。已修复的是可重复触发的本地错误；原公网报文是否确为 Behind，仍需新日志证实。
 
 ## 临时复现源码
 

@@ -9,7 +9,8 @@
 - [x] 本地复现空 DATA 队列下迟到 STATE ACK 致命退出；错误名不代表实际零窗口，见 [ACK 排查](utp-idle-state-ack-2026-09-22.md)。
 - [x] 增加空队列 STATE ACK DEBUG 上下文，修复 Connected 下明确 Behind 的迟到确认导致断线；保持 FIN/RESET 等边界。
 - [x] uTP 141 项、完整 1674 passed / 9 ignored 及严格 Clippy 通过。
-- [ ] 部署后核对公网 ACK 数值；PEX 容错尚未在本轮现场触发，见 [部署报告](adaptive-request-window-2026-09-22.md)。
+- [x] Debian 与 Oracle 部署完成，任务/进度及 7388 条 ready 元数据核对通过，见 [双机部署记录](deployment-idle-ack-2026-09-22.md)。
+- [ ] 核对公网 ACK 数值；PEX 容错尚未在本轮现场触发，见 [部署报告](adaptive-request-window-2026-09-22.md)。
 
 ## PEX 冲突隔离（2026-09-21）
 

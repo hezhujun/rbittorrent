@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-22 uTP 空 DATA 队列迟到 STATE ACK：先验证类型/ID/扩展，仅 Connected 且无在途 DATA/FIN 的 Behind ACK 丢弃整包，所有连接字段不变；Equal 原逻辑、Ahead/Ambiguous/FIN/RESET/DATA 边界保持。新增 DEBUG idle STATE ACK disposition 区分 rejected/ignored_stale，记录序号关系/窗口/phase，不记录 payload。普通与环绕、无状态突变及后续 DATA 回归通过；uTP 141 项、完整 1674 passed / 9 ignored 及严格 Clippy 通过。见 docs/utp-idle-state-ack-2026-09-22.md，尚未部署。
+2026-09-22 uTP 空 DATA 队列迟到 STATE ACK：先验证类型/ID/扩展，仅 Connected 且无在途 DATA/FIN 的 Behind ACK 丢弃整包，所有连接字段不变；Equal 原逻辑、Ahead/Ambiguous/FIN/RESET/DATA 边界保持。新增 DEBUG idle STATE ACK disposition 区分 rejected/ignored_stale，记录序号关系/窗口/phase，不记录 payload。普通与环绕、无状态突变及后续 DATA 回归通过；uTP 141 项、完整 1674 passed / 9 ignored 及严格 Clippy 通过。已部署 Debian 与 Oracle；五个下载任务/进度/手动停止/认证及 Oracle 7388 条 ready 哈希保持。Oracle 验收时曾出现 SQLite 锁错误，后续写入恢复，历史 error 未自动清除；不得声称公网 ACK 根因已证实。见 docs/deployment-idle-ack-2026-09-22.md。
 
 2026-09-22 请求窗口：首个成功写出的 Request 起最多三秒启动增长，随后用最近三个完整秒的有效 payload 估计三秒工作量（固定四桶，2..128，再受 reqq 限制）；不取消旧请求、不重置单请求 60 秒期限，不改五秒显示速度。慢速/快速真实会话虚拟时间定向回归、完整 1671 passed / 9 ignored 及严格 Clippy 通过；Debian 原生 398 passed / 1 ignored 后连同 PEX 隔离部署，SHA fe62d5a66d1a328c6abc6604af3a922739c4f2ecf9fbec5a88a9fbd8c84151c2。五个任务/进度/认证/手动停止保留，213 同一 TCP 会话持续超过 160 秒且 8→9 片，639 为 289→290；短观察无 stalled，独立 uTP zero-window wrong ACK 仍出现。见 docs/adaptive-request-window-2026-09-22.md。
 
