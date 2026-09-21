@@ -666,7 +666,6 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                             files.save_metadata(magnet.info_hash, &raw_info).await?;
                             return Err("private metadata requires an explicit tracker; public discovery stopped".into());
                         }
-                        store.supplied(id).await?;
                         let source = if origin.is_some() || metainfo.private {
                             PeerSource::Tracker
                         } else if magnet
@@ -680,7 +679,24 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                         } else {
                             PeerSource::SuccessfulConnection
                         };
+                        // Publish the public supplier before metadata: a cancelled or
+                        // failed Tracker handoff must not leave a metadata-only cache.
+                        // Metadata supply is not evidence of verified payload supply.
+                        if !metainfo.private && peer.ip.parse::<std::net::IpAddr>().is_ok() {
+                            files
+                                .save_metadata_supplier(
+                                    magnet.info_hash,
+                                    CachedPeer {
+                                        peer: peer.clone(),
+                                        source,
+                                        last_successful_at: None,
+                                        last_verified_at: None,
+                                    },
+                                )
+                                .await?;
+                        }
                         files.save_metadata(magnet.info_hash, &raw_info).await?;
+                        store.supplied(id).await?;
                         // A resumed peer may refer to a tracker announced by an earlier invocation.
                         // Re-establish this invocation's lifecycle before handing off.
                         if let Some(origin) = origin {
@@ -715,30 +731,28 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                         } else {
                             vec![peer.clone()]
                         };
-                        let mut cached = if metainfo.private {
-                            Vec::new()
-                        } else {
-                            files.load_peers(magnet.info_hash).await?
-                        };
-                        for p in &candidates {
-                            if p.ip.parse::<std::net::IpAddr>().is_ok()
-                                && !cached
-                                    .iter()
-                                    .any(|c| c.peer.ip == p.ip && c.peer.port == p.port)
-                            {
-                                cached.insert(
-                                    0,
-                                    CachedPeer {
-                                        peer: p.clone(),
-                                        source,
-                                        last_successful_at: None,
-                                        last_verified_at: None,
-                                    },
-                                );
+                        if metainfo.private {
+                            let mut cached = Vec::<CachedPeer>::new();
+                            for p in &candidates {
+                                if p.ip.parse::<std::net::IpAddr>().is_ok()
+                                    && !cached
+                                        .iter()
+                                        .any(|c| c.peer.ip == p.ip && c.peer.port == p.port)
+                                {
+                                    cached.insert(
+                                        0,
+                                        CachedPeer {
+                                            peer: p.clone(),
+                                            source,
+                                            last_successful_at: None,
+                                            last_verified_at: None,
+                                        },
+                                    );
+                                }
                             }
+                            cached.truncate(4096);
+                            files.save_peers(magnet.info_hash, &cached).await?;
                         }
-                        cached.truncate(4096);
-                        files.save_peers(magnet.info_hash, &cached).await?;
                         return Ok(MagnetBootstrapResult {
                             metainfo,
                             raw_info,
@@ -814,6 +828,212 @@ mod tests {
     use url::Url;
 
     use super::*;
+    #[tokio::test]
+    async fn public_supplier_survives_failed_tracker_handoff() {
+        supplier_handoff_fixture(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn public_supplier_survives_cancelled_tracker_handoff() {
+        supplier_handoff_fixture(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn private_supplier_is_not_cached_before_tracker_handoff() {
+        supplier_handoff_fixture(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn supplier_cache_failure_does_not_publish_metadata() {
+        supplier_handoff_fixture(false, false, true).await;
+    }
+
+    async fn supplier_handoff_fixture(private: bool, cancel: bool, cache_error: bool) {
+        use crate::peer::{
+            extension::ExtendedHandshake, handshake::Handshake, message::PeerMessage,
+            metadata::MetadataMessage,
+        };
+        use std::{collections::BTreeMap, sync::Arc};
+        struct HandoffClient {
+            entered: Arc<tokio::sync::Notify>,
+            cancel: bool,
+        }
+        impl TrackerHttpClient for HandoffClient {
+            async fn get(&self, _url: Url) -> Result<Vec<u8>, Box<dyn Error>> {
+                self.entered.notify_one();
+                if self.cancel {
+                    std::future::pending::<()>().await;
+                }
+                Err("fixture handoff failed".into())
+            }
+        }
+        let raw = if private {
+            b"d6:lengthi3e4:name5:hello12:piece lengthi3e6:pieces20:123456789012345678907:privatei1ee".to_vec()
+        } else {
+            b"d6:lengthi3e4:name5:hello12:piece lengthi3e6:pieces20:12345678901234567890e".to_vec()
+        };
+        let hash = Sha1::digest(&raw).into();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer = PeerInfo {
+            ip: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            peer_id: None,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let files = RuntimeDataManager::new(
+            temp.path()
+                .join("files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let cache_failure_path = files.peers_path(hash);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            Handshake::read_from(&mut stream).await.unwrap();
+            let mut h = Handshake {
+                reserved: [0; 8],
+                info_hash: hash,
+                peer_id: [8; 20],
+            };
+            h.enable_extension_protocol();
+            h.write_to(&mut stream).await.unwrap();
+            PeerMessage::read_from(&mut stream, 4096).await.unwrap();
+            ExtendedHandshake {
+                extensions: BTreeMap::from([(b"ut_metadata".to_vec(), 7)]),
+                metadata_size: Some(raw.len() as u64),
+            }
+            .encode_message()
+            .unwrap()
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut stream, 4096).await.unwrap(),
+                MetadataMessage::Request { piece: 0 }.encode(7)
+            );
+            if cache_error {
+                std::fs::create_dir(cache_failure_path).unwrap();
+            }
+            MetadataMessage::Data {
+                piece: 0,
+                total_size: raw.len() as u64,
+                block: raw,
+            }
+            .encode(1)
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        if !private && !cache_error {
+            let old = (1..=4096)
+                .map(|port| CachedPeer {
+                    peer: PeerInfo {
+                        ip: "127.0.0.2".into(),
+                        port,
+                        peer_id: None,
+                    },
+                    source: PeerSource::Dht,
+                    last_successful_at: None,
+                    last_verified_at: (port == 1).then_some(9),
+                })
+                .collect::<Vec<_>>();
+            files.save_peers(hash, &old).await.unwrap();
+        }
+        let mut magnet =
+            MagnetLink::parse(&format!("magnet:?xt=urn:btih:{}", hex::encode(hash))).unwrap();
+        let origin = "http://handoff.example/announce".to_string();
+        magnet.trackers = vec![origin.clone()];
+        // Simulate a peer obtained from a Tracker in a previous invocation.
+        let scope =
+            serde_json::to_string(&(magnet.trackers.clone(), Vec::<String>::new())).unwrap();
+        let store = sweep::Sweep::open(
+            files
+                .metadata_path(hash)
+                .with_extension("metadata-sweep.sqlite"),
+            vec![origin.clone()],
+            vec![],
+            scope,
+        )
+        .await
+        .unwrap();
+        let (id, _) = store.tracker().await.unwrap().unwrap();
+        store
+            .finish_tracker(id, origin, vec![peer.clone()])
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let manager = TrackerManager::with_client(HandoffClient {
+            entered: entered.clone(),
+            cancel,
+        });
+        let connector = OutboundPeerConnector::tcp_only();
+        let mut run = Box::pin(bootstrap_metadata_sweep(
+            &magnet,
+            &manager,
+            &files,
+            &connector,
+            vec![],
+            None,
+            [3; 20],
+            6881,
+            4096,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            false,
+        ));
+        if cache_error {
+            assert!(run.await.is_err());
+            server.await.unwrap();
+            assert!(files.load_metadata(hash).await.unwrap().is_none());
+            return;
+        }
+        if cancel {
+            tokio::select! {
+                _ = entered.notified() => {},
+                result = &mut run => panic!("handoff should still be pending: {:?}",result.err()),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("fixture did not reach handoff"),
+            }
+            drop(run);
+        } else {
+            assert!(run.await.is_err());
+        }
+        server.await.unwrap();
+        assert!(files.load_metadata(hash).await.unwrap().is_some());
+        let cached = files.load_peers(hash).await.unwrap();
+        if private {
+            assert!(cached.is_empty());
+        } else {
+            assert!(
+                cached
+                    .iter()
+                    .any(|p| p.peer.ip == peer.ip && p.peer.port == peer.port),
+                "verified public supplier lost at Tracker handoff"
+            );
+            assert!(
+                cached
+                    .iter()
+                    .filter(|p| p.peer.ip == peer.ip && p.peer.port == peer.port)
+                    .all(|p| p.last_verified_at.is_none()),
+                "metadata is not verified payload supply"
+            );
+            assert_eq!(cached.len(), 4096);
+            assert!(cached.iter().any(|p| p.peer.ip == "127.0.0.2"
+                && p.peer.port == 1
+                && p.last_verified_at == Some(9)));
+            let restored = load_cached_magnet_bootstrap(&magnet, &files)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                restored
+                    .peer_candidates
+                    .iter()
+                    .any(|p| p.ip == peer.ip && p.port == peer.port)
+            );
+        }
+    }
+
     struct UnusedTrackerClient;
 
     impl TrackerHttpClient for UnusedTrackerClient {

@@ -6,7 +6,8 @@
 - [x] 离线先失败后通过，保留协商/下载索引边界；完整 1661 passed / 9 ignored，严格 Clippy 通过。
 - [x] 修复后 Rust 入口现场 2.053 秒取得匹配 hash 的 metadata。
 - [x] 12f0d8e 已部署，生产正常取得 metadata 并移出 pending。
-- [ ] 下载仍 0/1430；调查并修复 Tracker handoff 失败时供应者候选未持久化的缺口。
+- [x] 修复 Tracker handoff 失败/取消时公开供应者候选未持久化的缺口；34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过。
+- [ ] 部署供应者交接修复并恢复已有 metadata 任务的候选；Debian 当前不可达，公网下载尚未验收。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
 - 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
 
 ## Peer 会话诊断（2026-09-20）

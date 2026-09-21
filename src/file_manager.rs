@@ -1256,6 +1256,25 @@ impl RuntimeDataManager {
         self.save_peers_unlocked(info_hash, &merged).await
     }
 
+    /// Retain a public metadata supplier even when the bounded peer cache is full.
+    /// The caller must validate metadata identity and privacy before calling this.
+    pub async fn save_metadata_supplier(
+        &self,
+        info_hash: [u8; 20],
+        supplier: CachedPeer,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let mut peers = self.load_peers_unlocked(info_hash).await?;
+        if !peers
+            .iter()
+            .any(|p| p.peer.ip == supplier.peer.ip && p.peer.port == supplier.peer.port)
+        {
+            peers.truncate(crate::peer::candidates::MAX_PEER_CANDIDATES - 1);
+            peers.insert(0, supplier);
+        }
+        self.save_peers_unlocked(info_hash, &peers).await
+    }
+
     pub async fn record_successful_peer(
         &self,
         info_hash: [u8; 20],

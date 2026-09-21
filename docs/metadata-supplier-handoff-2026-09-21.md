@@ -1,0 +1,21 @@
+# 公开元数据供应者的 Tracker 交接持久化
+
+## 问题与修复
+
+213bb2d74ba2ccd0424eb2a35436a1548c49176a 在前一步修复后取得了 28,815 字节 metadata，但下载候选未保留实际供应者。原路径先保存 metadata，再等待恢复 Tracker 公告，最后才写入供应者缓存；公告失败或任务取消时，下一次重试命中 metadata 缓存，绕过尚未完成的供应者保存。
+
+本步在校验 raw info 身份和 private 标记之后，公开任务先原子保存供应者，再发布 metadata 和 SQLite supplied 状态，最后沿用原有 Tracker 交接。缓存写入失败不发布 metadata。缓存已满 4096 项时预留一个位置，仍保留原上限和已有供应证据；新供应者不设置 last_verified_at，元数据成功不等于文件 payload 供数。
+
+private 任务仍等待当前 Tracker 确认后保存候选。公共回退发现 private metadata 时的隔离路径保持不变。此修改不改变 BEP 消息、请求窗口或 uTP 校验。
+
+## 回归
+
+本地 TCP fixture 模拟真实 metadata 请求与响应，SQLite 保存前一轮 Tracker 来源。两个公开交接回归在修复前均因供应者丢失失败。修复后覆盖公告失败、交接取消、4096 项满缓存、历史 verified 证据保留、private 不提前缓存，以及缓存写入失败不发布 metadata。
+
+定向 `cargo test --locked --lib magnet_bootstrap`：34 passed。完整 `cargo test --locked`：1665 passed / 9 ignored，零失败。`cargo clippy --locked --all-targets -- -D warnings`、本次 Rust 文件 rustfmt 检查及 `git diff --check` 通过。测试构建产生 macOS 链接器既有 unwind table 尺寸警告，未影响测试完成。
+
+## 部署状态
+
+本步尚未部署。Debian 192.0.2.214 的 SSH 连续超时并返回 Host is down，无法核对当前下载状态。前一步已部署版本及其现场数据见 [Fast 提示报告](metadata-fast-hints-2026-09-21.md)。
+
+已有 metadata 的任务不会自动重走修复后的解析路径。恢复连接后，需要在备份和正常停止服务后，将已经独立验证的公开供应者合并进 213bb2… 候选缓存，再恢复原运行任务；保留手动停止记录。只有观察到有效 block 和校验分片增长，才能确认公网下载恢复。
