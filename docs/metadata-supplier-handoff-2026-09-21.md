@@ -19,3 +19,15 @@ private 任务仍等待当前 Tracker 确认后保存候选。公共回退发现
 本步尚未部署。Debian 192.0.2.214 的 SSH 连续超时并返回 Host is down，无法核对当前下载状态。前一步已部署版本及其现场数据见 [Fast 提示报告](metadata-fast-hints-2026-09-21.md)。
 
 已有 metadata 的任务不会自动重走修复后的解析路径。恢复连接后，需要在备份和正常停止服务后，将已经独立验证的公开供应者合并进 213bb2… 候选缓存，再恢复原运行任务；保留手动停止记录。只有观察到有效 block 和校验分片增长，才能确认公网下载恢复。
+
+## 2026-09-21 生产部署
+
+23:25（Asia/Shanghai）恢复连接后，在既有生产源码基线上仅覆盖本步两个 Rust 文件。Debian 原生 metadata 定向回归 34 passed，离线 release 构建通过。旧服务 PID 780 正常停止，供应者修复工具重新校验现有 raw info 与先前独立取得的 metadata 一致且为公开任务，合并 203.0.113.38:44037 后缓存为 4 项，未设置 payload verified 证据。
+
+- 新二进制 SHA-256：`abd0f59b805b8cfec0e9f3b28f1f33a1abdc9165df06de8f67284b3bbf753ce4`。
+- 备份：`/home/user/.local/opt/rbittorrent/backup-handoff-tgr4k7bi`，含旧程序和停机前后状态。
+- API PID 17830，Web PID 17868；health 正常、Web HTTP 200、受保护接口匿名访问 401。
+- 五个恢复 ID 一致，持久化分片/下载量未回退，认证摘要及 user_stopped 记录一致。
+- 启动后 213bb2… 为 0/1430，6394… 为 272/831。task-stop-reasons 只有原 user_stopped 任务，没有 service_shutdown 标记；本次正常停机也未产生新标记，说明切换前这些任务并未运行。旧 checkpoint 的 Downloading 状态不是当前活跃证据，不据此自动启动。
+
+部署和供应者缓存修复已完成。由于当前没有可用 API 登录凭据，已请用户在 Web 启动目标任务；实际供数及分片增长尚待验收。上文 Debian 不可达属于部署前状态。

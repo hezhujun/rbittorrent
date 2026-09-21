@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-21 公开 metadata 供应者交接：校验身份/private 后，先原子保留公开供应者，再保存 metadata 和 supplied 状态，最后恢复 Tracker 公告；失败/取消不得留下新 metadata 却丢失供应者。满 4096 项缓存须预留供应者位置，不伪造 last_verified_at；private 仍须当前 Tracker 确认。34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过，尚未部署，Debian 不可达；见 docs/metadata-supplier-handoff-2026-09-21.md。
+2026-09-21 公开 metadata 供应者交接：校验身份/private 后，先原子保留公开供应者，再保存 metadata 和 supplied 状态，最后恢复 Tracker 公告；失败/取消不得留下新 metadata 却丢失供应者。满 4096 项缓存须预留供应者位置，不伪造 last_verified_at；private 仍须当前 Tracker 确认。34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过，已在 Debian 原生 34 项回归后部署，SHA-256 abd0f59b805b8cfec0e9f3b28f1f33a1abdc9165df06de8f67284b3bbf753ce4，五个任务/进度/认证/手动停止记录保留。213bb2… 供应者候选已补回，缺少 service_shutdown 标记的停止任务仍需 Web 启动，供数待验；见 docs/metadata-supplier-handoff-2026-09-21.md。
 
 2026-09-21 metadata Fast 提示：尚无 piece_count 的 metadata-only 会话忽略 Allowed Fast/Suggest Piece，不保存提示索引；保持 Fast 协商、wire 长度、普通下载索引与 metadata hash/大小校验。真实 seed 复现旧错误，修复后 Rust 入口 2.053 秒获得 213bb2… 的 28,815 字节元数据；完整 1661 passed / 9 ignored，严格 Clippy 通过。12f0d8e 已部署，213bb2… 由正常 worker 取得 metadata 并初始化；文件供数仍为零，另发现 metadata 保存早于 Tracker handoff/供应者缓存导致的候选缺失边界，尚未修复。详见 docs/metadata-fast-hints-2026-09-21.md。
 

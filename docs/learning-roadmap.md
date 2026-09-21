@@ -7,7 +7,8 @@
 - [x] 修复后 Rust 入口现场 2.053 秒取得匹配 hash 的 metadata。
 - [x] 12f0d8e 已部署，生产正常取得 metadata 并移出 pending。
 - [x] 修复 Tracker handoff 失败/取消时公开供应者候选未持久化的缺口；34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过。
-- [ ] 部署供应者交接修复并恢复已有 metadata 任务的候选；Debian 当前不可达，公网下载尚未验收。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
+- [x] Debian 部署供应者交接修复并补回已有 metadata 任务的候选，五个任务及进度/认证/手动停止记录核对通过。
+- [ ] 用户在 Web 启动目标任务后，验证公网供数与分片增长。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
 - 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
 
 ## Peer 会话诊断（2026-09-20）
