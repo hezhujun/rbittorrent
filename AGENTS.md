@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-22 请求窗口：首个成功写出的 Request 起最多三秒启动增长，随后用最近三个完整秒的有效 payload 估计三秒工作量（固定四桶，2..128，再受 reqq 限制）；不取消旧请求、不重置单请求 60 秒期限，不改五秒显示速度。慢速/快速真实会话虚拟时间定向回归、完整 1671 passed / 9 ignored 及严格 Clippy 通过；尚未部署，见 docs/adaptive-request-window-2026-09-22.md。
+2026-09-22 请求窗口：首个成功写出的 Request 起最多三秒启动增长，随后用最近三个完整秒的有效 payload 估计三秒工作量（固定四桶，2..128，再受 reqq 限制）；不取消旧请求、不重置单请求 60 秒期限，不改五秒显示速度。慢速/快速真实会话虚拟时间定向回归、完整 1671 passed / 9 ignored 及严格 Clippy 通过；Debian 原生 398 passed / 1 ignored 后连同 PEX 隔离部署，SHA fe62d5a66d1a328c6abc6604af3a922739c4f2ecf9fbec5a88a9fbd8c84151c2。五个任务/进度/认证/手动停止保留，213 同一 TCP 会话持续超过 160 秒且 8→9 片，639 为 289→290；短观察无 stalled，独立 uTP zero-window wrong ACK 仍出现。见 docs/adaptive-request-window-2026-09-22.md。
 
 2026-09-21 PEX 冲突隔离：added/dropped 相交仍由编解码器拒绝，下载 session 仅识别专用冲突错误；每会话前两次丢弃整条消息并有界告警，第三次退出，合法消息不重置次数。丢弃首包也消耗 initial 数量豁免，不泄漏非冲突候选；其他结构错误和发送端严格性保持。23 项 PEX 定向回归、完整 1667 passed / 9 ignored 及严格 Clippy 通过，尚未部署；窗口未改，开源策略比较见 docs/pex-conflict-isolation-2026-09-21.md。
 

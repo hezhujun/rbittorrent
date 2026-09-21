@@ -5,13 +5,14 @@
 - [x] 三秒有界启动增长与三个完整秒 payload 采样；慢速整片、快速窗口及 reqq 定向验证通过。
 - [x] 完整回归 1671 passed / 9 ignored，严格 Clippy 通过。
 - [x] Debian 已授权源码上传、398 passed / 1 ignored 原生测试及 release 构建通过。
-- [ ] 部署/公网验收：自动审批要求额外部署脚本的具体授权，服务未切换，见 [报告](adaptive-request-window-2026-09-22.md)。
+- [x] 用户授权脚本后已部署，五个任务/进度/认证/手动停止保持；213 同一 TCP 会话供数超过 160 秒并 8→9 片，639 为 289→290。
+- [ ] 独立 uTP zero-window wrong ACK 仍待分析；PEX 容错尚未在本轮现场触发，见 [报告](adaptive-request-window-2026-09-22.md)。
 
 ## PEX 冲突隔离（2026-09-21）
 
 - [x] 专用错误分类、每会话前两次整条丢弃、第三次退出；23 项定向回归、完整 1667 passed / 9 ignored 及严格 Clippy 通过。
 - [x] 核查 libtorrent RC_2_0 与 rqbit 固定提交窗口策略，见 [报告](pex-conflict-isolation-2026-09-21.md)。
-- [ ] 生产部署与供数验收；请求窗口仍待独立实现。
+- [x] 已随自适应窗口部署；本轮现场未遇冲突 PEX，容错分支仍仅有离线回归证据。
 
 ## Metadata Fast 提示（2026-09-21）
 

@@ -22,3 +22,5 @@ PEX compact IPv4 每联系人 6 字节、IPv6 每联系人 18 字节，added.f �
 - https://github.com/ikatson/rqbit/blob/c8f21aebe29d4ba2d0af2e3a9648a961efff4972/crates/librqbit/src/read_buf.rs （read_message）
 
 对 rb 的建议：先借鉴 libtorrent 的有限启动增长与稳态速率窗口，保留现有 128/reqq 边界；3 秒可作测试起点，之前提出的 10 秒只是实验候选，没有证据支持为最优值。超时释放 block 的策略涉及 Fast 迟到响应/Cancel 账本及 claims，必须作为后续独立步骤测试，不能一次照搬。此步尚未部署。
+
+2026-09-22 更新：已随 ab79fcd 窗口修复部署 Debian，运行 SHA fe62d5a6…；本轮未再次遇到冲突 PEX，不能宣称生产容错已触发验证。部署与供数证据见 [窗口报告](adaptive-request-window-2026-09-22.md)。
