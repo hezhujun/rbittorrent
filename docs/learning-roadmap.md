@@ -8,7 +8,8 @@
 - [x] 12f0d8e 已部署，生产正常取得 metadata 并移出 pending。
 - [x] 修复 Tracker handoff 失败/取消时公开供应者候选未持久化的缺口；34 项定向回归、完整 1665 passed / 9 ignored 及严格 Clippy 通过。
 - [x] Debian 部署供应者交接修复并补回已有 metadata 任务的候选，五个任务及进度/认证/手动停止记录核对通过。
-- [ ] 用户在 Web 启动目标任务后，验证公网供数与分片增长。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
+- [x] 用户启动后确认补回供应者实际供数 1,392,640 字节。
+- [ ] 尚未完成整片：继续调查持续供数时请求停滞退出，以及重连后的 PEX added/dropped 冲突。详见 [交接报告](metadata-supplier-handoff-2026-09-21.md)。
 - 生产部署与恢复记录见 `docs/metadata-fast-hints-2026-09-21.md`。
 
 ## Peer 会话诊断（2026-09-20）

@@ -31,3 +31,9 @@ private 任务仍等待当前 Tracker 确认后保存候选。公共回退发现
 - 启动后 213bb2… 为 0/1430，6394… 为 272/831。task-stop-reasons 只有原 user_stopped 任务，没有 service_shutdown 标记；本次正常停机也未产生新标记，说明切换前这些任务并未运行。旧 checkpoint 的 Downloading 状态不是当前活跃证据，不据此自动启动。
 
 部署和供应者缓存修复已完成。由于当前没有可用 API 登录凭据，已请用户在 Web 启动目标任务；实际供数及分片增长尚待验收。上文 Debian 不可达属于部署前状态。
+
+## 用户启动后的公网验证
+
+用户从 Web 启动后，23:27–23:29 的 213bb2… session 0 确实由补回的 203.0.113.38:44037 TCP 供应数据。85,094 毫秒内 accepted_bytes=1,392,640、committed_bytes=0，piece 1288 长 4 MiB；最后一个 block 后约 0.4 秒触发 `peer download stalled; freeing connection slot`。这证明候选交接修复恢复了供数，但不能宣称整片下载已恢复。需继续检查持续供数时的单请求年龄与请求窗口，不能简单取消超时边界。
+
+约 32 秒后 session 1 重连并重新选择 piece 1288，但约 0.6 秒因 `PEX contact must not be added and dropped in the same message` 退出，未取得新数据。尚未取得该 PEX 的原始联系人内容，不能认定是远端畸形消息或本地兼容性问题，也未验证本次重连实际缺失块请求范围。两个后续问题独立于供应者缓存修复。观察结束 API/Web 均 active。
