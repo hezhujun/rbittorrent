@@ -410,7 +410,7 @@ pub struct PeerSession<S> {
     queued_download_requests: VecDeque<PeerMessage>,
     sent_download_requests: std::collections::BTreeMap<(u32, u32, u32), tokio::time::Instant>,
     remote_request_limit: usize,
-    request_window: usize,
+    request_window: crate::peer::request_window::DownloadRequestWindow,
     cancel_rejected_download: bool,
     super_seed_piece: Option<u32>,
     super_seed_enabled: bool,
@@ -1399,7 +1399,7 @@ where
             queued_download_requests: VecDeque::new(),
             sent_download_requests: std::collections::BTreeMap::new(),
             remote_request_limit: 128,
-            request_window: 16,
+            request_window: Default::default(),
             cancel_rejected_download: false,
             super_seed_piece: None,
             super_seed_enabled: false,
@@ -2351,7 +2351,10 @@ where
                 self.last_download_progress_at = tokio::time::Instant::now();
             }
             if self.accepted_piece_block {
-                self.request_window = (self.request_window + 1).min(128);
+                self.request_window.accepted_block(
+                    plan.received_bytes() - received_before,
+                    tokio::time::Instant::now(),
+                );
             }
             if let Some(piece) = completed {
                 let completed_index = plan.piece_index;
@@ -2622,7 +2625,10 @@ where
         }
         let deadline =
             tokio::time::Instant::now() + self.message_timeout.min(Duration::from_secs(10));
-        let limit = self.request_window.min(self.remote_request_limit);
+        let limit = self
+            .request_window
+            .target(tokio::time::Instant::now())
+            .min(self.remote_request_limit);
         while self.sent_download_requests.len() < limit {
             let position = self.queued_download_requests.iter().position(|request| {
                 !self.state.peer_choking || matches!(request, PeerMessage::Request { piece_index, .. } if self.remote_allowed_fast.contains(piece_index))
@@ -2654,6 +2660,7 @@ where
                 })??;
             let key = (piece_index, begin, length);
             let now = tokio::time::Instant::now();
+            self.request_window.request_sent(now);
             self.sent_download_requests.insert(key, now);
             self.snub_tracker.request_sent_at(now)?;
             if self.fast_extension_enabled {
@@ -7662,6 +7669,94 @@ mod tests {
     const INFO_HASH: [u8; 20] = [0x11; 20];
     const LOCAL_PEER_ID: [u8; 20] = *b"-RB0001-LOCAL--PEER1";
     const REMOTE_PEER_ID: [u8; 20] = *b"-RB0001-REMOTE-PEER1";
+
+    async fn paced_supplier_window_fixture(interval: Duration, reqq: usize) {
+        let data = vec![7; 256 * 16384];
+        let info = MetainfoContent {
+            name: "paced.bin".into(),
+            piece_length: data.len() as i64,
+            pieces: vec![Sha1::digest(&data).into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(data.len() as u64)),
+        };
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..Default::default()
+            },
+            65536,
+            Duration::from_secs(10),
+        );
+        session.remote_request_limit = reqq;
+        session
+            .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+            .await
+            .unwrap();
+        let mut max_inflight = session.sent_download_requests.len();
+        for _ in 0..max_inflight {
+            assert!(matches!(
+                PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                PeerMessage::Request { .. }
+            ));
+        }
+        for block in 0..256 {
+            tokio::time::advance(interval).await;
+            assert!(
+                !session.download_stalled_at(1, tokio::time::Instant::now()),
+                "continuous supplier prematurely disconnected at block {block}"
+            );
+            let before = session.sent_download_requests.len();
+            assert!(
+                session
+                    .sent_download_requests
+                    .contains_key(&(0, block * 16384, 16384))
+            );
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: block * 16384,
+                block: data[..16384].to_vec(),
+            }
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+            session.receive_next().await.unwrap();
+            session.fill_download_request_window().await.unwrap();
+            let after = session.sent_download_requests.len();
+            assert!(after <= reqq.min(128));
+            max_inflight = max_inflight.max(after);
+            for _ in 0..after.saturating_sub(before - 1) {
+                assert!(matches!(
+                    PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                    PeerMessage::Request { .. }
+                ));
+            }
+            if interval == Duration::from_secs(1) && block > 30 {
+                assert!(
+                    after <= 4,
+                    "slow supplier keeps an oversized queue: {after}"
+                );
+            }
+        }
+        assert_eq!(session.take_completed_piece(), Some(data));
+        if interval < Duration::from_secs(1) {
+            assert!(
+                max_inflight >= reqq.min(100),
+                "fast supplier never fills its window"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_supplier_slow_window_completes_without_request_timeout() {
+        paced_supplier_window_fixture(Duration::from_secs(1), 128).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paced_supplier_fast_window_preserves_throughput_and_reqq() {
+        paced_supplier_window_fixture(Duration::from_millis(20), 128).await;
+        paced_supplier_window_fixture(Duration::from_millis(20), 8).await;
+    }
 
     #[tokio::test]
     async fn request_window_respects_reqq_refills_and_cancels_only_sent_blocks() {

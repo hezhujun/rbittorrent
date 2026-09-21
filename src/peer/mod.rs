@@ -11,6 +11,7 @@ mod partial_store;
 pub mod peer_id;
 pub mod pex;
 pub mod piece_availability;
+mod request_window;
 pub mod session;
 pub mod snub;
 pub mod state;

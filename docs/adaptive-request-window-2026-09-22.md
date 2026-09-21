@@ -1,0 +1,19 @@
+# 下载请求窗口按有效供数能力调整
+
+## 行为
+
+解决慢速 peer 持续供数时，旧窗口每 block 增长导致请求排队超过 60 秒的问题。普通 Request 字段 piece_index/begin/length 不变，每 block 通常 16 KiB。
+
+独立 DownloadRequestWindow 从首个成功写出的 Request 开始计时；前三秒保持初始 16、每有效 block 加 1、上限 128 的启动增长。随后使用三个完整秒的有效 payload 总字节，按 `ceil(bytes / 16384)` 得到约三秒工作量，限制 2..128，再服从 peer reqq。采样仅固定四个桶（当前秒加三个完整秒），时间跳跃最多清四桶，不随 block 数分配内存。缩小窗口只停止补发，已发送请求保持原顺序和 Fast 账本；无完整新 block、重复/迟到无匹配请求的 Piece 不增加采样。
+
+本次采用固定三秒启动期，不宣称完全复制 libtorrent 的速度趋稳判定。显示速度仍使用原五秒加权；单请求 60 秒、无进展规则、partial cache、checkpoint 与 claims 不变。Rust 知识点：会话私有状态、固定数组、Tokio 单调时钟与虚拟时间测试。
+
+## 验证
+
+真实 PeerSession + duplex 以 Tokio 虚拟时间模拟供数，4 MiB/256 block 经过原 PieceDownloadPlan 整片哈希。慢速回归先失败（旧窗口持续过大），修复后连续每秒 16 KiB 供数无提前停滞，30 秒后在途最多 4；快速 20ms/block 用例覆盖 128 上限和 reqq=8，完整分片成功。窗口单测验证启动期从 Request 而非会话创建计时、高速历史过期不重新进入增长期。已有漏块回归继续约束：其他 block 进展不能隐藏单请求过期。
+
+定向 request_window 3 项、paced_supplier 2 项通过。完整 `cargo test --locked` 1671 passed / 9 ignored，严格 Clippy、本步 rustfmt 与 diff 检查通过。
+
+## 部署
+
+计划与已提交 PEX 冲突隔离 a10a476 一并部署。只读预检：运行 SHA abd0f59b805b8cfec0e9f3b28f1f33a1abdc9165df06de8f67284b3bbf753ce4，API/Web active，213bb2… 5 片、6394… 281 片，原 user_stopped 记录保留。自动审批要求具体源码上传授权，已向用户确认；此时未上传或切换。
