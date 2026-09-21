@@ -6,7 +6,8 @@
 - [x] 完整回归 1671 passed / 9 ignored，严格 Clippy 通过。
 - [x] Debian 已授权源码上传、398 passed / 1 ignored 原生测试及 release 构建通过。
 - [x] 用户授权脚本后已部署，五个任务/进度/认证/手动停止保持；213 同一 TCP 会话供数超过 160 秒并 8→9 片，639 为 289→290。
-- [ ] 独立 uTP zero-window wrong ACK 仍待分析；PEX 容错尚未在本轮现场触发，见 [报告](adaptive-request-window-2026-09-22.md)。
+- [x] 本地复现空 DATA 队列下迟到 STATE ACK 致命退出；错误名不代表实际零窗口，见 [ACK 排查](utp-idle-state-ack-2026-09-22.md)。
+- [ ] 补齐现场 STATE 序号证据并修复迟到 ACK 边界；PEX 容错尚未在本轮现场触发，见 [部署报告](adaptive-request-window-2026-09-22.md)。
 
 ## PEX 冲突隔离（2026-09-21）
 
