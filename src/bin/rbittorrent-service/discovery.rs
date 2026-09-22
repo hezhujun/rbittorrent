@@ -183,14 +183,16 @@ impl RunningDht {
     }
     pub async fn stop_workers(&mut self) {
         self.shutdown.send_replace(true);
-        for mut task in self.workers.drain(..) {
-            if tokio::time::timeout(Duration::from_secs(5), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
+        stop_worker_tasks(&mut self.workers).await;
+    }
+}
+
+async fn stop_worker_tasks(workers: &mut Vec<JoinHandle<()>>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for mut task in workers.drain(..) {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
         }
     }
 }
@@ -459,6 +461,30 @@ pub(crate) async fn download(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_workers_share_one_shutdown_deadline() {
+        let mut workers: Vec<_> = (0..4)
+            .map(|_| tokio::spawn(std::future::pending::<()>()))
+            .collect();
+        let handles: Vec<_> = workers
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        let started = tokio::time::Instant::now();
+        super::stop_worker_tasks(&mut workers).await;
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+        assert!(workers.is_empty());
+        assert!(handles.iter().all(tokio::task::AbortHandle::is_finished));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooperative_workers_do_not_wait_for_shutdown_deadline() {
+        let mut workers = vec![tokio::spawn(async {})];
+        let started = tokio::time::Instant::now();
+        super::stop_worker_tasks(&mut workers).await;
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
     use super::*;
     use axum::{
         body::{Body, to_bytes},

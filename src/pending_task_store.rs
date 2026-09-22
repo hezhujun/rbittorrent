@@ -125,6 +125,11 @@ pub struct PendingTaskStore {
 }
 
 impl PendingTaskStore {
+    #[cfg(test)]
+    pub(crate) async fn hold_write_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
+    }
+
     pub fn new(download_directory: &Path) -> Self {
         Self {
             path: download_directory.join(".rbittorrent/pending-tasks.json"),
@@ -138,9 +143,37 @@ impl PendingTaskStore {
     }
 
     pub async fn upsert(&self, task: SavedPendingTask) -> std::io::Result<()> {
+        self.replace(task).await.map(|_| ())
+    }
+
+    pub(crate) async fn replace(
+        &self,
+        task: SavedPendingTask,
+    ) -> std::io::Result<Option<SavedPendingTask>> {
         let _guard = self.write_lock.lock().await;
         let mut tasks = self.load_unlocked().await?;
-        tasks.insert(task.id.clone(), task);
+        let previous = tasks.insert(task.id.clone(), task);
+        self.save_unlocked(&tasks).await?;
+        Ok(previous)
+    }
+
+    pub(crate) async fn rollback_replace(
+        &self,
+        expected: &SavedPendingTask,
+        previous: Option<SavedPendingTask>,
+    ) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let mut tasks = self.load_unlocked().await?;
+        if tasks.get(&expected.id) != Some(expected) {
+            return Err(std::io::Error::other(
+                "pending task changed before registration rollback",
+            ));
+        }
+        if let Some(previous) = previous {
+            tasks.insert(expected.id.clone(), previous);
+        } else {
+            tasks.remove(&expected.id);
+        }
         self.save_unlocked(&tasks).await
     }
 

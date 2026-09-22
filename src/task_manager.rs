@@ -2,7 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
@@ -263,9 +265,12 @@ pub struct TorrentFileSnapshot {
     pub size: u64,
 }
 
+type StopCheckpointResult = Option<Result<(), String>>;
+
 struct TorrentTaskEntry {
     status: TorrentTaskStatus,
     terminal_failure_after_shutdown: Option<String>,
+    stop_checkpoint: Option<watch::Receiver<StopCheckpointResult>>,
     shutdown: watch::Sender<bool>,
     _shutdown_receiver: watch::Receiver<bool>,
     state: TorrentTaskState,
@@ -282,6 +287,11 @@ enum TorrentTaskState {
     PendingMetadata { name: String, is_v2: Option<bool> },
     V1(Arc<Mutex<SharedDownloadState>>),
     V2(Arc<Mutex<SharedV2DownloadState>>),
+}
+
+struct PendingStopCheckpoint {
+    state: TorrentTaskCheckpoint,
+    finished: watch::Sender<StopCheckpointResult>,
 }
 
 enum TorrentTaskCheckpoint {
@@ -312,6 +322,8 @@ impl PeerDiagnostics {
 
 #[derive(Clone, Default)]
 pub struct TorrentTaskManager {
+    shutting_down: Arc<AtomicBool>,
+    registration: Arc<Mutex<()>>,
     tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
     dht_runtime: Option<DhtRuntimeHandle>,
     shared_dht: Arc<RwLock<Option<crate::dht::shared::SharedDhtPool>>>,
@@ -499,6 +511,7 @@ impl TorrentTaskManager {
                 TorrentTaskEntry {
                     status,
                     terminal_failure_after_shutdown: None,
+                    stop_checkpoint: None,
                     shutdown,
                     _shutdown_receiver: shutdown_receiver,
                     state: TorrentTaskState::PendingMetadata {
@@ -525,6 +538,8 @@ impl TorrentTaskManager {
 
     pub fn with_dht_runtime(dht_runtime: DhtRuntimeHandle) -> Self {
         Self {
+            shutting_down: Arc::default(),
+            registration: Arc::default(),
             tasks: Arc::default(),
             dht_runtime: Some(dht_runtime),
             shared_dht: Arc::default(),
@@ -541,6 +556,8 @@ impl TorrentTaskManager {
 
     pub fn with_peer_listener(peer_listener: crate::peer::session::SharedPeerListener) -> Self {
         Self {
+            shutting_down: Arc::default(),
+            registration: Arc::default(),
             tasks: Arc::default(),
             dht_runtime: None,
             shared_dht: Arc::default(),
@@ -590,6 +607,7 @@ impl TorrentTaskManager {
             TorrentTaskEntry {
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
+                stop_checkpoint: None,
                 shutdown,
                 _shutdown_receiver: shutdown_receiver,
                 state: TorrentTaskState::V1(Arc::new(Mutex::new(
@@ -633,6 +651,7 @@ impl TorrentTaskManager {
             TorrentTaskEntry {
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
+                stop_checkpoint: None,
                 shutdown,
                 _shutdown_receiver: shutdown_receiver,
                 state: TorrentTaskState::V2(Arc::new(Mutex::new(SharedV2DownloadState::new(
@@ -723,19 +742,16 @@ impl TorrentTaskManager {
         if file_manager.file().id != id {
             return Err("torrent task id does not match v2 file state".to_owned());
         }
+        let _registration = self.registration.lock().await;
         let shutdown_receiver = shutdown.subscribe();
         let shared_state = Arc::new(Mutex::new(SharedV2DownloadState::new(file_manager)));
         {
-            let mut tasks = self.tasks.lock().await;
-            if tasks.get(&id).is_some_and(|entry| {
-                matches!(
-                    entry.status,
-                    TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
-                ) || matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
-                    && entry.status != TorrentTaskStatus::ResolvingMetadata
-            }) {
-                return Err("torrent task is already active".to_owned());
-            }
+            let mut tasks = self.lock_for_running_registration(&id, &shutdown).await?;
+            let stop_reason = if *shutdown.borrow() {
+                tasks.get(&id).and_then(|entry| entry.stop_reason)
+            } else {
+                None
+            };
             let status = if *shutdown.borrow() {
                 TorrentTaskStatus::Stopping
             } else {
@@ -746,13 +762,14 @@ impl TorrentTaskManager {
                 TorrentTaskEntry {
                     status,
                     terminal_failure_after_shutdown: None,
+                    stop_checkpoint: None,
                     shutdown: shutdown.clone(),
                     _shutdown_receiver: shutdown_receiver,
                     state: TorrentTaskState::V2(Arc::clone(&shared_state)),
                     started_at: unix_timestamp_now(),
                     source_type,
                     source,
-                    stop_reason: None,
+                    stop_reason,
                     manual_peer_sender: None,
                     peer_diagnostics: PeerDiagnostics::default(),
                 },
@@ -764,7 +781,7 @@ impl TorrentTaskManager {
         tokio::spawn(async move {
             let result = task(Arc::clone(&shared_state), task_shutdown).await;
             let partial_failure = shared_state.lock().await.partial_persistence_error();
-            let mut tasks = tasks.lock().await;
+            let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
@@ -1228,35 +1245,11 @@ impl TorrentTaskManager {
         F: Fn(Self, String, watch::Sender<bool>) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
+        // Serialize competing registrations without holding the task registry over I/O.
+        let _registration = self.registration.lock().await;
         let (shutdown, mut shutdown_receiver) = watch::channel(false);
         let worker_shutdown = shutdown.clone();
         let created_at = unix_timestamp_now();
-        {
-            let mut tasks = self.tasks.lock().await;
-            if tasks.contains_key(&id) {
-                return Err("torrent task is already registered".to_owned());
-            }
-            tasks.insert(
-                id.clone(),
-                TorrentTaskEntry {
-                    status: TorrentTaskStatus::ResolvingMetadata,
-                    terminal_failure_after_shutdown: None,
-                    shutdown,
-                    _shutdown_receiver: shutdown_receiver.clone(),
-                    state: TorrentTaskState::PendingMetadata {
-                        name: name.clone(),
-                        is_v2,
-                    },
-                    started_at: created_at,
-                    source_type,
-                    source: Some(source.clone()),
-                    stop_reason: None,
-                    manual_peer_sender: None,
-                    peer_diagnostics: PeerDiagnostics::default(),
-                },
-            );
-        }
-
         let saved_task = SavedPendingTask {
             id: id.clone(),
             name: name.clone(),
@@ -1266,11 +1259,84 @@ impl TorrentTaskManager {
             created_at,
             state: SavedPendingTaskStatus::ResolvingMetadata,
         };
-        if let Some(store) = &self.pending_store
-            && let Err(error) = store.upsert(saved_task.clone()).await
         {
-            self.tasks.lock().await.remove(&id);
-            return Err(format!("failed to persist pending torrent task: {error}"));
+            let tasks = self.tasks.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err("service is shutting down".to_owned());
+            }
+            if tasks.contains_key(&id) {
+                return Err("torrent task is already registered".to_owned());
+            }
+        }
+        let previous_pending = if let Some(store) = &self.pending_store {
+            store
+                .replace(saved_task.clone())
+                .await
+                .map_err(|error| format!("failed to persist pending torrent task: {error}"))?
+        } else {
+            None
+        };
+        let mut registration_failure = None;
+        if let Some(store) = &self.stop_reason_store
+            && let Err(error) = store.remove(&id).await
+        {
+            let error = format!("failed to persist task running intent: {error}");
+            let rollback = if let Some(store) = &self.pending_store {
+                store.rollback_replace(&saved_task, previous_pending).await
+            } else {
+                Ok(())
+            };
+            match rollback {
+                Ok(()) => return Err(error),
+                Err(rollback_error) => {
+                    // The saved task may still reference an uploaded source. Accept
+                    // a visible failure so its owner does not discard that source.
+                    let error =
+                        format!("{error}; pending registration rollback failed: {rollback_error}");
+                    tracing::error!(task_id = %id, %error, "retaining failed pending registration and source");
+                    registration_failure = Some(error);
+                }
+            }
+        }
+        {
+            let mut tasks = self.tasks.lock().await;
+            let stopping = self.shutting_down.load(Ordering::Acquire);
+            if tasks.contains_key(&id) {
+                return Err("torrent task is already registered".to_owned());
+            }
+            tasks.insert(
+                id.clone(),
+                TorrentTaskEntry {
+                    status: if let Some(error) = &registration_failure {
+                        TorrentTaskStatus::Failed {
+                            error: error.clone(),
+                        }
+                    } else if stopping {
+                        TorrentTaskStatus::Stopped
+                    } else {
+                        TorrentTaskStatus::ResolvingMetadata
+                    },
+                    terminal_failure_after_shutdown: None,
+                    stop_checkpoint: None,
+                    shutdown,
+                    _shutdown_receiver: shutdown_receiver.clone(),
+                    state: TorrentTaskState::PendingMetadata {
+                        name: name.clone(),
+                        is_v2,
+                    },
+                    started_at: created_at,
+                    source_type,
+                    source: Some(source.clone()),
+                    stop_reason: stopping.then_some(TorrentTaskStopReason::ServiceShutdown),
+                    manual_peer_sender: None,
+                    peer_diagnostics: PeerDiagnostics::default(),
+                },
+            );
+            if stopping || registration_failure.is_some() {
+                // Persistence has committed acceptance. Keep the upload registry and
+                // source owned by the caller, but do not start a worker during shutdown.
+                return Ok(id);
+            }
         }
 
         if let Some(cleanup) = &tracker_cleanup {
@@ -1639,17 +1705,14 @@ impl TorrentTaskManager {
         F: FnOnce(Arc<Mutex<SharedDownloadState>>, watch::Sender<bool>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), String>> + Send + 'static,
     {
+        let _registration = self.registration.lock().await;
         {
-            let mut tasks = self.tasks.lock().await;
-            if tasks.get(&id).is_some_and(|entry| {
-                matches!(
-                    entry.status,
-                    TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
-                ) || matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
-                    && entry.status != TorrentTaskStatus::ResolvingMetadata
-            }) {
-                return Err("torrent task is already active".to_string());
-            }
+            let mut tasks = self.lock_for_running_registration(&id, &shutdown).await?;
+            let stop_reason = if *shutdown.borrow() {
+                tasks.get(&id).and_then(|entry| entry.stop_reason)
+            } else {
+                None
+            };
             let status = if *shutdown.borrow() {
                 TorrentTaskStatus::Stopping
             } else {
@@ -1660,13 +1723,14 @@ impl TorrentTaskManager {
                 TorrentTaskEntry {
                     status,
                     terminal_failure_after_shutdown: None,
+                    stop_checkpoint: None,
                     shutdown: shutdown.clone(),
                     _shutdown_receiver: shutdown.subscribe(),
                     state: TorrentTaskState::V1(Arc::clone(&shared_state)),
                     started_at: unix_timestamp_now(),
                     source_type,
                     source,
-                    stop_reason: None,
+                    stop_reason,
                     manual_peer_sender,
                     peer_diagnostics: PeerDiagnostics::default(),
                 },
@@ -1692,7 +1756,7 @@ impl TorrentTaskManager {
         tokio::spawn(async move {
             let result = task(Arc::clone(&shared_state), task_shutdown).await;
             let partial_failure = shared_state.lock().await.partial_persistence_error();
-            let mut tasks = tasks.lock().await;
+            let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
@@ -1715,6 +1779,87 @@ impl TorrentTaskManager {
         Ok(())
     }
 
+    // Callers hold registration so another startup cannot publish the same ID
+    // while running intent is persisted outside the task registry lock.
+    async fn lock_for_running_registration(
+        &self,
+        id: &str,
+        shutdown: &watch::Sender<bool>,
+    ) -> Result<tokio::sync::MutexGuard<'_, HashMap<String, TorrentTaskEntry>>, String> {
+        let validate = |tasks: &HashMap<String, TorrentTaskEntry>| {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err("service is shutting down".to_owned());
+            }
+            if tasks.get(id).is_some_and(|entry| {
+                matches!(
+                    entry.status,
+                    TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
+                ) || matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
+                    && entry.status != TorrentTaskStatus::ResolvingMetadata
+            }) {
+                return Err("torrent task is already active".to_owned());
+            }
+            Ok(())
+        };
+        let tasks = self.tasks.lock().await;
+        validate(&tasks)?;
+        // Pending registration already persisted running intent. Clearing it again
+        // during handoff could erase a concurrent user pause or shutdown marker.
+        let pending_handoff = tasks
+            .get(id)
+            .is_some_and(|entry| matches!(entry.state, TorrentTaskState::PendingMetadata { .. }));
+        if *shutdown.borrow() || pending_handoff {
+            return Ok(tasks);
+        }
+        drop(tasks);
+        if let Some(store) = &self.stop_reason_store {
+            store.remove(id).await.map_err(|error| error.to_string())?;
+        }
+        let tasks = self.tasks.lock().await;
+        validate(&tasks)?;
+        Ok(tasks)
+    }
+
+    async fn lock_after_stop_checkpoint<'a>(
+        tasks: &'a Mutex<HashMap<String, TorrentTaskEntry>>,
+        id: &str,
+    ) -> tokio::sync::MutexGuard<'a, HashMap<String, TorrentTaskEntry>> {
+        loop {
+            let entries = tasks.lock().await;
+            let Some(entry) = entries.get(id) else {
+                return entries;
+            };
+            let Some(mut checkpoint) = entry.stop_checkpoint.clone() else {
+                return entries;
+            };
+            drop(entries);
+            // wait_for checks the final value even when the sender publishes and
+            // closes between polls. A closed channel alone does not mean cancellation.
+            let result = match checkpoint.wait_for(Option::is_some).await {
+                Ok(value) => value
+                    .as_ref()
+                    .expect("wait_for matched a completed checkpoint")
+                    .clone(),
+                Err(_) => Err("stop checkpoint was cancelled".into()),
+            };
+            let mut entries = tasks.lock().await;
+            let Some(entry) = entries.get_mut(id) else {
+                return entries;
+            };
+            if entry
+                .stop_checkpoint
+                .as_ref()
+                .is_some_and(|current| current.same_channel(&checkpoint))
+            {
+                if let Err(error) = result {
+                    entry.terminal_failure_after_shutdown = Some(error);
+                }
+                entry.stop_checkpoint = None;
+                return entries;
+            }
+        }
+    }
+
     pub async fn stop(&self, id: &str) -> Result<(), TorrentTaskStopError> {
         self.stop_with_reason(id, TorrentTaskStopReason::UserStopped)
             .await
@@ -1725,6 +1870,18 @@ impl TorrentTaskManager {
         id: &str,
         reason: TorrentTaskStopReason,
     ) -> Result<(), TorrentTaskStopError> {
+        if let Some(checkpoint) = self.begin_stop(id, reason).await? {
+            Self::persist_stop_checkpoint(checkpoint).await?;
+        }
+        Ok(())
+    }
+
+    // Notify every task before waiting on any task's shared state or checkpoint.
+    async fn begin_stop(
+        &self,
+        id: &str,
+        reason: TorrentTaskStopReason,
+    ) -> Result<Option<PendingStopCheckpoint>, TorrentTaskStopError> {
         let (shutdown, checkpoint) = {
             let mut tasks = self.tasks.lock().await;
             let entry = tasks.get_mut(id).ok_or(TorrentTaskStopError::NotFound)?;
@@ -1752,9 +1909,10 @@ impl TorrentTaskManager {
                 entry.stop_reason = Some(reason);
                 let shutdown = entry.shutdown.clone();
                 drop(tasks);
-                return shutdown
+                shutdown
                     .send(true)
-                    .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped);
+                    .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped)?;
+                return Ok(None);
             }
             if entry.status != TorrentTaskStatus::Running {
                 return Err(TorrentTaskStopError::NotRunning);
@@ -1775,11 +1933,38 @@ impl TorrentTaskManager {
                     TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string())
                 })?;
             }
+            let (finished, pending) = watch::channel(None);
+            entry.stop_checkpoint = Some(pending);
             entry.status = TorrentTaskStatus::Stopping;
             entry.stop_reason = Some(reason);
-            (entry.shutdown.clone(), checkpoint)
+            (
+                entry.shutdown.clone(),
+                PendingStopCheckpoint {
+                    state: checkpoint,
+                    finished,
+                },
+            )
         };
-        let persistence_result = match checkpoint {
+        shutdown
+            .send(true)
+            .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped)?;
+        Ok(Some(checkpoint))
+    }
+
+    async fn persist_stop_checkpoint(
+        checkpoint: PendingStopCheckpoint,
+    ) -> Result<(), TorrentTaskStopError> {
+        let result = Self::save_stop_checkpoint(checkpoint.state).await;
+        checkpoint
+            .finished
+            .send_replace(Some(result.as_ref().copied().map_err(ToString::to_string)));
+        result
+    }
+
+    async fn save_stop_checkpoint(
+        checkpoint: TorrentTaskCheckpoint,
+    ) -> Result<(), TorrentTaskStopError> {
+        match checkpoint {
             TorrentTaskCheckpoint::V1(shared_state) => {
                 let persistence_snapshot = {
                     let shared_state = shared_state.lock().await;
@@ -1802,12 +1987,7 @@ impl TorrentTaskManager {
                     .await
                     .map_err(|error| TorrentTaskStopError::CheckpointFailed(error.to_string()))
             }
-        };
-        let shutdown_result = shutdown
-            .send(true)
-            .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped);
-        persistence_result?;
-        shutdown_result
+        }
     }
 
     pub async fn stop_all(&self) -> Vec<(String, TorrentTaskStopError)> {
@@ -1816,8 +1996,75 @@ impl TorrentTaskManager {
     }
 
     pub async fn stop_all_for_service_shutdown(&self) -> Vec<(String, TorrentTaskStopError)> {
-        self.stop_all_with_reason(TorrentTaskStopReason::ServiceShutdown)
-            .await
+        let (ids, checkpoints) = {
+            let mut tasks = self.tasks.lock().await;
+            self.shutting_down.store(true, Ordering::Release);
+            let mut ids = Vec::new();
+            let mut checkpoints = Vec::new();
+            for (id, entry) in tasks.iter_mut() {
+                if !matches!(
+                    entry.status,
+                    TorrentTaskStatus::Running
+                        | TorrentTaskStatus::ResolvingMetadata
+                        | TorrentTaskStatus::WaitingForRetry { .. }
+                ) {
+                    continue;
+                }
+                let state = match &entry.state {
+                    TorrentTaskState::PendingMetadata { .. } => None,
+                    TorrentTaskState::V1(shared) => {
+                        Some(TorrentTaskCheckpoint::V1(Arc::clone(shared)))
+                    }
+                    TorrentTaskState::V2(shared) => {
+                        Some(TorrentTaskCheckpoint::V2(Arc::clone(shared)))
+                    }
+                };
+                entry.stop_reason = Some(TorrentTaskStopReason::ServiceShutdown);
+                if let Some(state) = state {
+                    let (finished, pending) = watch::channel(None);
+                    entry.stop_checkpoint = Some(pending);
+                    entry.status = TorrentTaskStatus::Stopping;
+                    checkpoints.push((id.clone(), PendingStopCheckpoint { state, finished }));
+                } else {
+                    // The existing resolving/retry record is sufficient to recover after a crash.
+                    entry.status = TorrentTaskStatus::Stopped;
+                }
+                // No disk I/O or per-task waits before cancellation reaches every worker.
+                entry.shutdown.send_replace(true);
+                ids.push(id.clone());
+            }
+            ids.sort();
+            (ids, checkpoints)
+        };
+        tracing::info!(
+            task_count = ids.len(),
+            "all active tasks notified of service shutdown"
+        );
+        let reasons = async {
+            if let Some(store) = &self.stop_reason_store {
+                store
+                    .set_many(&ids, TorrentTaskStopReason::ServiceShutdown)
+                    .await
+            } else {
+                Ok(())
+            }
+        };
+        let saves = Self::persist_stop_checkpoints(checkpoints);
+        // Already admitted registrations finish their durable intent, but cannot
+        // publish workers after the shutdown barrier above. Never delay cancellation.
+        let registrations = self.registration.lock();
+        let (reason_result, mut errors, _registrations) =
+            tokio::join!(reasons, saves, registrations);
+        if let Err(error) = reason_result {
+            for id in ids {
+                errors.push((
+                    id,
+                    TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string()),
+                ));
+            }
+        }
+        errors.sort_by(|left, right| left.0.cmp(&right.0));
+        errors
     }
 
     async fn stop_all_with_reason(
@@ -1841,10 +2088,31 @@ impl TorrentTaskManager {
         };
         ids.sort();
         let mut errors = Vec::new();
+        let mut checkpoints = Vec::new();
         for id in ids {
-            if let Err(error) = self.stop_with_reason(&id, reason).await
-                && error != TorrentTaskStopError::NotRunning
-            {
+            match self.begin_stop(&id, reason).await {
+                Ok(Some(checkpoint)) => checkpoints.push((id, checkpoint)),
+                Ok(None) | Err(TorrentTaskStopError::NotRunning) => {}
+                Err(error) => errors.push((id, error)),
+            }
+        }
+        errors.extend(Self::persist_stop_checkpoints(checkpoints).await);
+        errors.sort_by(|left, right| left.0.cmp(&right.0));
+        errors
+    }
+
+    async fn persist_stop_checkpoints(
+        checkpoints: Vec<(String, PendingStopCheckpoint)>,
+    ) -> Vec<(String, TorrentTaskStopError)> {
+        let mut errors = Vec::new();
+        let mut saves =
+            stream::iter(checkpoints)
+                .map(|(id, checkpoint)| async move {
+                    (id, Self::persist_stop_checkpoint(checkpoint).await)
+                })
+                .buffer_unordered(8);
+        while let Some((id, result)) = saves.next().await {
+            if let Err(error) = result {
                 errors.push((id, error));
             }
         }
@@ -1887,6 +2155,9 @@ impl TorrentTaskManager {
         delete_files: bool,
     ) -> Result<(), TorrentTaskRemoveError> {
         let mut tasks = self.tasks.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(TorrentTaskRemoveError::Active);
+        }
         let entry = tasks.get(id).ok_or(TorrentTaskRemoveError::NotFound)?;
         let status = &entry.status;
         if matches!(
@@ -1945,6 +2216,11 @@ impl TorrentTaskManager {
     ) -> Result<(), TorrentTaskRestartError> {
         let (source, state, removed_pending) = {
             let mut tasks = self.tasks.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(TorrentTaskRestartError::StartFailed(
+                    "service is shutting down".into(),
+                ));
+            }
             let entry = tasks.get(id).ok_or(TorrentTaskRestartError::NotFound)?;
             if matches!(
                 entry.status,
@@ -1983,18 +2259,7 @@ impl TorrentTaskManager {
             None => self.start_torrent(source, download_directory).await,
         };
         match result {
-            Ok(_) => {
-                if let Some(store) = &self.stop_reason_store {
-                    store
-                        .remove(id)
-                        .await
-                        .map_err(|error| TorrentTaskRestartError::StartFailed(error.to_string()))?;
-                }
-                if let Some(entry) = self.tasks.lock().await.get_mut(id) {
-                    entry.stop_reason = None;
-                }
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(error) => {
                 if let Some(entry) = removed_pending {
                     self.tasks
@@ -2046,13 +2311,16 @@ impl TorrentTaskManager {
             tasks
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.status == TorrentTaskStatus::Stopped
-                        && entry.stop_reason == Some(TorrentTaskStopReason::ServiceShutdown)
+                    matches!(
+                        entry.status,
+                        TorrentTaskStatus::Stopped | TorrentTaskStatus::Failed { .. }
+                    ) && entry.stop_reason != Some(TorrentTaskStopReason::UserStopped)
                 })
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>()
         };
         ids.sort();
+        tracing::info!(task_count = ids.len(), task_ids = ?ids, "resuming tasks not paused by user");
         let mut errors = Vec::new();
         for id in ids {
             if let Err(error) = self.restart(&id, download_directory.clone()).await
@@ -2882,6 +3150,245 @@ fn parse_manual_peer_endpoint(endpoint: &str) -> Result<PeerInfo, TorrentTaskPee
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_checkpoint_wait_preserves_final_result_when_sender_closes() {
+        for result in [
+            Some(Ok(())),
+            Some(Err("checkpoint disk failure".to_owned())),
+            None,
+        ] {
+            let manager = TorrentTaskManager::new();
+            manager
+                .restore_checkpoint_stopped("task".into(), file_manager("task"), None)
+                .await
+                .unwrap();
+            let (sender, receiver) = watch::channel(None);
+            manager
+                .tasks
+                .lock()
+                .await
+                .get_mut("task")
+                .unwrap()
+                .stop_checkpoint = Some(receiver);
+            let waiting = TorrentTaskManager::lock_after_stop_checkpoint(&manager.tasks, "task");
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(
+                manager.tasks.try_lock().is_ok(),
+                "checkpoint wait must release task registry"
+            );
+            let published = result.clone();
+            std::thread::spawn(move || {
+                if let Some(result) = published {
+                    sender.send_replace(Some(result));
+                }
+                drop(sender);
+            })
+            .join()
+            .unwrap();
+            let entries = waiting.await;
+            assert_eq!(
+                entries["task"].terminal_failure_after_shutdown,
+                result
+                    .unwrap_or_else(|| Err("stop checkpoint was cancelled".into()))
+                    .err()
+            );
+            assert!(entries["task"].stop_checkpoint.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_checkpoint_wait_does_not_apply_a_replaced_checkpoints_result() {
+        let manager = TorrentTaskManager::new();
+        manager
+            .restore_checkpoint_stopped("task".into(), file_manager("task"), None)
+            .await
+            .unwrap();
+        let (old_sender, old_receiver) = watch::channel(None);
+        manager
+            .tasks
+            .lock()
+            .await
+            .get_mut("task")
+            .unwrap()
+            .stop_checkpoint = Some(old_receiver);
+        let waiting = TorrentTaskManager::lock_after_stop_checkpoint(&manager.tasks, "task");
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let (new_sender, new_receiver) = watch::channel(None);
+        manager
+            .tasks
+            .lock()
+            .await
+            .get_mut("task")
+            .unwrap()
+            .stop_checkpoint = Some(new_receiver);
+        old_sender.send_replace(Some(Err("obsolete checkpoint failure".into())));
+        drop(old_sender);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        new_sender.send_replace(Some(Ok(())));
+        drop(new_sender);
+        let entries = waiting.await;
+        assert!(entries["task"].terminal_failure_after_shutdown.is_none());
+        assert!(entries["task"].stop_checkpoint.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocked_registration_does_not_delay_shutdown_cancellation() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        manager
+            .add_pending_with(
+                "active".into(),
+                "active".into(),
+                TorrentTaskSourceType::Magnet,
+                None,
+                "magnet:?xt=urn:btih:0101010101010101010101010101010101010101".into(),
+                None,
+                |_, _, _| std::future::pending::<Result<String, String>>(),
+            )
+            .await
+            .unwrap();
+        let mut cancelled = manager.tasks.lock().await["active"].shutdown.subscribe();
+        let store = manager.pending_store.as_ref().unwrap();
+        let blocked_disk = store.hold_write_lock().await;
+        let registration = manager.add_pending_with(
+            "late".into(),
+            "late".into(),
+            TorrentTaskSourceType::Magnet,
+            None,
+            "magnet:?xt=urn:btih:0202020202020202020202020202020202020202".into(),
+            None,
+            |_, _, _| async { panic!("shutdown must prevent this worker from starting") },
+        );
+        tokio::pin!(registration);
+        assert!(futures_util::poll!(&mut registration).is_pending());
+        let shutdown_manager = manager.clone();
+        let shutdown =
+            tokio::spawn(async move { shutdown_manager.stop_all_for_service_shutdown().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            cancelled.wait_for(|stop| *stop),
+        )
+        .await
+        .expect("registration I/O must not delay cancellation")
+        .unwrap();
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must await admitted writes"
+        );
+        assert!(manager.get("late").await.is_none());
+        drop(blocked_disk);
+        assert_eq!(registration.await.unwrap(), "late");
+        assert!(shutdown.await.unwrap().is_empty());
+        let saved = store.load().await.unwrap();
+        assert_eq!(
+            saved["late"].state,
+            SavedPendingTaskStatus::ResolvingMetadata
+        );
+        assert_eq!(
+            manager.get("late").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_running_registration_does_not_delay_shutdown_cancellation() {
+        for is_v2 in [false, true] {
+            let directory = tempdir().unwrap();
+            let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+            manager
+                .add_pending_with(
+                    "active".into(),
+                    "active".into(),
+                    TorrentTaskSourceType::Magnet,
+                    None,
+                    "magnet:?xt=urn:btih:0101010101010101010101010101010101010101".into(),
+                    None,
+                    |_, _, _| std::future::pending::<Result<String, String>>(),
+                )
+                .await
+                .unwrap();
+            let mut cancelled = manager.tasks.lock().await["active"].shutdown.subscribe();
+            let file = v2_file_manager(directory.path().to_path_buf());
+            let id = if is_v2 {
+                file.file().id.clone()
+            } else {
+                "late".into()
+            };
+            let store = manager.stop_reason_store.as_ref().unwrap();
+            store
+                .set(&id, TorrentTaskStopReason::UserStopped)
+                .await
+                .unwrap();
+            let blocked_disk = store.hold_write_lock().await;
+            let registration = async {
+                if is_v2 {
+                    manager
+                        .start_v2(id.clone(), file, |_, _| async {
+                            panic!("late v2 runner must not start")
+                        })
+                        .await
+                } else {
+                    manager
+                        .start(id.clone(), file_manager(&id), |_, _| async {
+                            panic!("late v1 runner must not start")
+                        })
+                        .await
+                }
+            };
+            tokio::pin!(registration);
+            assert!(futures_util::poll!(&mut registration).is_pending());
+            let shutdown_manager = manager.clone();
+            let shutdown =
+                tokio::spawn(async move { shutdown_manager.stop_all_for_service_shutdown().await });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                cancelled.wait_for(|stop| *stop),
+            )
+            .await
+            .expect("running intent I/O must not block cancellation")
+            .unwrap();
+            assert!(!shutdown.is_finished());
+            drop(blocked_disk);
+            assert_eq!(registration.await.unwrap_err(), "service is shutting down");
+            assert!(shutdown.await.unwrap().is_empty());
+            assert!(manager.get(&id).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn competing_pending_registrations_publish_only_one_task() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let register = || {
+            manager.add_pending_with(
+                "same".into(),
+                "same".into(),
+                TorrentTaskSourceType::Magnet,
+                None,
+                "magnet:?xt=urn:btih:0101010101010101010101010101010101010101".into(),
+                None,
+                |_, _, _| std::future::pending::<Result<String, String>>(),
+            )
+        };
+        let (first, second) = tokio::join!(register(), register());
+        assert!(first.is_ok());
+        assert_eq!(second.unwrap_err(), "torrent task is already registered");
+        assert_eq!(manager.list().await.len(), 1);
+        manager.stop("same").await.unwrap();
+        assert_eq!(
+            manager
+                .stop_reason_store
+                .as_ref()
+                .unwrap()
+                .get("same")
+                .await
+                .unwrap(),
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+    }
 
     #[test]
     fn service_public_trackers_precede_original_tiers_and_skip_private_torrents() {
@@ -4065,7 +4572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_interrupted_selects_only_service_shutdown_tasks() {
+    async fn restart_interrupted_selects_all_tasks_except_user_stopped() {
         let manager = TorrentTaskManager::new();
         let directory = tempdir().unwrap();
         for id in ["user", "shutdown", "unknown"] {
@@ -4095,7 +4602,7 @@ mod tests {
 
         assert_eq!(
             errors.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            vec!["shutdown"]
+            vec!["shutdown", "unknown"]
         );
         assert_eq!(
             manager.get("user").await.unwrap().status,
@@ -4232,7 +4739,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manager_checkpoints_v2_state_before_signaling_shutdown() {
+    async fn manager_checkpoints_v2_state_before_stop_completes() {
         let manager = TorrentTaskManager::new();
         let directory = tempdir().unwrap();
         let mut file_manager = v2_file_manager(directory.path().to_path_buf());
@@ -4261,14 +4768,6 @@ mod tests {
                             .await
                             .map_err(|error| error.to_string())?;
                     }
-                    let encoded = tokio::fs::read(&state_path)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let state: serde_json::Value =
-                        serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
-                    if state["downloaded"] != 7 || state["uploaded"] != 3 {
-                        return Err("v2 checkpoint was stale when shutdown arrived".to_owned());
-                    }
                     Ok(())
                 }
             })
@@ -4278,6 +4777,10 @@ mod tests {
         updated.notified().await;
         manager.stop(&id).await.unwrap();
         wait_for_status(&manager, &id, TorrentTaskStatus::Stopped).await;
+        let state: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(state_path).await.unwrap()).unwrap();
+        assert_eq!(state["downloaded"], 7);
+        assert_eq!(state["uploaded"], 3);
     }
 
     #[tokio::test]
@@ -4410,6 +4913,262 @@ mod tests {
         assert_eq!(
             manager.stop_reason("first").await,
             Some(TorrentTaskStopReason::UserStopped)
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_runner_remains_active_until_checkpoint_finishes() {
+        let manager = TorrentTaskManager::new();
+        let (finished, observed) = tokio::sync::oneshot::channel();
+        manager
+            .start(
+                "task".into(),
+                file_manager("task"),
+                move |_, shutdown| async move {
+                    let mut cancel = shutdown.subscribe();
+                    cancel
+                        .wait_for(|stop| *stop)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    finished.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let checkpoint = manager
+            .begin_stop("task", TorrentTaskStopReason::UserStopped)
+            .await
+            .unwrap()
+            .unwrap();
+        observed.await.unwrap();
+        assert_eq!(
+            manager.remove("task").await.unwrap_err(),
+            TorrentTaskRemoveError::Active
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                manager.wait_for_terminal("task")
+            )
+            .await
+            .is_err()
+        );
+        TorrentTaskManager::persist_stop_checkpoint(checkpoint)
+            .await
+            .unwrap();
+        manager.wait_for_terminal("task").await;
+        manager.remove("task").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_all_notifies_other_tasks_while_first_checkpoint_is_blocked() {
+        let manager = TorrentTaskManager::new();
+        let (observed, mut received) = tokio::sync::mpsc::unbounded_channel();
+        for id in ["first", "second"] {
+            let observed = observed.clone();
+            manager
+                .start(
+                    id.to_owned(),
+                    file_manager(id),
+                    move |_, shutdown| async move {
+                        let mut cancel = shutdown.subscribe();
+                        cancel
+                            .wait_for(|stop| *stop)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        observed.send(id).unwrap();
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let shared = manager.shared_state("first").await.unwrap();
+        let blocked_checkpoint = shared.lock().await;
+        let stopping = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.stop_all_for_service_shutdown().await }
+        });
+        let mut observed_ids = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            observed_ids.push(received.recv().await.unwrap());
+            observed_ids.push(received.recv().await.unwrap());
+        })
+        .await
+        .expect("checkpoint waits must not delay cancellation of any task");
+        observed_ids.sort();
+        assert_eq!(observed_ids, ["first", "second"]);
+        assert!(!stopping.is_finished());
+        drop(blocked_checkpoint);
+        assert!(stopping.await.unwrap().is_empty());
+        manager.wait_for_all_terminal().await;
+    }
+
+    #[tokio::test]
+    async fn cold_start_resumes_unmarked_pending_and_failed_but_preserves_user_pause() {
+        let directory = tempdir().unwrap();
+        let pending = PendingTaskStore::new(directory.path());
+        for (id, state) in [
+            ("resolving", SavedPendingTaskStatus::ResolvingMetadata),
+            (
+                "failed",
+                SavedPendingTaskStatus::Failed {
+                    error: "old failure".into(),
+                },
+            ),
+            ("paused", SavedPendingTaskStatus::Stopped),
+        ] {
+            pending
+                .upsert(SavedPendingTask {
+                    id: id.into(),
+                    name: id.into(),
+                    source: format!("/missing/{id}.torrent"),
+                    source_type: TorrentTaskSourceType::TorrentFile,
+                    is_v2: Some(false),
+                    created_at: 1,
+                    state,
+                })
+                .await
+                .unwrap();
+        }
+        TaskStopReasonStore::new(directory.path())
+            .set("paused", TorrentTaskStopReason::UserStopped)
+            .await
+            .unwrap();
+        let restored = TorrentTaskManager::with_pending_task_store(directory.path());
+        assert_eq!(restored.restore_pending_tasks().await.unwrap(), 3);
+        assert!(
+            restored
+                .restart_interrupted(directory.path().to_path_buf())
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            restored.get("paused").await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        assert_eq!(
+            restored.stop_reason("paused").await,
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+        // Restart replaces the old pending timestamp; a missing source then fails normally.
+        for id in ["resolving", "failed"] {
+            assert!(restored.get(id).await.unwrap().started_at > 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn running_registration_clears_old_pause_before_worker_executes() {
+        let directory = tempdir().unwrap();
+        let store = TaskStopReasonStore::new(directory.path());
+        store
+            .set("task", TorrentTaskStopReason::UserStopped)
+            .await
+            .unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (observed, received) = tokio::sync::oneshot::channel();
+        manager
+            .start(
+                "task".into(),
+                file_manager("task"),
+                move |_, shutdown| async move {
+                    observed.send(store.get("task").await.unwrap()).unwrap();
+                    let mut cancel = shutdown.subscribe();
+                    cancel
+                        .wait_for(|stop| *stop)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(received.await.unwrap(), None);
+        manager.stop("task").await.unwrap();
+        manager.wait_for_all_terminal().await;
+        assert_eq!(
+            TaskStopReasonStore::new(directory.path())
+                .get("task")
+                .await
+                .unwrap(),
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+    }
+
+    #[tokio::test]
+    async fn service_shutdown_rejects_late_download_and_pending_registration() {
+        let manager = TorrentTaskManager::new();
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        assert_eq!(
+            manager
+                .start("late".into(), file_manager("late"), |_, _| async { Ok(()) })
+                .await
+                .unwrap_err(),
+            "service is shutting down"
+        );
+        assert_eq!(
+            manager
+                .add_pending_with(
+                    "late".into(),
+                    "late".into(),
+                    TorrentTaskSourceType::TorrentFile,
+                    Some(false),
+                    "/missing/late.torrent".into(),
+                    None,
+                    |_, _, _| async { Ok("late".into()) }
+                )
+                .await
+                .unwrap_err(),
+            "service is shutting down"
+        );
+        assert!(manager.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_shutdown_cancels_all_tasks_even_when_reason_store_fails() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        for id in ["first", "second"] {
+            manager
+                .start(id.into(), file_manager(id), |_, shutdown| async move {
+                    let mut cancel = shutdown.subscribe();
+                    cancel
+                        .wait_for(|stop| *stop)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        tokio::fs::create_dir_all(directory.path().join(".rbittorrent"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            directory.path().join(".rbittorrent/task-stop-reasons.json"),
+            b"invalid json",
+        )
+        .await
+        .unwrap();
+        let errors = manager.stop_all_for_service_shutdown().await;
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|(_, error)| matches!(
+            error,
+            TorrentTaskStopError::StopReasonPersistenceFailed(_)
+        )));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.wait_for_all_terminal(),
+        )
+        .await
+        .expect("failed bookkeeping must not keep network workers running");
+        assert!(
+            manager
+                .list()
+                .await
+                .iter()
+                .all(|task| task.status == TorrentTaskStatus::Stopped)
         );
     }
 
@@ -5229,6 +5988,98 @@ mod tests {
             manager.get(&id).await.unwrap().status,
             TorrentTaskStatus::ResolvingMetadata | TorrentTaskStatus::Failed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_running_intent_restores_original_pending_on_restart() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let source = "/missing/original.torrent".to_owned();
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        manager
+            .add_pending_with(id.clone(), name, kind, None, source, None, |_, _, _| {
+                std::future::pending::<Result<String, String>>()
+            })
+            .await
+            .unwrap();
+        manager.stop(&id).await.unwrap();
+        let store = manager.pending_store.as_ref().unwrap();
+        let before = store.load().await.unwrap();
+        tokio::fs::write(
+            directory.path().join(".rbittorrent/task-stop-reasons.json"),
+            b"invalid json",
+        )
+        .await
+        .unwrap();
+        let error = manager
+            .restart(&id, directory.path().to_path_buf())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TorrentTaskRestartError::StartFailed(message)
+            if message.contains("failed to persist task running intent"))
+        );
+        assert_eq!(store.load().await.unwrap(), before);
+        let task = manager.get(&id).await.unwrap();
+        assert_eq!(task.status, TorrentTaskStatus::Stopped);
+        assert_eq!(task.stop_reason, Some(TorrentTaskStopReason::UserStopped));
+    }
+
+    #[tokio::test]
+    async fn failed_registration_rollback_keeps_visible_task_and_accepts_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let root = directory.path().join(".rbittorrent");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(root.join("task-stop-reasons.json"), b"invalid json")
+            .await
+            .unwrap();
+        let reason_guard = manager
+            .stop_reason_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let registering = manager.clone();
+        let registration = tokio::spawn(async move {
+            registering
+                .add_pending_with(
+                    "failed".into(),
+                    "upload".into(),
+                    TorrentTaskSourceType::TorrentFile,
+                    Some(false),
+                    "/retained/upload.torrent".into(),
+                    None,
+                    |_, _, _| async { panic!("failed registration must not run") },
+                )
+                .await
+        });
+        let pending = manager.pending_store.as_ref().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if pending.load().await.unwrap().contains_key("failed") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Fail rollback without destroying the already committed pending record.
+        tokio::fs::create_dir(root.join("pending-tasks.json.tmp"))
+            .await
+            .unwrap();
+        drop(reason_guard);
+        assert_eq!(registration.await.unwrap().unwrap(), "failed");
+        assert!(matches!(manager.get("failed").await.unwrap().status,
+            TorrentTaskStatus::Failed { error } if error.contains("pending registration rollback failed")));
+        tokio::fs::remove_dir(root.join("pending-tasks.json.tmp"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.load().await.unwrap()["failed"].source,
+            "/retained/upload.torrent"
+        );
     }
 
     #[tokio::test]

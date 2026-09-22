@@ -74,13 +74,13 @@ export function ServiceStatus() {
               const invalid = prepared.invalidCount > 0
                 ? ` ${prepared.invalidCount} unsupported or invalid trackers were omitted.`
                 : '';
-              setSettingsMessage(`Settings saved.${invalid} Active tasks were refreshed and now use up to ${updated.maxWorkingTrackers} public trackers. ${updated.autoResumeInterrupted ? 'Interrupted tasks will resume when the service starts.' : 'Interrupted tasks will remain stopped.'}`);
+              setSettingsMessage(`Settings saved.${invalid} Active tasks were refreshed and now use up to ${updated.maxWorkingTrackers} public trackers. ${updated.autoResumeInterrupted ? 'Tasks not stopped by you will resume when the service starts.' : 'Tasks will remain stopped when the service starts.'}`);
             } catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings'); }
             finally { setSaving(false); }
           }}>
             <label><span>Public trackers · one URL per line</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
             <label><span>Maximum working trackers per task</span><input type="number" min="1" step="1" value={maxWorkingTrackers} onChange={(event) => setMaxWorkingTrackers(event.currentTarget.valueAsNumber)} required /></label>
-            <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>Resume tasks interrupted by service shutdown</span></label>
+            <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>Resume tasks on service startup unless stopped by you</span></label>
             <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
             {settingsMessage && <small role="status">{settingsMessage}</small>}
           </form></>

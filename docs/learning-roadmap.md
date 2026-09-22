@@ -1,5 +1,22 @@
 # rbittorrent 学习路线与当前状态
 
+## 服务停止与重启恢复（2026-09-22）
+
+- [x] 定位 Debian 上次停止 90 秒超时强杀，缺少 service_shutdown 导致旧自动恢复筛选跳过任务。
+- [x] 按用户要求以明确 user_stopped 排除自动恢复，兼容旧缺失标记、Init 检查点与失败 pending；保持总开关。
+- [x] 提前持久化运行意图，停止全部通知先于慢检查点，采集器与下载并行收尾，终态等待检查点，拒绝停机后迟到注册。
+- [x] 独立服务进程 SIGKILL 恢复及手动暂停保留回归通过，见 [说明](restart-recovery-2026-09-22.md)。
+- [x] 完整 1681 passed / 9 ignored、严格 Clippy 通过；Web 设置 9 tests、lint/typecheck/build 通过。
+- [x] 快速停止：全部取消先于磁盘 I/O，原因批量保存，采集 workers 共用五秒预算，后台采集/DHT 并行停止；完整 1685 passed / 9 ignored、严格 Clippy 通过，本机临时服务退出 7–61 ms。
+- [x] 第二轮 Review：v1/v2 运行意图写入移出 tasks 锁；停机期间已持久化新增任务以 stopped 接受，保留上传来源登记。
+- [x] 第二轮修复完整 1690 passed / 9 ignored、严格 Clippy 通过；慢存储取消及上传来源冷启动/手动 Restart 回归通过。
+- [x] 注册错误回滚：运行意图保存失败时撤销新 pending 或恢复旧值；回滚也失败时保留可见失败任务与来源登记。最终完整 1693 passed / 9 ignored、严格 Clippy 通过；初次两项服务启动超时的复跑情况见说明。
+- [x] 停止检查点竞态：等待关闭前最终结果，保留成功和真实错误，仅无结果关闭判取消，并校验通道身份。两项定向、完整 1695 passed / 9 ignored 与严格 Clippy 通过。
+- [ ] 尚未部署；现场停机具体阻塞栈仍未证实。
+- [x] Review 修复：HTTP 收尾独立五秒期限；pending 注册落盘移出全局任务锁，停机先取消现有任务，再等待已准入注册完成且阻止迟到 worker。
+- [x] Review 修复完整 1688 passed / 9 ignored、严格 Clippy 通过；真实半截 HTTP 请求保持连接时 SIGTERM 约 5.01 秒退出。
+
+
 ## 自适应请求窗口（2026-09-22）
 
 - [x] 三秒有界启动增长与三个完整秒 payload 采样；慢速整片、快速窗口及 reqq 定向验证通过。

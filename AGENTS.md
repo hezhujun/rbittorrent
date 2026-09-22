@@ -1,5 +1,17 @@
 # rbittorrent 协作指南
 
+2026-09-23 停止检查点竞态修复：使用 watch wait_for 在 tasks 锁外等待最终结果，通道关闭仍优先读取最后更新，无结果关闭才判取消；重新加锁后校验通道身份，旧结果不得清除新检查点。两项定向回归、完整 1695 passed / 9 ignored 与严格 Clippy 通过；尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
+
+2026-09-23 pending 注册错误回滚：替换时保留旧值；运行意图保存失败时校验并恢复原 pending，新任务则删除。只有回滚成功才返回注册失败；回滚也失败则保留可见 Failed 与来源登记，不启动 worker，避免上传来源回滚造成孤立任务。最终完整 1693 passed / 9 ignored、严格 Clippy 通过；首次两项服务启动超时，补启动诊断后定向及全量复跑通过，初次超时根因未确认。尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
+
+2026-09-23 第二轮停机 review 修复：v1/v2 运行态注册的停止原因 I/O 移出 tasks 锁，落盘后复核屏障；pending 交接不重复清除已保存运行意图。已完成持久化但遇到停机的新增任务以 stopped 接受并返回成功，上传来源登记不得回滚，防止下次孤儿清理删除 pending 引用的 torrent。完整 1690 passed / 9 ignored、严格 Clippy 通过，尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
+
+2026-09-22 停机 review 修复：HTTP 从收到停机信号起最多等待五秒，不完整请求体不能无限延长进程退出；下载、partial、checkpoint 与已准入注册的持久化仍独立等待。pending 注册使用独立互斥锁串行化，磁盘写入不持有全局 tasks 锁；落盘后重新检查停机屏障，禁止迟到 worker，保留已保存运行意图供下次启动恢复。完整 1688 passed / 9 ignored、严格 Clippy 通过，半截 HTTP 请求真实进程约 5.01 秒退出。尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
+
+2026-09-22 快速停止追加：服务停机先一次性取消全部活动任务，再并行批量保存停止原因与最多八路 checkpoint；原因保存失败不得阻止其他任务取消。服务停机的 pending 原解析/重试记录足以恢复，无需逐条改写 stopped；用户手动暂停仍须先可靠持久化。停机期间禁止 Remove。采集 worker 共用五秒截止时间，合作退出立即返回；Tracker 采集周期及手动 DHT lease 与其他组件同时停止。五秒不是整个服务强杀期限，不截断 payload/partial/checkpoint 必要落盘。完整 1685 passed / 9 ignored、严格 Clippy 通过；本地临时服务 INT/TERM 为 7–61 ms，不代表生产耗时。尚未部署，见 docs/restart-recovery-2026-09-22.md。
+
+2026-09-22 停机与恢复规则更新（用户明确要求，替代旧“缺少 service_shutdown 不自动恢复”的限制）：开启 autoResumeInterrupted 时，冷恢复 stopped/failed 中除明确 user_stopped 外均尝试恢复，包含缺少停止原因及旧 Init 检查点；已完成检查点也可能恢复做种，关闭开关仍保持停止。开始运行前持久化清除暂停标记，取消中的 metadata 交接保留停止原因，不得在 restart 返回后清除并发用户暂停。INT/TERM 立即停止 HTTP 接收，封闭任务注册；下载与采集器并行收尾，先通知全部下载再最多八路保存 stop checkpoint，worker 与 checkpoint 均结束才发布终态。保留 partial 缓存等待及持久化错误，不新增内部强杀超时；阶段日志标记阻塞位置。完整 1681 passed / 9 ignored、严格 Clippy 与 Web 验证通过；本步尚未部署，见 docs/restart-recovery-2026-09-22.md。
+
 2026-09-22 uTP 空 DATA 队列迟到 STATE ACK：先验证类型/ID/扩展，仅 Connected 且无在途 DATA/FIN 的 Behind ACK 丢弃整包，所有连接字段不变；Equal 原逻辑、Ahead/Ambiguous/FIN/RESET/DATA 边界保持。新增 DEBUG idle STATE ACK disposition 区分 rejected/ignored_stale，记录序号关系/窗口/phase，不记录 payload。普通与环绕、无状态突变及后续 DATA 回归通过；uTP 141 项、完整 1674 passed / 9 ignored 及严格 Clippy 通过。已部署 Debian 与 Oracle；五个下载任务/进度/手动停止/认证及 Oracle 7388 条 ready 哈希保持。Oracle 验收时曾出现 SQLite 锁错误，后续写入恢复，历史 error 未自动清除；不得声称公网 ACK 根因已证实。见 docs/deployment-idle-ack-2026-09-22.md。
 
 2026-09-22 请求窗口：首个成功写出的 Request 起最多三秒启动增长，随后用最近三个完整秒的有效 payload 估计三秒工作量（固定四桶，2..128，再受 reqq 限制）；不取消旧请求、不重置单请求 60 秒期限，不改五秒显示速度。慢速/快速真实会话虚拟时间定向回归、完整 1671 passed / 9 ignored 及严格 Clippy 通过；Debian 原生 398 passed / 1 ignored 后连同 PEX 隔离部署，SHA fe62d5a66d1a328c6abc6604af3a922739c4f2ecf9fbec5a88a9fbd8c84151c2。五个任务/进度/认证/手动停止保留，213 同一 TCP 会话持续超过 160 秒且 8→9 片，639 为 289→290；短观察无 stalled，独立 uTP zero-window wrong ACK 仍出现。见 docs/adaptive-request-window-2026-09-22.md。

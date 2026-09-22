@@ -20,6 +20,11 @@ pub struct TaskStopReasonStore {
 }
 
 impl TaskStopReasonStore {
+    #[cfg(test)]
+    pub(crate) async fn hold_write_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
     pub fn new(download_directory: &Path) -> Self {
         Self {
             path: download_directory.join(".rbittorrent/task-stop-reasons.json"),
@@ -32,9 +37,22 @@ impl TaskStopReasonStore {
     }
 
     pub async fn set(&self, id: &str, reason: TorrentTaskStopReason) -> std::io::Result<()> {
+        self.set_many(&[id.to_owned()], reason).await
+    }
+
+    pub async fn set_many(
+        &self,
+        ids: &[String],
+        reason: TorrentTaskStopReason,
+    ) -> std::io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let _guard = self.lock.lock().await;
         let mut reasons = self.load_unlocked().await?;
-        reasons.insert(id.to_owned(), reason);
+        for id in ids {
+            reasons.insert(id.clone(), reason);
+        }
         self.save_unlocked(&reasons).await
     }
 
@@ -109,7 +127,11 @@ impl TaskStopReasonStore {
             file.flush().await?;
             file.sync_data().await?;
             drop(file);
-            tokio::fs::rename(&temporary, &self.path).await
+            tokio::fs::rename(&temporary, &self.path).await?;
+            let directory = parent.to_path_buf();
+            tokio::task::spawn_blocking(move || std::fs::File::open(directory)?.sync_all())
+                .await
+                .map_err(std::io::Error::other)?
         }
         .await;
         if result.is_err() {
@@ -122,6 +144,33 @@ impl TaskStopReasonStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_shutdown_preserves_unrelated_manual_pause() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = TaskStopReasonStore::new(directory.path());
+        store
+            .set("paused", TorrentTaskStopReason::UserStopped)
+            .await
+            .unwrap();
+        store
+            .set_many(
+                &["first".into(), "second".into()],
+                TorrentTaskStopReason::ServiceShutdown,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("paused").await.unwrap(),
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+        for id in ["first", "second"] {
+            assert_eq!(
+                store.get(id).await.unwrap(),
+                Some(TorrentTaskStopReason::ServiceShutdown)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn reasons_round_trip_and_remove_independently() {
