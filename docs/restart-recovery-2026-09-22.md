@@ -67,3 +67,7 @@ pending 注册原子替换时保存旧记录；后续清除停止原因失败，
 新增回归从无结果等待开始，由另一线程发布成功或保存错误并立即关闭；另覆盖直接关闭及等待期间替换检查点的边界，验证不持有 tasks 锁且不丢失最终结果。
 
 验证：两项定向回归通过；完整 Rust 回归 1695 passed / 9 ignored，六项服务进程回归本次全部通过；严格 Clippy、改动文件 rustfmt 与 git diff --check 通过。本次未提交、未部署。
+
+## Debian 部署（2026-09-23 晚间）
+
+提交 1567e31 已原生构建并部署，SHA-256 `9c3a8bac827cf03d11815824aaa78ffb6b057b5dd562488ebaf7d85d3cb4a716`。6 项独立服务恢复回归及 80 项 task_manager 回归通过。现场 autoResumeInterrupted=true；新进程恢复 5 个任务、选择 4 个非 user_stopped 自动重启，无同步恢复错误；任务和 verified 进度/手动停止标记保留，API/Web 正常。备份与验证边界见 docs/web-backend-deployment.md 本次前后端更新段。此记录替代上方本步尚未部署的历史快照。

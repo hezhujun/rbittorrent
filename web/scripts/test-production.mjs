@@ -5,8 +5,13 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 test('production serves compiled pages and preserves API requests and auth responses', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'rb-production-'));
+  const store = join(directory, 'backends.json');
   const requests = [];
   const api = createServer(async (req, res) => {
     let body = '';
@@ -20,13 +25,19 @@ test('production serves compiled pages and preserves API requests and auth respo
       res.end(JSON.stringify({ enabled: true }));
     }
   });
+  const second = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ backend: 'second', authorization: req.headers.authorization, cookie: req.headers.cookie ?? null }));
+  });
   let child;
   let exit;
   try {
     api.listen(3000, '127.0.0.1');
     await once(api, 'listening');
+    second.listen(0, '127.0.0.1');
+    await once(second, 'listening');
     child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', '5188'], {
-      cwd: new URL('..', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: new URL('..', import.meta.url), env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: 'http://127.0.0.1:3000' }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     exit = once(child, 'exit');
     let logs = '';
@@ -45,8 +56,23 @@ test('production serves compiled pages and preserves API requests and auth respo
     const status = await fetch(base+'/api/v1/auth/status?fixture=1', { headers: { authorization: 'Bearer fixture' } });
     assert.equal(status.status, 200);
     assert.deepEqual(await status.json(), { enabled: true });
-    assert.match(status.headers.get('set-cookie'), /fixture=ok/);
+    assert.equal(status.headers.get('set-cookie'), null);
     assert.deepEqual(requests.at(-1), { url:'/api/v1/auth/status?fixture=1', method:'GET', authorization:'Bearer fixture', body:'' });
+    const catalog = await (await fetch(base + '/api/backends')).json();
+    assert.equal(catalog.length, 2);
+    assert.equal(catalog[1].url, undefined);
+    const switched = await fetch(base + '/api/v1/health', { headers: { 'x-rbittorrent-backend': catalog[1].id, authorization: 'Bearer second', cookie: 'session=first' } });
+    assert.deepEqual(await switched.json(), { backend: 'second', authorization: 'Bearer second', cookie: null });
+    const unknown = await fetch(base + '/api/v1/health', { headers: { 'x-rbittorrent-backend': 'unknown' } });
+    assert.equal(unknown.status, 400);
+    const add = await fetch(base + '/api/backends', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer fixture' }, body: JSON.stringify({ name: 'Saved', url: 'https://saved.example' }) });
+    assert.equal(add.status, 201);
+    const saved = await add.json();
+    assert.equal(saved.name, 'Saved');
+    assert.equal((await (await fetch(base + '/api/backends')).json()).length, 3);
+    assert.deepEqual(JSON.parse(await readFile(store, 'utf8')), [{ name: 'Saved', url: 'https://saved.example' }]);
+    const anonymous = await fetch(base + '/api/backends', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(anonymous.status, 401);
     const denied = await fetch(base+'/api/v1/auth/login', { method:'POST', headers:{'content-type':'application/json'}, body:'{"password":"fixture"}' });
     assert.equal(denied.status, 401, logs);
     assert.deepEqual(await denied.json(), { error:'Invalid credentials' });
@@ -58,8 +84,30 @@ test('production serves compiled pages and preserves API requests and auth respo
     const oversized = await fetch(base+'/api/v1/torrents/upload', { method:'POST', body: new Uint8Array(4 * 1024 * 1024 + 1) });
     assert.equal(oversized.status, 413);
     assert.equal(requests.length, count);
+    child.kill('SIGTERM'); await exit;
+    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', '5188'], {
+      cwd: new URL('..', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: 'http://127.0.0.1:3000' }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) },
+    });
+    exit = once(child, 'exit');
+    child.stdout.on('data', (chunk) => { logs += chunk; });
+    child.stderr.on('data', (chunk) => { logs += chunk; });
+    let restored;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (child.exitCode !== null) throw new Error(logs);
+      try { restored = await (await fetch(base + '/api/backends')).json(); break; } catch { await delay(100); }
+    }
+    assert.equal(restored?.length, 3, logs);
+    assert.deepEqual(restored[2], saved);
+    second.closeAllConnections();
+    await new Promise((resolve) => second.close(resolve));
+    const offline = await fetch(base + '/api/v1/auth/status', { headers: { 'x-rbittorrent-backend': catalog[1].id }, signal: AbortSignal.timeout(5000) });
+    assert.equal(offline.status, 502);
   } finally {
     if (child && child.exitCode === null) { child.kill('SIGTERM'); await exit; }
+    second.closeAllConnections();
+    await new Promise((resolve) => second.close(resolve));
+    await rm(directory, { recursive: true, force: true });
     api.closeAllConnections();
     await new Promise((resolve) => api.close(resolve));
   }

@@ -1,3 +1,5 @@
+import { availableBackends } from '../../lib/backend-store';
+import { backendHeader } from '../../lib/backends';
 // Vite's dev proxy does not exist in the production server.
 const maximumBodyBytes = 4 * 1024 * 1024;
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
@@ -14,8 +16,15 @@ function forwardedHeaders(source: Headers): Headers {
 }
 
 async function proxy(request: Request): Promise<Response> {
+  let backends;
+  try { backends = await availableBackends(); } catch { return new Response('Invalid backend configuration', { status: 503 }); }
+  const selected = request.headers.get(backendHeader);
+  const backend = selected === null ? backends[0] : backends.find((entry) => entry.id === selected);
+  if (!backend) return new Response('Unknown backend service', { status: 400 });
   const url = new URL(request.url);
   const headers = forwardedHeaders(request.headers);
+  headers.delete(backendHeader);
+  headers.delete('cookie');
   let body: ArrayBuffer | undefined;
   if (request.body && request.method !== 'GET' && request.method !== 'HEAD') {
     // Bounded buffering also lets Node fetch forward 401 responses for POSTs
@@ -39,13 +48,14 @@ async function proxy(request: Request): Promise<Response> {
     body = bytes.buffer;
   }
   try {
-    const response = await fetch(`http://127.0.0.1:3000${url.pathname}${url.search}`, {
+    const response = await fetch(`${backend.url}${url.pathname}${url.search}`, {
       method: request.method, headers, body, redirect: 'manual', cache: 'no-store',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]),
     });
     const responseHeaders = forwardedHeaders(response.headers);
     // fetch decodes content encoding; never forward its stale encoding/length.
     responseHeaders.delete('content-encoding');
+    responseHeaders.delete('set-cookie');
     responseHeaders.set('cache-control', 'no-store');
     return new Response(response.body, { status: response.status, headers: responseHeaders });
   } catch {

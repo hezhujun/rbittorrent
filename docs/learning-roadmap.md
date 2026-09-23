@@ -1674,3 +1674,15 @@ DHT、PeX、LSD、TEX 已接入任务级真实观测并排在普通 Tracker 前�
 2026-09-20 DHT 配置与采集器解耦：服务层初始化同一 SharedDhtPool 并传给下载 Manager 与 Collector；手动节点入口 /api/v1/dht/nodes（旧 discovery/nodes 兼容）独立持有惰性 lease，添加后直到服务关闭才释放，不启动采集。4 路验证并发、原 endpoint/DNS/find_node 校验保持；Collector Stop/选项变更不销毁手动 DHT lease。Web 独立 DHT settings 同时位于 Settings 与 Discovery，不受目录轮询/采集状态禁用。节点不保存为静态 bootstrap；验证与部署见 docs/dht-independent-settings-2026-09-20.md。
 
 2026-09-20 采集目录两天过期：未获得 raw metadata 的 pending/fetching/retry_wait 按 first_seen 满 48 小时删除，last_seen 更新不延期；ready 和 private excluded 标记保留。每批最多 5000 条，积压每秒续批、空闲每分钟检查；删除别名、取消对应在途 job 与内存 peer，迟到结果不重建无主别名。旧 failedRetentionDays 字段兼容接受但规范为 2，不再允许无限保留。Collector 与 worker 共用一个 DiscoveryStore 连接，写事务用 Immediate，领取/过期/别名反查专用索引；无配额时不扫描全库统计 raw bytes。此段替代旧“仅显式保留天数清理 retry_wait”的限制。见 docs/oracle-discovery-retention-2026-09-20.md。
+
+### 2026-09-23 Web 独立部署与后台切换
+
+- Web 运行期 `RBITTORRENT_BACKENDS` 白名单，开发/生产统一代理；未设置保持本机默认。
+- 登录前可切换后台，标签页独立选择，整页刷新隔离旧界面；地址身份隔离 Bearer 会话，代理双向剔除 Cookie。
+- 配置、部署、验证与边界见 [web-backend-deployment.md](web-backend-deployment.md)。不涉及 Rust 下载协议变更，尚未部署。
+- 后台选择进一步改为 localStorage 持久保存，关闭浏览器/重启可恢复；保留页面运行期目标隔离及登录令牌有效期。
+- Debian 已部署本步 Web，API PID 774 未变；浏览器确认登录前选择入口，线上健康/认证通过，备份和验收边界见部署说明。
+- 页面 Add backend service 已支持经默认后台认证后保存服务器目录，Web/系统重启可恢复；Debian 前后端已部署。后端 1567e31 冷启动找回五任务并选择四个非手动暂停自动恢复，原生恢复回归通过。详情与限制见 web-backend-deployment.md。
+- Oracle 同步部署后端 1567e31 并启用用户指定的持久化认证；10,439 条 ready 元数据哈希与采集配置保留，健康/登录/401 验证通过，HTTP 仍仅本机监听。见 oracle-recovery-auth-2026-09-23.md。
+- 后台不可达 UI 已修复并部署 Debian Web：首次连接失败明确提示，不进入工作区；运行中断连保留组件状态并隐藏操作区，支持切换、手动重试及自动恢复。138 tests 与生产断连回归通过。
+- Oracle 公网 API 按授权放行 TCP 3000，并修复认证开启后的远程 Host 421；Debian 已实测 http://203.0.113.10:3000 可达，认证保留。36 项服务路由回归与严格 Clippy 通过。

@@ -133,16 +133,23 @@ pub(crate) fn router(state: AppState) -> Router {
             state.clone(),
             crate::auth::require_auth,
         ))
-        .layer(middleware::from_fn(validate_host))
+        .layer(middleware::from_fn_with_state(state.clone(), validate_host))
         .with_state(state)
 }
 
-async fn validate_host(request: Request<Body>, next: Next) -> Response {
+async fn validate_host(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     if let Some(host) = request.headers().get(header::HOST)
-        && !host
-            .to_str()
-            .ok()
-            .is_some_and(is_allowed_loopback_authority)
+        && !host.to_str().ok().is_some_and(|host| {
+            if state.auth.is_enabled() {
+                host.parse::<Authority>().is_ok()
+            } else {
+                is_allowed_loopback_authority(host)
+            }
+        })
     {
         return crate::error::ApiError::invalid_host().into_response();
     }
@@ -318,6 +325,66 @@ mod tests {
                 .unwrap();
             assert_eq!(accepted.status(), StatusCode::OK, "host {host}");
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_service_accepts_remote_host_without_bypassing_login() {
+        let app = auth_router("secret");
+        for host in ["203.0.113.10:3000", "api.example.com", "[2001:db8::1]:3000"] {
+            let health = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/health")
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK);
+            let protected = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/torrents")
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(protected.status(), StatusCode::UNAUTHORIZED);
+        }
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::HOST, "api.example.com")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let bytes = to_bytes(login.into_body(), 4096).await.unwrap();
+        let session: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = session["token"].as_str().unwrap();
+        let accepted = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/torrents")
+                    .header(header::HOST, "api.example.com")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
     }
 
     #[tokio::test]

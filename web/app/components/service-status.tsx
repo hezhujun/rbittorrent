@@ -5,9 +5,9 @@ import { checkServiceHealth, type ServiceHealth } from '../lib/health';
 import { fetchServiceSettings, preparePublicTrackers, updateServiceSettings } from '../lib/settings';
 
 const statusCopy = {
-  checking: ['Checking local service', 'Connecting to rbittorrent', 'Waiting for a response from the Rust service.'],
-  online: ['Service online', 'Your torrent engine is ready', 'The Web console can reach the local rbittorrent API.'],
-  offline: ['Service offline', 'Start the Rust service to continue', 'No valid health response was received from 127.0.0.1:3000.'],
+  checking: ['Checking selected service', 'Connecting to rbittorrent', 'Waiting for a response from the Rust service.'],
+  online: ['Service online', 'Your torrent engine is ready', 'The Web console can reach the selected rbittorrent API.'],
+  offline: ['Service offline', 'Cannot connect to the selected backend', 'Check the service address and network connection, or select another backend above.'],
 } satisfies Record<ServiceHealth, readonly [string, string, string]>;
 
 export function ServiceStatus() {

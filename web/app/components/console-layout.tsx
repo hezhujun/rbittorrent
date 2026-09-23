@@ -1,4 +1,5 @@
 /* eslint-disable @next/next/no-html-link-for-pages -- Use document navigation for the production console; client routing can leave the previous page visible. */
+import { BackendProvider } from './backend-provider';
 import { AuthGate } from './auth-gate';
 
 type ConsoleSection = 'torrents' | 'discovery' | 'settings';
@@ -23,7 +24,7 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
           <span className="brand__mark">RB</span>
           <span><strong>rbittorrent</strong><small>web console</small></span>
         </a>
-        <div className="topbar__protocol"><span>Local API</span><code>v1</code></div>
+        <div className="topbar__protocol"><span>Service API</span><code>v1</code></div>
       </header>
       <div className="console-grid">
         <nav className="rail" aria-label="Console pages">
@@ -38,10 +39,10 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
               {section.label}
             </a>
           ))}
-          <div className="rail__footer"><span>Rust engine</span><code>127.0.0.1:3000</code></div>
+          <div className="rail__footer"><span>Rust engine</span><code>Remote ready</code></div>
         </nav>
         <section className="workspace" aria-label={label}>
-          <AuthGate>
+          <BackendProvider><AuthGate>
             <nav className="mobile-section-nav" aria-label="Mobile console pages">
               {sections.map((section) => (
                 <a
@@ -54,7 +55,7 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
               ))}
             </nav>
             {children}
-          </AuthGate>
+          </AuthGate></BackendProvider>
         </section>
       </div>
     </main>

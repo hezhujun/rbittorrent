@@ -1,10 +1,11 @@
+import { backendFetch, getActiveBackend } from './backends';
 export type AuthStatus = {
   enabled: boolean;
 };
 
 export type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
-const tokenKey = 'rbittorrent.authToken';
+function tokenKey(backend = getActiveBackend()): string { return `rbittorrent.authToken${backend ? ':' + backend : ''}`; }
 const sessionSeconds = 24 * 60 * 60;
 
 type StoredSession = {
@@ -21,7 +22,7 @@ export class UnauthorizedError extends Error {
 
 export function getAuthToken(): string | undefined {
   if (typeof window === 'undefined') return undefined;
-  const saved = window.localStorage.getItem(tokenKey);
+  const saved = window.localStorage.getItem(tokenKey());
   if (saved === null) return undefined;
   try {
     const session: unknown = JSON.parse(saved);
@@ -36,20 +37,20 @@ export function getAuthToken(): string | undefined {
   }
 }
 
-export function setAuthToken(token: string, expiresInSeconds = sessionSeconds): void {
+export function setAuthToken(token: string, expiresInSeconds = sessionSeconds, backend = getActiveBackend()): void {
   const session: StoredSession = { token, expiresAt: Date.now() + expiresInSeconds * 1000 };
-  window.localStorage.setItem(tokenKey, JSON.stringify(session));
+  window.localStorage.setItem(tokenKey(backend), JSON.stringify(session));
 }
 
 export function clearAuthToken(): void {
-  if (typeof window !== 'undefined') window.localStorage.removeItem(tokenKey);
+  if (typeof window !== 'undefined') window.localStorage.removeItem(tokenKey());
 }
 
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   const token = getAuthToken();
   if (token) headers.set('authorization', `Bearer ${token}`);
-  const response = await fetch(input, { ...init, headers });
+  const response = await backendFetch(input, { ...init, headers });
   if (response.status === 401) {
     clearAuthToken();
     window.dispatchEvent(new Event('rbittorrent:auth-required'));
@@ -58,8 +59,8 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
   return response;
 }
 
-export async function fetchAuthStatus(fetcher: Fetcher = fetch): Promise<AuthStatus> {
-  const response = await fetcher('/api/v1/auth/status', { cache: 'no-store' });
+export async function fetchAuthStatus(fetcher: Fetcher = backendFetch, signal?: AbortSignal): Promise<AuthStatus> {
+  const response = await fetcher('/api/v1/auth/status', { cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error(`Auth status request failed: ${response.status}`);
   const payload: unknown = await response.json();
   if (!isRecord(payload) || typeof payload.enabled !== 'boolean') {
@@ -68,7 +69,7 @@ export async function fetchAuthStatus(fetcher: Fetcher = fetch): Promise<AuthSta
   return { enabled: payload.enabled };
 }
 
-export async function login(password: string, fetcher: Fetcher = fetch): Promise<string> {
+export async function login(password: string, fetcher: Fetcher = backendFetch): Promise<string> {
   const response = await fetcher('/api/v1/auth/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

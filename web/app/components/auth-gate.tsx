@@ -1,43 +1,54 @@
 'use client';
 
-import { FormEvent, ReactNode, useEffect, useState } from 'react';
+import { FormEvent, ReactNode, useEffect, useReducer, useState } from 'react';
 import { clearAuthToken, fetchAuthStatus, getAuthToken, login } from '../lib/auth';
+
+import { accessState } from '../lib/access-state';
 
 type AuthGateProps = {
   children: ReactNode;
 };
 
 export function AuthGate({ children }: AuthGateProps) {
-  const [state, setState] = useState<'checking' | 'open' | 'locked'>('checking');
+  const [state, dispatch] = useReducer(accessState, 'checking');
+  const [unavailable, setUnavailable] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [password, setPassword] = useState('');
   const [message, setMessage] = useState<string>();
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    fetchAuthStatus()
-      .then((status) => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      try {
+        const status = await fetchAuthStatus(undefined, controller.signal);
         if (cancelled) return;
-        if (!status.enabled || getAuthToken()) {
-          setState('open');
-        } else {
-          setState('locked');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setState('open');
-      });
+        setUnavailable(false);
+        dispatch({ type: 'available', enabled: status.enabled, hasToken: Boolean(getAuthToken()) });
+      } catch {
+        if (cancelled) return;
+        setUnavailable(true);
+        dispatch({ type: 'unavailable' });
+      } finally {
+        if (!cancelled) timer = setTimeout(() => void check(), 5000);
+      }
+    }
+    void check();
     const requireAuth = () => {
       clearAuthToken();
-      setState('locked');
+      dispatch({ type: 'unauthorized' });
       setMessage('Session expired. Log in again.');
     };
     window.addEventListener('rbittorrent:auth-required', requireAuth);
     return () => {
       cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
       window.removeEventListener('rbittorrent:auth-required', requireAuth);
     };
-  }, []);
+  }, [retry]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -48,7 +59,8 @@ export function AuthGate({ children }: AuthGateProps) {
     try {
       await login(trimmed);
       setPassword('');
-      setState('open');
+      setUnavailable(false);
+      dispatch({ type: 'available', enabled: true, hasToken: true });
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Login failed');
     } finally {
@@ -59,7 +71,15 @@ export function AuthGate({ children }: AuthGateProps) {
   if (state === 'checking') {
     return <p className="auth-card" role="status">Checking access...</p>;
   }
-  if (state === 'open') return children;
+  const connectionNotice = <section className="auth-card backend-connection-error" role="alert">
+    <h2>Cannot connect to the selected backend</h2>
+    <p>The service may be offline, its address may be incorrect, or it may be unreachable from the Web server.</p>
+    {state === 'open' && <p>Previously loaded data may be out of date. An operation already sent may still complete on the backend.</p>}
+    <p>Choose another Backend service above, or retry. The connection is checked automatically.</p>
+    <button type="button" onClick={() => { dispatch({ type: 'retry' }); setRetry((value) => value + 1); }}>Retry connection</button>
+  </section>;
+  if (state === 'unavailable') return connectionNotice;
+  if (state === 'open') return <>{unavailable && connectionNotice}<div hidden={unavailable}>{children}</div></>;
   return (
     <section className="auth-card" aria-labelledby="login-title">
       <div>

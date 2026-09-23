@@ -268,3 +268,12 @@ button,a { font:inherit; }
 .torrent-row__rates { display: grid; grid-template-columns: repeat(3, minmax(70px, 1fr)); gap: 12px 16px; }
 .torrent-row__action--remove > div { display: grid; gap: 8px; max-width: 220px; font-size: 14px; }
 .torrent-row__action--remove label { display: flex; align-items: start; gap: 6px; }
+
+.backend-selector { margin-bottom: 1rem; }
+.backend-selector select { max-width: 100%; padding: .5rem; border: 1px solid #b8c4c1; border-radius: .4rem; background: white; color: #172e29; }
+.backend-selector details { margin-top: .75rem; }
+.backend-selector summary { cursor: pointer; }
+.backend-add-form { display: grid; gap: .75rem; max-width: 36rem; padding-top: .75rem; }
+.backend-add-form label { display: grid; gap: .3rem; }
+.backend-add-form input { min-width: 0; padding: .6rem; border: 1px solid #b8c4c1; border-radius: .4rem; }
+.backend-add-form p { margin: 0; font-size: .85rem; }

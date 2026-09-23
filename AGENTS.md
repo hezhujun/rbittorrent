@@ -311,3 +311,17 @@ v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等�
 同步工具支持在 Debian 上 `--target-local` 直接拉取公网源；固定源读取视图避免持续写入导致 backup 重启，随后 XZ 压缩、最多 8 路读取同一固定文件，重组必须校验字节数和源 SHA-256。15 项定向测试通过；禁止将旧 Debian 库的本地复制冒充公网同步。
 
 2026-09-15 已实际完成公网采集库→Debian 全量覆盖及当前项目目录副本：217,198,592 字节，源/安装前候选/本地快照 SHA-256 `233c48c19dd634a6ee79a947f8904f81c771a844ffa9b7a399942b7fc7039a6d`。Debian ready 545→2484，完整性及 API/Web 健康通过；备份及详细验证见 `docs/sync-discovery.md`，先前未覆盖声明已是历史状态。
+
+2026-09-23 Web 独立部署：开发与生产均通过 route handler 代理到运行期 RBITTORRENT_BACKENDS 白名单，未设置默认本机 3000；页面登录前可选择后台，sessionStorage 标签页隔离，切换整页刷新。后台身份按规范化 origin SHA-256，令牌按身份隔离；代理不转发 Cookie/Set-Cookie，保持 Bearer、4 MiB 请求限制、30 秒超时和 no-store。不得接受客户端任意上游 URL，不得因未知 ID 静默切换后台。部署说明见 docs/web-backend-deployment.md；尚未部署。
+
+2026-09-23 后台选择持久化补充：用户要求重启保留记录，选择改存 localStorage，并迁移旧 sessionStorage；已打开页面仍固定加载时的后台，其他页面保存选择不改变在途请求目标。新页面/刷新恢复最近选择，已移除后台回退到配置首项并保存。各后台令牌原有持久化与有效期保持。
+
+2026-09-23 Web 后台切换与持久化已部署 Debian：仅重启 Web，Rust API PID 774 保持；保留默认本机后台，三个页面/目录/health/认证边界通过，浏览器已确认登录前选择入口。备份 backup-web-backends-gm5fqp4u，最终 Web 130 tests 与生产双后台测试通过；真实远端双后台及操作系统重启未验收。见 docs/web-backend-deployment.md。
+
+2026-09-23 页面新增后台及 Debian 后端恢复已部署：Add backend service 经环境配置首个后台启用认证且验证 Bearer 后写入 Web 本地目录；名称/HTTP(S) origin 校验、拒绝匿名/跨域/重复/超限，串行原子写并同步目录，坏文件不得覆盖。Debian 存储固定 /home/user/.config/rbittorrent/web-backends.json，更新不得删除；当前为单 Web 进程，不支持多副本共享写。135 Web tests 与真实 Web 重启目录保留通过。后端 1567e31 已部署，6 项恢复进程测试、80 项任务管理回归通过；恢复五任务、选择四个非手动暂停自动重启，进度/认证/手动暂停保留。备份 backup-backend-register-recovery-jss2tvaz，详见 docs/web-backend-deployment.md；未整机重启或登录后列表验收。
+
+2026-09-23 Oracle 后端 1567e31 已部署并按用户请求启用持久化认证；密码不记录在文档。glibc 2.31 二进制 SHA-256 e35cfe4e7a59d1135be847996d1aba1b141ef8c5a2dbf65b6c8b6bdd6e3426c0，PID 678834，正常停机 0.624 秒，备份 /var/backups/rbittorrent-recovery-auth-mblu8rh8。10,439 条 ready 哈希全部保留、下载任务仍 0、采集 enabled；正确密码登录及匿名/错误密码 401 通过。隔离两次启动验证认证持久化。API 保持 loopback，未开放公网 HTTP。见 docs/oracle-recovery-auth-2026-09-23.md。
+
+2026-09-23 Web 断连提示：认证探测失败不得放行初始管理界面；八秒超时、每次结束五秒后重查，失败卡片提供重试并保留外层后台选择。运行中断连隐藏但不卸载原工作区，保留状态并提示操作可能已执行；连接失败不清 token，401 仍要求登录。138 Web tests 和真实后台关闭的生产代理回归通过，已仅更新 Debian Web，备份 backup-web-offline-qj6e6xrn；见 docs/web-backend-deployment.md。
+
+2026-09-23 Oracle 公网访问：用户明确批准 TCP 3000 放行，iptables 规则持久化，监听 0.0.0.0:3000；密码认证保持。修复服务 Host guard，仅启用认证时接受合法远程 authority，无认证仍限制 loopback。36 项 app tests 与 bin 严格 Clippy 通过；Oracle 已部署 SHA 27d46cff46f2ef870b1157ee49b57309ee5ec5c4d9a915fc0bb7a6207786226c。Debian 公网 health/auth-status 200、匿名 torrents 401，原密码登录与采集正常；见 docs/oracle-recovery-auth-2026-09-23.md。
