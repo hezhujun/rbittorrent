@@ -2450,6 +2450,55 @@ impl FileManager {
         Ok(())
     }
 
+    pub(crate) async fn read_v2_upload_block(
+        file: &V2FileItem,
+        piece_index: u32,
+        begin: u32,
+        length: u32,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        if length == 0 || length > crate::peer::block::BLOCK_LENGTH {
+            return Err("invalid upload request block length".into());
+        }
+        let index = usize::try_from(piece_index)?;
+        if !*file
+            .verified_pieces
+            .get(index)
+            .ok_or("piece index out of range")?
+        {
+            return Err("requested piece is not verified".into());
+        }
+        let location = file
+            .metainfo
+            .piece_location(index)
+            .ok_or("piece index out of range")?;
+        if u64::from(begin) + u64::from(length) > location.length {
+            return Err("request block range exceeds piece".into());
+        }
+        let path = v2_file_path(&file.download_directory, &location.path)?;
+        // Validate just this file's path, without scanning unrelated payloads.
+        let mut prefix = file.download_directory.clone();
+        for (index, component) in location.path.iter().enumerate() {
+            prefix.push(component);
+            let metadata = tokio::fs::symlink_metadata(&prefix).await?;
+            if metadata.file_type().is_symlink() {
+                return Err("refusing to read v2 upload through a symlink".into());
+            }
+            let leaf = index + 1 == location.path.len();
+            if (leaf && !metadata.is_file()) || (!leaf && !metadata.is_dir()) {
+                return Err("invalid v2 upload payload path".into());
+            }
+        }
+        let offset = location
+            .offset
+            .checked_add(u64::from(begin))
+            .ok_or("upload offset overflow")?;
+        let mut payload = tokio::fs::File::open(path).await?;
+        payload.seek(SeekFrom::Start(offset)).await?;
+        let mut block = vec![0; usize::try_from(length)?];
+        payload.read_exact(&mut block).await?;
+        Ok(block)
+    }
+
     pub async fn verify_and_write_v2_piece(
         metainfo: &MetainfoV2,
         download_directory: &Path,

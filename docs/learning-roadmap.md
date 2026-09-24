@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## uTP 上传与纯 v2 对齐（2026-09-24）
+
+- [x] 核对生产入站/出站共用同一 uTP 驱动，v1/hybrid 已继承下载侧传输修复。
+- [x] 回归复现纯 v2 Request 入队后不发送 Piece；补齐边下载边上传和超级做种，统一准入、Fast、write_wire 与成功后记账。
+- [x] v2 按文件/片偏移读取已验证 block；覆盖边界、短读、symlink、发送超时、Choke/Allowed Fast 与超级做种限制。
+- [x] 真实 loopback uTP v1/v2 各上传 128 KiB，覆盖双向背压、完整内容、顺序、计数和共享锁可用。
+- [x] 224 项 peer session（1 ignored）、141 项 uTP、6 项 stream soak、严格 Clippy 通过。细节与验证限制见 [记录](utp-upload-alignment-2026-09-24.md)。
+- [ ] 尚未部署或进行公网第三方上传验收；本步不扩展 v2 metadata/hash-tree 供应能力或普通完成退出策略。
+
 ## 服务停止与重启恢复（2026-09-22）
 
 - [x] 定位 Debian 上次停止 90 秒超时强杀，缺少 service_shutdown 导致旧自动恢复筛选跳过任务。

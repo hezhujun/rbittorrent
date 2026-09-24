@@ -44,6 +44,45 @@ use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
 
+// Both torrent layouts share upload admission, bounded full-duplex writes,
+// Fast rejection and success-only accounting. Only the disk layout differs.
+enum UploadFile<'a> {
+    V1(&'a FileItem),
+    V2(&'a V2FileItem),
+}
+
+impl UploadFile<'_> {
+    fn uploaded(&self) -> u64 {
+        match self {
+            Self::V1(file) => file.uploaded,
+            Self::V2(file) => file.uploaded,
+        }
+    }
+
+    async fn response(&self, request: &PeerMessage) -> Result<PeerMessage, Box<dyn Error>> {
+        match self {
+            Self::V1(file) => piece_response_for_request(file, request).await,
+            Self::V2(file) => {
+                let PeerMessage::Request {
+                    piece_index,
+                    begin,
+                    length,
+                } = request
+                else {
+                    return Err("expected request message".into());
+                };
+                let block =
+                    FileManager::read_v2_upload_block(file, *piece_index, *begin, *length).await?;
+                Ok(PeerMessage::Piece {
+                    piece_index: *piece_index,
+                    begin: *begin,
+                    block,
+                })
+            }
+        }
+    }
+}
+
 pub struct RoutedInboundPeer {
     pub stream: PeerTransport,
     pub remote_address: SocketAddr,
@@ -3529,8 +3568,30 @@ where
     }
 
     pub async fn send_next_upload(&mut self, file: &mut FileItem) -> Result<bool, Box<dyn Error>> {
-        let Some(request) = self.pending_uploads.requests.front().cloned() else {
+        let Some(uploaded) = self.send_next_upload_from(UploadFile::V1(file)).await? else {
             return Ok(false);
+        };
+        file.uploaded = uploaded;
+        Ok(true)
+    }
+
+    pub async fn send_next_v2_upload(
+        &mut self,
+        file: &mut V2FileItem,
+    ) -> Result<bool, Box<dyn Error>> {
+        let Some(uploaded) = self.send_next_upload_from(UploadFile::V2(file)).await? else {
+            return Ok(false);
+        };
+        file.uploaded = uploaded;
+        Ok(true)
+    }
+
+    async fn send_next_upload_from(
+        &mut self,
+        file: UploadFile<'_>,
+    ) -> Result<Option<u64>, Box<dyn Error>> {
+        let Some(request) = self.pending_uploads.requests.front().cloned() else {
+            return Ok(None);
         };
         let allowed_while_choked = matches!(
             &request,
@@ -3549,12 +3610,13 @@ where
                 self.write_wire(&reject).await?;
             }
             self.pending_uploads.pop_next();
-            return Ok(false);
+            return Ok(None);
         }
         if self.state.am_choking && !allowed_while_choked {
-            return Ok(false);
+            return Ok(None);
         }
-        match piece_response_for_request(file, &request)
+        match file
+            .response(&request)
             .await
             .map_err(|error| error.to_string())
         {
@@ -3563,14 +3625,13 @@ where
                     unreachable!();
                 };
                 let uploaded = file
-                    .uploaded
+                    .uploaded()
                     .checked_add(u64::try_from(block.len())?)
                     .ok_or("uploaded byte count overflow")?;
                 self.write_wire(&response).await?;
                 crate::traffic::record(0, block.len() as u64);
-                file.uploaded = uploaded;
                 self.pending_uploads.pop_next();
-                Ok(true)
+                Ok(Some(uploaded))
             }
             Err(error) if self.fast_extension_enabled => {
                 let reject = reject_for_request(&request)
@@ -3578,7 +3639,7 @@ where
                 self.write_wire(&reject).await?;
                 self.pending_uploads.pop_next();
                 tracing::debug!(%error, "fast upload request rejected");
-                Ok(false)
+                Ok(None)
             }
             Err(error) => Err(error.into()),
         }
@@ -4518,6 +4579,21 @@ where
                         .downloaded_pieces
                         .checked_add(1)
                         .ok_or_else(|| "downloaded piece count overflow".to_owned())?;
+                }
+                // Snapshot under the shared lock; payload reads and wire writes
+                // must not block other peers or Stop on this torrent.
+                if !*shutdown.borrow() && !self.pending_uploads.requests.is_empty() {
+                    let mut file = shared.lock().await.file_manager.file().clone();
+                    let before = file.uploaded;
+                    if self.send_next_v2_upload(&mut file).await.map_err(|error| error.to_string())? {
+                        let bytes = file.uploaded - before;
+                        let mut state = shared.lock().await;
+                        state.file_manager.uploaded = state.file_manager.uploaded.checked_add(bytes)
+                            .ok_or_else(|| "uploaded byte count overflow".to_owned())?;
+                        state.transfer_rates.record_payload(0, bytes);
+                        stats.uploaded_blocks = stats.uploaded_blocks.checked_add(1)
+                            .ok_or_else(|| "uploaded block count overflow".to_owned())?;
+                    }
                 }
                 if torrent_completed {
                     if super_seed {
@@ -12737,6 +12813,336 @@ mod tests {
         assert_eq!(completed.recv().await.unwrap(), 1);
     }
 
+    async fn v2_upload_fixture(path: &std::path::Path) -> V2FileItem {
+        let pieces = [b"first".as_slice(), b"second".as_slice()];
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "upload".to_owned(),
+                piece_length: 16 * 1024,
+                files: pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, piece)| MetainfoV2File {
+                        path: vec![format!("{index}.bin")],
+                        length: piece.len() as u64,
+                        pieces_root: calculate_v2_file_root(piece),
+                    })
+                    .collect(),
+            },
+            piece_layers: Default::default(),
+        };
+        let mut manager =
+            V2FileManager::new(V2FileItem::new(metainfo, [0x72; 32], path.to_path_buf()).unwrap());
+        for (index, piece) in pieces.iter().enumerate() {
+            manager.verify_and_write_piece(index, piece).await.unwrap();
+        }
+        manager.file().clone()
+    }
+
+    #[tokio::test]
+    async fn v2_upload_validates_file_boundaries_and_fast_rejections() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = v2_upload_fixture(directory.path()).await;
+        let (stream, mut peer) = tokio::io::duplex(256);
+        let mut session = PeerSession::new(
+            stream,
+            PeerState {
+                am_choking: false,
+                ..PeerState::default()
+            },
+            65536,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(2).unwrap();
+        for (index, begin, length, expected) in [
+            (1, 1, 3, Some(b"eco".to_vec())),
+            (0, 4, 2, None),
+            (2, 0, 1, None),
+        ] {
+            let request = PeerMessage::Request {
+                piece_index: index,
+                begin,
+                length,
+            };
+            session.pending_uploads.requests.push_back(request.clone());
+            assert_eq!(
+                session.send_next_v2_upload(&mut file).await.unwrap(),
+                expected.is_some()
+            );
+            let response = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+            assert_eq!(
+                response,
+                match expected {
+                    Some(block) => PeerMessage::Piece {
+                        piece_index: index,
+                        begin,
+                        block
+                    },
+                    None => reject_for_request(&request).unwrap(),
+                }
+            );
+            assert_eq!(session.pending_upload_count(), 0);
+        }
+        file.verified_pieces[0] = false;
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 1,
+        };
+        session.pending_uploads.requests.push_back(request.clone());
+        assert!(!session.send_next_v2_upload(&mut file).await.unwrap());
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+            reject_for_request(&request).unwrap()
+        );
+        assert_eq!(file.uploaded, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v2_upload_write_timeout_preserves_queue_and_counters() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = v2_upload_fixture(directory.path()).await;
+        let (stream, _peer) = tokio::io::duplex(1);
+        let mut session = PeerSession::new(
+            stream,
+            PeerState {
+                am_choking: false,
+                ..PeerState::default()
+            },
+            65536,
+            Duration::from_secs(1),
+        );
+        session
+            .pending_uploads
+            .requests
+            .push_back(PeerMessage::Request {
+                piece_index: 0,
+                begin: 0,
+                length: 5,
+            });
+        let error = session.send_next_v2_upload(&mut file).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(file.uploaded, 0);
+        assert_eq!(session.pending_upload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn v2_upload_block_read_rejects_invalid_lengths_and_truncated_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = v2_upload_fixture(directory.path()).await;
+        for (begin, length) in [(0, 0), (0, BLOCK_LENGTH + 1), (u32::MAX, 1)] {
+            assert!(
+                FileManager::read_v2_upload_block(&file, 0, begin, length)
+                    .await
+                    .is_err()
+            );
+        }
+        tokio::fs::write(directory.path().join("0.bin"), b"f")
+            .await
+            .unwrap();
+        let error = FileManager::read_v2_upload_block(&file, 0, 0, 5)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_upload_reads_second_piece_at_its_file_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let payload = [vec![0x41; 16384], vec![0x42; 37]].concat();
+        let root = calculate_v2_file_root(&payload).unwrap();
+        let layer = payload
+            .chunks(16384)
+            .map(|piece| calculate_v2_piece_hash(piece, 16384).unwrap())
+            .collect();
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "offset".into(),
+                piece_length: 16384,
+                files: vec![MetainfoV2File {
+                    path: vec!["offset.bin".into()],
+                    length: payload.len() as u64,
+                    pieces_root: Some(root),
+                }],
+            },
+            piece_layers: [(root, layer)].into(),
+        };
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x74; 32], directory.path().to_path_buf()).unwrap(),
+        );
+        for (index, piece) in payload.chunks(16384).enumerate() {
+            manager.verify_and_write_piece(index, piece).await.unwrap();
+        }
+        assert_eq!(
+            FileManager::read_v2_upload_block(manager.file(), 1, 7, 30)
+                .await
+                .unwrap(),
+            vec![0x42; 30]
+        );
+        assert!(
+            FileManager::read_v2_upload_block(manager.file(), 1, 7, 31)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_upload_honors_choke_allowed_fast_and_super_seed_assignment() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = v2_upload_fixture(directory.path()).await;
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 65536, Duration::from_secs(1));
+        session.enable_fast_extension();
+        let request = PeerMessage::Request {
+            piece_index: 0,
+            begin: 0,
+            length: 5,
+        };
+        session.pending_uploads.requests.push_back(request.clone());
+        assert!(!session.send_next_v2_upload(&mut file).await.unwrap());
+        assert_eq!(session.pending_upload_count(), 1);
+        session.local_allowed_fast.insert(0);
+        assert!(session.send_next_v2_upload(&mut file).await.unwrap());
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+            PeerMessage::Piece {
+                piece_index: 0,
+                begin: 0,
+                block: b"first".to_vec()
+            }
+        );
+        session.super_seed_enabled = true;
+        session.super_seed_piece = Some(1);
+        session.pending_uploads.requests.push_back(request.clone());
+        assert!(!session.send_next_v2_upload(&mut file).await.unwrap());
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+            reject_for_request(&request).unwrap()
+        );
+        assert_eq!(file.uploaded, 5);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_upload_block_read_rejects_leaf_and_parent_symlinks() {
+        for parent in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let mut file = v2_upload_fixture(directory.path()).await;
+            tokio::fs::write(outside.path().join("data.bin"), b"first")
+                .await
+                .unwrap();
+            if parent {
+                std::os::unix::fs::symlink(outside.path(), directory.path().join("linked"))
+                    .unwrap();
+                file.metainfo.info.files[0].path = vec!["linked".into(), "data.bin".into()];
+            } else {
+                tokio::fs::remove_file(directory.path().join("0.bin"))
+                    .await
+                    .unwrap();
+                std::os::unix::fs::symlink(
+                    outside.path().join("data.bin"),
+                    directory.path().join("0.bin"),
+                )
+                .unwrap();
+            }
+            assert!(
+                FileManager::read_v2_upload_block(&file, 0, 0, 5)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symlink")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_v2_upload_serves_requests_while_downloading_and_super_seeding() {
+        for super_seed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut file = v2_upload_fixture(directory.path()).await;
+            if !super_seed {
+                file.verified_pieces[1] = false;
+                file.finished_pieces[1] = false;
+                file.left = 6;
+            }
+            let mut state = SharedV2DownloadState::new(V2FileManager::new(file));
+            if super_seed {
+                state.enable_super_seed().unwrap();
+            }
+            let shared = tokio::sync::Mutex::new(state);
+            let (stream, mut peer) = tokio::io::duplex(64);
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 65536, Duration::from_secs(2));
+            session.configure_piece_availability(2).unwrap();
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let runner = session.run_with_shared_v2_state(&shared, shutdown, 0);
+            let remote = async {
+                let initial = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+                let index = if super_seed {
+                    let PeerMessage::Have { piece_index } = initial else {
+                        panic!("expected super-seed assignment")
+                    };
+                    piece_index
+                } else {
+                    assert_eq!(initial, PeerMessage::Interested);
+                    0
+                };
+                PeerMessage::Interested.write_to(&mut peer).await.unwrap();
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                    PeerMessage::Unchoke
+                );
+                for _ in 0..2 {
+                    PeerMessage::Request {
+                        piece_index: index,
+                        begin: 1,
+                        length: 3,
+                    }
+                    .write_to(&mut peer)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                        PeerMessage::Piece {
+                            piece_index: index,
+                            begin: 1,
+                            block: if index == 0 {
+                                b"irs".to_vec()
+                            } else {
+                                b"eco".to_vec()
+                            }
+                        }
+                    );
+                }
+                stop.send_replace(true);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(runner, remote)
+            })
+            .await
+            .expect("v2 upload must answer requests");
+            assert_eq!(result.unwrap().uploaded_blocks, 2);
+            assert_eq!(shared.lock().await.file_manager.uploaded, 6);
+        }
+    }
+
     #[tokio::test]
     async fn shared_v2_sessions_claim_distinct_pieces_and_remove_availability() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -15786,6 +16192,153 @@ mod tests {
             session.persist_shared_piece(&shared).await.unwrap(),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn real_utp_upload_v1_and_v2_survive_pipelined_requests_and_backpressure() {
+        for v2 in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+            tokio::fs::write(directory.path().join("upload.bin"), &payload)
+                .await
+                .unwrap();
+            let mut file = upload_file_item(directory.path(), true);
+            file.metainfo.info.piece_length = payload.len() as i64;
+            file.metainfo.info.pieces = vec![Sha1::digest(&payload).into()];
+            file.metainfo.info.file_info =
+                MetainfoFile::File(MetainfoFileInfo::new(payload.len() as u64));
+            file.total_size = payload.len() as u64;
+            file.downloaded = payload.len() as u64;
+            let v1_shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+            let metainfo = MetainfoV2 {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoV2Content {
+                    name: "upload".to_owned(),
+                    piece_length: payload.len() as u64,
+                    files: vec![MetainfoV2File {
+                        path: vec!["upload.bin".to_owned()],
+                        length: payload.len() as u64,
+                        pieces_root: calculate_v2_file_root(&payload),
+                    }],
+                },
+                piece_layers: Default::default(),
+            };
+            let mut file =
+                V2FileItem::new(metainfo, [0x73; 32], directory.path().to_path_buf()).unwrap();
+            file.left = 0;
+            file.downloaded = payload.len() as u64;
+            file.finished_pieces[0] = true;
+            file.verified_pieces[0] = true;
+            let mut state = SharedV2DownloadState::new(V2FileManager::new(file));
+            state.enable_super_seed().unwrap();
+            let v2_shared = tokio::sync::Mutex::new(state);
+            let server = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            let client = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            let address = server.local_addr().unwrap();
+            let (server_handle, mut incoming, server_task) = spawn_utp_listener(server.clone());
+            let (client_handle, _incoming, client_task) = spawn_utp_listener(client.clone());
+            let accept = async {
+                let registered = accept_via_listener(&server, &server_handle, &mut incoming, 4096)
+                    .await
+                    .unwrap();
+                registered_session_into_stream(
+                    server.clone(),
+                    server_handle.clone(),
+                    registered,
+                    4096,
+                )
+            };
+            let (stream, peer) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    accept,
+                    connect_stream_via_listener(client, client_handle.clone(), address, 4096)
+                )
+            })
+            .await
+            .unwrap();
+            let mut peer = peer.unwrap();
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 65536, Duration::from_secs(5));
+            session.configure_piece_availability(1).unwrap();
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let runner = async {
+                if v2 {
+                    session
+                        .run_with_shared_v2_state(&v2_shared, shutdown, 0)
+                        .await
+                } else {
+                    session
+                        .run_with_shared_state(&v1_shared, None, shutdown)
+                        .await
+                }
+            };
+            let remote = async {
+                // Initiator DATA also completes the passive uTP handshake.
+                PeerMessage::Interested.write_to(&mut peer).await.unwrap();
+                if v2 {
+                    assert_eq!(
+                        PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                        PeerMessage::Have { piece_index: 0 }
+                    );
+                }
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                    PeerMessage::Unchoke
+                );
+                // Both directions exceed the uTP application and driver buffers.
+                // Do not read any Piece until every request/control frame is sent.
+                for begin in (0..payload.len()).step_by(16384) {
+                    PeerMessage::Request {
+                        piece_index: 0,
+                        begin: begin as u32,
+                        length: 16384,
+                    }
+                    .write_to(&mut peer)
+                    .await
+                    .unwrap();
+                    peer.write_all(&vec![0; 32 * 1024]).await.unwrap(); // keepalives
+                }
+                assert!(v1_shared.try_lock().is_ok());
+                assert!(v2_shared.try_lock().is_ok());
+                let mut received = Vec::new();
+                for begin in (0..payload.len()).step_by(16384) {
+                    let message = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+                    let PeerMessage::Piece {
+                        piece_index: 0,
+                        begin: offset,
+                        block,
+                    } = message
+                    else {
+                        panic!("expected uploaded Piece")
+                    };
+                    assert_eq!(offset, begin as u32);
+                    received.extend(block);
+                }
+                assert_eq!(received, payload);
+                stop.send_replace(true);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(runner, remote)
+            })
+            .await
+            .expect("uTP upload must make bidirectional progress");
+            assert_eq!(result.unwrap().uploaded_blocks, 8);
+            let uploaded = if v2 {
+                v2_shared.lock().await.file_manager.uploaded
+            } else {
+                v1_shared.lock().await.file_manager.uploaded
+            };
+            assert_eq!(uploaded, payload.len() as u64);
+            drop(session);
+            drop(peer);
+            server_handle.shutdown().await.unwrap();
+            client_handle.shutdown().await.unwrap();
+            server_task.await.unwrap();
+            client_task.await.unwrap();
+        }
     }
 
     #[tokio::test]

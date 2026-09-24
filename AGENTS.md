@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-24 上传链路对齐：生产入站/出站共用 uTP actor，v1/hybrid 已继承双向读写、固定重传截止时间及 ACK/FIN/RESET 修复；纯 v2 原主循环仅入队 Request、不发送 Piece，现补齐边下载边上传与超级做种。两种布局共用上传准入、Fast/超级做种限制、有界 write_wire 和成功后记账；v2 按 piece_location 读取最多 16 KiB 已验证 block，拒绝越界、短读及父目录/叶子 symlink。文件快照锁内读取、磁盘/网络锁外、增量短锁合并。普通 v2 完成退出策略及 metadata/hash-tree 供应范围不变。224 项 peer session（1 ignored）、141 项 uTP、6 项 stream soak 与严格 Clippy 通过；真实 uTP v1/v2 各 128 KiB 背压上传通过。尚未部署，详见 docs/utp-upload-alignment-2026-09-24.md。
+
 2026-09-23 停止检查点竞态修复：使用 watch wait_for 在 tasks 锁外等待最终结果，通道关闭仍优先读取最后更新，无结果关闭才判取消；重新加锁后校验通道身份，旧结果不得清除新检查点。两项定向回归、完整 1695 passed / 9 ignored 与严格 Clippy 通过；尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
 
 2026-09-23 pending 注册错误回滚：替换时保留旧值；运行意图保存失败时校验并恢复原 pending，新任务则删除。只有回滚成功才返回注册失败；回滚也失败则保留可见 Failed 与来源登记，不启动 worker，避免上传来源回滚造成孤立任务。最终完整 1693 passed / 9 ignored、严格 Clippy 通过；首次两项服务启动超时，补启动诊断后定向及全量复跑通过，初次超时根因未确认。尚未部署，验证见 docs/restart-recovery-2026-09-22.md。
