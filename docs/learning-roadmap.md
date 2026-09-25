@@ -4,7 +4,8 @@
 
 - [x] Connected 异常 FIN 丢包保留连接，严格关闭转换不变；普通/环绕及后续 DATA/FIN 回归已补充。
 - [x] 143 项 uTP、完整 1713 passed / 9 ignored、严格 Clippy 通过。
-- [ ] 尚未提交/部署，见 [说明](utp-fin-tolerance-2026-09-25.md)。
+- [x] 提交 ccaf390 并部署 Debian，原生 143 项 uTP 通过，任务/进度/认证/手动暂停保留；见 [验收](deployment-fin-tolerance-2026-09-25.md)。
+- [ ] 公网异常 FIN 来源与实际容错效果仍需新样本验证。
 
 ## 连接日志审计（2026-09-25）
 

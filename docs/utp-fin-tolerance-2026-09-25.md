@@ -25,4 +25,4 @@
 
 新增普通/16 位环绕、空发送队列/有在途 DATA 的会话回归：连续注入五类异常 FIN（含 payload、零窗口），断言整个 UtpConnection 完全不变、无回包；随后合法 DATA 正常交付、ACK 结算，合法 FIN 正常 EOF。另覆盖 1/1025 窗口边界、三个旧 ACK 的容忍边界、歧义、错误 ID、非法 SACK 和关闭阶段。原错误上下文回归改为仍拒绝的歧义序号。
 
-143 项 uTP 回归、完整 `cargo test --locked`（1713 passed / 9 ignored）、严格 `cargo clippy --locked --all-targets -- -D warnings` 均通过。修改文件 rustfmt 与 `git diff --check` 通过。macOS 测试链接仍有既有 __eh_frame 大小告警，不影响通过。测试输出保存在 `/tmp/rb-fin-tolerance-tests.log`、`/tmp/rb-fin-tolerance-full.log`、`/tmp/rb-fin-tolerance-clippy.log`。本步尚未提交、部署。
+143 项 uTP 回归、完整 `cargo test --locked`（1713 passed / 9 ignored）、严格 `cargo clippy --locked --all-targets -- -D warnings` 均通过。修改文件 rustfmt 与 `git diff --check` 通过。macOS 测试链接仍有既有 __eh_frame 大小告警，不影响通过。测试输出保存在 `/tmp/rb-fin-tolerance-tests.log`、`/tmp/rb-fin-tolerance-full.log`、`/tmp/rb-fin-tolerance-clippy.log`。已提交 `ccaf390` 并部署 Debian，原生 143 项 uTP 通过，见 [部署验收](deployment-fin-tolerance-2026-09-25.md)。
