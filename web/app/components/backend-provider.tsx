@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 import { useEffect, useState, type ReactNode, type FormEvent } from 'react';
 import { restoreBackendSelection, saveBackendSelection, setActiveBackend } from '../lib/backends';
 
@@ -6,6 +7,7 @@ import { setAuthToken } from '../lib/auth';
 
 type Backend = { id: string; name: string };
 export function BackendProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const [backends, setBackends] = useState<Backend[]>([]);
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
@@ -54,8 +56,8 @@ export function BackendProvider({ children }: { children: ReactNode }) {
   }, []);
   return <>
     <div className="backend-selector">
-      <label>Backend service{' '}
-        <select aria-label="Backend service" value={selected} disabled={!backends.length || saving} onChange={(event) => {
+      <label>{t("Backend service")}{' '}
+        <select aria-label={t("Backend service")} value={selected} disabled={!backends.length || saving} onChange={(event) => {
           try { saveBackendSelection(event.target.value); }
           catch { setError('Unable to save backend selection. Allow browser storage and try again.'); return; }
           window.location.reload();
@@ -64,18 +66,18 @@ export function BackendProvider({ children }: { children: ReactNode }) {
         </select>
       </label>
       <details>
-        <summary>Add backend service</summary>
+        <summary>{t("Add backend service")}</summary>
         <form onSubmit={add} className="backend-add-form">
-          <label>Service name<input required maxLength={80} value={name} onChange={(event) => setName(event.target.value)} disabled={saving} /></label>
-          <label>Service URL<input required type="url" placeholder="https://api.example.com" maxLength={2048} value={url} onChange={(event) => setUrl(event.target.value)} disabled={saving} /></label>
-          <label>Management password ({backends[0]?.name ?? 'default backend'})<input required type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} disabled={saving} /></label>
-          <p>Use the default backend password to save services. Each new backend has its own login after switching.</p>
-          <button type="submit" disabled={saving || !backends.length}>{saving ? 'Saving…' : 'Save service'}</button>
+          <label>{t("Service name")}<input required maxLength={80} value={name} onChange={(event) => setName(event.target.value)} disabled={saving} /></label>
+          <label>{t("Service URL")}<input required type="url" placeholder="https://api.example.com" maxLength={2048} value={url} onChange={(event) => setUrl(event.target.value)} disabled={saving} /></label>
+          <label>{t('Management password ({name})', { name: backends[0]?.name ?? t('default backend') })}<input required type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} disabled={saving} /></label>
+          <p>{t("Use the default backend password to save services. Each new backend has its own login after switching.")}</p>
+          <button type="submit" disabled={saving || !backends.length}>{saving ? t("Saving…") : t("Save service")}</button>
         </form>
       </details>
-      {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{t(notice)}</p>}
+      {error && <p role="alert">{t(error)}</p>}
     </div>
-    {selected ? children : error ? <button type="button" onClick={() => window.location.reload()}>Retry loading services</button> : <p role="status">Checking access...</p>}
+    {selected ? children : error ? <button type="button" onClick={() => window.location.reload()}>{t("Retry loading services")}</button> : <p role="status">{t("Checking access...")}</p>}
   </>;
 }

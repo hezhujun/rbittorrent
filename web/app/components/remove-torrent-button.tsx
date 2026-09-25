@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useState } from 'react';
 import { removeTorrent } from '../lib/remove-torrent';
@@ -16,6 +17,7 @@ export function RemoveTorrentButton({
   onPendingChange: (pending: boolean) => void;
   onRemoved: () => void;
 }) {
+  const { t } = useI18n();
   const [state, setState] = useState<'idle' | 'confirming' | 'removing'>('idle');
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [error, setError] = useState<string>();
@@ -45,22 +47,21 @@ export function RemoveTorrentButton({
         type="button"
         onClick={() => void remove()}
         disabled={disabled || state === 'removing'}
-        aria-label={`Remove ${taskName} from the task list; ${deleteFiles ? 'downloaded files will be deleted' : 'downloaded files are kept'}`}
+        aria-label={t(deleteFiles ? 'Remove {name} from the task list; downloaded files will be deleted' : 'Remove {name} from the task list; downloaded files are kept', { name: taskName })}
       >
-        {state === 'idle' ? 'Remove' : state === 'confirming' ? 'Confirm' : 'Removing…'}
+        {state === 'idle' ? t("Remove") : state === 'confirming' ? t("Confirm") : t("Removing…")}
       </button>
       {state === 'confirming' && (
         <div>
           <label>
             <input type="checkbox" checked={deleteFiles} disabled={disabled}
               onChange={(event) => setDeleteFiles(event.target.checked)} />
-            Also delete downloaded files
-          </label>
-          <span>{deleteFiles ? 'Downloaded files will be permanently deleted.' : 'Downloaded files stay on disk.'}</span>
-          <button type="button" onClick={() => { setState('idle'); setDeleteFiles(false); }}>Cancel</button>
+            {t("Also delete downloaded files")}</label>
+          <span>{deleteFiles ? t("Downloaded files will be permanently deleted.") : t("Downloaded files stay on disk.")}</span>
+          <button type="button" onClick={() => { setState('idle'); setDeleteFiles(false); }}>{t("Cancel")}</button>
         </div>
       )}
-      {error && <span role="alert">{error}</span>}
+      {error && <span role="alert">{t(error)}</span>}
     </div>
   );
 }

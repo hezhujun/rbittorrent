@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useState } from 'react';
 import { stopTorrent } from '../lib/stop-torrent';
@@ -16,6 +17,7 @@ export function StopTorrentButton({
   onPendingChange: (pending: boolean) => void;
   onStopped: () => void;
 }) {
+  const { t } = useI18n();
   const [state, setState] = useState<'idle' | 'stopping'>('idle');
   const [error, setError] = useState<string>();
 
@@ -40,11 +42,11 @@ export function StopTorrentButton({
         type="button"
         onClick={() => void stop()}
         disabled={disabled || state === 'stopping'}
-        aria-label={`Stop ${taskName}`}
+        aria-label={t('Stop {name}', { name: taskName })}
       >
-        {state === 'stopping' ? 'Stopping…' : 'Stop'}
+        {state === 'stopping' ? t("Stopping…") : t("Stop")}
       </button>
-      {error && <span role="alert">{error}</span>}
+      {error && <span role="alert">{t(error)}</span>}
     </div>
   );
 }

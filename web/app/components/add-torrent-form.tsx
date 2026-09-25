@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { ChangeEvent, FormEvent, useRef, useState } from 'react';
 import { addTorrent, hasTorrentSource } from '../lib/add-torrent';
@@ -17,6 +18,7 @@ export function AddTorrentForm({
   onAdded: () => void;
   onSubmissionPendingChange: (pending: boolean) => void;
 }) {
+  const { t } = useI18n();
   const [source, setSource] = useState('');
   const [file, setFile] = useState<File>();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -86,12 +88,12 @@ export function AddTorrentForm({
   return (
     <section className="add-torrent" aria-labelledby="add-torrent-title">
       <div className="add-torrent__copy">
-        <p className="eyebrow">New transfer</p>
-        <h2 id="add-torrent-title">Add a torrent source</h2>
-        <p>Paste a magnet link, HTTP URL, or a .torrent path readable by the local service.</p>
+        <p className="eyebrow">{t("New transfer")}</p>
+        <h2 id="add-torrent-title">{t("Add a torrent source")}</h2>
+        <p>{t("Paste a magnet link, HTTP URL, or a .torrent path readable by the local service.")}</p>
       </div>
       <form onSubmit={(event) => void submit(event)}>
-        <label htmlFor="torrent-source">Torrent source</label>
+        <label htmlFor="torrent-source">{t("Torrent source")}</label>
         <div className="add-torrent__controls">
           <input
             id="torrent-source"
@@ -107,12 +109,12 @@ export function AddTorrentForm({
             type="submit"
             disabled={state.kind === 'submitting' || !hasTorrentSource(source)}
           >
-            {state.kind === 'submitting' && state.mode === 'source' ? 'Adding…' : 'Add torrent'}
+            {state.kind === 'submitting' && state.mode === 'source' ? t("Adding…") : t("Add torrent")}
           </button>
         </div>
         <div className="torrent-upload">
-          <span>{file ? file.name : 'or upload a local file'}</span>
-          <label htmlFor="torrent-file">Choose .torrent</label>
+          <span>{file ? file.name : t("or upload a local file")}</span>
+          <label htmlFor="torrent-file">{t("Choose .torrent")}</label>
           <input
             ref={fileInput}
             id="torrent-file"
@@ -126,12 +128,12 @@ export function AddTorrentForm({
             onClick={() => void upload()}
             disabled={state.kind === 'submitting' || !file}
           >
-            {state.kind === 'submitting' && state.mode === 'file' ? 'Uploading…' : 'Upload file'}
+            {state.kind === 'submitting' && state.mode === 'file' ? t("Uploading…") : t("Upload file")}
           </button>
         </div>
         <div className="add-torrent__feedback" aria-live="polite">
-          {state.kind === 'success' && <>Task added: <code>{state.taskId}</code></>}
-          {state.kind === 'error' && <span>{state.message}</span>}
+          {state.kind === 'success' && <>{t("Task added: ")}<code>{state.taskId}</code></>}
+          {state.kind === 'error' && <span>{t(state.message)}</span>}
         </div>
       </form>
     </section>

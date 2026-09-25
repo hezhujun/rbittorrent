@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useState } from 'react';
 import { restartAllTorrents } from '../lib/restart-all-torrents';
@@ -14,6 +15,7 @@ export function RestartAllTorrentsButton({
   onPendingChange: (pending: boolean) => void;
   onRestarted: () => void;
 }) {
+  const { t } = useI18n();
   const [state, setState] = useState<'idle' | 'restarting'>('idle');
 
   async function restartAll() {
@@ -37,7 +39,7 @@ export function RestartAllTorrentsButton({
         onClick={() => void restartAll()}
         disabled={disabled || state === 'restarting'}
       >
-        {state === 'restarting' ? 'Restarting…' : 'Restart interrupted'}
+        {state === 'restarting' ? t("Restarting…") : t("Restart interrupted")}
       </button>
     </div>
   );

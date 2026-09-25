@@ -1,4 +1,6 @@
 'use client';
+import type { Message } from '../lib/i18n';
+import { useI18n } from './language-provider';
 
 import { useCallback, useEffect, useState } from 'react';
 import { checkServiceHealth, type ServiceHealth } from '../lib/health';
@@ -11,13 +13,14 @@ const statusCopy = {
 } satisfies Record<ServiceHealth, readonly [string, string, string]>;
 
 export function ServiceStatus() {
+  const { t } = useI18n();
   const [status, setStatus] = useState<ServiceHealth>('checking');
   const [downloadDirectory, setDownloadDirectory] = useState<string>();
   const [publicTrackers, setPublicTrackers] = useState('');
   const [maxWorkingTrackers, setMaxWorkingTrackers] = useState(32);
   const [autoResumeInterrupted, setAutoResumeInterrupted] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [settingsMessage, setSettingsMessage] = useState<string>();
+  const [settingsMessage, setSettingsMessage] = useState<Message>();
   const refresh = useCallback(async () => {
     setStatus('checking');
     setDownloadDirectory(undefined);
@@ -57,11 +60,11 @@ export function ServiceStatus() {
     <section id="service-settings" className={`status-card status-card--${status}`} aria-live="polite">
       <div className="status-card__signal" aria-hidden="true"><span /><span /><span /></div>
       <div className="status-card__copy">
-        <p className="eyebrow">{eyebrow}</p>
-        <h1>{title}</h1>
-        <p className="status-card__detail">{detail}</p>
+        <p className="eyebrow">{t(eyebrow)}</p>
+        <h1>{t(title)}</h1>
+        <p className="status-card__detail">{t(detail)}</p>
         {status === 'online' && downloadDirectory && (
-          <><p className="status-card__directory"><span>Downloads</span><code>{downloadDirectory}</code></p>
+          <><p className="status-card__directory"><span>{t("Downloads")}</span><code>{downloadDirectory}</code></p>
           <form className="tracker-settings" onSubmit={async (event) => {
             event.preventDefault(); setSaving(true); setSettingsMessage(undefined);
             try {
@@ -71,24 +74,25 @@ export function ServiceStatus() {
               setMaxWorkingTrackers(updated.maxWorkingTrackers);
               setAutoResumeInterrupted(updated.autoResumeInterrupted);
               window.dispatchEvent(new Event('rbittorrent:settings-updated'));
-              const invalid = prepared.invalidCount > 0
-                ? ` ${prepared.invalidCount} unsupported or invalid trackers were omitted.`
-                : '';
-              setSettingsMessage(`Settings saved.${invalid} Active tasks were refreshed and now use up to ${updated.maxWorkingTrackers} public trackers. ${updated.autoResumeInterrupted ? 'Tasks not stopped by you will resume when the service starts.' : 'Tasks will remain stopped when the service starts.'}`);
+              setSettingsMessage({ key: 'Settings saved. {invalid} Active tasks were refreshed and now use up to {count} public trackers. {resume}', values: {
+                invalid: prepared.invalidCount > 0 ? { key: '{count} unsupported or invalid trackers were omitted.', values: { count: prepared.invalidCount } } : '',
+                count: updated.maxWorkingTrackers,
+                resume: { key: updated.autoResumeInterrupted ? 'Tasks not stopped by you will resume when the service starts.' : 'Tasks will remain stopped when the service starts.' },
+              } });
             } catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings'); }
             finally { setSaving(false); }
           }}>
-            <label><span>Public trackers · one URL per line</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
-            <label><span>Maximum working trackers per task</span><input type="number" min="1" step="1" value={maxWorkingTrackers} onChange={(event) => setMaxWorkingTrackers(event.currentTarget.valueAsNumber)} required /></label>
-            <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>Resume tasks on service startup unless stopped by you</span></label>
-            <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
-            {settingsMessage && <small role="status">{settingsMessage}</small>}
+            <label><span>{t("Public trackers · one URL per line")}</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
+            <label><span>{t("Maximum working trackers per task")}</span><input type="number" min="1" step="1" value={maxWorkingTrackers} onChange={(event) => setMaxWorkingTrackers(event.currentTarget.valueAsNumber)} required /></label>
+            <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>{t("Resume tasks on service startup unless stopped by you")}</span></label>
+            <button type="submit" disabled={saving}>{saving ? t("Saving…") : t("Save settings")}</button>
+            {settingsMessage && <small role="status">{t(settingsMessage)}</small>}
           </form></>
         )}
       </div>
       <div className="status-card__meta">
-        <span className="status-pill"><i aria-hidden="true" />{status}</span>
-        <button type="button" onClick={() => void refresh()} disabled={status === 'checking'}>Check again</button>
+        <span className="status-pill"><i aria-hidden="true" />{t(status)}</span>
+        <button type="button" onClick={() => void refresh()} disabled={status === 'checking'}>{t("Check again")}</button>
       </div>
     </section>
   );

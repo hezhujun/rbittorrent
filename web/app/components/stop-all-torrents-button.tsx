@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useState } from 'react';
 import { stopAllTorrents } from '../lib/stop-all-torrents';
@@ -14,6 +15,7 @@ export function StopAllTorrentsButton({
   onPendingChange: (pending: boolean) => void;
   onStopped: () => void;
 }) {
+  const { t } = useI18n();
   const [state, setState] = useState<'idle' | 'stopping'>('idle');
 
   async function stopAll() {
@@ -37,7 +39,7 @@ export function StopAllTorrentsButton({
         onClick={() => void stopAll()}
         disabled={disabled || state === 'stopping'}
       >
-        {state === 'stopping' ? 'Stopping all…' : 'Stop all'}
+        {state === 'stopping' ? t("Stopping all…") : t("Stop all")}
       </button>
     </div>
   );

@@ -1,4 +1,6 @@
 'use client';
+import type { Message } from '../lib/i18n';
+import { useI18n } from './language-provider';
 import { useEffect, useRef, useState } from 'react';
 import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
 import { formatBytes } from '../lib/torrents';
@@ -6,11 +8,12 @@ import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } 
 import { copyText } from '../lib/clipboard';
 
 export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
+  const { t, locale } = useI18n();
   const [snapshot, setSnapshot] = useState<DiscoverySnapshot>();
   const [options, setOptions] = useState<CollectorOptions>();
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState<Message>('');
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
@@ -53,64 +56,65 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   }
   const disabled = pending || offline || !snapshot;
   return <section id="discovery" className="discovery-panel" aria-labelledby="discovery-title">
-    <div className="discovery-heading"><div><p className="eyebrow">DHT catalogue</p><h2 id="discovery-title">Discover torrents</h2></div>
+    <div className="discovery-heading"><div><p className="eyebrow">{t("DHT catalogue")}</p><h2 id="discovery-title">{t("Discover torrents")}</h2></div>
       <button disabled={disabled} onClick={() => void mutate(async () => { await updateDiscovery(!snapshot!.status.enabled); })}>
-        {pending ? 'Saving…' : snapshot?.status.enabled ? 'Stop collector' : 'Start collector'}
+        {pending ? t("Saving…") : snapshot?.status.enabled ? t("Stop collector") : t("Start collector")}
       </button>
     </div>
-    {options && <fieldset className="discovery-options" disabled={disabled}><legend>Collection sources</legend>
+    {options && <fieldset className="discovery-options" disabled={disabled}><legend>{t("Collection sources")}</legend>
       {([['dhtSniff', 'DHT observations'], ['metadataFetch', 'Fetch metadata'], ['lsd', 'Local discovery (IPv4 LAN)'], ['pex', 'Peer exchange'], ['publicTracker', 'Public Tracker (verified public hashes)']] as const).map(([key, label]) =>
-        <label key={key}><input type="checkbox" checked={options[key]} onChange={event => { const next = { ...options, [key]: event.target.checked }; void mutate(async () => { await updateCollectorOptions(next); setOptions(next); }); }} />{label}</label>
+        <label key={key}><input type="checkbox" checked={options[key]} onChange={event => { const next = { ...options, [key]: event.target.checked }; void mutate(async () => { await updateCollectorOptions(next); setOptions(next); }); }} />{t(label)}</label>
       )}
     </fieldset>}
     {options && <CollectorLimits key={JSON.stringify(options)} options={options} disabled={disabled} onSave={next => mutate(async () => { await updateCollectorOptions(next); setOptions(next); })} />}
-    {offline && <p role="status">Discovery is offline. Showing the last successful snapshot; reconnecting…</p>}
-    {snapshot && <p className="discovery-stats">{snapshot.status.enabled ? 'Running' : 'Stopped'} · {snapshot.page.total} matching records · {snapshot.status.active} metadata jobs · {snapshot.status.dropped} dropped observations · UDP {snapshot.status.udpAddress || 'Not listening'}</p>}
+    {offline && <p role="status">{t("Discovery is offline. Showing the last successful snapshot; reconnecting…")}</p>}
+    {snapshot && <p className="discovery-stats">{snapshot.status.enabled ? t("Running") : t("Stopped")} · {snapshot.page.total} {t("matching records · ")}{snapshot.status.active} {t("metadata jobs · ")}{snapshot.status.dropped} {t("dropped observations · UDP ")}{snapshot.status.udpAddress || t("Not listening")}</p>}
     {snapshot && <div className="discovery-diagnostics">
-      <p>Good routing nodes: {snapshot.status.goodNodes} · Latest response from retained nodes: {snapshot.status.lastRoutingResponseAt === null ? 'None recorded' : new Date(snapshot.status.lastRoutingResponseAt * 1000).toLocaleString()}</p>
-      <p>Bootstrap attempt: {{ not_started: 'Not started', running: 'In progress', succeeded: 'Completed', failed: 'Incomplete — no successful iterative response', timed_out: 'Incomplete — overall time budget exhausted' }[snapshot.status.bootstrap.outcome]}{['failed', 'timed_out'].includes(snapshot.status.bootstrap.outcome) && '. Retrying in five minutes.'}</p>
-      <p>Routing evidence and bootstrap results are independent; neither guarantees current Internet reachability.</p>
-      {snapshot.status.bootstrap.steps.length > 0 && <details><summary>Bootstrap diagnostics</summary>
+      <p>{t("Good routing nodes: ")}{snapshot.status.goodNodes} {t("· Latest response from retained nodes: ")}{snapshot.status.lastRoutingResponseAt === null ? t("None recorded") : new Date(snapshot.status.lastRoutingResponseAt * 1000).toLocaleString(locale)}</p>
+      <p>{t("Bootstrap attempt: ")}{t({ not_started: 'Not started', running: 'In progress', succeeded: 'Completed', failed: 'Incomplete — no successful iterative response', timed_out: 'Incomplete — overall time budget exhausted' }[snapshot.status.bootstrap.outcome])}{['failed', 'timed_out'].includes(snapshot.status.bootstrap.outcome) && t(". Retrying in five minutes.")}</p>
+      <p>{t("Routing evidence and bootstrap results are independent; neither guarantees current Internet reachability.")}</p>
+      {snapshot.status.bootstrap.steps.length > 0 && <details><summary>{t("Bootstrap diagnostics")}</summary>
         <ul>{snapshot.status.bootstrap.steps.map((step, index) => <li key={index}>
-          {{ dns: 'DNS / address resolution', entry_query: 'Entry query', lookup: 'Iterative lookup' }[step.stage]}{step.endpoint && ` · ${step.endpoint}`} · {step.outcome.replaceAll('_', ' ')} · {step.elapsedMs} ms{step.error && ` · ${step.error}`}
+          {t({ dns: 'DNS / address resolution', entry_query: 'Entry query', lookup: 'Iterative lookup' }[step.stage])}{step.endpoint && ` · ${step.endpoint}`} · {t(step.outcome.replaceAll('_', ' '))} · {step.elapsedMs} {t("ms")}{step.error && ` · ${step.error}`}
         </li>)}</ul>
       </details>}
     </div>}
     {snapshot?.status.error && <p role="status">{snapshot.status.error}</p>}
     <form className="discovery-search" onSubmit={event => { event.preventDefault(); setQuery(search.trim()); setOffset(0); }}>
-      <label htmlFor="discovery-search">Search name or hash</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
-      <button type="submit">Search</button>
+      <label htmlFor="discovery-search">{t("Search name or hash")}</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
+      <button type="submit">{t("Search")}</button>
     </form>
-    {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-    {!snapshot && !offline && <p role="status">Loading discovery…</p>}
-    {snapshot?.page.items.length === 0 && <p>No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.</p>}
+    {error && <p role="alert">{t(error)}</p>}{message && <p role="status">{t(message)}</p>}
+    {!snapshot && !offline && <p role="status">{t("Loading discovery…")}</p>}
+    {snapshot?.page.items.length === 0 && <p>{t("No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
     <ul className="discovery-list">{snapshot?.page.items.map(item => <li key={item.id}>
-      <div><strong>{item.name ?? 'Metadata not resolved'}</strong><code>{item.id}</code>
-        <small>{item.version} · {item.status === 'ready' ? `${formatBytes(item.totalBytes!)} · ${item.fileCount} files` : item.status.replaceAll('_', ' ')} · {item.observations} observations · {item.source}</small>
-        <small>Last seen {new Date(item.lastSeen * 1000).toLocaleString()}{item.nextRetryAt > 0 ? ` · Retry ${new Date(item.nextRetryAt * 1000).toLocaleString()}` : ''}</small>
+      <div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>
+        <small>{item.version} · {item.status === 'ready' ? t('{size} · {count} files', { size: formatBytes(item.totalBytes!), count: item.fileCount ?? 0 }) : t(item.status.replaceAll('_', ' '))} · {item.observations} {t("observations · ")}{t(item.source)}</small>
+        <small>{t("Last seen ")}{new Date(item.lastSeen * 1000).toLocaleString(locale)}{item.nextRetryAt > 0 ? t(' · Retry {time}', { time: new Date(item.nextRetryAt * 1000).toLocaleString(locale) }) : ''}</small>
       </div>
-      <div className="discovery-actions"><button disabled={detailPending} onClick={() => void showDetail(item.id)}>Details</button>
+      <div className="discovery-actions"><button disabled={detailPending} onClick={() => void showDetail(item.id)}>{t("Details")}</button>
         <button disabled={discoveryMagnetLink(item) === undefined} onClick={() => void copyText(discoveryMagnetLink(item)!).then(
           () => setCopyStatus({ id: item.id, result: 'copied' }),
           () => setCopyStatus({ id: item.id, result: 'failed' }),
-        )}>Copy magnet</button>
-        {copyStatus?.id === item.id && <span role="status">{copyStatus.result === 'copied' ? 'Magnet copied' : 'Copy failed'}</span>}
-        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage(`Added ${item.name ?? item.id} to downloads`); })}>Add download</button></div>
+        )}>{t("Copy magnet")}</button>
+        {copyStatus?.id === item.id && <span role="status">{copyStatus.result === 'copied' ? t("Magnet copied") : t("Copy failed")}</span>}
+        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage({ key: 'Added {name} to downloads', values: { name: item.name ?? item.id } }); })}>{t("Add download")}</button></div>
     </li>)}</ul>
-    {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>Previous</button><span>{snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1}–{snapshot.page.offset + snapshot.page.items.length} of {snapshot.page.total}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>Next</button></div>}
-    {detailPending && <p role="status">Loading files…</p>}
-    {detail && <div className="discovery-detail"><div className="discovery-heading"><h3>{detail.torrent.name ?? detail.torrent.id}</h3><button onClick={() => { generation.current++; setDetail(undefined); setDetailPending(false); }}>Close details</button></div>
-      <p>First seen {new Date(detail.torrent.firstSeen * 1000).toLocaleString()} · {detail.torrent.attempts} collection attempts</p>
-      {detail.torrent.v1Hash && <p>SHA-1 <code>{detail.torrent.v1Hash}</code></p>}
-      {detail.torrent.v2Hash && <p>SHA-256 <code>{detail.torrent.v2Hash}</code></p>}
+    {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>{t("Previous")}</button><span>{t('{start}–{end} of {total}', { start: snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1, end: snapshot.page.offset + snapshot.page.items.length, total: snapshot.page.total })}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>{t("Next")}</button></div>}
+    {detailPending && <p role="status">{t("Loading files…")}</p>}
+    {detail && <div className="discovery-detail"><div className="discovery-heading"><h3>{detail.torrent.name ?? detail.torrent.id}</h3><button onClick={() => { generation.current++; setDetail(undefined); setDetailPending(false); }}>{t("Close details")}</button></div>
+      <p>{t("First seen ")}{new Date(detail.torrent.firstSeen * 1000).toLocaleString(locale)} · {detail.torrent.attempts} {t("collection attempts")}</p>
+      {detail.torrent.v1Hash && <p>{t("SHA-1 ")}<code>{detail.torrent.v1Hash}</code></p>}
+      {detail.torrent.v2Hash && <p>{t("SHA-256 ")}<code>{detail.torrent.v2Hash}</code></p>}
       {detail.torrent.error && <p>{detail.torrent.error}</p>}
       <ul>{detail.files.map((file, index) => <li key={index}><span>{file.path}</span><span>{formatBytes(file.length)}</span></li>)}</ul>
-      {detail.torrent.fileCount > 100 && <div className="discovery-actions"><button disabled={detailPending || detail.fileOffset === 0} onClick={() => void showDetail(detail.torrent.id, Math.max(0, detail.fileOffset - 100))}>Previous files</button><button disabled={detailPending || detail.fileOffset + 100 >= detail.torrent.fileCount} onClick={() => void showDetail(detail.torrent.id, detail.fileOffset + 100)}>Next files</button></div>}
+      {detail.torrent.fileCount > 100 && <div className="discovery-actions"><button disabled={detailPending || detail.fileOffset === 0} onClick={() => void showDetail(detail.torrent.id, Math.max(0, detail.fileOffset - 100))}>{t("Previous files")}</button><button disabled={detailPending || detail.fileOffset + 100 >= detail.torrent.fileCount} onClick={() => void showDetail(detail.torrent.id, detail.fileOffset + 100)}>{t("Next files")}</button></div>}
     </div>}
   </section>;
 }
 
 function CollectorLimits({ options, disabled, onSave }: { options: CollectorOptions; disabled: boolean; onSave: (options: CollectorOptions) => Promise<void> }) {
+  const { t } = useI18n();
   const [unlimited, setUnlimited] = useState(options.metadataStorageBytes === null);
   return <form onSubmit={event => {
     event.preventDefault();
@@ -119,11 +123,11 @@ function CollectorLimits({ options, disabled, onSave }: { options: CollectorOpti
     void onSave({ ...options, maxMetadataBytes: Number(values.get('maxMetadataBytes')),
       metadataStorageBytes: unlimited ? null : Number(values.get('metadataStorageBytes')),
       failedRetentionDays: 2 });
-  }}><fieldset className="discovery-limits" disabled={disabled}><legend>Collection storage</legend>
-    <label>Maximum metadata bytes<input name="maxMetadataBytes" type="number" min="1" max="268435456" step="1" required defaultValue={options.maxMetadataBytes} /></label>
-    <label><input type="checkbox" checked={unlimited} onChange={event => setUnlimited(event.target.checked)} />Unlimited metadata storage</label>
-    <label>Metadata storage quota (bytes)<input name="metadataStorageBytes" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" required disabled={unlimited} defaultValue={options.metadataStorageBytes ?? ''} /></label>
-    <p>Records without metadata are deleted 2 days after first discovery. Repeated observations do not extend this period. Ready records are retained.</p>
-    <button type="submit">Save limits</button>
+  }}><fieldset className="discovery-limits" disabled={disabled}><legend>{t("Collection storage")}</legend>
+    <label>{t("Maximum metadata bytes")}<input name="maxMetadataBytes" type="number" min="1" max="268435456" step="1" required defaultValue={options.maxMetadataBytes} /></label>
+    <label><input type="checkbox" checked={unlimited} onChange={event => setUnlimited(event.target.checked)} />{t("Unlimited metadata storage")}</label>
+    <label>{t("Metadata storage quota (bytes)")}<input name="metadataStorageBytes" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" required disabled={unlimited} defaultValue={options.metadataStorageBytes ?? ''} /></label>
+    <p>{t("Records without metadata are deleted 2 days after first discovery. Repeated observations do not extend this period. Ready records are retained.")}</p>
+    <button type="submit">{t("Save limits")}</button>
   </fieldset></form>;
 }

@@ -1,3 +1,4 @@
+import { translate, type Locale } from './i18n';
 export const torrentStatuses = [
   'resolving_metadata',
   'waiting_for_retry',
@@ -307,18 +308,18 @@ export function estimateEtaSeconds(
   return Math.ceil(leftBytes / downloadBytesPerSecond);
 }
 
-export function formatEta(seconds: number | null): string {
+export function formatEta(seconds: number | null, locale: Locale = 'en'): string {
   if (seconds === null) return '—';
-  if (seconds === 0) return 'Done';
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds === 0) return translate(locale, 'Done');
+  if (seconds < 60) return locale === 'zh-CN' ? `${seconds}秒` : `${seconds}s`;
 
   const days = Math.floor(seconds / 86_400);
   const hours = Math.floor((seconds % 86_400) / 3_600);
   const minutes = Math.floor((seconds % 3_600) / 60);
   const remainingSeconds = seconds % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${minutes}m ${remainingSeconds}s`;
+  if (days > 0) return locale === 'zh-CN' ? `${days}天 ${hours}小时` : `${days}d ${hours}h`;
+  if (hours > 0) return locale === 'zh-CN' ? `${hours}小时 ${minutes}分钟` : `${hours}h ${minutes}m`;
+  return locale === 'zh-CN' ? `${minutes}分钟 ${remainingSeconds}秒` : `${minutes}m ${remainingSeconds}s`;
 }
 
 function formatUnit(value: number): string {

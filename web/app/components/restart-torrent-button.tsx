@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useState } from 'react';
 import { restartTorrent } from '../lib/restart-torrent';
@@ -6,6 +7,7 @@ import { restartTorrent } from '../lib/restart-torrent';
 export function RestartTorrentButton({ taskId, taskName, disabled, onPendingChange, onRestarted }: {
   taskId: string; taskName: string; disabled: boolean; onPendingChange: (pending: boolean) => void; onRestarted: () => void;
 }) {
+  const { t } = useI18n();
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string>();
   async function restart() {
@@ -23,9 +25,9 @@ export function RestartTorrentButton({ taskId, taskName, disabled, onPendingChan
     }
   }
   return <div className="torrent-row__action">
-    <button type="button" onClick={() => void restart()} disabled={disabled || restarting} aria-label={`Restart ${taskName}`}>
-      {restarting ? 'Restarting…' : 'Restart'}
+    <button type="button" onClick={() => void restart()} disabled={disabled || restarting} aria-label={t('Restart {name}', { name: taskName })}>
+      {restarting ? t("Restarting…") : t("Restart")}
     </button>
-    {error && <span role="alert">{error}</span>}
+    {error && <span role="alert">{t(error)}</span>}
   </div>;
 }

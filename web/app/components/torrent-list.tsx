@@ -1,4 +1,5 @@
 'use client';
+import { useI18n } from './language-provider';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { pollTorrentDetail } from '../lib/poll-torrent-detail';
@@ -47,6 +48,7 @@ export function TorrentList({
   externalRefreshKey: number;
   addSubmissionPending: boolean;
 }) {
+  const { t } = useI18n();
   const [state, setState] = useState<TorrentListState>({ connection: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
   const [filter, setFilter] = useState<TorrentFilter>('all');
@@ -126,11 +128,11 @@ export function TorrentList({
     <section id="torrents" className="transfers" aria-labelledby="transfers-title" aria-live="polite">
       <div className="transfers__heading">
         <div>
-          <p className="eyebrow">TorrentTaskManager</p>
-          <h2 id="transfers-title">Active transfers</h2>
+          <p className="eyebrow">{t("TorrentTaskManager")}</p>
+          <h2 id="transfers-title">{t("Active transfers")}</h2>
         </div>
         <div className="transfers__tools">
-          {hasLive && !serviceOffline && <span title="Refreshes every second; speeds use five weighted 1-second windows">Live · 1s</span>}
+          {hasLive && !serviceOffline && <span title={t("Refreshes every second; speeds use five weighted 1-second windows")}>{t("Live · 1s")}</span>}
           {hasStoppable && (
             <StopAllTorrentsButton
               disabled={globalControlsDisabled}
@@ -156,35 +158,32 @@ export function TorrentList({
               pendingRowMutationCount > 0
             }
           >
-            Refresh
-          </button>
+            {t("Refresh")}</button>
         </div>
       </div>
 
       {batchActionError && (
         <p className="transfers__batch-error" role="alert">
-          {batchActionError} Task statuses were refreshed because some changes may have succeeded.
-        </p>
+          {t(batchActionError)} {t("Task statuses were refreshed because some changes may have succeeded.")}</p>
       )}
 
       {serviceOffline && torrents !== undefined && (
         <p className="transfers__offline" role="status">
-          Service offline · showing the last successful snapshot. Task actions are disabled.
-        </p>
+          {t("Service offline · showing the last successful snapshot. Task actions are disabled.")}</p>
       )}
 
       {overview && (
         <>
-          <dl className="transfer-overview" aria-label="Transfer totals">
-            <div><dt>All tasks</dt><dd>{overview.totalCount}</dd></div>
-            <div><dt>Active</dt><dd>{overview.activeCount}</dd></div>
-            <div><dt>Overall</dt><dd>{overview.completionPercent}%</dd></div>
-            <div><dt>Remaining</dt><dd>{formatBytes(overview.remainingBytes)}</dd></div>
-            <div><dt>Total down</dt><dd>{formatByteRate(overview.downloadBytesPerSecond)}</dd></div>
-            <div><dt>Total up</dt><dd>{formatByteRate(overview.uploadBytesPerSecond)}</dd></div>
+          <dl className="transfer-overview" aria-label={t("Transfer totals")}>
+            <div><dt>{t("All tasks")}</dt><dd>{overview.totalCount}</dd></div>
+            <div><dt>{t("Active")}</dt><dd>{overview.activeCount}</dd></div>
+            <div><dt>{t("Overall")}</dt><dd>{overview.completionPercent}%</dd></div>
+            <div><dt>{t("Remaining")}</dt><dd>{formatBytes(overview.remainingBytes)}</dd></div>
+            <div><dt>{t("Total down")}</dt><dd>{formatByteRate(overview.downloadBytesPerSecond)}</dd></div>
+            <div><dt>{t("Total up")}</dt><dd>{formatByteRate(overview.uploadBytesPerSecond)}</dd></div>
           </dl>
           <div className="torrent-filterbar">
-            <div className="torrent-filters" aria-label="Filter torrent tasks">
+            <div className="torrent-filters" aria-label={t("Filter torrent tasks")}>
               {(['all', 'active', 'stopped', 'completed', 'failed'] as const).map((option) => (
                 <button
                   type="button"
@@ -192,8 +191,8 @@ export function TorrentList({
                   aria-pressed={filter === option}
                   onClick={() => setFilter(option)}
                 >
-                  <span>{option}</span>
-                  <strong aria-label={`${filterCounts?.[option] ?? 0} tasks`}>
+                  <span>{t(option)}</span>
+                  <strong aria-label={t('{count} tasks', { count: filterCounts?.[option] ?? 0 })}>
                     {filterCounts?.[option] ?? 0}
                   </strong>
                 </button>
@@ -210,26 +209,25 @@ export function TorrentList({
                     setSort('service');
                   }}
                 >
-                  Reset view
-                </button>
+                  {t("Reset view")}</button>
               )}
               <label className="torrent-sort">
-                <span>Sort torrents</span>
+                <span>{t("Sort torrents")}</span>
                 <select value={sort} onChange={(event) => setSort(event.target.value as TorrentSort)}>
-                  <option value="service">Service order</option>
-                  <option value="name">Name</option>
-                  <option value="progress">Progress</option>
-                  <option value="speed">Download speed</option>
-                  <option value="remaining">Remaining bytes</option>
+                  <option value="service">{t("Service order")}</option>
+                  <option value="name">{t("Name")}</option>
+                  <option value="progress">{t("Progress")}</option>
+                  <option value="speed">{t("Download speed")}</option>
+                  <option value="remaining">{t("Remaining bytes")}</option>
                 </select>
               </label>
               <label className="torrent-search">
-                <span>Search torrents</span>
+                <span>{t("Search torrents")}</span>
                 <input
                   type="search"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Name or task ID"
+                  placeholder={t("Name or task ID")}
                 />
               </label>
             </div>
@@ -237,17 +235,17 @@ export function TorrentList({
         </>
       )}
 
-      {state.connection === 'loading' && torrents === undefined && <p className="transfers__notice">Reading torrent tasks…</p>}
+      {state.connection === 'loading' && torrents === undefined && <p className="transfers__notice">{t("Reading torrent tasks…")}</p>}
       {state.connection === 'offline' && torrents === undefined && (
         <div className="transfers__notice transfers__notice--error">
-          <strong>Could not read torrent tasks.</strong>
-          <span>Check that the local Rust service is running, then retry.</span>
+          <strong>{t("Could not read torrent tasks.")}</strong>
+          <span>{t("Check that the local Rust service is running, then retry.")}</span>
         </div>
       )}
       {torrents !== undefined && torrents.length === 0 && (
         <div className="transfers__notice">
-          <strong>No torrents yet.</strong>
-          <span>Tasks started by the CLI or API will appear here.</span>
+          <strong>{t("No torrents yet.")}</strong>
+          <span>{t("Tasks started by the CLI or API will appear here.")}</span>
         </div>
       )}
       {torrents !== undefined && torrents.length > 0 && (
@@ -269,8 +267,8 @@ export function TorrentList({
           </div>
         ) : (
           <div className="transfers__notice">
-            <strong>No matching torrents.</strong>
-            <span>Choose another filter to see the remaining tasks.</span>
+            <strong>{t("No matching torrents.")}</strong>
+            <span>{t("Choose another filter to see the remaining tasks.")}</span>
           </div>
         )
       )}
@@ -295,6 +293,7 @@ function TorrentRow({
   onMutationPendingChange: (pending: boolean) => void;
   onChanged: () => void;
 }) {
+  const { t, locale } = useI18n();
   const [detail, setDetail] = useState<DetailState>({ kind: 'closed' });
   const detailRequest = useRef(0);
   const [detailRefreshError, setDetailRefreshError] = useState<string>();
@@ -344,30 +343,30 @@ function TorrentRow({
     <article className="torrent-row">
       <div className="torrent-row__identity">
         <span className={`torrent-state torrent-state--${torrent.status}`}>
-          {torrent.status.replaceAll('_', ' ')}
+          {t(torrent.status.replaceAll('_', ' '))}
         </span>
         <h3>{torrent.name}</h3>
         <code>{torrent.id}</code>
         {torrent.status === 'stopped' && torrent.stopReason && (
-          <small>{torrent.stopReason === 'service_shutdown' ? 'Interrupted by service shutdown' : 'Stopped by user'}</small>
+          <small>{torrent.stopReason === 'service_shutdown' ? t("Interrupted by service shutdown") : t("Stopped by user")}</small>
         )}
       </div>
       <div className="torrent-row__progress">
-        <div><span>Progress</span><strong>{progress}%</strong></div>
-        <div className="progress-track" role="progressbar" aria-label={`${torrent.name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+        <div><span>{t("Progress")}</span><strong>{progress}%</strong></div>
+        <div className="progress-track" role="progressbar" aria-label={t('{name} progress', { name: torrent.name })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
           <span style={{ width: `${progress}%` }} />
         </div>
         <span className="torrent-row__progress-bytes">
-          {torrent.verifiedPieces} / {torrent.selectedPieces} pieces · {formatBytes(completedBytes)} / {formatBytes(torrent.totalBytes)}
+          {torrent.verifiedPieces} / {torrent.selectedPieces} {t("pieces · ")}{formatBytes(completedBytes)} / {formatBytes(torrent.totalBytes)}
         </span>
       </div>
       <dl className="torrent-row__rates">
-        <div><dt>Connected</dt><dd>{torrent.connectedPeers}</dd></div>
-        <div><dt>Down</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
-        <div><dt>Up</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
-        <div><dt>ETA</dt><dd>{['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) ? '—' : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond))}</dd></div>
-        <div><dt>Downloaded</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
-        <div><dt>Uploaded</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
+        <div><dt>{t("Connected")}</dt><dd>{torrent.connectedPeers}</dd></div>
+        <div><dt>{t("Down")}</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
+        <div><dt>{t("Up")}</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
+        <div><dt>{t("ETA")}</dt><dd>{['resolving_metadata', 'waiting_for_retry'].includes(torrent.status) ? '—' : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond), locale)}</dd></div>
+        <div><dt>{t("Downloaded")}</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
+        <div><dt>{t("Uploaded")}</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
       </dl>
       <div className="torrent-row__actions">
         <button
@@ -376,7 +375,7 @@ function TorrentRow({
             onClick={() => void toggleDetail()}
             aria-expanded={detail.kind !== 'closed'}
           >
-            {detail.kind === 'loading' ? 'Loading…' : detail.kind === 'closed' ? 'Details' : 'Close'}
+            {detail.kind === 'loading' ? t("Loading…") : detail.kind === 'closed' ? t("Details") : t("Close")}
           </button>
         {['resolving_metadata', 'waiting_for_retry', 'running'].includes(torrent.status) && (
           <StopTorrentButton
@@ -415,12 +414,12 @@ function TorrentRow({
           onDetailChanged={(updated) => setDetail({ kind: 'ready', torrent: updated })}
         />
       )}
-      {detailRefreshError && detail.kind === 'ready' && <p role="status">{detailRefreshError}</p>}
-      {detail.kind === 'error' && <p className="torrent-row__detail-error" role="alert">{detail.message}</p>}
+      {detailRefreshError && detail.kind === 'ready' && <p role="status">{t(detailRefreshError)}</p>}
+      {detail.kind === 'error' && <p className="torrent-row__detail-error" role="alert">{t(detail.message)}</p>}
       {torrent.error && (
         <p className="torrent-row__error">
           {torrent.status === 'waiting_for_retry' && torrent.retryAttempt !== undefined && torrent.nextRetryAt !== undefined
-            ? `Attempt ${torrent.retryAttempt} failed · retrying ${new Date(torrent.nextRetryAt * 1_000).toLocaleTimeString()}: `
+            ? t('Attempt {attempt} failed · retrying {time}: ', { attempt: torrent.retryAttempt, time: new Date(torrent.nextRetryAt * 1_000).toLocaleTimeString(locale) })
             : ''}
           {torrent.error}
         </p>
@@ -442,6 +441,7 @@ function TorrentDetailPanel({
   onChanged: () => void;
   onDetailChanged: (torrent: TorrentDetail) => void;
 }) {
+  const { t, locale } = useI18n();
   const [tab, setTab] = useState<'general' | 'trackers' | 'peers' | 'content'>('general');
   const [peer, setPeer] = useState('');
   const [peerPending, setPeerPending] = useState(false);
@@ -450,7 +450,7 @@ function TorrentDetailPanel({
   const completedBytes = torrentCompletedBytes(torrent);
   const eta = ['resolving_metadata', 'waiting_for_retry'].includes(torrent.status)
     ? '—'
-    : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond));
+    : formatEta(estimateEtaSeconds(torrent.leftBytes, torrent.downloadBytesPerSecond), locale);
   const pendingMetadata = torrent.protocol === 'unknown' && torrent.sourceType === 'magnet';
   const canAddPeer = canAddTorrentPeer(torrent);
   const peerSubmitDisabled = disabled || peerPending || !canAddPeer || peer.trim() === '';
@@ -489,59 +489,58 @@ function TorrentDetailPanel({
   return (
     <div className="torrent-detail-shell">
       <div className="torrent-detail-toolbar">
-        <div className="torrent-detail-tabs" role="tablist" aria-label="Torrent details">
+        <div className="torrent-detail-tabs" role="tablist" aria-label={t("Torrent details")}>
           {(['general', 'trackers', 'peers', 'content'] as const).map((item) => (
-            <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{item[0].toUpperCase() + item.slice(1)}</button>
+            <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)}>{t(item[0].toUpperCase() + item.slice(1))}</button>
           ))}
         </div>
         <div className="torrent-detail-copy">
-          <button type="button" disabled={magnetLink === undefined} onClick={() => void copyMagnetLink()}>Copy magnet</button>
-          {copyStatus && <span role="status">{copyStatus === 'copied' ? 'Magnet copied' : 'Copy failed'}</span>}
+          <button type="button" disabled={magnetLink === undefined} onClick={() => void copyMagnetLink()}>{t("Copy magnet")}</button>
+          {copyStatus && <span role="status">{copyStatus === 'copied' ? t("Magnet copied") : t("Copy failed")}</span>}
         </div>
       </div>
       {tab === 'general' && <dl className="torrent-detail">
-      <div><dt>Status</dt><dd>{torrent.status.replaceAll('_', ' ')}</dd></div>
-      {torrent.stopReason && <div><dt>Stop reason</dt><dd>{torrent.stopReason === 'service_shutdown' ? 'Service shutdown' : 'User stopped'}</dd></div>}
-      <div><dt>Progress</dt><dd>{torrentProgress(torrent)}%</dd></div>
-      <div><dt>Connected peers</dt><dd>{torrent.connectedPeers}</dd></div>
-      <div><dt>Protocol</dt><dd>{torrent.protocol}</dd></div>
-      <div><dt>Private</dt><dd>{torrent.private ? 'Yes' : 'No'}</dd></div>
-      <div><dt>Files</dt><dd>{torrent.fileCount}</dd></div>
-      <div><dt>Piece size</dt><dd>{formatBytes(torrent.pieceSize)}</dd></div>
-      <div><dt>ETA</dt><dd>{eta}</dd></div>
-      <div><dt>Total size</dt><dd>{formatBytes(torrent.totalBytes)}</dd></div>
-      <div><dt>Completed</dt><dd>{formatBytes(completedBytes)}</dd></div>
-      <div><dt>Remaining</dt><dd>{formatBytes(torrent.leftBytes)}</dd></div>
-      <div><dt>Download speed</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
-      <div><dt>Upload speed</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
-      <div><dt>Downloaded traffic</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
-      <div><dt>Uploaded traffic</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
-      <div><dt>Started</dt><dd>{new Date(torrent.startedAt * 1_000).toLocaleString()}</dd></div>
-      <div><dt>Source type</dt><dd>{formatSourceType(torrent.sourceType)}</dd></div>
-      <div><dt>Verified pieces</dt><dd>{torrent.verifiedPieces} / {torrent.selectedPieces}</dd></div>
-      <div className="torrent-detail__path"><dt>Download path</dt><dd>{torrent.downloadPath ?? 'Metadata is not available'}</dd></div>
+      <div><dt>{t("Status")}</dt><dd>{t(torrent.status.replaceAll('_', ' '))}</dd></div>
+      {torrent.stopReason && <div><dt>{t("Stop reason")}</dt><dd>{torrent.stopReason === 'service_shutdown' ? t("Service shutdown") : t("User stopped")}</dd></div>}
+      <div><dt>{t("Progress")}</dt><dd>{torrentProgress(torrent)}%</dd></div>
+      <div><dt>{t("Connected peers")}</dt><dd>{torrent.connectedPeers}</dd></div>
+      <div><dt>{t("Protocol")}</dt><dd>{t(torrent.protocol)}</dd></div>
+      <div><dt>{t("Private")}</dt><dd>{torrent.private ? t("Yes") : t("No")}</dd></div>
+      <div><dt>{t("Files")}</dt><dd>{torrent.fileCount}</dd></div>
+      <div><dt>{t("Piece size")}</dt><dd>{formatBytes(torrent.pieceSize)}</dd></div>
+      <div><dt>{t("ETA")}</dt><dd>{eta}</dd></div>
+      <div><dt>{t("Total size")}</dt><dd>{formatBytes(torrent.totalBytes)}</dd></div>
+      <div><dt>{t("Completed")}</dt><dd>{formatBytes(completedBytes)}</dd></div>
+      <div><dt>{t("Remaining")}</dt><dd>{formatBytes(torrent.leftBytes)}</dd></div>
+      <div><dt>{t("Download speed")}</dt><dd>{formatByteRate(torrent.downloadBytesPerSecond)}</dd></div>
+      <div><dt>{t("Upload speed")}</dt><dd>{formatByteRate(torrent.uploadBytesPerSecond)}</dd></div>
+      <div><dt>{t("Downloaded traffic")}</dt><dd>{formatBytes(torrent.downloadedBytes)}</dd></div>
+      <div><dt>{t("Uploaded traffic")}</dt><dd>{formatBytes(torrent.uploadedBytes)}</dd></div>
+      <div><dt>{t("Started")}</dt><dd>{new Date(torrent.startedAt * 1_000).toLocaleString(locale)}</dd></div>
+      <div><dt>{t("Source type")}</dt><dd>{t(formatSourceType(torrent.sourceType))}</dd></div>
+      <div><dt>{t("Verified pieces")}</dt><dd>{torrent.verifiedPieces} / {torrent.selectedPieces}</dd></div>
+      <div className="torrent-detail__path"><dt>{t("Download path")}</dt><dd>{torrent.downloadPath ?? t("Metadata is not available")}</dd></div>
       </dl>}
       {tab === 'trackers' && (
         <>
           <p className="torrent-detail-empty">
-            DHT, PeX, LSD and TEX show discovery activity first. Returned is the latest peer-candidate count, not connected peers. Seeds and leechers are Tracker estimates; a dash means unavailable or not applicable.
-          </p>
+            {t("DHT, PeX, LSD and TEX show discovery activity first. Returned is the latest peer-candidate count, not connected peers. Seeds and leechers are Tracker estimates; a dash means unavailable or not applicable.")}</p>
           <DetailTable
             headers={['Source', 'Endpoint', 'Tier', 'Status', 'Seeds', 'Leechers', 'Returned', 'Next announce', 'Message']}
             rows={torrent.trackers.map((tracker) => [
-              formatTrackerSource(tracker.source),
+              t(formatTrackerSource(tracker.source)),
               tracker.url,
               tracker.tier === undefined || tracker.tier === null ? '—' : String(tracker.tier + 1),
-              formatTrackerStatus(tracker.status),
-              formatOptionalCount(tracker.seeders),
-              formatOptionalCount(tracker.leechers),
-              formatOptionalCount(tracker.returnedPeers),
+              t(formatTrackerStatus(tracker.status)),
+              formatOptionalCount(tracker.seeders, locale),
+              formatOptionalCount(tracker.leechers, locale),
+              formatOptionalCount(tracker.returnedPeers, locale),
               tracker.nextAnnounceAt === undefined || tracker.nextAnnounceAt === null
                 ? '—'
-                : new Date(tracker.nextAnnounceAt * 1_000).toLocaleTimeString(),
+                : new Date(tracker.nextAnnounceAt * 1_000).toLocaleTimeString(locale),
               tracker.message ?? '—',
             ])}
-            empty="No trackers or discovery sources"
+            empty={t("No trackers or discovery sources")}
           />
         </>
       )}
@@ -549,7 +548,7 @@ function TorrentDetailPanel({
         <>
           <form className="torrent-peer-form" onSubmit={(event) => void submitPeer(event)}>
             <label>
-              <span>Manual peer</span>
+              <span>{t("Manual peer")}</span>
               <input
                 value={peer}
                 onChange={(event) => setPeer(event.target.value)}
@@ -558,33 +557,34 @@ function TorrentDetailPanel({
               />
             </label>
             <button type="submit" disabled={peerSubmitDisabled}>
-              {peerPending ? 'Adding…' : 'Add peer'}
+              {peerPending ? t("Adding…") : t("Add peer")}
             </button>
           </form>
-          {pendingMetadata && <p role="status">Peers are saved for the next metadata attempt. For failed or stopped tasks, click Restart after adding a peer.</p>}
-          {peerError && <p className="torrent-peer-form__error" role="alert">{peerError}</p>}
-          <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty="No connected peers" />
+          {pendingMetadata && <p role="status">{t("Peers are saved for the next metadata attempt. For failed or stopped tasks, click Restart after adding a peer.")}</p>}
+          {peerError && <p className="torrent-peer-form__error" role="alert">{t(peerError)}</p>}
+          <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty={t("No connected peers")} />
           <DetailTable
             headers={['Observed', 'Source', 'Endpoint', 'Status', 'Message']}
             rows={torrent.peerDiagnostics.map((item) => [
-              new Date(item.observedAt * 1_000).toLocaleTimeString(),
-              item.source,
+              new Date(item.observedAt * 1_000).toLocaleTimeString(locale),
+              t(item.source),
               item.endpoint,
-              item.status,
+              t(item.status),
               item.message,
             ])}
-            empty="No recent peer connection attempts"
+            empty={t("No recent peer connection attempts")}
           />
         </>
       )}
-      {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty="Metadata is not available" />}
+      {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty={t("Metadata is not available")} />}
     </div>
   );
 }
 
 function DetailTable({ headers, rows, empty }: { headers: string[]; rows: string[][]; empty: string }) {
-  if (rows.length === 0) return <p className="torrent-detail-empty">{empty}</p>;
-  return <div className="torrent-detail-table-wrap"><table className="torrent-detail-table"><thead><tr>{headers.map((header) => <th key={header}>{header}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${row[0]}-${index}`}>{row.map((cell, cellIndex) => <td key={headers[cellIndex]}>{cell}</td>)}</tr>)}</tbody></table></div>;
+  const { t } = useI18n();
+  if (rows.length === 0) return <p className="torrent-detail-empty">{t(empty)}</p>;
+  return <div className="torrent-detail-table-wrap"><table className="torrent-detail-table"><thead><tr>{headers.map((header) => <th key={header}>{t(header)}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${row[0]}-${index}`}>{row.map((cell, cellIndex) => <td key={headers[cellIndex]}>{cell}</td>)}</tr>)}</tbody></table></div>;
 }
 
 function formatSourceType(sourceType: TorrentDetail['sourceType']): string {
@@ -611,6 +611,6 @@ function formatTrackerStatus(status: TorrentTracker['status']): string {
   return status.split('_').map((part) => part[0].toUpperCase() + part.slice(1)).join(' ');
 }
 
-function formatOptionalCount(value: number | null | undefined): string {
-  return value === undefined || value === null ? '—' : value.toLocaleString();
+function formatOptionalCount(value: number | null | undefined, locale: string): string {
+  return value === undefined || value === null ? '—' : value.toLocaleString(locale);
 }

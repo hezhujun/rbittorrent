@@ -1,4 +1,7 @@
+'use client';
+import { useI18n } from './language-provider';
 /* eslint-disable @next/next/no-html-link-for-pages -- Use document navigation for the production console; client routing can leave the previous page visible. */
+import { LanguageSelector } from './language-settings';
 import { BackendProvider } from './backend-provider';
 import { AuthGate } from './auth-gate';
 
@@ -17,18 +20,20 @@ const sections = [
 ] satisfies { id: ConsoleSection; href: string; label: string }[];
 
 export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
+  const { t } = useI18n();
   return (
     <main className="console-shell">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="rbittorrent home">
-          <span className="brand__mark">RB</span>
-          <span><strong>rbittorrent</strong><small>web console</small></span>
+        <a className="brand" href="/" aria-label={t("rbittorrent home")}>
+          <span className="brand__mark">{t("RB")}</span>
+          <span><strong>{t("rbittorrent")}</strong><small>{t("web console")}</small></span>
         </a>
-        <div className="topbar__protocol"><span>Service API</span><code>v1</code></div>
+        <LanguageSelector compact />
+        <div className="topbar__protocol"><span>{t("Service API")}</span><code>{t("v1")}</code></div>
       </header>
       <div className="console-grid">
-        <nav className="rail" aria-label="Console pages">
-          <p className="rail__label">Workspace</p>
+        <nav className="rail" aria-label={t("Console pages")}>
+          <p className="rail__label">{t("Workspace")}</p>
           {sections.map((section) => (
             <a
               key={section.id}
@@ -36,21 +41,21 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
               href={section.href}
               aria-current={active === section.id ? 'page' : undefined}
             >
-              {section.label}
+              {t(section.label)}
             </a>
           ))}
-          <div className="rail__footer"><span>Rust engine</span><code>Remote ready</code></div>
+          <div className="rail__footer"><span>{t("Rust engine")}</span><code>{t("Remote ready")}</code></div>
         </nav>
-        <section className="workspace" aria-label={label}>
+        <section className="workspace" aria-label={t(label)}>
           <BackendProvider><AuthGate>
-            <nav className="mobile-section-nav" aria-label="Mobile console pages">
+            <nav className="mobile-section-nav" aria-label={t("Mobile console pages")}>
               {sections.map((section) => (
                 <a
                   key={section.id}
                   href={section.href}
                   aria-current={active === section.id ? 'page' : undefined}
                 >
-                  {section.label}
+                  {t(section.label)}
                 </a>
               ))}
             </nav>

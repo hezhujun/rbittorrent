@@ -277,3 +277,16 @@ button,a { font:inherit; }
 .backend-add-form label { display: grid; gap: .3rem; }
 .backend-add-form input { min-width: 0; padding: .6rem; border: 1px solid #b8c4c1; border-radius: .4rem; }
 .backend-add-form p { margin: 0; font-size: .85rem; }
+
+.language-selector label { display:flex; align-items:center; flex-wrap:wrap; gap:10px; color:var(--muted); font-size:14px; }
+.language-selector select { min-height:38px; max-width:100%; padding:6px 28px 6px 10px; border:1px solid var(--line); border-radius:6px; background:var(--surface,#fff); color:var(--ink); font:inherit; }
+.language-selector select:focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+.language-selector small { display:block; max-width:320px; margin-top:6px; color:#b42318; }
+.language-selector--compact { margin-left:auto; margin-right:20px; }
+.language-settings { display:block; }
+.language-settings p { color:var(--muted); line-height:1.6; }
+@media(max-width:760px) {
+  .topbar { gap:12px; flex-wrap:wrap; padding-top:10px; padding-bottom:10px; }
+  .topbar__protocol { display:none; }
+  .language-selector--compact { margin-right:0; }
+}
