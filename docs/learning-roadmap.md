@@ -1,5 +1,11 @@
 # rbittorrent 学习路线与当前状态
 
+## FIN 容错（2026-09-25）
+
+- [x] Connected 异常 FIN 丢包保留连接，严格关闭转换不变；普通/环绕及后续 DATA/FIN 回归已补充。
+- [x] 143 项 uTP、完整 1713 passed / 9 ignored、严格 Clippy 通过。
+- [ ] 尚未提交/部署，见 [说明](utp-fin-tolerance-2026-09-25.md)。
+
 ## 连接日志审计（2026-09-25）
 
 - [x] 采集 Debian 当前保留的全部服务日志并按任务/会话分类，复现 Reject 导致部分片丢失。

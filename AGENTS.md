@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-25 FIN 容错：用户授权替代此前“所有 FIN 窗口错误直接退出”的处理。生产分发先检查 ID/扩展，仅 Connected 且无 FIN/EOF 时丢弃明显过旧 ACK（落后超过 3）、确认未发包的 ACK、Equal/Behind 或超出原窗口的 FIN；歧义序号、关闭中状态、RESET 保持原逻辑。整包丢弃不回 ACK、不交付 payload、不更新任何连接字段，合法 FIN 仍走严格转换。143 项 uTP、完整 1713 passed / 9 ignored、严格 Clippy 通过；尚未提交/部署，见 docs/utp-fin-tolerance-2026-09-25.md。
+
 2026-09-25 连接修复：Fast Reject 保留部分片/claim/库存，仅重排被拒请求，一秒退避，v1/hybrid/v2 生产循环定时唤醒；服务 Tracker 无 registry 也执行有界健康退避。生产 UDP Tracker 每次公告的 Connect/Announce 共用 socket，下一次新端口重新取 cookie。peer cache 按 hash 串行，DHT 快照按 endpoint 保留最新身份，补充错误与握手/FIN 诊断。完整 1711 passed / 9 ignored、严格 Clippy 通过；89d7677 已在 Debian 原生 1534 passed / 4 ignored 后部署，五任务/进度/手动暂停/认证保留，SHA d5609e87d7f56fb503bfa019b4d1dff5f34ade4a5c328483205b3677b2b5e5d9，见 docs/deployment-connection-repair-2026-09-25.md。一次授权公网探针只收到合法 FIN，历史异常集中于约十秒且 ACK=1，半开连接假设未证实，不放宽 FIN 校验。见 docs/connection-repair-2026-09-25.md。
 
 2026-09-25 连接审计（修复前快照）：Debian 保留约 31.6 小时日志，cd55061 有 360.84 MiB accepted/48 MiB committed。双工流复现 RejectRequest 删除带数据的计划且标记片不可用；服务 TrackerManager 未附加 registry，健康退避直接跳过。FIN 窗口错误集中在主要供数端点，根因未定，不放宽窗口。只读现场、临时诊断测试已移除，报告见 docs/connection-audit-2026-09-25.md。

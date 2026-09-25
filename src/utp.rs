@@ -713,6 +713,53 @@ impl UtpConnection {
         Ok(fin)
     }
 
+    // Packet-level tolerance belongs before the strict close transition. Never
+    // let an unrelated/stale FIN mutate ACK, flow control, timing or EOF state.
+    fn ignored_connected_fin(&self, fin: &UtpPacket) -> Result<Option<&'static str>, UtpError> {
+        if fin.header.packet_type != UtpPacketType::Fin {
+            return Err("uTP close requires an ST_FIN packet".into());
+        }
+        if fin.header.connection_id != self.receive_connection_id {
+            return Err("uTP FIN packet has wrong connection ID".into());
+        }
+        fin.validate_extensions()?;
+        if self.phase != UtpConnectionPhase::Connected
+            || self.in_flight_fin.is_some()
+            || self.eof_pkt.is_some()
+        {
+            return Ok(None);
+        }
+        let seq = compare_utp_sequence(self.ack_nr, fin.header.seq_nr);
+        let ack = compare_utp_sequence(self.last_cumulative_data_ack_nr, fin.header.ack_nr);
+        if seq == UtpSequenceRelation::Ambiguous || ack == UtpSequenceRelation::Ambiguous {
+            return Ok(None);
+        }
+        // Keep the three duplicate-ACK tolerance used by libtorrent. A future
+        // ACK is only known invalid relative to the last packet actually sent.
+        if ack == UtpSequenceRelation::Behind
+            && self
+                .last_cumulative_data_ack_nr
+                .wrapping_sub(fin.header.ack_nr)
+                > 3
+        {
+            return Ok(Some("stale_ack"));
+        }
+        if matches!(
+            compare_utp_sequence(self.next_seq_nr.wrapping_sub(1), fin.header.ack_nr),
+            UtpSequenceRelation::Ahead(_)
+        ) {
+            return Ok(Some("unsent_ack"));
+        }
+        if matches!(
+            seq,
+            UtpSequenceRelation::Equal | UtpSequenceRelation::Behind
+        ) || matches!(seq, UtpSequenceRelation::Ahead(distance) if distance > 1025)
+        {
+            return Ok(Some("outside_receive_window"));
+        }
+        Ok(None)
+    }
+
     pub fn accept_fin_and_build_ack(
         &mut self,
         fin: &UtpPacket,
@@ -3067,6 +3114,13 @@ async fn process_session_packet(
                 ack_relation = ?compare_utp_sequence(session.connection.last_cumulative_data_ack_nr, packet.header.ack_nr),
                 phase = ?session.connection.phase, packet_timestamp = packet.header.timestamp_microseconds,
                 fin_payload_bytes = packet.payload.len(), "uTP FIN received before validation");
+            if let Some(reason) = session.connection.ignored_connected_fin(&packet)? {
+                tracing::debug!(peer = %session.remote, reason,
+                    connection_id = packet.header.connection_id,
+                    fin_seq = packet.header.seq_nr, fin_ack = packet.header.ack_nr,
+                    "uTP FIN ignored without changing connection state");
+                return Ok(UtpSessionReceive::Pending);
+            }
             let duplicate_fin = session.connection.eof_pkt == Some(packet.header.seq_nr);
             let acknowledgement = session.connection.accept_fin_and_build_ack(
                 &packet,
@@ -10301,6 +10355,148 @@ mod tests {
         server_listener.await.unwrap();
     }
 
+    fn tolerant_fin_fixture(wrapped: bool) -> (UtpConnection, UtpPacket) {
+        let (mut c, syn) = UtpConnection::initiate(7, 0, 4096);
+        let (_, state) = UtpConnection::accept_syn(&syn, 40, 10, 0, 4096).unwrap();
+        c.complete_initiator_handshake(&state).unwrap();
+        c.last_cumulative_data_ack_nr = if wrapped { 1 } else { 100 };
+        c.next_seq_nr = c.last_cumulative_data_ack_nr.wrapping_add(1);
+        c.ack_nr = if wrapped { 65530 } else { 40 };
+        let fin = UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::Fin,
+                seq_nr: c.ack_nr.wrapping_add(1),
+                ack_nr: c.last_cumulative_data_ack_nr,
+                ..state.header
+            },
+            extensions: Vec::new(),
+            payload: vec![99],
+        };
+        (c, fin)
+    }
+
+    #[test]
+    fn bep29_fin_tolerance_preserves_validation_and_close_boundaries() {
+        for wrapped in [false, true] {
+            let (c, fin) = tolerant_fin_fixture(wrapped);
+            for distance in [1, 2, 1025] {
+                let mut p = fin.clone();
+                p.header.seq_nr = c.ack_nr.wrapping_add(distance);
+                assert_eq!(c.ignored_connected_fin(&p).unwrap(), None);
+            }
+            for distance in [1, 3] {
+                let mut p = fin.clone();
+                p.header.ack_nr = c.last_cumulative_data_ack_nr.wrapping_sub(distance);
+                assert_eq!(c.ignored_connected_fin(&p).unwrap(), None);
+            }
+            let mut stale = fin.clone();
+            stale.header.ack_nr = c.last_cumulative_data_ack_nr.wrapping_sub(4);
+            assert_eq!(c.ignored_connected_fin(&stale).unwrap(), Some("stale_ack"));
+            for phase in [
+                UtpConnectionPhase::FinSent,
+                UtpConnectionPhase::FinReceived,
+                UtpConnectionPhase::Closing,
+                UtpConnectionPhase::Closed,
+            ] {
+                let mut closing = c.clone();
+                closing.phase = phase;
+                assert_eq!(closing.ignored_connected_fin(&stale).unwrap(), None);
+            }
+            for field in [0, 1] {
+                let mut p = fin.clone();
+                if field == 0 {
+                    p.header.seq_nr = c.ack_nr.wrapping_add(32768);
+                } else {
+                    p.header.ack_nr = c.last_cumulative_data_ack_nr.wrapping_add(32768);
+                }
+                assert_eq!(c.ignored_connected_fin(&p).unwrap(), None);
+            }
+            let mut invalid = stale.clone();
+            invalid.header.connection_id ^= 1;
+            assert!(c.ignored_connected_fin(&invalid).is_err());
+            invalid = stale.clone();
+            invalid.extensions = vec![UtpExtension::SelectiveAck(vec![1])];
+            assert!(c.ignored_connected_fin(&invalid).is_err());
+            invalid = stale;
+            invalid.header.packet_type = UtpPacketType::Reset;
+            assert!(c.ignored_connected_fin(&invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn bep29_fin_tolerance_keeps_session_alive_and_delivers_data_then_valid_fin() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for wrapped in [false, true] {
+            for in_flight in [false, true] {
+                let (mut connection, template) = tolerant_fin_fixture(wrapped);
+                if in_flight {
+                    connection.send_data(vec![8], 20, 0, 4096).unwrap();
+                }
+                let before = connection.clone();
+                let (_sender, receiver) = mpsc::channel(1);
+                let mut session = UtpRegisteredSession {
+                    connection,
+                    remote: peer.local_addr().unwrap(),
+                    key: UtpRouteKey {
+                        remote: peer.local_addr().unwrap(),
+                        connection_id: 7,
+                    },
+                    packets: test_packet_receiver(receiver),
+                    pending_receives: VecDeque::new(),
+                    stream_buffered_bytes: None,
+                    route_cleanup: None,
+                };
+                for case in 0..5 {
+                    let mut p = template.clone();
+                    match case {
+                        0 => p.header.ack_nr = before.last_cumulative_data_ack_nr.wrapping_sub(4),
+                        1 => p.header.ack_nr = before.next_seq_nr,
+                        2 => p.header.seq_nr = before.ack_nr.wrapping_add(1026),
+                        3 => p.header.seq_nr = before.ack_nr,
+                        _ => p.header.seq_nr = before.ack_nr.wrapping_sub(1),
+                    }
+                    p.header.wnd_size = 0;
+                    assert_eq!(
+                        process_session_packet(&socket, &mut session, p, 100, 77, 4096)
+                            .await
+                            .unwrap(),
+                        UtpSessionReceive::Pending
+                    );
+                    assert_eq!(session.connection, before);
+                    assert!(session.pending_receives.is_empty());
+                }
+                let mut bytes = [0; 128];
+                assert_eq!(
+                    peer.try_recv_from(&mut bytes).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                let mut data = template.clone();
+                data.header.packet_type = UtpPacketType::Data;
+                data.header.ack_nr = before.next_seq_nr.wrapping_sub(1);
+                data.payload = vec![1, 2, 3];
+                assert_eq!(
+                    process_session_packet(&socket, &mut session, data, 120, 0, 4096)
+                        .await
+                        .unwrap(),
+                    UtpSessionReceive::Data(vec![vec![1, 2, 3]])
+                );
+                let mut valid = template.clone();
+                valid.header.seq_nr = session.connection.ack_nr.wrapping_add(1);
+                valid.header.ack_nr = before.next_seq_nr.wrapping_sub(1);
+                valid.payload.clear();
+                assert_eq!(
+                    process_session_packet(&socket, &mut session, valid, 130, 0, 4096)
+                        .await
+                        .unwrap(),
+                    UtpSessionReceive::Eof
+                );
+                // Drain DATA/FIN acknowledgements before the next independent session.
+                while peer.try_recv_from(&mut bytes).is_ok() {}
+            }
+        }
+    }
+
     #[tokio::test]
     async fn bep29_fin_failure_reports_sequence_context_without_changing_state() {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -10324,7 +10520,7 @@ mod tests {
         let fin = UtpPacket {
             header: UtpHeader {
                 packet_type: UtpPacketType::Fin,
-                seq_nr: 39,
+                seq_nr: 39_u16.wrapping_add(32768),
                 ..state.header
             },
             extensions: Vec::new(),
@@ -10335,7 +10531,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("FIN packet is outside"));
-        assert!(error.contains("fin_seq=39"));
+        assert!(error.contains("fin_seq=32807"));
         assert!(error.contains("receive_ack=39"));
         assert!(error.contains("connection_id=7"));
         assert!(error.contains("phase=Connected"));
