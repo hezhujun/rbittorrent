@@ -739,7 +739,7 @@ pub struct TrackerManager<C = ReqwestTrackerHttpClient> {
     udp_clients: AsyncMutex<HashMap<String, Arc<AsyncMutex<DefaultUdpTrackerClient>>>>,
     source_bound_udp_clients: AsyncMutex<SourceBoundUdpTrackerClients>,
     successful_tracker_registry: std::sync::OnceLock<Arc<TrackerRegistry>>,
-    runtime_retry_after: AsyncMutex<HashMap<String, u64>>,
+    runtime_retry_after: AsyncMutex<HashMap<String, (u32, tokio::time::Instant)>>,
     local_tracker_discovery: AtomicBool,
     local_tracker_resolver: std::sync::OnceLock<HickoryLocalTrackerResolver>,
     local_trackers: AsyncMutex<Vec<String>>,
@@ -919,20 +919,20 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
     }
 
     async fn tracker_is_retryable(&self, tracker: &str) -> bool {
-        let Some(registry) = self.successful_tracker_registry.get() else {
-            return true;
-        };
         let now = unix_time_now();
         if self
             .runtime_retry_after
             .lock()
             .await
             .get(tracker)
-            .is_some_and(|retry_after| *retry_after > now)
+            .is_some_and(|(_, retry_after)| *retry_after > tokio::time::Instant::now())
         {
             tracing::debug!(tracker = %redact_tracker_url(tracker), "tracker is in runtime health backoff");
             return false;
         }
+        let Some(registry) = self.successful_tracker_registry.get() else {
+            return true;
+        };
         match registry.retry_after(tracker).await {
             Ok(Some(retry_after)) if retry_after > now => {
                 tracing::debug!(tracker = %redact_tracker_url(tracker), retry_after, "tracker is in health backoff");
@@ -947,21 +947,33 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
     }
 
     async fn record_failed_tracker(&self, tracker: &str) {
-        let Some(registry) = self.successful_tracker_registry.get() else {
-            return;
-        };
         let now = unix_time_now();
-        let retry_after = match registry.record_failure(tracker, now).await {
-            Ok(retry_after) => retry_after,
-            Err(error) => {
-                tracing::warn!(tracker = %redact_tracker_url(tracker), %error, "tracker failure could not be persisted");
-                now.saturating_add(60)
+        // Service managers do not need a disk registry to enforce endpoint health.
+        // Keep the in-memory history bounded, including URLs that never succeeded.
+        {
+            let mut health = self.runtime_retry_after.lock().await;
+            if !health.contains_key(tracker)
+                && health.len() >= 4096
+                && let Some(oldest) = health
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(url, _)| url.clone())
+            {
+                health.remove(&oldest);
             }
-        };
-        self.runtime_retry_after
-            .lock()
-            .await
-            .insert(tracker.to_owned(), retry_after);
+            let failures = health
+                .get(tracker)
+                .map_or(1, |(count, _)| count.saturating_add(1));
+            let delay = crate::tracker::registry::retry_delay(failures);
+            let until = tokio::time::Instant::now() + Duration::from_secs(delay);
+            health.insert(tracker.to_owned(), (failures, until));
+            tracing::debug!(tracker = %redact_tracker_url(tracker), failures, retry_after_seconds = delay, "tracker runtime health backoff updated");
+        }
+        if let Some(registry) = self.successful_tracker_registry.get()
+            && let Err(error) = registry.record_failure(tracker, now).await
+        {
+            tracing::warn!(tracker = %redact_tracker_url(tracker), %error, "tracker failure could not be persisted; runtime backoff retained");
+        }
     }
 
     pub async fn udp_client_for_tracker(
@@ -1613,6 +1625,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         }
     }
 
+    #[tracing::instrument(skip_all, fields(wire_info_hash = %hex::encode(request.info_hash)))]
     async fn request_tiers_inner(
         &self,
         tiers: &mut [Vec<String>],
@@ -1916,6 +1929,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             .into())
     }
 
+    #[tracing::instrument(skip_all, fields(wire_info_hash = %hex::encode(request.info_hash)))]
     async fn request_magnet_tracker_candidate(
         &self,
         candidate: MagnetTrackerCandidate,
@@ -2072,6 +2086,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         response
     }
 
+    #[tracing::instrument(skip_all, fields(wire_info_hash = %hex::encode(request.info_hash)))]
     async fn request_event_to_started_trackers(
         &self,
         tiers: &mut [Vec<String>],
@@ -4523,6 +4538,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_tracker_failures_back_off_without_a_registry() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = TrackerManager::with_client(FailingTrackerHttpClient {
+            calls: calls.clone(),
+        });
+        let tracker = "https://tracker.example/announce".to_owned();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        for _ in 0..2 {
+            assert!(
+                manager
+                    .request_tiers(&mut [vec![tracker.clone()]], &request, &mut HashSet::new())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let first = manager.runtime_retry_after.lock().await[&tracker];
+        manager.record_failed_tracker(&tracker).await;
+        let second = manager.runtime_retry_after.lock().await[&tracker];
+        assert_eq!((first.0, second.0), (1, 2));
+        assert!(second.1 >= first.1 + Duration::from_secs(60));
+        manager.record_successful_tracker(&tracker).await;
+        assert!(manager.tracker_is_retryable(&tracker).await);
+        assert!(manager.runtime_retry_after.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn unverified_static_tracker_failure_enters_runtime_backoff_without_becoming_saved() {
         let directory = tempfile::tempdir().unwrap();
         let registry = Arc::new(TrackerRegistry::new(directory.path().join("trackers.json")));
@@ -5367,18 +5418,19 @@ mod tests {
         let mock_shutdown = shutdown_sender.clone();
         let mock_udp_tracker = tokio::spawn(async move {
             let mut packet = [0_u8; 98];
-            let (_, connect_client) = udp_tracker.recv_from(&mut packet).await.unwrap();
-            let mut connect_response = [0_u8; 16];
-            connect_response[4..8].copy_from_slice(&packet[12..16]);
-            connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
-            udp_tracker
-                .send_to(&connect_response, connect_client)
-                .await
-                .unwrap();
-
             for expected_event in [2_u32, 1, 3] {
+                let (_, connect_client) = udp_tracker.recv_from(&mut packet).await.unwrap();
+                let mut connect_response = [0_u8; 16];
+                connect_response[4..8].copy_from_slice(&packet[12..16]);
+                connect_response[8..16].copy_from_slice(&7_u64.to_be_bytes());
+                udp_tracker
+                    .send_to(&connect_response, connect_client)
+                    .await
+                    .unwrap();
+
                 let (length, client) = udp_tracker.recv_from(&mut packet).await.unwrap();
                 assert_eq!(length, 98);
+                assert_eq!(client, connect_client);
                 assert_eq!(&packet[80..84], &expected_event.to_be_bytes());
                 if expected_event != 2 {
                     assert_eq!(&packet[56..64], &5_u64.to_be_bytes());
@@ -5901,7 +5953,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn periodic_announce_transport_failure_retries_and_later_recovers() {
         let urls = Arc::new(Mutex::new(Vec::new()));
         let manager = TrackerManager::with_client(TieredTrackerHttpClient {
@@ -5930,11 +5982,18 @@ mod tests {
         });
         let durations = Arc::new(Mutex::new(Vec::new()));
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
-        let sleeper = StoppingTrackerSleeper {
+        struct AdvancingSleeper(StoppingTrackerSleeper);
+        impl TrackerSleeper for AdvancingSleeper {
+            async fn sleep(&self, duration: Duration) {
+                tokio::time::sleep(duration).await;
+                self.0.sleep(duration).await;
+            }
+        }
+        let sleeper = AdvancingSleeper(StoppingTrackerSleeper {
             durations: Arc::clone(&durations),
-            stop_after: 3,
+            stop_after: 8,
             shutdown: shutdown_sender,
-        };
+        });
 
         let latest = manager
             .run_periodic_announces(
@@ -5958,11 +6017,11 @@ mod tests {
 
         assert_eq!(
             *durations.lock().unwrap(),
-            vec![
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-                Duration::from_secs(20),
+            [
+                vec![Duration::from_secs(10); 7],
+                vec![Duration::from_secs(20)]
             ]
+            .concat()
         );
         let urls = urls.lock().unwrap();
         assert_eq!(urls.len(), 3);

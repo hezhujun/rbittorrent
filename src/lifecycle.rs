@@ -2,6 +2,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
@@ -755,6 +756,7 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
+#[tracing::instrument(skip_all, fields(wire_info_hash = %hex::encode(info_hash)))]
 async fn connect_tracker_peers(
     file_manager: std::sync::Arc<RuntimeDataManager>,
     connector: OutboundPeerConnector,
@@ -882,6 +884,7 @@ async fn connect_tracker_peers(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, fields(wire_info_hash = %hex::encode(info_hash)))]
 async fn connect_peer_batches(
     file_manager: std::sync::Arc<RuntimeDataManager>,
     connector: OutboundPeerConnector,
@@ -1363,6 +1366,7 @@ fn spawn_outbound_connect(
     let tracker_generation = private_tracker_scope
         .as_ref()
         .map(|scope| scope.borrow().generation);
+    let span = tracing::debug_span!("peer_connect", wire_info_hash = %hex::encode(info_hash), peer_ip = %peer.ip, peer_port = peer.port);
     tasks.spawn(async move {
         if *shutdown.borrow() {
             return (peer, Ok(None));
@@ -1488,7 +1492,7 @@ fn spawn_outbound_connect(
             }
             Err(error) => (peer, Err(error)),
         }
-    })
+    }.instrument(span))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4231,7 +4235,7 @@ mod tests {
         assert_eq!(urls.lock().unwrap().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tracker_replenishment_retries_after_temporary_tracker_failure() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let manager = TrackerManager::with_client(FailOnceTrackerClient {
@@ -4260,14 +4264,14 @@ mod tests {
             Vec::new(),
             active_receiver,
             2,
-            Duration::from_millis(5),
+            Duration::from_secs(30),
             batch_sender,
             None,
             shutdown_receiver,
         );
         let driver = async {
             assert_eq!(
-                tokio::time::timeout(Duration::from_millis(100), batch_receiver.recv())
+                tokio::time::timeout(Duration::from_secs(125), batch_receiver.recv())
                     .await
                     .unwrap(),
                 Some(Vec::new())

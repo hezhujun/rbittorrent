@@ -1740,28 +1740,14 @@ fn spawn_dht_runtime_with_sockets(
                     now_seconds,
                     response,
                 } => {
-                    let snapshot = routing_table
-                        .good_nodes(now_seconds)
-                        .into_iter()
-                        .map(|node| RoutingNodeSnapshot {
-                            id: node.id,
-                            address: node.address,
-                        })
-                        .collect();
+                    let snapshot = unique_routing_snapshot(&routing_table, now_seconds);
                     let _ = response.send(snapshot);
                 }
                 RuntimeRequest::RoutingSnapshot6 {
                     now_seconds,
                     response,
                 } => {
-                    let snapshot = routing_table6
-                        .good_nodes(now_seconds)
-                        .into_iter()
-                        .map(|node| RoutingNodeSnapshot6 {
-                            id: node.id,
-                            address: node.address,
-                        })
-                        .collect();
+                    let snapshot = unique_routing_snapshot6(&routing_table6, now_seconds);
                     let _ = response.send(snapshot);
                 }
                     }
@@ -2244,6 +2230,38 @@ fn spawn_dht_runtime_with_sockets(
     (handle, task)
 }
 
+fn unique_routing_snapshot(table: &RoutingTable, now: u64) -> Vec<RoutingNodeSnapshot> {
+    let mut nodes = table.good_nodes(now);
+    // A verified endpoint may rotate node IDs while the older ID is still good.
+    // Persist only the most recently responding identity for each endpoint.
+    nodes.sort_by_key(|node| (std::cmp::Reverse(node.last_responded_at), node.id));
+    let mut addresses = std::collections::HashSet::new();
+    nodes
+        .into_iter()
+        .filter(|node| addresses.insert(node.address))
+        .map(|node| RoutingNodeSnapshot {
+            id: node.id,
+            address: node.address,
+        })
+        .collect()
+}
+
+fn unique_routing_snapshot6(table: &RoutingTable6, now: u64) -> Vec<RoutingNodeSnapshot6> {
+    let mut nodes = table.good_nodes(now);
+    // A verified endpoint may rotate node IDs while the older ID is still good.
+    // Persist only the most recently responding identity for each endpoint.
+    nodes.sort_by_key(|node| (std::cmp::Reverse(node.last_responded_at), node.id));
+    let mut addresses = std::collections::HashSet::new();
+    nodes
+        .into_iter()
+        .filter(|node| addresses.insert(node.address))
+        .map(|node| RoutingNodeSnapshot6 {
+            id: node.id,
+            address: node.address,
+        })
+        .collect()
+}
+
 struct IncomingQueryContext<'a> {
     routing_table: &'a mut RoutingTable,
     peer_store: &'a mut PeerStore,
@@ -2475,6 +2493,34 @@ fn unix_time_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routing_cache_snapshot_keeps_latest_identity_per_endpoint() {
+        let address = "192.0.2.1:6881".parse().unwrap();
+        let mut table = super::RoutingTable::new([0; 20]);
+        table.record_response_from([1; 20], address, 10);
+        table.record_response_from([2; 20], address, 11);
+        assert_eq!(table.good_nodes(11).len(), 2);
+        assert_eq!(
+            super::unique_routing_snapshot(&table, 11),
+            vec![super::RoutingNodeSnapshot {
+                id: [2; 20],
+                address
+            }]
+        );
+        let address = "[2001:db8::1]:6881".parse().unwrap();
+        let mut table = super::RoutingTable6::new([0; 20]);
+        table.record_response_from([1; 20], address, 10);
+        table.record_response_from([2; 20], address, 11);
+        assert_eq!(table.good_nodes(11).len(), 2);
+        assert_eq!(
+            super::unique_routing_snapshot6(&table, 11),
+            vec![super::RoutingNodeSnapshot6 {
+                id: [2; 20],
+                address
+            }]
+        );
+    }
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use super::*;

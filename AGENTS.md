@@ -1,5 +1,9 @@
 # rbittorrent 协作指南
 
+2026-09-25 连接修复：Fast Reject 保留部分片/claim/库存，仅重排被拒请求，一秒退避，v1/hybrid/v2 生产循环定时唤醒；服务 Tracker 无 registry 也执行有界健康退避。生产 UDP Tracker 每次公告的 Connect/Announce 共用 socket，下一次新端口重新取 cookie。peer cache 按 hash 串行，DHT 快照按 endpoint 保留最新身份，补充错误与握手/FIN 诊断。完整 1711 passed / 9 ignored、严格 Clippy 通过；尚未部署。一次授权公网探针只收到合法 FIN，历史异常集中于约十秒且 ACK=1，半开连接假设未证实，不放宽 FIN 校验。见 docs/connection-repair-2026-09-25.md。
+
+2026-09-25 连接审计（修复前快照）：Debian 保留约 31.6 小时日志，cd55061 有 360.84 MiB accepted/48 MiB committed。双工流复现 RejectRequest 删除带数据的计划且标记片不可用；服务 TrackerManager 未附加 registry，健康退避直接跳过。FIN 窗口错误集中在主要供数端点，根因未定，不放宽窗口。只读现场、临时诊断测试已移除，报告见 docs/connection-audit-2026-09-25.md。
+
 2026-09-25 Web 多语言：支持 English/简体中文，顶部与设置页共用语言选择器，登录前可切换；localStorage 独立保存浏览器语言，跨标签同步，不重置后台/认证/表单/详情。任务、发现、设置、常见提示及时间/ETA 本地化，用户文件名/URL/未知服务诊断保留原文。默认英文，SSR 使用稳定英文快照再应用已保存语言；存储失败明确提示。145 项 Web 测试、lint/typecheck/build 与生产接口回归通过，浏览器验证登录、切换、刷新、导航及跨标签同步；已部署 Debian Web，API PID 不变，页面/健康/401 验证通过；远端浏览器超时，点击验收未完成，见 docs/web-i18n-2026-09-25.md。
 2026-09-24 上传链路对齐：生产入站/出站共用 uTP actor，v1/hybrid 已继承双向读写、固定重传截止时间及 ACK/FIN/RESET 修复；纯 v2 原主循环仅入队 Request、不发送 Piece，现补齐边下载边上传与超级做种。两种布局共用上传准入、Fast/超级做种限制、有界 write_wire 和成功后记账；v2 按 piece_location 读取最多 16 KiB 已验证 block，拒绝越界、短读及父目录/叶子 symlink。文件快照锁内读取、磁盘/网络锁外、增量短锁合并。普通 v2 完成退出策略及 metadata/hash-tree 供应范围不变。224 项 peer session（1 ignored）、141 项 uTP、6 项 stream soak 与严格 Clippy 通过；真实 uTP v1/v2 各 128 KiB 背压上传通过。尚未部署，详见 docs/utp-upload-alignment-2026-09-24.md。
 

@@ -442,7 +442,7 @@ pub struct PeerSession<S> {
     snub_tracker: PeerSnubTracker,
     accepted_piece_block: bool,
     last_download_progress_at: tokio::time::Instant,
-    rejected_piece: Option<u32>,
+    rejected_retry_at: Option<tokio::time::Instant>,
     local_allowed_fast: HashSet<u32>,
     remote_allowed_fast: HashSet<u32>,
     outstanding_fast_requests: HashSet<(u32, u32, u32)>,
@@ -450,7 +450,6 @@ pub struct PeerSession<S> {
     sent_download_requests: std::collections::BTreeMap<(u32, u32, u32), tokio::time::Instant>,
     remote_request_limit: usize,
     request_window: crate::peer::request_window::DownloadRequestWindow,
-    cancel_rejected_download: bool,
     super_seed_piece: Option<u32>,
     super_seed_enabled: bool,
     suggested_pieces: VecDeque<u32>,
@@ -1431,7 +1430,7 @@ where
             snub_tracker: PeerSnubTracker::new(PEER_SNUB_TIMEOUT),
             accepted_piece_block: false,
             last_download_progress_at: tokio::time::Instant::now(),
-            rejected_piece: None,
+            rejected_retry_at: None,
             local_allowed_fast: HashSet::new(),
             remote_allowed_fast: HashSet::new(),
             outstanding_fast_requests: HashSet::new(),
@@ -1439,7 +1438,6 @@ where
             sent_download_requests: std::collections::BTreeMap::new(),
             remote_request_limit: 128,
             request_window: Default::default(),
-            cancel_rejected_download: false,
             super_seed_piece: None,
             super_seed_enabled: false,
             suggested_pieces: VecDeque::new(),
@@ -2406,37 +2404,29 @@ where
             begin,
             length,
         } = &message
+            && was_requested
         {
-            let matches_active = self
+            // Reject applies to this request, not the peer's inventory or the
+            // already received blocks. Keep the plan and its claim for resumption.
+            let pending = self
                 .active_download
                 .iter()
                 .chain(self.prefetched_download.iter())
-                .any(|plan| {
-                    plan.piece_index == *piece_index
-                        && plan.pending_requests().iter().any(|request| {
-                            matches!(
-                                request,
-                                PeerMessage::Request {
-                                    piece_index: request_piece,
-                                    begin: request_begin,
-                                    length: request_length,
-                                } if request_piece == piece_index
-                                    && request_begin == begin
-                                    && request_length == length
-                            )
-                        })
-                });
-            if !self.fast_extension_enabled && !matches_active {
-                return Err("peer rejected a request that was not outstanding".into());
-            }
-            if matches_active {
-                self.cancel_rejected_download = true;
-                self.remove_download_plan(*piece_index);
-                self.rejected_piece = Some(*piece_index);
-                self.peer_piece_availability
-                    .as_mut()
-                    .ok_or("peer piece availability is not configured")?
-                    .mark_piece_unusable(*piece_index)?;
+                .any(|plan| plan.piece_index == *piece_index);
+            if pending {
+                self.queued_download_requests
+                    .push_back(PeerMessage::Request {
+                        piece_index: *piece_index,
+                        begin: *begin,
+                        length: *length,
+                    });
+                self.rejected_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                tracing::debug!(
+                    piece_index,
+                    begin,
+                    length,
+                    "peer rejected block; retained partial piece and delayed retry"
+                );
             }
         }
         if !matches!(
@@ -2653,11 +2643,11 @@ where
     }
 
     async fn fill_download_request_window(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.cancel_rejected_download {
-            if let Some(index) = self.rejected_piece {
-                self.cancel_piece_requests(index).await?;
+        if let Some(retry_at) = self.rejected_retry_at {
+            if tokio::time::Instant::now() < retry_at {
+                return Ok(());
             }
-            self.cancel_rejected_download = false;
+            self.rejected_retry_at = None;
         }
         if self.active_download.is_none() && self.prefetched_download.is_none() {
             return Ok(());
@@ -3706,10 +3696,6 @@ where
         auto_choking: bool,
     ) -> Result<(bool, bool), Box<dyn Error>> {
         self.fill_download_request_window().await?;
-        if let Some(piece_index) = self.rejected_piece.take() {
-            self.held_claims.remove(&piece_index);
-            claims.release(usize::try_from(piece_index)?)?;
-        }
         if self
             .completed_piece
             .as_ref()
@@ -3954,6 +3940,10 @@ where
                     self.apply_super_seed_assignment(assignment).await?;
                     continue;
                 }
+                _ = tokio::time::sleep_until(self.rejected_retry_at.unwrap_or_else(tokio::time::Instant::now)), if self.rejected_retry_at.is_some() => {
+                    self.fill_download_request_window().await?;
+                    continue;
+                }
                 _ = snub_interval.tick() => {
                     let mut shared = shared.lock().await;
                     if self.download_stalled_at(shared.file_manager.left, tokio::time::Instant::now()) {
@@ -4141,13 +4131,6 @@ where
             let completed_index = self.persist_shared_piece(shared).await?;
             let (downloaded, checkpoint) = {
                 let mut shared = shared.lock().await;
-                if let Some(piece_index) = self.rejected_piece.take() {
-                    self.held_claims.remove(&piece_index);
-                    shared
-                        .claims
-                        .release(usize::try_from(piece_index).map_err(|error| error.to_string())?)
-                        .map_err(|error| error.to_string())?;
-                }
                 if matches!(
                     message,
                     PeerMessage::Interested | PeerMessage::NotInterested
@@ -4370,6 +4353,10 @@ where
                             .map_err(|error| error.to_string())?;
                         continue;
                     }
+                    _ = tokio::time::sleep_until(self.rejected_retry_at.unwrap_or_else(tokio::time::Instant::now)), if self.rejected_retry_at.is_some() => {
+                        self.fill_download_request_window().await.map_err(|error| error.to_string())?;
+                        continue;
+                    }
                     _ = snub_interval.tick() => {
                         let mut shared = shared.lock().await;
                         if self.tracker_generation.is_some_and(|generation| generation != shared.tracker_generation) {
@@ -4496,15 +4483,6 @@ where
                 let downloaded_piece_index = self.persist_shared_v2_piece(shared).await.map_err(|error| error.to_string())?;
                 let (downloaded_piece_index, checkpoint, torrent_completed, super_seed) = {
                     let mut shared = shared.lock().await;
-                    if let Some(piece_index) = self.rejected_piece.take() {
-            self.held_claims.remove(&piece_index);
-                        shared
-                            .claims
-                            .release(
-                                usize::try_from(piece_index).map_err(|error| error.to_string())?,
-                            )
-                            .map_err(|error| error.to_string())?;
-                    }
                     if matches!(
                         message,
                         PeerMessage::Interested | PeerMessage::NotInterested
@@ -14246,8 +14224,236 @@ mod tests {
         );
     }
 
+    async fn assert_reject_retry_in_shared_loop(v2: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let data = vec![7u8; 32768];
+        let mut file = upload_file_item(directory.path(), false);
+        file.metainfo.info.piece_length = 32768;
+        file.metainfo.info.pieces = vec![Sha1::digest(&data).into()];
+        file.metainfo.info.file_info = MetainfoFile::File(MetainfoFileInfo::new(32768));
+        file.total_size = 32768;
+        file.left = 32768;
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "reject-v2".into(),
+                piece_length: 32768,
+                files: vec![MetainfoV2File {
+                    path: vec!["data.bin".into()],
+                    length: 32768,
+                    pieces_root: calculate_v2_file_root(&data),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        let plan = if v2 {
+            PieceDownloadPlan::from_v2_metainfo(&metainfo, 0).unwrap()
+        } else {
+            PieceDownloadPlan::from_metainfo(&file.metainfo.info, 0).unwrap()
+        };
+        let (stream, mut remote) = tokio::io::duplex(65536);
+        let mut session = PeerSession::new(
+            stream,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            65536,
+            Duration::from_secs(60),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveAll.write_to(&mut remote).await.unwrap();
+        session.receive_next().await.unwrap();
+        session.start_piece_download(plan).await.unwrap();
+        let _first = PeerMessage::read_from(&mut remote, 65536).await.unwrap();
+        let second = PeerMessage::read_from(&mut remote, 65536).await.unwrap();
+        PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: data[..16384].to_vec(),
+        }
+        .write_to(&mut remote)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::RejectRequest {
+            piece_index: 0,
+            begin: 16384,
+            length: 16384,
+        }
+        .write_to(&mut remote)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let peer = async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                let message = PeerMessage::read_from(&mut remote, 65536).await.unwrap();
+                if matches!(message, PeerMessage::Request { .. }) {
+                    assert_eq!(message, second);
+                    assert!(started.elapsed() >= Duration::from_secs(1));
+                    break;
+                }
+            }
+            // Stop without further payload must cache the retained first block.
+            stop.send_replace(true);
+        };
+        if v2 {
+            let v2_file = V2FileItem::new(metainfo, [7; 32], directory.path().to_owned()).unwrap();
+            let shared =
+                tokio::sync::Mutex::new(SharedV2DownloadState::new(V2FileManager::new(v2_file)));
+            let runner = session.run_with_shared_v2_state(&shared, shutdown, 0);
+            let (result, ()) = tokio::join!(runner, peer);
+            result.unwrap();
+            assert_eq!(
+                shared.lock().await.partial_downloads.pieces[&0].received_bytes(),
+                16384
+            );
+        } else {
+            let shared = tokio::sync::Mutex::new(SharedDownloadState::new(file));
+            let runner = session.run_with_shared_state(&shared, None, shutdown);
+            let (result, ()) = tokio::join!(runner, peer);
+            result.unwrap();
+            assert_eq!(
+                shared.lock().await.partial_downloads.pieces[&0].received_bytes(),
+                16384
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_v1_reject_retry_wakes_without_new_peer_messages() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            assert_reject_retry_in_shared_loop(false),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_v2_reject_retry_wakes_without_new_peer_messages() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            assert_reject_retry_in_shared_loop(true),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_reject_preserves_partial_and_resumes_only_missing_block() {
+        let payload = vec![7u8; 32768];
+        let info = MetainfoContent {
+            name: "probe.bin".to_owned(),
+            piece_length: 32768,
+            pieces: vec![Sha1::digest(&payload).into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(32768)),
+        };
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let mut session = PeerSession::new(
+            client,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            65536,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        session.configure_piece_availability(1).unwrap();
+        PeerMessage::HaveAll.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        session
+            .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+            .await
+            .unwrap();
+        let first = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+        let second = PeerMessage::read_from(&mut peer, 65536).await.unwrap();
+        let PeerMessage::Request {
+            piece_index,
+            begin,
+            length,
+        } = first
+        else {
+            panic!("request expected")
+        };
+        PeerMessage::Piece {
+            piece_index,
+            begin,
+            block: payload[begin as usize..(begin + length) as usize].to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(
+            session.active_download.as_ref().unwrap().received_bytes(),
+            16384
+        );
+        let PeerMessage::Request {
+            piece_index,
+            begin,
+            length,
+        } = second
+        else {
+            panic!("request expected")
+        };
+        PeerMessage::Choke.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::RejectRequest {
+            piece_index,
+            begin,
+            length,
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(
+            session.active_download.as_ref().unwrap().received_bytes(),
+            16384
+        );
+        assert!(
+            session
+                .peer_piece_availability
+                .as_ref()
+                .unwrap()
+                .has_piece(0)
+        );
+        assert!(session.sent_download_requests.is_empty());
+        assert!(session.outstanding_fast_requests.is_empty());
+        PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        session.fill_download_request_window().await.unwrap();
+        assert!(session.sent_download_requests.is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        session.fill_download_request_window().await.unwrap();
+        assert_eq!(
+            PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+            second
+        );
+        PeerMessage::Piece {
+            piece_index,
+            begin,
+            block: payload[begin as usize..(begin + length) as usize].to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        assert_eq!(session.completed_piece.as_ref().unwrap().1, payload);
+        assert_eq!(session.accepted_payload_bytes, 32768);
+        assert!(session.outstanding_fast_requests.is_empty());
+    }
+
     #[tokio::test]
-    async fn fast_peer_reject_releases_active_piece_for_rescheduling() {
+    async fn fast_peer_reject_keeps_active_piece_and_inventory() {
         let info = MetainfoContent {
             name: "download.bin".to_owned(),
             piece_length: 5,
@@ -14294,10 +14500,10 @@ mod tests {
             session.receive_next().await.unwrap(),
             PeerMessage::RejectRequest { .. }
         ));
-        assert!(session.active_download.is_none());
-        assert_eq!(session.rejected_piece, Some(0));
+        assert!(session.active_download.is_some());
+        assert!(session.rejected_retry_at.is_some());
         assert!(
-            !session
+            session
                 .peer_piece_availability
                 .as_ref()
                 .unwrap()

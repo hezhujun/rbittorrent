@@ -203,7 +203,7 @@ fn normalize(trackers: Vec<SavedTracker>) -> Result<Vec<SavedTracker>, Box<dyn E
     Ok(trackers)
 }
 
-fn retry_delay(consecutive_failures: u32) -> u64 {
+pub(crate) fn retry_delay(consecutive_failures: u32) -> u64 {
     let index = usize::try_from(consecutive_failures.saturating_sub(1))
         .unwrap_or(usize::MAX)
         .min(RETRY_DELAYS_SECONDS.len() - 1);

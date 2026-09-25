@@ -98,16 +98,16 @@ async fn private_torrent_downloads_only_from_tracker_peer() {
         let mut completed_announced = Some(completed_announced);
         let connection_id = 0x0102_0304_0506_0708_u64;
         let mut packet = [0; 2048];
-        let (length, source) = tracker.recv_from(&mut packet).await.unwrap();
-        assert_eq!(length, 16);
-        let mut response = [0; 16];
-        response[..4].copy_from_slice(&0_u32.to_be_bytes());
-        response[4..8].copy_from_slice(&packet[12..16]);
-        response[8..].copy_from_slice(&connection_id.to_be_bytes());
-        tracker.send_to(&response, source).await.unwrap();
-
         for (expected_event, include_peer) in [(2_u32, true), (1, false), (3, false)] {
+            let (length, connect_source) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(length, 16);
+            let mut response = [0; 16];
+            response[..4].copy_from_slice(&0_u32.to_be_bytes());
+            response[4..8].copy_from_slice(&packet[12..16]);
+            response[8..].copy_from_slice(&connection_id.to_be_bytes());
+            tracker.send_to(&response, connect_source).await.unwrap();
             let (length, source) = tracker.recv_from(&mut packet).await.unwrap();
+            assert_eq!(source, connect_source);
             assert_eq!(length, 98);
             assert_eq!(&packet[..8], &connection_id.to_be_bytes());
             assert_eq!(&packet[16..36], &info_hash);

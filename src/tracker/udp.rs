@@ -135,7 +135,6 @@ pub struct UdpTrackerClient {
 
 pub struct DefaultUdpTrackerClient {
     client: UdpTrackerClient,
-    transport: TokioUdpTrackerTransport,
     timeout: TokioUdpTrackerTimeout,
     clock: SystemUdpTrackerClock,
     resolver: TokioUdpTrackerResolver,
@@ -166,7 +165,6 @@ impl Default for DefaultUdpTrackerClient {
     fn default() -> Self {
         Self {
             client: UdpTrackerClient::new(),
-            transport: TokioUdpTrackerTransport,
             timeout: TokioUdpTrackerTimeout,
             clock: SystemUdpTrackerClock,
             resolver: TokioUdpTrackerResolver,
@@ -185,9 +183,11 @@ impl DefaultUdpTrackerClient {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn Error>> {
+        self.client = UdpTrackerClient::new();
+        let transport = RequestUdpTrackerTransport::new(None);
         request_udp(
             &mut self.client,
-            &self.transport,
+            &transport,
             &self.timeout,
             &self.clock,
             &self.resolver,
@@ -223,9 +223,11 @@ impl SourceBoundUdpTrackerClient {
         let tracker_address =
             resolve_udp_tracker_url_for_source(tracker, &self.resolver, self.transport.source_ip)
                 .await?;
+        self.client = UdpTrackerClient::new();
+        let transport = RequestUdpTrackerTransport::new(Some(self.transport.source_ip));
         request_udp_at_address(
             &mut self.client,
-            &self.transport,
+            &transport,
             &self.timeout,
             &self.clock,
             &self.id_generator,
@@ -626,6 +628,61 @@ impl Default for RandomUdpTrackerIdGenerator {
     }
 }
 
+// One socket for Connect, Announce and retries, released on completion or
+// cancellation. A fresh request gets a fresh cookie so port-bound trackers and
+// DNS endpoint changes cannot reuse credentials from an unrelated UDP flow.
+struct RequestUdpTrackerTransport {
+    source_ip: Option<IpAddr>,
+    socket: AsyncMutex<Option<UdpSocket>>,
+}
+impl RequestUdpTrackerTransport {
+    fn new(source_ip: Option<IpAddr>) -> Self {
+        Self {
+            source_ip,
+            socket: AsyncMutex::new(None),
+        }
+    }
+}
+impl UdpTrackerTransport for RequestUdpTrackerTransport {
+    async fn exchange(
+        &self,
+        tracker: SocketAddr,
+        request: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut slot = self.socket.lock().await;
+        if slot.is_none() {
+            let source = self.source_ip.unwrap_or_else(|| {
+                if tracker.is_ipv4() {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                }
+            });
+            let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
+            socket.connect(tracker).await?;
+            *slot = Some(socket);
+        }
+        let socket = slot.as_ref().expect("request socket initialized");
+        if socket.peer_addr()? != tracker {
+            return Err("UDP tracker endpoint changed within request".into());
+        }
+        let transaction = request
+            .get(12..16)
+            .ok_or("UDP tracker request is missing transaction ID")?;
+        socket.send(request).await?;
+        let mut response = vec![0; u16::MAX as usize];
+        // Ignore late replies to earlier transactions on the same socket.
+        for _ in 0..128 {
+            let size = socket.recv(&mut response).await?;
+            if size >= 8 && &response[4..8] == transaction {
+                response.truncate(size);
+                return Ok(response);
+            }
+        }
+        Err("UDP tracker returned too many unrelated responses".into())
+    }
+}
+
 impl TokioUdpTrackerTransport {
     pub async fn exchange_from(
         &self,
@@ -890,6 +947,74 @@ fn announce_event_code(event: Option<TrackerAnnouncementEvent>) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn production_udp_announce_keeps_connect_port_and_ignores_stale_reply() {
+        let tracker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = tracker.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let mut bytes = [0; 2048];
+                let (n, source) = tracker.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(n, 16);
+                let mut connect = vec![];
+                connect.extend_from_slice(&0u32.to_be_bytes());
+                connect.extend_from_slice(&bytes[12..16]);
+                connect.extend_from_slice(&123u64.to_be_bytes());
+                tracker.send_to(&connect, source).await.unwrap();
+                let (n, announce_source) = tracker.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(n, 98);
+                assert_eq!(source, announce_source);
+                assert_eq!(u64::from_be_bytes(bytes[..8].try_into().unwrap()), 123);
+                // Force a foreign transaction ID, even in the extremely unlikely
+                // case that the random connect and announce IDs match.
+                connect[4..8].copy_from_slice(
+                    &(u32::from_be_bytes(bytes[12..16].try_into().unwrap()) ^ 1).to_be_bytes(),
+                );
+                tracker.send_to(&connect, source).await.unwrap();
+                let mut response = vec![];
+                response.extend_from_slice(&1u32.to_be_bytes());
+                response.extend_from_slice(&bytes[12..16]);
+                for value in [60u32, 0, 0] {
+                    response.extend_from_slice(&value.to_be_bytes());
+                }
+                tracker.send_to(&response, source).await.unwrap();
+            }
+        });
+        let mut client = DefaultUdpTrackerClient::new();
+        let request = TrackerRequestParam {
+            info_hash: [1; 20],
+            peer_id: [2; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.request(&format!("udp://{address}/announce"), &request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(result, TrackerResponse::Success(_)));
+        }
+        let mut source_client = SourceBoundUdpTrackerClient::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        for _ in 0..2 {
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                source_client.request(&format!("udp://{address}/announce"), &request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(response, TrackerResponse::Success(_)));
+        }
+        server.await.unwrap();
+    }
+
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;

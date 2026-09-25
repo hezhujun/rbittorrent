@@ -85,14 +85,18 @@ async fn persist(runtime: &DhtRuntimeHandle, manager: &RuntimeDataManager) {
     if let Ok(mut nodes) = runtime.routing_snapshot_at(now).await {
         nodes.truncate(MAX_CACHED_ROUTES);
         // A cold/failed bootstrap must not overwrite the previous warm-start hints.
-        if !nodes.is_empty() && manager.save_dht_routing_snapshot(&nodes).await.is_err() {
-            tracing::warn!("failed to save shared DHT IPv4 cache");
+        if !nodes.is_empty()
+            && let Err(error) = manager.save_dht_routing_snapshot(&nodes).await
+        {
+            tracing::warn!(%error, nodes = nodes.len(), "failed to save shared DHT IPv4 cache");
         }
     }
     if let Ok(mut nodes) = runtime.routing_snapshot6_at(now).await {
         nodes.truncate(MAX_CACHED_ROUTES);
-        if !nodes.is_empty() && manager.save_dht_routing_snapshot6(&nodes).await.is_err() {
-            tracing::warn!("failed to save shared DHT IPv6 cache");
+        if !nodes.is_empty()
+            && let Err(error) = manager.save_dht_routing_snapshot6(&nodes).await
+        {
+            tracing::warn!(%error, nodes = nodes.len(), "failed to save shared DHT IPv6 cache");
         }
     }
 }

@@ -17,7 +17,22 @@ use crate::tracker::response::PeerInfo;
 static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static PEER_CACHE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+type PeerCacheLocks = HashMap<[u8; 20], std::sync::Weak<tokio::sync::Mutex<()>>>;
+static PEER_CACHE_WRITE_LOCKS: std::sync::LazyLock<std::sync::Mutex<PeerCacheLocks>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn peer_cache_write_lock(info_hash: [u8; 20]) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = PEER_CACHE_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(&info_hash).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(info_hash, std::sync::Arc::downgrade(&lock));
+    lock
+}
 static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
     tokio::sync::Mutex<HashMap<PathBuf, String>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -1223,7 +1238,7 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         peers: &[CachedPeer],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
         self.save_peers_unlocked(info_hash, peers).await
     }
 
@@ -1250,7 +1265,7 @@ impl RuntimeDataManager {
         peers: impl IntoIterator<Item = CachedPeer>,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let peers = peers.into_iter().collect::<Vec<_>>();
-        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
         let mut merged = self.load_peers_unlocked(info_hash).await?;
         merged.extend(peers);
         self.save_peers_unlocked(info_hash, &merged).await
@@ -1263,7 +1278,7 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         supplier: CachedPeer,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
         let mut peers = self.load_peers_unlocked(info_hash).await?;
         if !peers
             .iter()
@@ -1302,11 +1317,13 @@ impl RuntimeDataManager {
         observed_at: u64,
         verified: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut writing = false;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             // Waiting for this lock is cancellable. Once held, a separate task keeps
             // it through rename even if the save operation's deadline expires.
             // Otherwise a late filesystem rename could overwrite a newer merge.
-            let guard = PEER_CACHE_WRITE_LOCK.lock().await;
+            let guard = peer_cache_write_lock(info_hash).lock_owned().await;
+            writing = true;
             let manager = Self::new(self.data_path.clone());
             tokio::spawn(async move {
                 let _guard = guard;
@@ -1334,7 +1351,10 @@ impl RuntimeDataManager {
         .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "successful peer cache save exceeded one second",
+                format!(
+                    "successful peer cache save exceeded one second (stage={})",
+                    if writing { "write" } else { "lock_wait" }
+                ),
             )
         })?
     }
@@ -4828,6 +4848,18 @@ mod tests {
         assert_eq!(manager.load_peers(info_hash).await.unwrap(), valid);
     }
 
+    #[tokio::test]
+    async fn peer_cache_write_locks_isolate_unrelated_torrents() {
+        let first = peer_cache_write_lock([211; 20]);
+        let guard = first.lock().await;
+        let same = peer_cache_write_lock([211; 20]);
+        assert!(same.try_lock().is_err());
+        let other = peer_cache_write_lock([212; 20]);
+        assert!(other.try_lock().is_ok());
+        drop(guard);
+        assert!(same.try_lock().is_ok());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn successful_peer_save_times_out_internally_while_waiting_for_lock() {
         let directory = tempfile::tempdir().unwrap();
@@ -4838,7 +4870,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
-        let _guard = PEER_CACHE_WRITE_LOCK.lock().await;
+        let _guard = peer_cache_write_lock([11; 20]).lock_owned().await;
         let started = tokio::time::Instant::now();
         let error = manager
             .record_successful_peer(

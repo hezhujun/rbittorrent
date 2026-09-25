@@ -2275,6 +2275,10 @@ where
                     connection
                         .complete_initiator_handshake_at(&received.packet, now)
                         .map_err(|error| error.to_string())?;
+                    tracing::debug!(peer = %remote, connection_id = connection.receive_connection_id,
+                        syn_seq = syn.header.seq_nr, peer_seq = received.packet.header.seq_nr,
+                        peer_ack = received.packet.header.ack_nr, retransmissions,
+                        "uTP initiator handshake completed");
                     if retransmissions == 0 {
                         let syn_rtt_ms =
                             packet_rtt_milliseconds(syn.header.timestamp_microseconds, now);
@@ -2290,6 +2294,8 @@ where
                 }
                 Err(_) => {
                     retransmissions += 1;
+                    tracing::debug!(peer = %remote, connection_id = connection.receive_connection_id,
+                        syn_seq = syn.header.seq_nr, retransmissions, "uTP SYN retransmission");
                     connection.consecutive_timeouts =
                         connection.consecutive_timeouts.saturating_add(1);
                     connection.retransmission_timeout_ms = connection
@@ -3054,6 +3060,13 @@ async fn process_session_packet(
             Ok(UtpSessionReceive::State)
         }
         UtpPacketType::Fin => {
+            tracing::debug!(peer = %session.remote, connection_id = packet.header.connection_id,
+                fin_seq = packet.header.seq_nr, fin_ack = packet.header.ack_nr,
+                receive_ack = session.connection.ack_nr, send_ack = session.connection.last_cumulative_data_ack_nr,
+                sequence_relation = ?compare_utp_sequence(session.connection.ack_nr, packet.header.seq_nr),
+                ack_relation = ?compare_utp_sequence(session.connection.last_cumulative_data_ack_nr, packet.header.ack_nr),
+                phase = ?session.connection.phase, packet_timestamp = packet.header.timestamp_microseconds,
+                fin_payload_bytes = packet.payload.len(), "uTP FIN received before validation");
             let duplicate_fin = session.connection.eof_pkt == Some(packet.header.seq_nr);
             let acknowledgement = session.connection.accept_fin_and_build_ack(
                 &packet,
