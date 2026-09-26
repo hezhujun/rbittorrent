@@ -328,6 +328,8 @@ pub struct TorrentTaskManager {
     dht_runtime: Option<DhtRuntimeHandle>,
     shared_dht: Arc<RwLock<Option<crate::dht::shared::SharedDhtPool>>>,
     peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
+    // Keep a lazy pool generation alive for as long as its peer listeners exist.
+    peer_dht_lease: Arc<Mutex<Option<DhtRuntimeHandle>>>,
     lsd_service: Arc<Mutex<[Option<crate::lsd::WeakLsdService>; 2]>>,
     utp_service: Arc<Mutex<Option<SharedUtpService>>>,
     pending_store: Option<PendingTaskStore>,
@@ -543,6 +545,7 @@ impl TorrentTaskManager {
             tasks: Arc::default(),
             dht_runtime: Some(dht_runtime),
             shared_dht: Arc::default(),
+            peer_dht_lease: Arc::default(),
             peer_listener: Arc::default(),
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
@@ -561,6 +564,7 @@ impl TorrentTaskManager {
             tasks: Arc::default(),
             dht_runtime: None,
             shared_dht: Arc::default(),
+            peer_dht_lease: Arc::default(),
             peer_listener: Arc::new(Mutex::new(Some(peer_listener))),
             lsd_service: Arc::default(),
             utp_service: Arc::default(),
@@ -1583,20 +1587,11 @@ impl TorrentTaskManager {
         if let Some(listener) = peer_listener.as_ref() {
             return Ok(listener.clone());
         }
-        if self.dht_runtime.is_none() {
-            let reserved_port = self
-                .shared_dht
-                .read()
-                .await
-                .as_ref()
-                .map(|pool| pool.listen_address().port());
-            let ports: Vec<_> = [6881, 6882, 6883, 0]
-                .into_iter()
-                .filter(|port| *port == 0 || Some(*port) != reserved_port)
-                .collect();
+        let runtime = self.download_dht().await?;
+        let Some(runtime) = runtime else {
             let (listener, service) = crate::peer::transport::bind_peer_services_on_same_port(
                 std::net::Ipv4Addr::UNSPECIFIED.into(),
-                &ports,
+                &[6881, 6882, 6883, 0],
                 std::time::Duration::from_secs(15),
                 1024 * 1024,
             )
@@ -1605,17 +1600,10 @@ impl TorrentTaskManager {
             *self.utp_service.lock().await = Some(service);
             *peer_listener = Some(listener.clone());
             return Ok(listener);
-        }
-        let (ip, ports) = match &self.dht_runtime {
-            Some(runtime) => {
-                let address = runtime.local_address();
-                ((*address.ip()).into(), vec![address.port()])
-            }
-            None => (
-                std::net::Ipv4Addr::UNSPECIFIED.into(),
-                vec![6881, 6882, 6883, 0],
-            ),
         };
+        let address = runtime.local_address();
+        let ip = (*address.ip()).into();
+        let ports = [address.port()];
         let listener = crate::peer::session::SharedPeerListener::bind(
             ip,
             &ports,
@@ -1623,6 +1611,22 @@ impl TorrentTaskManager {
         )
         .await
         .map_err(|error| format!("failed to bind shared peer listener: {error}"))?;
+        if self.dht_runtime.is_none() {
+            // Publish both services only after the fixed TCP port and shared UDP
+            // subscription succeed. Never fall back to a different peer port.
+            let endpoint = runtime
+                .shared_udp(address.into())
+                .ok_or("shared DHT UDP endpoint is unavailable")?;
+            let service = SharedUtpService::from_shared_udp_with_inbound_router(
+                endpoint,
+                listener.router(),
+                listener.handshake_timeout(),
+                1024 * 1024,
+            )
+            .map_err(|error| format!("failed to attach shared uTP service: {error}"))?;
+            *self.peer_dht_lease.lock().await = Some(runtime);
+            *self.utp_service.lock().await = Some(service);
+        }
         *peer_listener = Some(listener.clone());
         Ok(listener)
     }
@@ -1664,11 +1668,12 @@ impl TorrentTaskManager {
         let listener_address = peer_listener
             .local_addr()
             .map_err(|error| format!("failed to read peer listener address: {error}"))?;
-        let service = if let Some(endpoint) = self
-            .dht_runtime
+        let runtime = self.download_dht().await?;
+        let endpoint = runtime
             .as_ref()
-            .and_then(|runtime| runtime.shared_udp(listener_address))
-        {
+            .and_then(|runtime| runtime.shared_udp(listener_address));
+        let shares_dht = endpoint.is_some();
+        let service = if let Some(endpoint) = endpoint {
             SharedUtpService::from_shared_udp_with_inbound_router(
                 endpoint,
                 peer_listener.router(),
@@ -1685,6 +1690,9 @@ impl TorrentTaskManager {
             .await
         }
         .map_err(|error| format!("failed to bind shared uTP service: {error}"))?;
+        if shares_dht && self.dht_runtime.is_none() {
+            *self.peer_dht_lease.lock().await = runtime;
+        }
         *utp_service = Some(service.clone());
         Ok(service)
     }
@@ -3912,6 +3920,91 @@ mod tests {
         drop(download);
         pool.wait_if_idle().await;
         let _socket = tokio::net::UdpSocket::bind(address).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lazy_pool_peer_listener_retries_fixed_tcp_port_after_conflict() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(address) = occupied.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let pool = crate::dht::shared::SharedDhtPool::new(address, vec![]);
+        let manager = TorrentTaskManager::new();
+        manager.configure_shared_dht(pool.clone()).await;
+        assert!(
+            manager
+                .peer_listener()
+                .await
+                .err()
+                .unwrap()
+                .contains("failed to bind")
+        );
+        assert!(manager.peer_listener.lock().await.is_none());
+        assert!(manager.utp_service.lock().await.is_none());
+        assert!(manager.peer_dht_lease.lock().await.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), pool.wait_if_idle())
+            .await
+            .unwrap();
+        // Failed initialization released the DHT socket and did not choose 6882.
+        drop(tokio::net::UdpSocket::bind(address).await.unwrap());
+        drop(occupied);
+        let listener = manager.peer_listener().await.unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            std::net::SocketAddr::V4(address)
+        );
+        let dht = pool.acquire().await.unwrap();
+        dht.ping(address).await.unwrap();
+        drop(dht);
+        drop(listener);
+        drop(manager);
+        pool.wait_if_idle().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_pool_peer_listener_shares_port_and_retains_lease() {
+        let manager = TorrentTaskManager::new();
+        let pool = crate::dht::shared::SharedDhtPool::new("127.0.0.1:0".parse().unwrap(), vec![]);
+        manager.configure_shared_dht(pool.clone()).await;
+        let collector = pool.acquire().await.unwrap();
+        let address = collector.local_address();
+        let node_id = collector.local_node_id();
+        let (first, second) = tokio::join!(manager.peer_listener(), manager.peer_listener());
+        let listener = first.unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            std::net::SocketAddr::V4(address)
+        );
+        assert_eq!(
+            second.unwrap().local_addr().unwrap(),
+            listener.local_addr().unwrap()
+        );
+        let service = manager.utp_service(&listener).await.unwrap();
+        assert_eq!(
+            service.local_addr().unwrap(),
+            listener.local_addr().unwrap()
+        );
+        drop(collector);
+        let restarted_collector = pool.acquire().await.unwrap();
+        assert_eq!(restarted_collector.local_node_id(), node_id);
+        restarted_collector.ping(address).await.unwrap();
+        drop(restarted_collector);
+        drop(service);
+        drop(listener);
+        drop(manager);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            pool.wait_if_idle().await;
+            loop {
+                if let Ok(socket) = tokio::net::UdpSocket::bind(address).await {
+                    drop(socket);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            tokio::net::TcpListener::bind(address).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

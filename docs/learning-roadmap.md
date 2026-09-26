@@ -1720,3 +1720,9 @@ DHT、PeX、LSD、TEX 已接入任务级真实观测并排在普通 Tracker 前�
 - Oracle 同步部署后端 1567e31 并启用用户指定的持久化认证；10,439 条 ready 元数据哈希与采集配置保留，健康/登录/401 验证通过，HTTP 仍仅本机监听。见 oracle-recovery-auth-2026-09-23.md。
 - 后台不可达 UI 已修复并部署 Debian Web：首次连接失败明确提示，不进入工作区；运行中断连保留组件状态并隐藏操作区，支持切换、手动重试及自动恢复。138 tests 与生产断连回归通过。
 - Oracle 公网 API 按授权放行 TCP 3000，并修复认证开启后的远程 Host 421；Debian 已实测 http://203.0.113.10:3000 可达，认证保留。36 项服务路由回归与严格 Clippy 通过。
+
+### 2026-09-26 惰性 DHT 池端口复用
+
+SharedDhtPool 现在沿用直接 runtime 的共享 UDP 入口，默认 TCP/uTP 与 DHT 共用实际端口；listener 租约保证采集器停止后连接继续工作。固定端口失败不回退，最后消费者释放端口。2 项生命周期和 6 项真实协议集成回归通过，完整 1717 passed / 9 ignored、严格 Clippy 通过。原理、部署及验收边界见 [记录](shared-dht-peer-port-2026-09-26.md)。
+
+本步已部署 Debian（共享端口 16881）和 Oracle（共享端口 6881），实际 2/3 个任务、进度、暂停记录和认证保留；Oracle 原 13,948 条 ready 哈希全部保留。公网同一 UDP 6881 的 DHT/uTP 验收通过；用户追加授权后 Oracle TCP 6881 已放行并持久化，Debian 公网连接和目标 torrent 握手通过；不将端口/握手成功视为实际供数。
