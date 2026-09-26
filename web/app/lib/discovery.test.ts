@@ -41,6 +41,19 @@ describe('discovery API', () => {
     expect((await fetchDiscovery('a & b', 0, fetcher)).page.items[0].name).toBe('test');
     expect(String(fetcher.mock.calls[0][0])).toContain('q=a%20%26%20b');
   });
+  it('cancels both search reads when the query is superseded', async () => {
+    const controller = new AbortController();
+    const signals: AbortSignal[] = [];
+    const fetcher = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const signal = init!.signal!; signals.push(signal);
+      signal.addEventListener('abort', () => reject(signal.reason));
+    }));
+    const result = fetchDiscovery('linux', 0, fetcher, controller.signal);
+    controller.abort();
+    await expect(result).rejects.toBeDefined();
+    expect(signals).toHaveLength(2);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+  });
   it('rejects malformed server data and non-2xx responses', async () => {
     await expect(fetchDiscovery('', 0, async () => Response.json({}))).rejects.toThrow('Invalid discovery');
     await expect(fetchDiscovery('', 0, async () => Response.json({ error: { message: 'offline' } }, { status: 503 }))).rejects.toThrow('offline');

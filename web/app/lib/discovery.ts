@@ -46,17 +46,17 @@ export function discoveryMagnetLink(item: DiscoveryItem): string | undefined {
   return `magnet:?${query.join('&')}`;
 }
 async function request(url: string, fetcher: Fetcher, init?: RequestInit): Promise<unknown> {
-  const response = await fetcher(url, { signal: AbortSignal.timeout(12_000), ...init });
+  const response = await fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000) });
   const value: unknown = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   if (!response.ok) {
     throw new Error(record(value) && record(value.error) && typeof value.error.message === 'string' ? value.error.message : `Discovery request failed (${response.status})`);
   }
   return value;
 }
-export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher = apiFetch): Promise<DiscoverySnapshot> {
+export async function fetchDiscovery(q: string, offset: number, fetcher: Fetcher = apiFetch, signal?: AbortSignal): Promise<DiscoverySnapshot> {
   const results = await Promise.allSettled([
-    request(`/api/v1/discovery?q=${encodeURIComponent(q.trim())}&offset=${offset}`, fetcher),
-    request('/api/v1/discovery/status', fetcher),
+    request(`/api/v1/discovery?q=${encodeURIComponent(q.trim())}&offset=${offset}`, fetcher, { signal }),
+    request('/api/v1/discovery/status', fetcher, { signal }),
   ]);
   for (const result of results) if (result.status === 'rejected') throw result.reason;
   const page = (results[0] as PromiseFulfilledResult<unknown>).value;

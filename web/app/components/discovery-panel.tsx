@@ -5,11 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
 import { formatBytes } from '../lib/torrents';
 import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } from '../lib/discovery';
+import { watchDiscovery } from '../lib/watch-discovery';
 import { copyText } from '../lib/clipboard';
 
 export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const { t, locale } = useI18n();
-  const [snapshot, setSnapshot] = useState<DiscoverySnapshot>();
+  const [result, setResult] = useState<{ key: string; value?: DiscoverySnapshot; error?: string }>();
   const [options, setOptions] = useState<CollectorOptions>();
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState('');
@@ -23,23 +24,22 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [detailPending, setDetailPending] = useState(false);
   const [copyStatus, setCopyStatus] = useState<{ id: string; result: 'copied' | 'failed' }>();
   const generation = useRef(0);
+  const requestKey = JSON.stringify([query, offset, reload]);
+  const snapshot = result?.key === requestKey ? result.value : undefined;
+  const searchError = result?.key === requestKey ? result.error : undefined;
+  useEffect(() => watchDiscovery(
+    signal => fetchDiscovery(query, offset, undefined, signal),
+    value => { setResult({ key: requestKey, value }); setOffline(false); },
+    error => { setResult({ key: requestKey, error: error instanceof Error ? error.message : 'Discovery request failed' }); setOffline(true); },
+    { repeat: !query && offset === 0 },
+  ), [query, offset, requestKey]);
+  // Settings failures must not discard successful search results.
   useEffect(() => {
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const results = await Promise.allSettled([fetchDiscovery(query, offset), fetchCollectorOptions()]);
-        if (results[0].status === 'rejected' || results[1].status === 'rejected') throw new Error('Collector unavailable');
-        if (!cancelled) { setSnapshot(results[0].value); setOptions(results[1].value); setOffline(false); }
-      } catch {
-        if (!cancelled) setOffline(true);
-      } finally {
-        if (!cancelled) timer = setTimeout(load, 5000);
-      }
-    }
-    void load();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [query, offset, reload]);
+    void fetchCollectorOptions().then(value => { if (!cancelled) setOptions(value); })
+      .catch(() => { if (!cancelled) setError('Could not load collector settings'); });
+    return () => { cancelled = true; };
+  }, [reload]);
   useEffect(() => () => { generation.current++; }, []);
   async function mutate(action: () => Promise<void>) {
     setPending(true); setError(''); setMessage('');
@@ -67,7 +67,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       )}
     </fieldset>}
     {options && <CollectorLimits key={JSON.stringify(options)} options={options} disabled={disabled} onSave={next => mutate(async () => { await updateCollectorOptions(next); setOptions(next); })} />}
-    {offline && <p role="status">{t("Discovery is offline. Showing the last successful snapshot; reconnecting…")}</p>}
+    {searchError && <p role="alert">{t("Search failed")}: {t(searchError)}</p>}
     {snapshot && <p className="discovery-stats">{snapshot.status.enabled ? t("Running") : t("Stopped")} · {snapshot.page.total} {t("matching records · ")}{snapshot.status.active} {t("metadata jobs · ")}{snapshot.status.dropped} {t("dropped observations · UDP ")}{snapshot.status.udpAddress || t("Not listening")}</p>}
     {snapshot && <div className="discovery-diagnostics">
       <p>{t("Good routing nodes: ")}{snapshot.status.goodNodes} {t("· Latest response from retained nodes: ")}{snapshot.status.lastRoutingResponseAt === null ? t("None recorded") : new Date(snapshot.status.lastRoutingResponseAt * 1000).toLocaleString(locale)}</p>
@@ -80,13 +80,14 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       </details>}
     </div>}
     {snapshot?.status.error && <p role="status">{snapshot.status.error}</p>}
-    <form className="discovery-search" onSubmit={event => { event.preventDefault(); setQuery(search.trim()); setOffset(0); }}>
+    <form className="discovery-search" onSubmit={event => { event.preventDefault(); setQuery(search.trim()); setOffset(0); setReload(value => value + 1); }}>
       <label htmlFor="discovery-search">{t("Search name or hash")}</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
       <button type="submit">{t("Search")}</button>
     </form>
     {error && <p role="alert">{t(error)}</p>}{message && <p role="status">{t(message)}</p>}
-    {!snapshot && !offline && <p role="status">{t("Loading discovery…")}</p>}
-    {snapshot?.page.items.length === 0 && <p>{t("No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
+    {!snapshot && !searchError && <p role="status">{t(query ? "Searching…" : "Loading discovery…")}</p>}
+    {query && <p role="status">{t("Search results stay fixed. Press Search to refresh.")}</p>}
+    {snapshot?.page.items.length === 0 && <p>{t(query ? "No matching torrents" : "No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
     <ul className="discovery-list">{snapshot?.page.items.map(item => <li key={item.id}>
       <div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>
         <small>{item.version} · {item.status === 'ready' ? t('{size} · {count} files', { size: formatBytes(item.totalBytes!), count: item.fileCount ?? 0 }) : t(item.status.replaceAll('_', ' '))} · {item.observations} {t("observations · ")}{t(item.source)}</small>

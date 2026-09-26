@@ -1,5 +1,10 @@
 // English source text is the stable key and fallback for missing translations.
 export const zhCN = {
+  "Could not load collector settings": "无法加载采集设置",
+  "No matching torrents": "没有匹配的种子",
+  "Search results stay fixed. Press Search to refresh.": "搜索结果保持不变，点击“搜索”可刷新。",
+  "Searching…": "正在搜索…",
+  "Search failed": "搜索失败",
   "D/d: we want data, unchoked/choked. U/u: peer wants data, unchoked/choked. I: incoming. E: MSE encrypted TCP.": "D/d：我们需要数据，允许/阻止下载。U/u：对端需要数据，允许/阻止上传。I：入站。E：MSE 加密 TCP。",
   "Progress is reported by the peer. Traffic totals belong to this connection; speeds use five complete seconds. A dash means unavailable.": "进度由对端声明；流量仅统计本次连接，速度按五个完整秒加权平滑。横线表示暂无数据。",
   "We choke peer": "我们阻止对端下载",

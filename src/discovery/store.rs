@@ -10,6 +10,11 @@ pub const UNRESOLVED_RETENTION_SECONDS: u64 = 2 * 86400;
 pub const PRUNE_BATCH_SIZE: usize = 5000;
 const PRUNE_QUERY: &str = "SELECT id FROM torrents INDEXED BY discovery_expiry WHERE raw_info IS NULL AND status IN ('pending','fetching','retry_wait') AND first_seen<=?1 ORDER BY first_seen,id LIMIT ?2";
 
+// Keep catalogue scans in a compact covering index rather than fetching rows
+// containing large raw_info/files values through the worker queue index.
+const SEARCH_FILTER: &str = "WHERE status='ready' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
+const SEARCH_INDEX: &str = "CREATE INDEX IF NOT EXISTS discovery_ready_search ON torrents(status,last_seen DESC,id ASC,name,v1_hash,v2_hash) WHERE status='ready'";
+
 pub const MAX_METADATA: usize = 4 * 1024 * 1024;
 pub type StoreResult<T> = Result<T, String>;
 
@@ -126,6 +131,7 @@ impl DiscoveryStore {
                 }
             }
             db.execute_batch("UPDATE torrents SET version='v1',v1_hash=id WHERE status='ready' AND version='unknown';").map_err(|e|e.to_string())?;
+            db.execute_batch(SEARCH_INDEX).map_err(|e|e.to_string())?;
             Ok(Self(Arc::new(Mutex::new(db))))
         }).await.map_err(|e|e.to_string())?
     }
@@ -202,9 +208,9 @@ impl DiscoveryStore {
     ) -> StoreResult<DiscoveryPage> {
         self.call(move |db| {
             let search=search.trim().to_lowercase();
-            let filter="WHERE status='ready' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
-            let total:i64=db.query_row(&format!("SELECT count(*) FROM torrents {filter}"),[&search],|r|r.get(0)).map_err(|e|e.to_string())?;
-            let mut statement=db.prepare(&format!("SELECT {COLUMNS} FROM torrents {filter} ORDER BY last_seen DESC,id ASC LIMIT ?2 OFFSET ?3")).map_err(|e|e.to_string())?;
+            let filter=SEARCH_FILTER;
+            let total:i64=db.query_row(&format!("SELECT count(*) FROM torrents INDEXED BY discovery_ready_search {filter}"),[&search],|r|r.get(0)).map_err(|e|e.to_string())?;
+            let mut statement=db.prepare(&format!("SELECT {COLUMNS} FROM torrents INDEXED BY discovery_ready_search {filter} ORDER BY last_seen DESC,id ASC LIMIT ?2 OFFSET ?3")).map_err(|e|e.to_string())?;
             let items=statement.query_map(params![search,sql_int(limit.min(100))?,sql_int(offset)?],row).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
             Ok(DiscoveryPage { items,total:total as u64,offset })
         }).await
@@ -457,6 +463,34 @@ mod tests {
         .await
         .unwrap();
         db.save_metadata(hex::encode(key), raw).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalogue_search_uses_covering_index_and_preserves_filter_and_page() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DiscoveryStore::open(root.path()).await.unwrap();
+        store.call(|db| {
+            db.execute_batch("INSERT INTO torrents(id,name,first_seen,last_seen,source,status,v1_hash,raw_info) VALUES ('aa','Alpha linux',1,5,'get_peers','ready','aa',zeroblob(1048576)),('bb','Beta linux',1,6,'get_peers','ready','bb',zeroblob(1048576)),('cc','linux pending',1,9,'get_peers','pending',NULL,NULL);").unwrap();
+            for sql in [
+                format!("SELECT count(*) FROM torrents INDEXED BY discovery_ready_search {SEARCH_FILTER}"),
+                format!("SELECT id,name FROM torrents INDEXED BY discovery_ready_search {SEARCH_FILTER} ORDER BY last_seen DESC,id ASC LIMIT 50"),
+            ] {
+                let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan = stmt.query_map(["linux"], |r|r.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+                assert!(plan.iter().any(|p|p.contains("COVERING INDEX discovery_ready_search")), "{plan:?}");
+                assert!(!plan.iter().any(|p|p.contains("TEMP B-TREE")), "{plan:?}");
+            }
+            Ok(())
+        }).await.unwrap();
+        let page = store.list("  LINUX  ".into(), 1, 1).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].id, "aa");
+        assert_eq!(store.list("bb".into(),0,50).await.unwrap().items[0].id,"bb");
+        assert_eq!(store.list("absent".into(),0,50).await.unwrap().total,0);
+        store.call(|db| { db.execute_batch("DROP INDEX discovery_ready_search").map_err(|e|e.to_string()) }).await.unwrap();
+        drop(store);
+        let reopened = DiscoveryStore::open(root.path()).await.unwrap();
+        assert_eq!(reopened.list("".into(),0,50).await.unwrap().total,2);
     }
 
     #[tokio::test]
