@@ -304,3 +304,11 @@ button,a { font:inherit; }
 .peer-details__table summary { cursor:pointer; }
 .peer-details__table th:first-child, .peer-details__table td:first-child { position:sticky; left:0; z-index:1; background:#f8faff; box-shadow:1px 0 var(--line); padding-right:1rem; }
 .peer-details__table td:nth-child(2) { max-width:18rem; overflow-wrap:anywhere; white-space:normal; }
+
+.discovery-search button { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-width:112px; }
+.discovery-spinner { display:inline-block; flex:none; width:18px; height:18px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:discovery-spin .8s linear infinite; }
+.discovery-loading { display:flex; align-items:center; gap:16px; min-height:112px; padding:24px; margin:16px 0; border:1px solid var(--line); border-radius:12px; background:var(--panel); color:var(--accent); }
+.discovery-loading .discovery-spinner { width:28px; height:28px; border-width:3px; }
+.discovery-loading p { margin:6px 0 0; color:var(--muted); font-size:14px; }
+@keyframes discovery-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce) { .discovery-spinner { animation:none; } }

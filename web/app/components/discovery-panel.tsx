@@ -26,6 +26,8 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const generation = useRef(0);
   const requestKey = JSON.stringify([query, offset, reload]);
   const snapshot = result?.key === requestKey ? result.value : undefined;
+  const loading = result?.key !== requestKey;
+  const submitting = loading && search.trim() === query && offset === 0;
   const searchError = result?.key === requestKey ? result.error : undefined;
   useEffect(() => watchDiscovery(
     signal => fetchDiscovery(query, offset, undefined, signal),
@@ -80,13 +82,13 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       </details>}
     </div>}
     {snapshot?.status.error && <p role="status">{snapshot.status.error}</p>}
-    <form className="discovery-search" onSubmit={event => { event.preventDefault(); setQuery(search.trim()); setOffset(0); setReload(value => value + 1); }}>
+    <form className="discovery-search" onSubmit={event => { event.preventDefault(); if (submitting) return; setQuery(search.trim()); setOffset(0); setReload(value => value + 1); }}>
       <label htmlFor="discovery-search">{t("Search name or hash")}</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
-      <button type="submit">{t("Search")}</button>
+      <button type="submit" disabled={submitting} aria-busy={submitting}>{submitting && <span className="discovery-spinner" aria-hidden="true" />}{t(submitting ? "Searching…" : "Search")}</button>
     </form>
     {error && <p role="alert">{t(error)}</p>}{message && <p role="status">{t(message)}</p>}
-    {!snapshot && !searchError && <p role="status">{t(query ? "Searching…" : "Loading discovery…")}</p>}
-    {query && <p role="status">{t("Search results stay fixed. Press Search to refresh.")}</p>}
+    {loading && <div className="discovery-loading" role="status" aria-live="polite"><span className="discovery-spinner" aria-hidden="true" /><div><strong>{t(query ? "Searching…" : "Loading discovery…")}</strong><p>{t("Waiting for the catalogue to respond. Please wait.")}</p></div></div>}
+    {query && snapshot && <p role="status">{t("Search results stay fixed. Press Search to refresh.")}</p>}
     {snapshot?.page.items.length === 0 && <p>{t(query ? "No matching torrents" : "No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
     <ul className="discovery-list">{snapshot?.page.items.map(item => <li key={item.id}>
       <div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>

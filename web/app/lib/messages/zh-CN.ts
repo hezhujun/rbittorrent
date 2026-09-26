@@ -3,6 +3,7 @@ export const zhCN = {
   "Could not load collector settings": "无法加载采集设置",
   "No matching torrents": "没有匹配的种子",
   "Search results stay fixed. Press Search to refresh.": "搜索结果保持不变，点击“搜索”可刷新。",
+  "Waiting for the catalogue to respond. Please wait.": "正在等待目录返回结果，请稍候。",
   "Searching…": "正在搜索…",
   "Search failed": "搜索失败",
   "D/d: we want data, unchoked/choked. U/u: peer wants data, unchoked/choked. I: incoming. E: MSE encrypted TCP.": "D/d：我们需要数据，允许/阻止下载。U/u：对端需要数据，允许/阻止上传。I：入站。E：MSE 加密 TCP。",
