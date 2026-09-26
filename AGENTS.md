@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-26 Discovery loading：搜索按钮与结果区显示旋转加载提示，同查询等待期间阻止重复提交，改关键词仍可发起新查询；成功/空结果/失败结束 loading，支持中英文及减少动态效果。Web 156 tests、lint/typecheck/build 通过，本地生产浏览器点击/回车、空结果和失败验收通过；本次 UI 改动尚未提交部署。
+2026-09-26 Discovery loading：搜索按钮与结果区显示旋转加载提示，同查询等待期间阻止重复提交，改关键词仍可发起新查询；成功/空结果/失败结束 loading，支持中英文及减少动态效果。Web 156 tests、lint/typecheck/build 通过，本地生产浏览器点击/回车、空结果和失败验收通过；a3515cb 已部署 Debian Web，页面/health 200、匿名 API 401，API PID 1523433 不变；Oracle 复用此 Web，无后端更新。
 
 2026-09-26 Discovery 搜索：Oracle 空列表只读请求超过 40 秒，执行计划为 work 索引回表及临时排序。新增 ready 搜索覆盖索引并在旧库自动创建；Web 提交搜索按 query/offset/刷新序号隔离，取消旧请求，非空结果不重刷，失败不显示旧列表；采集设置失败不丢弃搜索。仍使用点击搜索/回车提交。89b5734 已部署 Debian API/Web 与 Oracle API，启动自动建索引；1/4 个任务、进度、暂停和认证保留，Oracle 原 14,323 条 ready 哈希保持。生产空查询由 40 秒超时降为一次采样 0.225 秒，hash/无匹配 0.089/0.109 秒。验证见 docs/discovery-search-2026-09-26.md。
 
