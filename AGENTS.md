@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-09-26 Discovery 搜索：Oracle 空列表只读请求超过 40 秒，执行计划为 work 索引回表及临时排序。新增 ready 搜索覆盖索引并在旧库自动创建；Web 提交搜索按 query/offset/刷新序号隔离，取消旧请求，非空结果不重刷，失败不显示旧列表；采集设置失败不丢弃搜索。仍使用点击搜索/回车提交，未修改生产库。验证见 docs/discovery-search-2026-09-26.md，尚未部署。
+2026-09-26 Discovery 搜索：Oracle 空列表只读请求超过 40 秒，执行计划为 work 索引回表及临时排序。新增 ready 搜索覆盖索引并在旧库自动创建；Web 提交搜索按 query/offset/刷新序号隔离，取消旧请求，非空结果不重刷，失败不显示旧列表；采集设置失败不丢弃搜索。仍使用点击搜索/回车提交。89b5734 已部署 Debian API/Web 与 Oracle API，启动自动建索引；1/4 个任务、进度、暂停和认证保留，Oracle 原 14,323 条 ready 哈希保持。生产空查询由 40 秒超时降为一次采样 0.225 秒，hash/无匹配 0.089/0.109 秒。验证见 docs/discovery-search-2026-09-26.md。
 
 2026-09-26 Web peer 明细：v1/hybrid/v2 每连接输出客户端 v、协议/方向、对端库存、payload 累计与五秒加权速度、连接时长、双方 choke/interest 和待完成请求。未知值保持 null/缺失；客户端自报信息不是身份验证，下载累计不是整片校验结果。Web 支持排序/筛选/展开、中英文与旧后台，沿用详情轮询和手动 peer 流程。完整 1719 passed / 9 ignored、严格 Clippy、151 Web tests 与生产代理/浏览器交互验收通过。2919bdf 已部署 Debian API/Web 与 Oracle API，2/4 个任务、进度、暂停和认证保留，Oracle 原 13,957 条 ready 哈希保持，生产真实 peer 新字段通过。Debian 旧初始化密码失效、远端浏览器超时，未完成其登录后页面验收。验证及部署边界见 docs/web-peer-details-2026-09-26.md。
 
