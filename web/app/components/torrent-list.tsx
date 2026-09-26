@@ -1,4 +1,5 @@
 'use client';
+import { PeerTable } from './peer-table';
 import { useI18n } from './language-provider';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
@@ -562,7 +563,7 @@ function TorrentDetailPanel({
           </form>
           {pendingMetadata && <p role="status">{t("Peers are saved for the next metadata attempt. For failed or stopped tasks, click Restart after adding a peer.")}</p>}
           {peerError && <p className="torrent-peer-form__error" role="alert">{t(peerError)}</p>}
-          <DetailTable headers={['IP : Port', 'Peer ID']} rows={torrent.peers.map((item) => [item.address, item.peerId])} empty={t("No connected peers")} />
+          <PeerTable peers={torrent.peers} />
           <DetailTable
             headers={['Observed', 'Source', 'Endpoint', 'Status', 'Message']}
             rows={torrent.peerDiagnostics.map((item) => [

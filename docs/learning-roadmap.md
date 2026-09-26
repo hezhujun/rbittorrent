@@ -1726,3 +1726,7 @@ DHT、PeX、LSD、TEX 已接入任务级真实观测并排在普通 Tracker 前�
 SharedDhtPool 现在沿用直接 runtime 的共享 UDP 入口，默认 TCP/uTP 与 DHT 共用实际端口；listener 租约保证采集器停止后连接继续工作。固定端口失败不回退，最后消费者释放端口。2 项生命周期和 6 项真实协议集成回归通过，完整 1717 passed / 9 ignored、严格 Clippy 通过。原理、部署及验收边界见 [记录](shared-dht-peer-port-2026-09-26.md)。
 
 本步已部署 Debian（共享端口 16881）和 Oracle（共享端口 6881），实际 2/3 个任务、进度、暂停记录和认证保留；Oracle 原 13,948 条 ready 哈希全部保留。公网同一 UDP 6881 的 DHT/uTP 验收通过；用户追加授权后 Oracle TCP 6881 已放行并持久化，Debian 公网连接和目标 torrent 握手通过；不将端口/握手成功视为实际供数。
+
+### 2026-09-26 Web peer 连接明细
+
+按连接展示客户端、协议/方向、对端库存进度、上下行累计和五秒加权速度、连接时长、状态标志；支持排序、筛选与展开双方 choke/interest。学习重点是区分对端声明、有效 block、整片校验和连接生命周期，未知字段不伪造。实现与验证见 [记录](web-peer-details-2026-09-26.md)，尚未部署。

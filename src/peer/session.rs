@@ -422,6 +422,7 @@ struct PeerSupplyCache {
 
 pub struct PeerSession<S> {
     stream: S,
+    telemetry: std::sync::Arc<std::sync::Mutex<super::telemetry::PeerTelemetry>>,
     admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     endpoint_lease: Option<std::sync::Arc<crate::peer::candidates::PeerAttempt>>,
     supply_cache: Option<PeerSupplyCache>,
@@ -615,7 +616,7 @@ pub struct SharedDownloadState {
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
-    active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
+    active_peers: BTreeMap<u64, super::telemetry::ActivePeer>,
     transfer_rates: TransferRateSampler,
     pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
@@ -636,7 +637,7 @@ pub struct SharedV2DownloadState {
     super_seed: Option<SuperSeedRegistry>,
     tex_trackers: Option<TexTrackerState>,
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
-    active_peers: BTreeMap<u64, (SocketAddr, [u8; 20])>,
+    active_peers: BTreeMap<u64, super::telemetry::ActivePeer>,
     transfer_rates: TransferRateSampler,
     pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
@@ -648,7 +649,7 @@ pub struct SharedV2DownloadState {
 
 const RATE_WINDOW_COUNT: u64 = 5;
 
-struct TransferRateSampler {
+pub(super) struct TransferRateSampler {
     started_at: tokio::time::Instant,
     downloaded: u64,
     uploaded: u64,
@@ -659,7 +660,12 @@ struct TransferRateSampler {
 }
 
 impl TransferRateSampler {
-    fn new(downloaded: u64, uploaded: u64, download_rate: u64, upload_rate: u64) -> Self {
+    pub(super) fn new(
+        downloaded: u64,
+        uploaded: u64,
+        download_rate: u64,
+        upload_rate: u64,
+    ) -> Self {
         Self {
             started_at: tokio::time::Instant::now(),
             downloaded,
@@ -671,7 +677,7 @@ impl TransferRateSampler {
         }
     }
 
-    fn record_payload(&mut self, downloaded: u64, uploaded: u64) {
+    pub(super) fn record_payload(&mut self, downloaded: u64, uploaded: u64) {
         self.wire_downloads |= downloaded > 0;
         self.wire_uploads |= uploaded > 0;
         self.record_at(downloaded, uploaded, tokio::time::Instant::now());
@@ -704,7 +710,7 @@ impl TransferRateSampler {
         }
     }
 
-    fn sample(&mut self, downloaded: u64, uploaded: u64) -> (u64, u64) {
+    pub(super) fn sample(&mut self, downloaded: u64, uploaded: u64) -> (u64, u64) {
         self.sample_at(downloaded, uploaded, tokio::time::Instant::now())
     }
 
@@ -984,8 +990,18 @@ impl SharedDownloadState {
             .map_or(0, |count| *count.borrow())
     }
 
+    pub fn active_peer_details(&self) -> Vec<super::telemetry::PeerConnectionSnapshot> {
+        self.active_peers
+            .iter()
+            .map(|(id, peer)| peer.snapshot(*id))
+            .collect()
+    }
+
     pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
-        self.active_peers.values().copied().collect()
+        self.active_peers
+            .values()
+            .map(|p| (p.address, p.peer_id))
+            .collect()
     }
 
     pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
@@ -1252,8 +1268,18 @@ impl SharedV2DownloadState {
             .map_or(0, |count| *count.borrow())
     }
 
+    pub fn active_peer_details(&self) -> Vec<super::telemetry::PeerConnectionSnapshot> {
+        self.active_peers
+            .iter()
+            .map(|(id, peer)| peer.snapshot(*id))
+            .collect()
+    }
+
     pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
-        self.active_peers.values().copied().collect()
+        self.active_peers
+            .values()
+            .map(|p| (p.address, p.peer_id))
+            .collect()
     }
 
     pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
@@ -1410,6 +1436,9 @@ where
     ) -> Self {
         Self {
             stream,
+            telemetry: std::sync::Arc::new(std::sync::Mutex::new(
+                super::telemetry::PeerTelemetry::new(state.clone()),
+            )),
             admission_permit: None,
             endpoint_lease: None,
             supply_cache: None,
@@ -2381,6 +2410,10 @@ where
             };
             self.accepted_piece_block = plan.received_bytes() > received_before;
             crate::traffic::record(plan.received_bytes() - received_before, 0);
+            self.telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(plan.received_bytes() - received_before, 0);
             self.accepted_payload_bytes = self
                 .accepted_payload_bytes
                 .saturating_add(plan.received_bytes() - received_before);
@@ -2446,6 +2479,33 @@ where
             // Some clients send control state or a DHT port before their initial inventory.
             // Inventory/data messages still close this window, including Fast declarations.
             self.received_peer_message = true;
+        }
+        self.refresh_peer_telemetry(matches!(
+            message,
+            PeerMessage::Bitfield { .. }
+                | PeerMessage::Have { .. }
+                | PeerMessage::HaveAll
+                | PeerMessage::HaveNone
+        ));
+        if let PeerMessage::Extended {
+            extension_id: EXTENDED_HANDSHAKE_ID,
+            payload,
+        } = &message
+            && let Ok(crate::bencode::BencodeValue::Dict(fields)) =
+                crate::bencode::BencodeValue::decode_peer_extension(payload)
+            && let Some(crate::bencode::BencodeValue::String(name)) = fields.get(b"v".as_slice())
+        {
+            let name: String = String::from_utf8_lossy(name)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect();
+            if !name.is_empty() {
+                self.telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .client = Some(name);
+            }
         }
         Ok(message)
     }
@@ -2542,7 +2602,44 @@ where
                     format!("peer wire write timed out: message_id={message_id:?} frame_bytes={frame_bytes} timeout_ms={}", timeout.as_millis()),
                 )
             })??;
+        if let PeerMessage::Piece { block, .. } = message {
+            self.telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(0, block.len() as u64);
+        }
         Ok(())
+    }
+
+    fn refresh_peer_telemetry(&self, inventory_changed: bool) {
+        let mut data = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        data.state = self.state.clone();
+        data.pending_requests = self.sent_download_requests.len();
+        if inventory_changed && let Some(availability) = &self.peer_piece_availability {
+            data.inventory = Some((
+                availability.pieces().iter().filter(|piece| **piece).count(),
+                availability.piece_count(),
+            ));
+        }
+    }
+
+    fn active_peer(
+        &self,
+        address: SocketAddr,
+        peer_id: [u8; 20],
+        transport: &str,
+    ) -> super::telemetry::ActivePeer {
+        self.refresh_peer_telemetry(self.received_initial_availability);
+        {
+            let mut data = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            data.transport = (transport != "generic").then(|| transport.to_owned());
+            data.outbound = self.is_outbound;
+        }
+        super::telemetry::ActivePeer {
+            address,
+            peer_id,
+            telemetry: std::sync::Arc::clone(&self.telemetry),
+        }
     }
 
     fn report_session(&self, peer: SocketAddr, transport: &str, elapsed: Duration, failed: bool) {
@@ -2559,6 +2656,7 @@ where
         }
         self.write_wire(message).await?;
         self.state.apply_sent_message(message);
+        self.refresh_peer_telemetry(false);
         if message != &PeerMessage::KeepAlive {
             self.sent_peer_message = true;
         }
@@ -3906,6 +4004,7 @@ where
         snub_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         snub_interval.tick().await;
         loop {
+            self.refresh_peer_telemetry(false);
             if *shutdown.borrow() {
                 let mut shared = shared.lock().await;
                 self.cache_and_release_v1(&mut shared)?;
@@ -4319,6 +4418,7 @@ where
                     .map_err(|error| error.to_string())?;
             }
             loop {
+                self.refresh_peer_telemetry(false);
                 if *shutdown.borrow() {
                     break Ok(stats);
                 }
@@ -6289,11 +6389,12 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
+                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 shared
                     .lock()
                     .await
                     .active_peers
-                    .insert(availability_id, (remote_address, handshake.peer_id));
+                    .insert(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
                 let peer_batches = peer_batches.clone();
                 let dht_candidates = dht_candidates.clone();
@@ -6304,7 +6405,6 @@ where
                         .map(|generation| *generation.borrow())
                 });
                 let pex_registry = pex_registry.clone();
-                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 let span = tracing::info_span!("peer_session", task_id = %task_id,
                     wire_info_hash = %hex::encode(handshake.info_hash),
                     session_id = availability_id, peer = %remote_address, transport = %transport);
@@ -6491,13 +6591,13 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
+                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 shared
                     .lock()
                     .await
                     .active_peers
-                    .insert(availability_id, (remote_address, handshake.peer_id));
+                    .insert(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
-                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 let span = tracing::info_span!("peer_session", task_id = %task_id,
                     wire_info_hash = %hex::encode(handshake.info_hash),
                     session_id = availability_id, peer = %remote_address, transport = %transport);
@@ -7872,6 +7972,13 @@ mod tests {
         .await
         .unwrap();
         session.receive_next().await.unwrap();
+        assert_eq!(
+            session
+                .active_peer("127.0.0.1:6881".parse().unwrap(), [0; 20], "tcp")
+                .snapshot(1)
+                .downloaded_bytes,
+            16384
+        );
         session.fill_download_request_window().await.unwrap();
         assert_eq!(
             PeerMessage::read_from(&mut peer, 128 * 1024).await.unwrap(),
@@ -12909,6 +13016,13 @@ mod tests {
             std::io::ErrorKind::TimedOut
         );
         assert_eq!(file.uploaded, 0);
+        assert_eq!(
+            session
+                .active_peer("127.0.0.1:6881".parse().unwrap(), [0; 20], "utp")
+                .snapshot(1)
+                .uploaded_bytes,
+            0
+        );
         assert_eq!(session.pending_upload_count(), 1);
     }
 
@@ -14148,6 +14262,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_telemetry_reads_client_and_live_control_state() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(client, PeerState::default(), 1024, Duration::from_secs(1));
+        PeerMessage::Extended {
+            extension_id: 0,
+            payload: b"d1:v8:qB/5.0\n\te".to_vec(),
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+        session.receive_next().await.unwrap();
+        PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
+        session.receive_next().await.unwrap();
+        session.send(&PeerMessage::Interested).await.unwrap();
+        let snapshot = session
+            .active_peer("127.0.0.1:6881".parse().unwrap(), [0; 20], "tcp")
+            .snapshot(1);
+        assert_eq!(snapshot.client.as_deref(), Some("qB/5.0"));
+        assert!(!snapshot.peer_choking);
+        assert!(snapshot.am_interested);
+        assert_eq!(snapshot.downloaded_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn peer_session_accepts_bitfield_as_first_non_keepalive_message() {
         let (client, mut mock_peer) = tokio::io::duplex(64);
         let mut session =
@@ -14163,6 +14302,15 @@ mod tests {
         bitfield.write_to(&mut mock_peer).await.unwrap();
 
         assert_eq!(session.receive_next().await.unwrap(), bitfield);
+        let snapshot = session
+            .active_peer("127.0.0.1:6881".parse().unwrap(), [0; 20], "tcp")
+            .snapshot(42);
+        assert_eq!(
+            (snapshot.available_pieces, snapshot.total_pieces),
+            (Some(1), Some(1))
+        );
+        assert_eq!(snapshot.downloaded_bytes, 0);
+        assert_eq!(snapshot.session_id, 42);
     }
 
     #[tokio::test]
@@ -15225,6 +15373,12 @@ mod tests {
         );
         assert_eq!(session.pending_upload_count(), 0);
         assert_eq!(file.uploaded, 3);
+        let snapshot = session
+            .active_peer("127.0.0.1:6881".parse().unwrap(), [0; 20], "tcp")
+            .snapshot(1);
+        assert_eq!(snapshot.uploaded_bytes, 3);
+        assert_eq!(snapshot.downloaded_bytes, 0);
+        assert!(!snapshot.am_choking);
     }
 
     #[tokio::test]

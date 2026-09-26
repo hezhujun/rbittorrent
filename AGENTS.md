@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-26 Web peer 明细：v1/hybrid/v2 每连接输出客户端 v、协议/方向、对端库存、payload 累计与五秒加权速度、连接时长、双方 choke/interest 和待完成请求。未知值保持 null/缺失；客户端自报信息不是身份验证，下载累计不是整片校验结果。Web 支持排序/筛选/展开、中英文与旧后台，沿用详情轮询和手动 peer 流程。完整 1719 passed / 9 ignored、严格 Clippy、151 Web tests 与生产代理/浏览器交互验收通过。验证及部署边界见 docs/web-peer-details-2026-09-26.md，尚未部署。
+
 2026-09-26 惰性 DHT 池端口复用：默认 peer listener 使用 SharedDhtPool 实际 IPv4 地址/端口，TCP 固定绑定、uTP 接入既有 SharedUdp，不再排除 DHT 端口后选 6882。Manager 持有 listener 的池租约，采集器停止/重启不改变节点身份；固定 TCP 冲突不回退且释放失败租约。显式同端口 IPv6 listener 同样共享，默认仍为 IPv4。2 项生命周期回归、6 项真实 TCP/KRPC/uTP 集成测试、完整 1717 passed / 9 ignored 与严格 Clippy 通过；已部署 Debian（共享 16881）和 Oracle（共享 6881），分别 2/3 任务、进度、暂停及认证保留，Oracle 原 13,948 条 ready 哈希保留。Debian→Oracle 公网 UDP 同端口 KRPC/uTP 响应通过，用户追加授权后已持久化放行 Oracle TCP 6881，Debian 公网 TCP 连接及目标 torrent 握手通过；实际目标供数未确认。详见 docs/shared-dht-peer-port-2026-09-26.md。
 
 2026-09-25 FIN 容错：用户授权替代此前“所有 FIN 窗口错误直接退出”的处理。生产分发先检查 ID/扩展，仅 Connected 且无 FIN/EOF 时丢弃明显过旧 ACK（落后超过 3）、确认未发包的 ACK、Equal/Behind 或超出原窗口的 FIN；歧义序号、关闭中状态、RESET 保持原逻辑。整包丢弃不回 ACK、不交付 payload、不更新任何连接字段，合法 FIN 仍走严格转换。143 项 uTP、完整 1713 passed / 9 ignored、严格 Clippy 通过；ccaf390 已在 Debian 原生 143 项 uTP 回归后部署，五任务/进度/手动暂停/认证保留，SHA 62f08068b26003710697e3ba2f1cbe1e7f6816ed39a72c13754c05b2607275c9；初始观察无异常 FIN 样本，公网效果待观察，见 docs/deployment-fin-tolerance-2026-09-25.md。

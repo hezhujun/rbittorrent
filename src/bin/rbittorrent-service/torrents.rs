@@ -416,6 +416,7 @@ mod tests {
         let value = serde_json::to_value(TorrentPeerSnapshot {
             address: "127.0.0.1:6881".to_owned(),
             peer_id: "00".repeat(20),
+            ..Default::default()
         })
         .unwrap();
         assert!(value.get("peerId").is_some());

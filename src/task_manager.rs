@@ -209,12 +209,7 @@ pub struct TorrentTaskSnapshot {
     pub files: Vec<TorrentFileSnapshot>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TorrentPeerSnapshot {
-    pub address: String,
-    pub peer_id: String,
-}
+pub type TorrentPeerSnapshot = crate::peer::telemetry::PeerConnectionSnapshot;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2690,14 +2685,7 @@ async fn task_snapshot(
                 tracker_telemetry.as_ref(),
                 file.metainfo.private,
             );
-            snapshot.peers = shared_state
-                .active_peers()
-                .into_iter()
-                .map(|(address, peer_id)| TorrentPeerSnapshot {
-                    address: address.to_string(),
-                    peer_id: hex::encode(peer_id),
-                })
-                .collect();
+            snapshot.peers = shared_state.active_peer_details();
             snapshot.files = match &file.metainfo.info.file_info {
                 crate::metainfo::MetainfoFile::File(info) => vec![TorrentFileSnapshot {
                     path: name,
@@ -2771,14 +2759,7 @@ async fn task_snapshot(
                 tracker_telemetry.as_ref(),
                 file.metainfo.private,
             );
-            snapshot.peers = shared_state
-                .active_peers()
-                .into_iter()
-                .map(|(address, peer_id)| TorrentPeerSnapshot {
-                    address: address.to_string(),
-                    peer_id: hex::encode(peer_id),
-                })
-                .collect();
+            snapshot.peers = shared_state.active_peer_details();
             snapshot.files = file
                 .metainfo
                 .info

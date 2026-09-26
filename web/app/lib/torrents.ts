@@ -1,3 +1,4 @@
+import { isTorrentPeer, type TorrentPeer } from "./peer-details";
 import { translate, type Locale } from './i18n';
 export const torrentStatuses = [
   'resolving_metadata',
@@ -39,7 +40,7 @@ export type TorrentDetail = TorrentSummary & {
   private: boolean;
   protocol: 'v1' | 'v2' | 'hybrid' | 'unknown';
   trackers: TorrentTracker[];
-  peers: { address: string; peerId: string }[];
+  peers: TorrentPeer[];
   peerDiagnostics: {
     observedAt: number;
     source: 'manual' | 'network';
@@ -362,7 +363,7 @@ function isTorrentDetail(value: unknown): value is TorrentDetail {
     typeof detail.private === 'boolean' &&
     ['v1', 'v2', 'hybrid', 'unknown'].includes(detail.protocol as string) &&
     Array.isArray(detail.trackers) && detail.trackers.every(isTorrentTracker) &&
-    Array.isArray(detail.peers) && detail.peers.every((item) => isRecord(item) && typeof item.address === 'string' && typeof item.peerId === 'string') &&
+    Array.isArray(detail.peers) && detail.peers.every(isTorrentPeer) &&
     Array.isArray(detail.peerDiagnostics) && detail.peerDiagnostics.every(isPeerDiagnostic) &&
     Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size))
   );
