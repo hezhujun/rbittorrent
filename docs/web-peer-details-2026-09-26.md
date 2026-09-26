@@ -22,4 +22,25 @@
 - 本地生产 Web + 独立合成数据后台，浏览器实际验证任务详情 → Peer、升降序、IPv6 筛选、展开状态、中英文切换及视觉布局。示例不代表真实公网传输。
 - Rust 最终完整回归 1719 passed / 9 ignored，严格 Clippy 通过；新增暂停时钟速度衰减测试、真实 duplex 会话客户端/控制状态、库存与下载记账断言、成功上传和 v2 写超时不记账断言。macOS 链接器提示测试二进制 unwind section 较大，不影响测试结果。
 
-本步尚未提交、尚未部署 Debian/Oracle。需要同时升级 API 和 Web 才能显示完整字段。
+功能代码已提交 `2919bdf`。用户随后授权部署，部署记录如下。
+
+
+## 部署记录
+
+- 源码归档 SHA-256 `429acfd1eb8f67501912d79ea3b51f66fc7e877e7725ad49249ee18f4fde74c9`；Web 归档 `d2af59c5a74cee725f00a85f9dbf6005d78e7b3f7fbd4c6f0c77dc8de2315064`。
+- Debian 原生离线 release 构建，Oracle 采用既有 Zig 0.13 / glibc 2.31 和 Oracle OpenSSL 1.1 副本交叉构建。恢复临时 Zig 和架构头文件路径后成功，服务器系统库未改。
+- 两台均先运行隔离实例：真实 TCP 握手及 Bitfield 后 API 返回 `transport=tcp`、`direction=inbound`、库存 1/1 与零 payload，DHT ping/uTP SYN-STATE 均通过；正常退出分别 0.016/0.032 秒。
+
+### Debian
+
+- 新二进制 SHA-256 `b89b88bd3c50b585d5b86b7c23a7a302b3194fb79f54066cd3b0d08508b56b4c`，PID `1394029`。
+- 后端备份 `/home/user/.local/opt/rbittorrent/backup-peer-details-ioqpnfsa`；Web 备份 `/home/user/.local/opt/rbittorrent/backup-peer-web-1xj6txv4`。
+- 正常停机 5.03 秒，2 个任务恢复，进度、手动暂停、认证文件保持。API/Web active、Web 代理 health 200 和匿名 torrents 401 通过，共享 TCP/UDP 16881 保持。
+- Web 使用既有依赖和 nvm 运行配置，app/dist 更新，package-lock 与本地一致。浏览器远端访问工具超时；旧 service.env 初始化密码返回 401，未更改用户密码，因此未完成 Debian 登录后真实 peer 页面验收。本地完整浏览器交互及 Debian 隔离服务新字段验收通过。
+
+### Oracle
+
+- 新二进制 SHA-256 `dca77a4bbc8025ab7a8137eca75741da6b9f0c36eb48ff7f6e36e4cd812f2d6e`，PID `697325`。
+- 备份 `/var/backups/rbittorrent-peer-details-llrknbcm`；仅安装后端，Web 由 Debian 提供。
+- 本机直连 health 200，NRestarts=0；生产认证成功，4 个任务详情可读，观察到连接数 0/2/2/0，四条真实连接均包含全部新增字段。
+- 正常停机 5.334 秒，4 个任务恢复，进度、手动暂停、认证保持。原 13,957 条 ready 元数据逐条哈希全部保留，校验时共 13,962 条。完整核验等待磁盘读取较久，最终成功，无回滚。最终生产详情再次读到 0/4/2/0 条 peer，六条连接的新字段全部通过。
