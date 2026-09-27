@@ -318,7 +318,7 @@ async fn forward_webtorrent_sessions(
     local_dht_port: Option<u16>,
     allow_pex: bool,
     enable_v2: bool,
-    local_verified_pieces: Vec<bool>,
+    verified_pieces: VerifiedPiecesSource,
     max_message_length: usize,
     handshake_timeout: Duration,
     message_timeout: Duration,
@@ -339,6 +339,7 @@ async fn forward_webtorrent_sessions(
                 permit.map_err(|_| "peer session semaphore is closed")?
             }
         };
+        let local_verified_pieces = verified_pieces.snapshot().await;
         let established = crate::peer::session::establish_outbound_peer_session_with_policy(
             negotiated.transport,
             Some(negotiated.peer_id),
@@ -1639,12 +1640,7 @@ where
             shared.hybrid_v2_wire_info_hash(),
         )
     };
-    let local_verified_pieces = shared_state
-        .lock()
-        .await
-        .file_manager
-        .verified_pieces
-        .clone();
+
     let local_listen_port = Some(listener.local_addr()?.port());
     let webtorrent_forwarder = tracker_manager
         .take_webtorrent_sessions()
@@ -1661,7 +1657,7 @@ where
                 local_dht_port,
                 allow_pex,
                 enable_v2,
-                local_verified_pieces,
+                VerifiedPiecesSource::Shared(std::sync::Arc::clone(&shared_state)),
                 max_message_length,
                 handshake_timeout,
                 message_timeout,

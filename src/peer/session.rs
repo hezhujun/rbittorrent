@@ -420,6 +420,41 @@ struct PeerSupplyCache {
     peer: PeerInfo,
 }
 
+/// Inventory is sampled for each accepted connection, never for the listener lifetime.
+pub enum PeerInventory<'a> {
+    Snapshot(&'a [bool]),
+    Shared(&'a tokio::sync::Mutex<SharedDownloadState>),
+}
+
+impl<'a> From<&'a [bool]> for PeerInventory<'a> {
+    fn from(pieces: &'a [bool]) -> Self {
+        Self::Snapshot(pieces)
+    }
+}
+impl<'a> From<&'a Vec<bool>> for PeerInventory<'a> {
+    fn from(pieces: &'a Vec<bool>) -> Self {
+        Self::Snapshot(pieces)
+    }
+}
+impl<'a, const N: usize> From<&'a [bool; N]> for PeerInventory<'a> {
+    fn from(pieces: &'a [bool; N]) -> Self {
+        Self::Snapshot(pieces)
+    }
+}
+impl<'a> From<&'a tokio::sync::Mutex<SharedDownloadState>> for PeerInventory<'a> {
+    fn from(shared: &'a tokio::sync::Mutex<SharedDownloadState>) -> Self {
+        Self::Shared(shared)
+    }
+}
+impl PeerInventory<'_> {
+    async fn snapshot(&self) -> Vec<bool> {
+        match self {
+            Self::Snapshot(pieces) => pieces.to_vec(),
+            Self::Shared(shared) => shared.lock().await.advertised_pieces(),
+        }
+    }
+}
+
 pub struct PeerSession<S> {
     stream: S,
     telemetry: std::sync::Arc<std::sync::Mutex<super::telemetry::PeerTelemetry>>,
@@ -430,6 +465,7 @@ pub struct PeerSession<S> {
     tracker_generation: Option<u64>,
     pub state: PeerState,
     pending_uploads: PendingUploadRequests,
+    announced_pieces: Vec<bool>,
     active_download: Option<PieceDownloadPlan>,
     held_claims: HashSet<u32>,
     accepted_payload_bytes: u64,
@@ -1446,6 +1482,7 @@ where
             tracker_generation: None,
             state,
             pending_uploads: PendingUploadRequests::default(),
+            announced_pieces: Vec::new(),
             active_download: None,
             held_claims: HashSet::new(),
             accepted_payload_bytes: 0,
@@ -2655,6 +2692,13 @@ where
             return Err("bitfield must be the first sent peer message".into());
         }
         self.write_wire(message).await?;
+        if let PeerMessage::Have { piece_index } = message {
+            let index = usize::try_from(*piece_index)?;
+            if self.announced_pieces.len() <= index {
+                self.announced_pieces.resize(index + 1, false);
+            }
+            self.announced_pieces[index] = true;
+        }
         self.state.apply_sent_message(message);
         self.refresh_peer_telemetry(false);
         if message != &PeerMessage::KeepAlive {
@@ -3920,6 +3964,23 @@ where
         }
     }
 
+    // The caller snapshots under the torrent lock; slow writes never hold it.
+    async fn announce_inventory(&mut self, pieces: &[bool]) -> Result<(), Box<dyn Error>> {
+        if self.super_seed_enabled {
+            return Ok(());
+        }
+        self.announced_pieces.resize(pieces.len(), false);
+        for (index, available) in pieces.iter().enumerate() {
+            if *available && !self.announced_pieces[index] {
+                self.send(&PeerMessage::Have {
+                    piece_index: u32::try_from(index)?,
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run_with_shared_state(
         &mut self,
         shared: &tokio::sync::Mutex<SharedDownloadState>,
@@ -3982,6 +4043,8 @@ where
             let assignment = *receiver.borrow_and_update();
             self.apply_super_seed_assignment(assignment).await?;
         }
+        let inventory = shared.lock().await.advertised_pieces();
+        self.announce_inventory(&inventory).await?;
         let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
         let mut pex_queue = PexEventQueue::default();
         let mut registered_pex_address = None;
@@ -4090,6 +4153,8 @@ where
                             return Err("completed piece event channel is closed".into());
                         }
                     }
+                    let inventory = shared.lock().await.advertised_pieces();
+                    self.announce_inventory(&inventory).await?;
                     continue;
                 }
                 _ = pex_interval.tick(), if pex_events.is_some() => {
@@ -4417,6 +4482,8 @@ where
                     .await
                     .map_err(|error| error.to_string())?;
             }
+            let inventory = shared.lock().await.advertised_pieces();
+            self.announce_inventory(&inventory).await.map_err(|error| error.to_string())?;
             loop {
                 self.refresh_peer_telemetry(false);
                 if *shutdown.borrow() {
@@ -4518,6 +4585,8 @@ where
                                 break Err("v2 completed piece event channel is closed".to_owned());
                             }
                         }
+                        let inventory = shared.lock().await.advertised_pieces();
+                        self.announce_inventory(&inventory).await.map_err(|error| error.to_string())?;
                         continue;
                     }
                     received = async {
@@ -5016,6 +5085,7 @@ where
     session.mark_outbound();
     session.configure_local_advertisement(local_metadata_size, local_listen_port, allow_pex);
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session.announced_pieces = local_verified_pieces.to_vec();
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
         || remote_handshake.supports_extension_protocol()
         || remote_handshake.supports_fast_extension()
@@ -5988,6 +6058,7 @@ where
         session.enable_fast_extension();
     }
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session.announced_pieces = local_verified_pieces.to_vec();
     session.sent_peer_message = local_verified_pieces.iter().any(|piece| *piece)
         || remote_handshake.supports_extension_protocol()
         || remote_handshake.supports_fast_extension();
@@ -6036,6 +6107,7 @@ async fn accept_routed_peer_session(
         session.enable_fast_extension();
     }
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session.announced_pieces = local_verified_pieces.to_vec();
     session
         .configure_allowed_fast(info_hash, remote_address.ip(), local_verified_pieces.len())
         .await?;
@@ -6046,7 +6118,7 @@ async fn accept_routed_peer_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn accept_routed_peer_sessions_until_shutdown(
+pub async fn accept_routed_peer_sessions_until_shutdown<'a>(
     routed_peers: &mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
@@ -6055,7 +6127,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
     local_dht_port: Option<u16>,
     allow_pex: bool,
     enable_v2: bool,
-    local_verified_pieces: &[bool],
+    inventory: impl Into<PeerInventory<'a>>,
     max_message_length: usize,
     message_timeout: Duration,
     accepted_peers: tokio::sync::mpsc::Sender<(SocketAddr, Handshake, PeerSession<PeerTransport>)>,
@@ -6063,6 +6135,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64, Box<dyn Error>> {
+    let inventory = inventory.into();
     let mut accepted_count = 0_u64;
     loop {
         if *shutdown.borrow() {
@@ -6104,6 +6177,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
         }) else {
             return Ok(accepted_count);
         };
+        let local_verified_pieces = inventory.snapshot().await;
         let remote_address = routed.remote_address;
         match accept_routed_peer_session(
             routed,
@@ -6114,7 +6188,7 @@ pub async fn accept_routed_peer_sessions_until_shutdown(
             local_dht_port,
             allow_pex,
             enable_v2,
-            local_verified_pieces,
+            &local_verified_pieces,
             max_message_length,
             message_timeout,
         )
@@ -6173,7 +6247,7 @@ pub async fn accept_next_peer_session(
 // concurrency, tracker-generation, and shutdown channels explicit. This also
 // mirrors the routed inbound listener lifecycle.
 #[allow(clippy::too_many_arguments)]
-pub async fn accept_peer_sessions_until_shutdown(
+pub async fn accept_peer_sessions_until_shutdown<'a>(
     listener: &TcpListener,
     info_hash: [u8; 20],
     local_peer_id: [u8; 20],
@@ -6181,7 +6255,7 @@ pub async fn accept_peer_sessions_until_shutdown(
     local_dht_port: Option<u16>,
     allow_pex: bool,
     enable_v2: bool,
-    local_verified_pieces: &[bool],
+    inventory: impl Into<PeerInventory<'a>>,
     max_message_length: usize,
     handshake_timeout: Duration,
     message_timeout: Duration,
@@ -6190,6 +6264,7 @@ pub async fn accept_peer_sessions_until_shutdown(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<u64, Box<dyn Error>> {
+    let inventory = inventory.into();
     let mut accepted_count = 0_u64;
     let local_listen_port = listener.local_addr()?.port();
     loop {
@@ -6230,6 +6305,7 @@ pub async fn accept_peer_sessions_until_shutdown(
             accepted = async {
                 let (stream, remote_address) = listener.accept().await
                     .map_err(|error| format!("failed to accept peer connection: {error}"))?;
+                let local_verified_pieces = inventory.snapshot().await;
                 let session = accept_peer_session_with_listen_port(
                     PeerTransport::from(stream),
                     info_hash,
@@ -6239,7 +6315,7 @@ pub async fn accept_peer_sessions_until_shutdown(
                     local_dht_port,
                     allow_pex,
                     enable_v2,
-                    local_verified_pieces,
+                    &local_verified_pieces,
                     max_message_length,
                     handshake_timeout,
                     message_timeout,
@@ -6824,7 +6900,7 @@ pub async fn run_peer_service_with_shared_state(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces, allow_pex, enable_v2) = {
+    let (local_metadata_size, allow_pex, enable_v2) = {
         let state = shared.lock().await;
         (
             state
@@ -6832,7 +6908,6 @@ pub async fn run_peer_service_with_shared_state(
                 .as_ref()
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
-            state.advertised_pieces(),
             !state.file_manager.file().metainfo.private,
             state.hybrid_v2_metainfo.is_some(),
         )
@@ -6847,7 +6922,7 @@ pub async fn run_peer_service_with_shared_state(
             local_dht_port,
             allow_pex,
             enable_v2,
-            &local_verified_pieces,
+            shared.as_ref(),
             max_message_length,
             handshake_timeout,
             message_timeout,
@@ -6904,7 +6979,7 @@ pub async fn run_peer_service_with_routed_inbound(
     tracker_generation: Option<tokio::sync::watch::Receiver<u64>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PeerServiceResult, Box<dyn Error>> {
-    let (local_metadata_size, local_verified_pieces, allow_pex, enable_v2) = {
+    let (local_metadata_size, allow_pex, enable_v2) = {
         let state = shared.lock().await;
         (
             state
@@ -6912,7 +6987,6 @@ pub async fn run_peer_service_with_routed_inbound(
                 .as_ref()
                 .map(|metadata| u64::try_from(metadata.len()))
                 .transpose()?,
-            state.advertised_pieces(),
             !state.file_manager.file().metainfo.private,
             state.hybrid_v2_metainfo.is_some(),
         )
@@ -6928,7 +7002,7 @@ pub async fn run_peer_service_with_routed_inbound(
             local_dht_port,
             allow_pex,
             enable_v2,
-            &local_verified_pieces,
+            shared.as_ref(),
             max_message_length,
             message_timeout,
             accepted_sender,
@@ -7406,6 +7480,7 @@ pub async fn prepare_routed_v2_peer_session(
         session.enable_fast_extension();
     }
     session.configure_piece_availability(local_verified_pieces.len())?;
+    session.announced_pieces = local_verified_pieces.to_vec();
     session
         .configure_allowed_fast(
             config.wire_info_hash,
@@ -10474,6 +10549,10 @@ mod tests {
         let (shutdown_sender, shutdown) = tokio::sync::watch::channel(false);
         let runner = session.run_with_shared_state(&shared, None, shutdown);
         let peer_flow = async {
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
             ExtendedHandshake {
                 extensions: BTreeMap::new(),
                 metadata_size: None,
@@ -13194,6 +13273,10 @@ mod tests {
                     piece_index
                 } else {
                     assert_eq!(initial, PeerMessage::Interested);
+                    assert_eq!(
+                        PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                        PeerMessage::Have { piece_index: 0 }
+                    );
                     0
                 };
                 PeerMessage::Interested.write_to(&mut peer).await.unwrap();
@@ -16638,12 +16721,10 @@ mod tests {
             let remote = async {
                 // Initiator DATA also completes the passive uTP handshake.
                 PeerMessage::Interested.write_to(&mut peer).await.unwrap();
-                if v2 {
-                    assert_eq!(
-                        PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
-                        PeerMessage::Have { piece_index: 0 }
-                    );
-                }
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
+                    PeerMessage::Have { piece_index: 0 }
+                );
                 assert_eq!(
                     PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
                     PeerMessage::Unchoke
@@ -17056,6 +17137,12 @@ mod tests {
                 .write_to(&mut responsive_peer)
                 .await
                 .unwrap();
+            assert_eq!(
+                PeerMessage::read_from(&mut responsive_peer, 64)
+                    .await
+                    .unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
             let response = tokio::time::timeout(
                 Duration::from_millis(50),
                 PeerMessage::read_from(&mut responsive_peer, 64),
@@ -17459,6 +17546,10 @@ mod tests {
                 .unwrap();
             }
 
+            assert_eq!(
+                PeerMessage::read_from(&mut first_peer, 4096).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
             let message = tokio::time::timeout(
                 Duration::from_secs(1),
                 PeerMessage::read_from(&mut first_peer, 4096),
@@ -17676,6 +17767,12 @@ mod tests {
                 .wait_for(|count| *count == 3)
                 .await
                 .unwrap();
+            for peer in &mut peers {
+                assert_eq!(
+                    PeerMessage::read_from(peer, 128).await.unwrap(),
+                    PeerMessage::Have { piece_index: 0 }
+                );
+            }
             assert_eq!(
                 PeerMessage::read_from(&mut peers[0], 128).await.unwrap(),
                 PeerMessage::Unchoke
@@ -17806,6 +17903,10 @@ mod tests {
                 .is_err()
             );
             drop(first_peer);
+            assert_eq!(
+                PeerMessage::read_from(&mut second_peer, 64).await.unwrap(),
+                PeerMessage::Have { piece_index: 0 }
+            );
             assert_eq!(
                 tokio::time::timeout(
                     Duration::from_millis(100),
@@ -18710,6 +18811,221 @@ mod tests {
         assert!(message.contains("declared_length=Some(16393)"));
         assert!(message.contains("message_id=Some(7)"));
         assert!(!message.contains("aaaa"));
+    }
+
+    #[tokio::test]
+    async fn inventory_new_inbound_connections_sample_current_verified_pieces() {
+        for routed_mode in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let shared = std::sync::Arc::new(tokio::sync::Mutex::new(SharedDownloadState::new(
+                upload_file_item(directory.path(), false),
+            )));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (routed_sender, mut routed) = tokio::sync::mpsc::channel(2);
+            let (accepted_sender, mut accepted) = tokio::sync::mpsc::channel(2);
+            let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let server_shared = shared.clone();
+            let server = tokio::spawn(async move {
+                if routed_mode {
+                    accept_routed_peer_sessions_until_shutdown(
+                        &mut routed,
+                        INFO_HASH,
+                        LOCAL_PEER_ID,
+                        None,
+                        address.port(),
+                        None,
+                        false,
+                        false,
+                        server_shared.as_ref(),
+                        1024,
+                        Duration::from_secs(2),
+                        accepted_sender,
+                        slots,
+                        None,
+                        shutdown,
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    accept_peer_sessions_until_shutdown(
+                        &listener,
+                        INFO_HASH,
+                        LOCAL_PEER_ID,
+                        None,
+                        None,
+                        false,
+                        false,
+                        server_shared.as_ref(),
+                        1024,
+                        Duration::from_secs(2),
+                        Duration::from_secs(2),
+                        accepted_sender,
+                        slots,
+                        None,
+                        shutdown,
+                    )
+                    .await
+                    .unwrap()
+                }
+            });
+            for complete in [false, true] {
+                shared.lock().await.file_manager.verified_pieces[0] = complete;
+                let mut handshake = Handshake {
+                    reserved: [0; 8],
+                    info_hash: INFO_HASH,
+                    peer_id: REMOTE_PEER_ID,
+                };
+                handshake.enable_fast_extension();
+                // Routed streams already have the peer handshake consumed by the shared router.
+                let mut peer = if routed_mode {
+                    let route_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                    let client = TcpStream::connect(route_listener.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    let (stream, remote_address) = route_listener.accept().await.unwrap();
+                    routed_sender
+                        .send(RoutedInboundPeer {
+                            stream: stream.into(),
+                            remote_address,
+                            handshake,
+                        })
+                        .await
+                        .unwrap();
+                    client
+                } else {
+                    let mut client = TcpStream::connect(address).await.unwrap();
+                    handshake.write_to(&mut client).await.unwrap();
+                    client
+                };
+                Handshake::read_from(&mut peer).await.unwrap();
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                    if complete {
+                        PeerMessage::HaveAll
+                    } else {
+                        PeerMessage::HaveNone
+                    }
+                );
+                let (_, _, session) = accepted.recv().await.unwrap();
+                assert_eq!(session.announced_pieces, vec![complete]);
+                drop(session);
+            }
+            stop.send_replace(true);
+            assert_eq!(server.await.unwrap(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_existing_peer_catches_up_and_uploads_after_external_completion() {
+        for completed_before_start in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("upload.bin"), b"hello").unwrap();
+            let shared = tokio::sync::Mutex::new(SharedDownloadState::new(upload_file_item(
+                directory.path(),
+                completed_before_start,
+            )));
+            let (stream, mut peer) = tokio::io::duplex(1024);
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 1024, Duration::from_secs(2));
+            session.configure_piece_availability(1).unwrap();
+            session.announced_pieces = vec![false]; // Handshake advertised an empty inventory.
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let remote = async {
+                if !completed_before_start {
+                    loop {
+                        if shared.lock().await.completed_pieces.receiver_count() > 0 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    let mut state = shared.lock().await;
+                    state.file_manager.verified_pieces[0] = true;
+                    state.file_manager.finished_pieces[0] = true;
+                    // Overflow the bounded broadcast; a lagged receiver must reconcile inventory.
+                    for _ in 0..4096 {
+                        let _ = state.completed_pieces.send(0);
+                    }
+                }
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                    PeerMessage::Have { piece_index: 0 }
+                );
+                PeerMessage::Interested.write_to(&mut peer).await.unwrap();
+                // No duplicate Have may precede the upload response.
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                    PeerMessage::Unchoke
+                );
+                PeerMessage::Request {
+                    piece_index: 0,
+                    begin: 0,
+                    length: 5,
+                }
+                .write_to(&mut peer)
+                .await
+                .unwrap();
+                assert_eq!(
+                    PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                    PeerMessage::Piece {
+                        piece_index: 0,
+                        begin: 0,
+                        block: b"hello".to_vec()
+                    }
+                );
+                stop.send_replace(true);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    session.run_with_shared_state(&shared, None, shutdown),
+                    remote
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap().uploaded_blocks, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_v2_existing_peer_receives_external_have() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = v2_upload_fixture(directory.path()).await;
+        file.verified_pieces.fill(false);
+        let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(V2FileManager::new(file)));
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 1024, Duration::from_secs(2));
+        session.configure_piece_availability(2).unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let remote = async {
+            loop {
+                if shared.lock().await.completed_pieces.receiver_count() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            {
+                let mut state = shared.lock().await;
+                state.file_manager.verified_pieces[1] = true;
+                state.publish_completed_piece(1);
+            }
+            assert_eq!(
+                PeerMessage::read_from(&mut peer, 1024).await.unwrap(),
+                PeerMessage::Have { piece_index: 1 }
+            );
+            stop.send_replace(true);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                session.run_with_shared_v2_state(&shared, shutdown, 0),
+                remote
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 
     fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
