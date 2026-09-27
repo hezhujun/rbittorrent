@@ -4,7 +4,7 @@
 
 - [x] 新连接读取最新库存，已有 v1/hybrid/v2 会话补发 Have；通知积压与握手交接不漏片，保留超级做种规则。
 - [x] 5 项库存回归、231 项会话（1 ignored），完整 1723 passed / 9 ignored 与严格 Clippy 通过；见 [验收](peer-inventory-sync-2026-09-28.md)。
-- [ ] 提交、部署后验证 Debian qB 从 Oracle 实际下载。
+- [x] e47efb0 已部署 Debian 与 Oracle；新连接公告完整 839 片，新版本窗口内 Debian qB 从 Oracle 新增接收 103,166 字节，任务/进度/认证及 ready 数据保留。
 
 ## 搜索加载反馈（2026-09-26）
 
