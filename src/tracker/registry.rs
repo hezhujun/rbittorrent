@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use url::Url;
 
-use super::tracker_manager::redact_tracker_url;
+use super::redaction::redact_tracker_url;
 
 const MAX_SAVED_TRACKERS: usize = 4096;
 const STALE_AFTER_SECONDS: u64 = 30 * 24 * 60 * 60;

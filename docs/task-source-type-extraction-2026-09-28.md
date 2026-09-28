@@ -42,4 +42,4 @@ rustfmt --edition 2024 --check --config skip_children=true src/lib.rs src/task_m
 - 五个本步 Rust 文件的定向格式检查和 `git diff --check` 通过。全库 `cargo fmt --check` 仍仅报告原有 `src/discovery/store.rs` 两处差异，报告与第一步修改前逐字一致。
 - macOS debug lib test 链接仍有既有 `__eh_frame` 超过 compact unwind 表编码范围的 warning，迁移前后均出现；测试成功生成并运行。
 
-本次提交收录第二步代码与验证文档，未部署；没有运行完整 Rust/Web 回归、性能基准或公网试验。该切片改善依赖方向，不声明吞吐或运行性能提升。
+第二步代码与验证文档已提交为 `8166fb9`，未部署；没有运行完整 Rust/Web 回归、性能基准或公网试验。该切片改善依赖方向，不声明吞吐或运行性能提升。

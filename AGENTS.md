@@ -1,6 +1,8 @@
 # rbittorrent 协作指南
 
-2026-09-28 架构第二步：第一步已提交 0eacd28；同一 codex/extract-transfer-rate 分支原样提取 TorrentTaskSourceType 到私有 task_source.rs，task_manager 以 pub use 保留旧公开路径，pending_task_store 直接依赖独立类型。四种 JSON 名称、来源分类及 pending 字段/状态不变，不需数据迁移。迁移前后 3 项固定 JSON/公开路径兼容测试与 8 项既有存储/分类测试、严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍仅原有 discovery/store.rs 两处差异。本次提交收录第二步代码与验证文档，未部署，见 docs/task-source-type-extraction-2026-09-28.md。
+2026-09-29 架构第三步：按用户要求，开发分支 codex/extract-transfer-rate 已切到源码目录 /home/user/rbittorrent，后续直接在该目录修改；前两步提交为 0eacd28、8166fb9。Tracker URL/错误脱敏函数、私有辅助函数与常量、5 项纯测试原样提取到私有 tracker/redaction.rs；registry 直接引用策略模块，Manager 重导出保留旧公开路径。前后各 10 项策略/错误日志/公开接口测试及严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍为原有 discovery/store.rs 两处差异。本次提交收录第三步代码与验证文档，未部署，见 docs/tracker-redaction-extraction-2026-09-29.md。
+
+2026-09-28 架构第二步：第一步已提交 0eacd28；同一 codex/extract-transfer-rate 分支原样提取 TorrentTaskSourceType 到私有 task_source.rs，task_manager 以 pub use 保留旧公开路径，pending_task_store 直接依赖独立类型。四种 JSON 名称、来源分类及 pending 字段/状态不变，不需数据迁移。迁移前后 3 项固定 JSON/公开路径兼容测试与 8 项既有存储/分类测试、严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍仅原有 discovery/store.rs 两处差异。第二步代码与验证文档已提交为 `8166fb9`，未部署，见 docs/task-source-type-extraction-2026-09-28.md。
 
 2026-09-28 架构第一步：在从 codex/dht-discovery 同提交 e560477 建立的 codex/extract-transfer-rate 分支，将 TransferRateSampler、五秒窗口常量与 5 项既有算法测试原样提取到私有 peer/transfer_rate.rs；session 与 telemetry 共同依赖该模块，pub(super) 边界、算法与生产调用时机保持。迁移前后 7 项定向测试、严格全目标 Clippy 通过；本步格式/diff 检查通过，全库 fmt 仅保留修改前 discovery/store.rs 两处差异。本次提交收录代码与验证文档，未部署，见 docs/transfer-rate-extraction-2026-09-28.md。
 
