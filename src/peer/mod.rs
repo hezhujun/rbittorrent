@@ -18,6 +18,7 @@ pub mod state;
 pub mod super_seed;
 pub mod telemetry;
 pub mod tex;
+mod transfer_rate;
 pub mod transport;
 pub mod upload_slots;
 pub mod webtorrent_stream;

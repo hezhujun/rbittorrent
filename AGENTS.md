@@ -1,5 +1,9 @@
 # rbittorrent 协作指南
 
+2026-09-28 架构第一步：在从 codex/dht-discovery 同提交 e560477 建立的 codex/extract-transfer-rate 分支，将 TransferRateSampler、五秒窗口常量与 5 项既有算法测试原样提取到私有 peer/transfer_rate.rs；session 与 telemetry 共同依赖该模块，pub(super) 边界、算法与生产调用时机保持。迁移前后 7 项定向测试、严格全目标 Clippy 通过；本步格式/diff 检查通过，全库 fmt 仅保留修改前 discovery/store.rs 两处差异。本次提交收录代码与验证文档，未部署，见 docs/transfer-rate-extraction-2026-09-28.md。
+
+2026-09-28 架构分析：基于 e560477 当前源码完成模块边界、数据流、状态所有权、持久化一致性及渐进迁移设计，见 docs/architecture-analysis-2026-09-28.md。建议保留模块化单体，先独立提取速度采样器，再分步收拢应用用例与每任务控制；仅分析和文档，未实施运行代码重构、回归测试或部署，后续建议不构成一次性实施授权。
+
 2026-09-28 peer 库存同步：入站 TCP/共享路由（含 uTP）与 v1/hybrid WebTorrent 每连接重新读取最新已验证库存；会话记录已公告片，启动交接及片完成广播（含 Lagged）按差异补发 Have，成功写出后记账，网络写入锁外，超级做种受控库存保持。修复 Oracle 已完成却向 qB 公告 HaveNone 的启动快照问题。5 项库存回归、231 项会话（1 ignored）及完整 1723 passed / 9 ignored 与严格 Clippy 通过；e47efb0 已部署 Debian 与 Oracle，切换时 1/12 个任务、进度、暂停及认证保留，Oracle 原 15,969 条 ready 哈希保持。新握手正确公告 839 片，新版本窗口内 Debian qB 从 Oracle 新增接收 103,166 字节；速度仍间歇，见 docs/peer-inventory-sync-2026-09-28.md。
 
 2026-09-26 Discovery loading：搜索按钮与结果区显示旋转加载提示，同查询等待期间阻止重复提交，改关键词仍可发起新查询；成功/空结果/失败结束 loading，支持中英文及减少动态效果。Web 156 tests、lint/typecheck/build 通过，本地生产浏览器点击/回车、空结果和失败验收通过；a3515cb 已部署 Debian Web，页面/health 200、匿名 API 401，API PID 1523433 不变；Oracle 复用此 Web，无后端更新。

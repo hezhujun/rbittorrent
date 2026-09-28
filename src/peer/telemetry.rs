@@ -1,5 +1,5 @@
 //! Bounded, display-only telemetry for one live peer connection.
-use super::{session::TransferRateSampler, state::PeerState};
+use super::{state::PeerState, transfer_rate::TransferRateSampler};
 use serde::Serialize;
 use std::{
     net::SocketAddr,
