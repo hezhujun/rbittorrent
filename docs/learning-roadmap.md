@@ -5,7 +5,9 @@
 - [x] 核对 e560477 当前源码，梳理 CLI/service/Web、任务、metadata、peer/传输、发现、存储/恢复、停机与遥测；区分源码事实、设计判断和历史验收。
 - [x] 给出目标边界、所有权、持久化契约、架构图、迁移风险与验证/回滚方案，见 [架构分析](architecture-analysis-2026-09-28.md)。
 - [x] 后续授权实施首个独立切片：在 `codex/extract-transfer-rate` 提取共享速度采样器及 5 项算法测试，保持五个完整秒加权算法、可见性和调用时机。
-- [x] 迁移前后 7 项定向测试与严格全目标 Clippy 通过，本步格式/diff 通过；全库 fmt 保留原有 `discovery/store.rs` 两处差异，见 [实施与验证](transfer-rate-extraction-2026-09-28.md)。第一步代码与文档纳入本次提交，未部署，其余架构迁移未实施。
+- [x] 迁移前后 7 项定向测试与严格全目标 Clippy 通过，本步格式/diff 通过；全库 fmt 保留原有 `discovery/store.rs` 两处差异，见 [实施与验证](transfer-rate-extraction-2026-09-28.md)。第一步代码与文档已提交为 `0eacd28`，未部署。
+- [x] 第二个独立切片：原样提取 `TorrentTaskSourceType` 到私有 `task_source` 模块，Manager 重导出保留公开路径，pending store 直接引用独立类型，移除其对 Manager 的反向依赖；分类规则与 JSON 格式保持，见 [实施与验证](task-source-type-extraction-2026-09-28.md)。本次提交收录第二步代码与验证文档，未部署。
+- [x] 第二步迁移前后各 11 项兼容/存储/分类测试及严格全目标 Clippy 通过；定向格式/diff 通过，全库 fmt 与原有两处差异一致。
 
 ## Peer 库存同步（2026-09-28）
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{StreamExt, stream};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
 use url::{Host, Url};
@@ -20,6 +20,7 @@ use crate::peer::transport::{
     SharedUtpService,
 };
 use crate::pending_task_store::{PendingTaskStore, SavedPendingTask, SavedPendingTaskStatus};
+pub use crate::task_source::TorrentTaskSourceType;
 use crate::task_stop_store::{TaskStopReasonStore, TorrentTaskStopReason};
 use crate::torrent_runner::{
     PreparedTorrent, TrackerPreparationCleanup, create_peer_id,
@@ -48,15 +49,6 @@ pub enum TorrentTaskStatus {
     Failed {
         error: String,
     },
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TorrentTaskSourceType {
-    Magnet,
-    Http,
-    TorrentFile,
-    Unknown,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

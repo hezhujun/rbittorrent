@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-use crate::task_manager::TorrentTaskSourceType;
+use crate::task_source::TorrentTaskSourceType;
 
 async fn prepare_sensitive_file_for_read(
     path: &Path,

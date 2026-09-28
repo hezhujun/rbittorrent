@@ -1,0 +1,43 @@
+{
+  "http-task": {
+    "id": "http-task",
+    "name": "HTTP source",
+    "source": "https://example.com/sample.torrent",
+    "source_type": "http",
+    "is_v2": null,
+    "created_at": 1700000000,
+    "state": { "status": "stopped" }
+  },
+  "magnet-task": {
+    "id": "magnet-task",
+    "name": "Magnet source",
+    "source": "magnet:?xt=urn:btih:0123456789012345678901234567890123456789",
+    "source_type": "magnet",
+    "is_v2": false,
+    "created_at": 1700000001,
+    "state": {
+      "status": "waiting_for_retry",
+      "attempt": 2,
+      "next_retry_at": 1700000061,
+      "last_error": "metadata unavailable"
+    }
+  },
+  "torrent-task": {
+    "id": "torrent-task",
+    "name": "Torrent source",
+    "source": "uploads/sample.torrent",
+    "source_type": "torrent_file",
+    "is_v2": true,
+    "created_at": 1700000002,
+    "state": { "status": "resolving_metadata" }
+  },
+  "unknown-task": {
+    "id": "unknown-task",
+    "name": "Unknown source",
+    "source": "legacy-source",
+    "source_type": "unknown",
+    "is_v2": null,
+    "created_at": 1700000003,
+    "state": { "status": "failed", "error": "source unavailable" }
+  }
+}
