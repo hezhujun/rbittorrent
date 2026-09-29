@@ -6295,9 +6295,9 @@ where
                                             Some(*generation.borrow()) != session_generation
                                         })
                                     {
-                                        graceful_stop.send_replace(true);
-                                        let _ = run.await;
-                                        break Err("private tracker switched; closing peer session".to_string());
+                                        break finish_private_tracker_session(
+                                            &session_shutdown, &graceful_stop, run,
+                                        ).await;
                                     }
                                 }
                             }
@@ -6361,6 +6361,24 @@ where
     }
     persistence?;
     Ok(results)
+}
+
+async fn finish_private_tracker_session(
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    graceful_stop: &tokio::sync::watch::Sender<bool>,
+    run: impl std::future::Future<Output = Result<PeerSessionStats, String>>,
+) -> Result<PeerSessionStats, String> {
+    // Shutdown drops the private Tracker reducer and its generation sender.
+    // If both watch branches are ready, preserve normal shutdown (and its
+    // cleanup errors) rather than misreporting the closed sender as a switch.
+    let stopping = *shutdown.borrow() || shutdown.has_changed().is_err();
+    graceful_stop.send_replace(true);
+    let result = run.await;
+    if stopping {
+        result
+    } else {
+        Err("private tracker switched; closing peer session".to_string())
+    }
 }
 
 fn push_bounded_peer_result(
@@ -18040,6 +18058,137 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error, "peer session concurrency limit must be positive");
+    }
+
+    async fn assert_private_tracker_shutdown_race(
+        change_generation: bool,
+        close_shutdown: bool,
+        cleanup_fails: bool,
+    ) {
+        let (generation, mut generation_updates) = tokio::sync::watch::channel(0_u64);
+        let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+        if change_generation {
+            generation.send_replace(1);
+        } else {
+            drop(generation);
+        }
+        if close_shutdown {
+            drop(stop);
+        } else {
+            stop.send_replace(true);
+        }
+        // Both notifications are ready before selection. Deliberately select
+        // generation first instead of relying on Tokio's randomized branch order.
+        assert!(generation_updates.has_changed().unwrap_or(true));
+        assert!(shutdown.has_changed().unwrap_or(true));
+        let (graceful_stop, mut graceful_shutdown) = tokio::sync::watch::channel(false);
+        let (entered, entered_cleanup) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let run = async move {
+            graceful_shutdown.changed().await.unwrap();
+            assert!(*graceful_shutdown.borrow());
+            entered.send(()).unwrap();
+            released.await.unwrap();
+            if cleanup_fails {
+                Err("checkpoint cleanup failed".to_string())
+            } else {
+                Ok(PeerSessionStats::default())
+            }
+        };
+        let finish = async {
+            tokio::select! {
+                biased;
+                changed = generation_updates.changed() => {
+                    assert!(changed.is_err() || *generation_updates.borrow() == 1);
+                    finish_private_tracker_session(&shutdown, &graceful_stop, run).await
+                }
+                _ = shutdown.changed() => panic!("generation branch must be selected first"),
+            }
+        };
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("returned before cleanup was released: {result:?}"),
+            entered = entered_cleanup => entered.unwrap(),
+        }
+        release.send(()).unwrap();
+        let result = finish.await;
+        if cleanup_fails {
+            assert_eq!(result.unwrap_err(), "checkpoint cleanup failed");
+        } else {
+            assert_eq!(result.unwrap(), PeerSessionStats::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_tracker_shutdown_generation_close_awaits_cleanup() {
+        assert_private_tracker_shutdown_race(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn private_tracker_shutdown_generation_change_awaits_cleanup() {
+        assert_private_tracker_shutdown_race(true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn private_tracker_shutdown_closed_sender_awaits_cleanup() {
+        assert_private_tracker_shutdown_race(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn private_tracker_shutdown_preserves_cleanup_error() {
+        assert_private_tracker_shutdown_race(false, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn private_tracker_generation_close_without_shutdown_is_failure() {
+        let (generation, mut generation_updates) = tokio::sync::watch::channel(0_u64);
+        drop(generation);
+        assert!(generation_updates.changed().await.is_err());
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (graceful_stop, mut graceful_shutdown) = tokio::sync::watch::channel(false);
+        let run = async move {
+            graceful_shutdown.changed().await.unwrap();
+            assert!(*graceful_shutdown.borrow());
+            Ok(PeerSessionStats::default())
+        };
+        assert_eq!(
+            finish_private_tracker_session(&shutdown, &graceful_stop, run)
+                .await
+                .unwrap_err(),
+            "private tracker switched; closing peer session"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_tracker_generation_change_before_shutdown_remains_failure() {
+        let (generation, mut generation_updates) = tokio::sync::watch::channel(0_u64);
+        generation.send_replace(1);
+        generation_updates.changed().await.unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (graceful_stop, mut graceful_shutdown) = tokio::sync::watch::channel(false);
+        let (entered, entered_cleanup) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let run = async move {
+            graceful_shutdown.changed().await.unwrap();
+            assert!(*graceful_shutdown.borrow());
+            entered.send(()).unwrap();
+            released.await.unwrap();
+            Ok(PeerSessionStats::default())
+        };
+        let finish = finish_private_tracker_session(&shutdown, &graceful_stop, run);
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("returned before cleanup was released: {result:?}"),
+            entered = entered_cleanup => entered.unwrap(),
+        }
+        stop.send_replace(true);
+        release.send(()).unwrap();
+        assert_eq!(
+            finish.await.unwrap_err(),
+            "private tracker switched; closing peer session"
+        );
     }
 
     #[tokio::test]

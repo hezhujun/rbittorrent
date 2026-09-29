@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-30 下载数据通路基线：在源码目录 codex/extract-transfer-rate 完成 release loopback v1/hybrid/v2 × 1/4 任务 × 256/1024 KiB piece，32 MiB/任务；12 次预热、36 次正式样本全部成功，共 3.75 GiB 独立内容校验。新增 examples/download_baseline.rs 与 tools/download-baseline，原始数据及口径见 docs/download-performance-baseline-2026-09-30.md。试跑修复合法 hybrid 二进制 piece-layer 键的 v1 投影解析，以及 private Tracker generation 通道关闭与 Stop 同时就绪时误报切换；保留真实切换及收尾错误。完整 Rust 1789 passed / 9 ignored、6 项运行器测试、严格全目标 Clippy 通过，fmt 仅既有两处差异。下一项优先细分 checkpoint 排队/原子持久化成本，再验证独立存储路径写锁范围；不得把跨会话累计等待当墙钟占比，不得据此放松同 manifest 的串行和可靠 ACK。CPU/RSS 包括 seed/fixture，未证明公网提速，未部署。
+
 2026-09-29 架构九阶段验收完成：用户授权子 agent 实现全部迁移阶段，主 agent 统一审查；当前继续在源码目录 codex/extract-transfer-rate 开发。应用用例、每任务控制、typed preparation/metadata worker收尾、网络资源/窄采集策略、片提交/上传规则、仓储与 Web 请求生命周期均已整合。完整串行 Rust 1781 passed / 9 ignored、严格全目标 Clippy、Web 168 单测及生产代理/真实隔离浏览器通过；fmt 仅起始既有两处差异。修复了布局失败丢重试字节及取消/并发 shutdown 丢 join 所有权；新增 WorkerFailed Rust enum variant，HTTP 契约保持。第四及后续切片由本次架构优化提交收录，未推送、未部署；当前事实与兼容边界见 docs/architecture-optimization-progress-2026-09-29.md，下列逐步记录为历史快照。
 
 2026-09-29 架构第五步：仅 Stopped/Failed pending magnet 的手动 peer 保存改为独立 worker，全局 tasks 锁外落盘，成功后校验 shutdown 代际及操作通知再更新来源/诊断。重复添加、Restart/Remove/运行态替换在锁外等待同任务完成通知；请求取消不截断已接收保存，服务停机先通知全部下载再排空保存。metadata 交接清理共用通知并拒绝旧代际删除新记录。活跃解析/重试路径仍保留旧锁内 I/O，不宣称全局锁迁移完成。阻塞回归先失败后通过，97 项任务/存储、16 项上传、6 项串行进程回归及严格 Clippy 通过；首次并行进程回归一项超时，单项及串行复跑通过，根因未定。第四/五步均未提交、未部署，见 docs/terminal-pending-peer-control-2026-09-29.md。

@@ -1,5 +1,12 @@
 # rbittorrent 学习路线与当前状态
 
+## 下载性能基线（2026-09-30）
+
+- [x] 子 agent 实现本地真实 TCP fixture，主 agent 审查并统一验收；v1/hybrid/v2、1/4 任务、256/1024 KiB piece，正式 36 样本与 12 预热全部通过，保存源码指纹和原始数据。
+- [x] 修复压测发现的 hybrid 二进制 layer 解析与私有会话停止竞态；六项停止边界、两项 layer 回归及完整 Rust 1789 passed / 9 ignored、运行器 6 tests、严格 Clippy 通过。
+- [ ] 下一步拆分 checkpoint 锁等待与实际持久化成本，增加共享 manifest 对照，再决定独立存储路径锁隔离；本步没有性能策略变更或公网提速结论。
+- 方法、12 组结果、波动、CPU/RSS 口径、复现命令与测试边界见 [基线报告](download-performance-baseline-2026-09-30.md)。未部署。
+
 ## 架构分析与渐进演进设计（2026-09-28）
 
 - [x] 2026-09-29 按用户授权由子 agent 完成九个迁移阶段，主 agent 独立审查与验收：应用用例、每任务控制、typed preparation/worker 收尾、共享网络 owner/窄策略、上传与片提交、存储仓储、Web 请求与契约。完整 Rust 1781 passed / 9 ignored、严格全目标 Clippy、Web 168 单测与生产代理/真实 Chrome 交互通过。专题说明、先失败后通过的修复证据、Rust enum 兼容变化及未部署边界见[集中结果](architecture-optimization-progress-2026-09-29.md)。以下逐步状态保留为历史记录，不表示当前仍未迁移。

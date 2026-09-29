@@ -551,8 +551,13 @@ impl MetainfoDocument {
 }
 
 pub(crate) fn parse_hybrid_v1_view(
-    decoded: BencodeValue,
+    mut decoded: BencodeValue,
 ) -> Result<Metainfo, Box<dyn std::error::Error>> {
+    // Piece-layer keys are binary SHA-256 roots, not v1 text dictionary keys.
+    // The v2 view validates them independently; discard only this projection's copy.
+    if let BencodeValue::Dict(top_level) = &mut decoded {
+        top_level.remove(b"piece layers".as_slice());
+    }
     let mut metainfo = strict_bittorrent_value(decoded)?;
     let BittorrentValue::Dict(top_level) = &mut metainfo else {
         return Err("metainfo must be a dictionary".into());
@@ -1840,6 +1845,116 @@ mod tests {
             ),
         ])))
         .encode()
+    }
+
+    fn multi_piece_hybrid_with_binary_layer() -> (BencodeValue, Vec<u8>) {
+        let data: Vec<u8> = (0..40_000).map(|index| (index % 251) as u8).collect();
+        let root = calculate_v2_file_root(&data).unwrap();
+        assert!(std::str::from_utf8(&root).is_err());
+        let BittorrentValue::Dict(mut info) = v2_info(BTreeMap::from([(
+            "payload.bin".to_owned(),
+            v2_file_properties(data.len() as i64, Some(root.to_vec())),
+        )])) else {
+            unreachable!();
+        };
+        info.insert(
+            "files".to_owned(),
+            BittorrentValue::List(vec![BittorrentValue::Dict(BTreeMap::from([
+                (
+                    "length".to_owned(),
+                    BittorrentValue::Integer(data.len() as i64),
+                ),
+                (
+                    "path".to_owned(),
+                    BittorrentValue::List(vec![BittorrentValue::Bytes(b"payload.bin".to_vec())]),
+                ),
+            ]))]),
+        );
+        info.insert(
+            "pieces".to_owned(),
+            BittorrentValue::Bytes(
+                data.chunks(32 * 1024)
+                    .flat_map(|piece| Sha1::digest(piece).to_vec())
+                    .collect(),
+            ),
+        );
+        let layer: Vec<u8> = data
+            .chunks(32 * 1024)
+            .flat_map(|piece| calculate_v2_piece_hash(piece, 32 * 1024).unwrap())
+            .collect();
+        let mut metainfo = raw_v2_metainfo(
+            BittorrentValue::Dict(info),
+            BTreeMap::from([(root.to_vec(), BencodeValue::String(layer))]),
+        );
+        let BencodeValue::Dict(top_level) = &mut metainfo else {
+            unreachable!();
+        };
+        top_level.insert(
+            b"announce".to_vec(),
+            BencodeValue::String(b"https://tracker.example/announce".to_vec()),
+        );
+        (metainfo, data)
+    }
+
+    #[test]
+    fn hybrid_binary_piece_layers_preserve_raw_hashes_and_both_views() {
+        let (decoded, data) = multi_piece_hybrid_with_binary_layer();
+        // Prove this is a valid v2 layer before exercising the hybrid projection.
+        let expected_v2 = MetainfoV2::try_from(decoded.clone()).unwrap();
+        let BencodeValue::Dict(top_level) = &decoded else {
+            unreachable!();
+        };
+        let raw_info = top_level[b"info".as_slice()].encode();
+        let expected_v1_hash: [u8; 20] = Sha1::digest(&raw_info).into();
+        let expected_v2_hash: [u8; 32] = Sha256::digest(&raw_info).into();
+        let encoded = decoded.encode();
+        let document = MetainfoDocument::parse(&encoded).unwrap();
+        assert_eq!(
+            document.identity(),
+            TorrentIdentity::Hybrid {
+                v1: expected_v1_hash,
+                v2: expected_v2_hash,
+            }
+        );
+        let MetainfoDocument::Hybrid {
+            metainfo_v1,
+            metainfo_v2,
+            ..
+        } = document
+        else {
+            panic!("expected hybrid metainfo");
+        };
+        assert_eq!(metainfo_v2.piece_layers, expected_v2.piece_layers);
+        assert_eq!(metainfo_v1.info.pieces.len(), 2);
+        assert_eq!(metainfo_v2.piece_count(), 2);
+        validate_hybrid_file_alignment(&metainfo_v1, &metainfo_v2).unwrap();
+        for (index, piece) in data.chunks(32 * 1024).enumerate() {
+            let hash: [u8; 20] = Sha1::digest(piece).into();
+            assert_eq!(metainfo_v1.info.pieces[index], hash);
+            assert!(metainfo_v2.verify_piece(index, piece).unwrap());
+        }
+    }
+
+    #[test]
+    fn hybrid_binary_piece_layers_still_reject_invalid_v2_root() {
+        let (mut decoded, _) = multi_piece_hybrid_with_binary_layer();
+        let BencodeValue::Dict(top_level) = &mut decoded else {
+            unreachable!();
+        };
+        let BencodeValue::Dict(layers) = top_level.get_mut(b"piece layers".as_slice()).unwrap()
+        else {
+            unreachable!();
+        };
+        let BencodeValue::String(layer) = layers.values_mut().next().unwrap() else {
+            unreachable!();
+        };
+        layer[0] ^= 1;
+        assert_eq!(
+            MetainfoDocument::parse(&decoded.encode())
+                .unwrap_err()
+                .to_string(),
+            "piece layer does not match file pieces root"
+        );
     }
 
     #[test]

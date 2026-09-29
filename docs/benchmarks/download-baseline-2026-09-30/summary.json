@@ -1,0 +1,896 @@
+{
+  "metadata": {
+    "schema_version": 1,
+    "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "logical_cpus": 8,
+    "python": "3.14.7",
+    "git_head": "cb4a51a62cc99e10c85ea395fbf4c537aa8b13bf",
+    "binary_sha256": "27eebc17a9cee6c918b94721cce3c2c474f265951e30116a4f49cb92133935dd",
+    "runner_sha256": "a14fc14c5885acbc562c6b60d2e0c867bd46092cab0022761599c729fdd6cc0c",
+    "harness_sha256": "64af431ba6ab15e44e98b7558ea0a880d337676b317d0e50092542b7ebc3b7e1",
+    "production_dirty": true,
+    "production_diff_sha256": "2fea5116cadadb801e59f9140ade1f5f3700d6a624d8d8062ed4fcc59b7202a0",
+    "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+    "build_profile_required": "release",
+    "rust_log": "info",
+    "tokio_worker_threads_override": null,
+    "mib_per_task": 32,
+    "warmups": 1,
+    "repetitions": 3,
+    "cpu_rss_scope": "whole fixture process including local seeds, setup, validation and cleanup",
+    "wait_scope": "session sums; overlap across sessions; not wall-time percentages",
+    "cache_policy": "fresh payload directory per invocation; no OS cache eviction",
+    "command": [
+      "tools/download-baseline/run.py",
+      "--binary",
+      "target/release/examples/download_baseline",
+      "--output",
+      "/tmp/rb-download-baseline-20260930-main",
+      "--mib",
+      "32",
+      "--tasks",
+      "1,4",
+      "--piece-kib",
+      "256,1024",
+      "--warmups",
+      "1",
+      "--repetitions",
+      "3"
+    ]
+  },
+  "cases": [
+    {
+      "kind": "hybrid",
+      "tasks": 1,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 14.240088520804672,
+        "min": 7.887125783236973,
+        "max": 14.320036286578151
+      },
+      "download_seconds": {
+        "median": 2.247177042,
+        "min": 2.234631209,
+        "max": 4.057244791
+      },
+      "shutdown_ms": {
+        "median": 1.46575,
+        "min": 0.88025,
+        "max": 1.8335409999999999
+      },
+      "process_seconds": {
+        "median": 2.4151029589702375,
+        "min": 2.4147500419639982,
+        "max": 4.2588237909949385
+      },
+      "cpu_user_seconds": {
+        "median": 0.47664999999999996,
+        "min": 0.459703,
+        "max": 0.48347799999999996
+      },
+      "cpu_system_seconds": {
+        "median": 0.575468,
+        "min": 0.571832,
+        "max": 0.763471
+      },
+      "cpu_average_cores": {
+        "median": 0.42718086016100343,
+        "min": 0.29279187428148795,
+        "max": 0.43564105459446195
+      },
+      "peak_rss_bytes": {
+        "median": 88260608,
+        "min": 88227840,
+        "max": 88276992
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 71,
+        "min": 69,
+        "max": 111
+      },
+      "payload_io_us": {
+        "median": 634034,
+        "min": 612944,
+        "max": 1204857
+      },
+      "checkpoint_wait_us": {
+        "median": 1390960,
+        "min": 1366428,
+        "max": 2606329
+      }
+    },
+    {
+      "kind": "hybrid",
+      "tasks": 1,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 52.872104935848256,
+        "min": 52.31908787791618,
+        "max": 53.79461471290815
+      },
+      "download_seconds": {
+        "median": 0.605234084,
+        "min": 0.594855083,
+        "max": 0.611631458
+      },
+      "shutdown_ms": {
+        "median": 0.6629999999999999,
+        "min": 0.6495,
+        "max": 0.803458
+      },
+      "process_seconds": {
+        "median": 0.7897341250209138,
+        "min": 0.7760718329809606,
+        "max": 0.799704541976098
+      },
+      "cpu_user_seconds": {
+        "median": 0.277337,
+        "min": 0.268796,
+        "max": 0.285177
+      },
+      "cpu_system_seconds": {
+        "median": 0.117645,
+        "min": 0.117199,
+        "max": 0.123461
+      },
+      "cpu_average_cores": {
+        "median": 0.5031558267828701,
+        "min": 0.497944885482631,
+        "max": 0.5075100433191817
+      },
+      "peak_rss_bytes": {
+        "median": 91979776,
+        "min": 91815936,
+        "max": 92078080
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 0,
+        "min": 0,
+        "max": 6
+      },
+      "payload_io_us": {
+        "median": 163210,
+        "min": 157481,
+        "max": 169234
+      },
+      "checkpoint_wait_us": {
+        "median": 297745,
+        "min": 297250,
+        "max": 304821
+      }
+    },
+    {
+      "kind": "hybrid",
+      "tasks": 4,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 17.384668865373104,
+        "min": 17.33301844185957,
+        "max": 17.435053559187804
+      },
+      "download_seconds": {
+        "median": 7.362809208,
+        "min": 7.341531792,
+        "max": 7.384749542
+      },
+      "shutdown_ms": {
+        "median": 2.7087090000000003,
+        "min": 2.385417,
+        "max": 3.912291
+      },
+      "process_seconds": {
+        "median": 7.796936166996602,
+        "min": 7.790378708974458,
+        "max": 7.82651879201876
+      },
+      "cpu_user_seconds": {
+        "median": 1.80182,
+        "min": 1.703001,
+        "max": 1.836354
+      },
+      "cpu_system_seconds": {
+        "median": 2.600559,
+        "min": 2.504425,
+        "max": 2.713164
+      },
+      "cpu_average_cores": {
+        "median": 0.5651046200011421,
+        "min": 0.5396255541772262,
+        "max": 0.5812952247223193
+      },
+      "peak_rss_bytes": {
+        "median": 94126080,
+        "min": 93945856,
+        "max": 94126080
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 275,
+        "min": 243,
+        "max": 332
+      },
+      "payload_io_us": {
+        "median": 3837074,
+        "min": 3816988,
+        "max": 3898182
+      },
+      "checkpoint_wait_us": {
+        "median": 24441946,
+        "min": 24420574,
+        "max": 24573401
+      }
+    },
+    {
+      "kind": "hybrid",
+      "tasks": 4,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 79.15384945542742,
+        "min": 78.46476935687164,
+        "max": 81.79030021353338
+      },
+      "download_seconds": {
+        "median": 1.6171039170000001,
+        "min": 1.56497775,
+        "max": 1.631305375
+      },
+      "shutdown_ms": {
+        "median": 1.544542,
+        "min": 1.312208,
+        "max": 1.580042
+      },
+      "process_seconds": {
+        "median": 2.0488322919700295,
+        "min": 2.0149865829735063,
+        "max": 2.080103166983463
+      },
+      "cpu_user_seconds": {
+        "median": 0.84885,
+        "min": 0.842101,
+        "max": 0.85002
+      },
+      "cpu_system_seconds": {
+        "median": 0.491898,
+        "min": 0.486906,
+        "max": 0.49366099999999996
+      },
+      "cpu_average_cores": {
+        "median": 0.6486655863482655,
+        "min": 0.6459684410502522,
+        "max": 0.6653880533643378
+      },
+      "peak_rss_bytes": {
+        "median": 110739456,
+        "min": 108003328,
+        "max": 111722496
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 13,
+        "min": 8,
+        "max": 14
+      },
+      "payload_io_us": {
+        "median": 882821,
+        "min": 843364,
+        "max": 906865
+      },
+      "checkpoint_wait_us": {
+        "median": 4976978,
+        "min": 4770466,
+        "max": 4991268
+      }
+    },
+    {
+      "kind": "v1",
+      "tasks": 1,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 14.151495406761795,
+        "min": 11.392596927602307,
+        "max": 15.339484975248421
+      },
+      "download_seconds": {
+        "median": 2.261245125,
+        "min": 2.086119583,
+        "max": 2.808841584
+      },
+      "shutdown_ms": {
+        "median": 1.438458,
+        "min": 1.312166,
+        "max": 1.615125
+      },
+      "process_seconds": {
+        "median": 2.4339113750029355,
+        "min": 2.246584000007715,
+        "max": 2.948767957976088
+      },
+      "cpu_user_seconds": {
+        "median": 0.395713,
+        "min": 0.354958,
+        "max": 0.398425
+      },
+      "cpu_system_seconds": {
+        "median": 0.612266,
+        "min": 0.513857,
+        "max": 0.6255339999999999
+      },
+      "cpu_average_cores": {
+        "median": 0.38672713773311673,
+        "min": 0.346330065489772,
+        "max": 0.4152538216387526
+      },
+      "peak_rss_bytes": {
+        "median": 88113152,
+        "min": 88031232,
+        "max": 88162304
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 52,
+        "min": 47,
+        "max": 52
+      },
+      "payload_io_us": {
+        "median": 630467,
+        "min": 593460,
+        "max": 832091
+      },
+      "checkpoint_wait_us": {
+        "median": 1429345,
+        "min": 1316840,
+        "max": 1792821
+      }
+    },
+    {
+      "kind": "v1",
+      "tasks": 1,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 54.87490664835217,
+        "min": 53.92154250094379,
+        "max": 56.25992789938615
+      },
+      "download_seconds": {
+        "median": 0.5831445,
+        "min": 0.5687885,
+        "max": 0.593454833
+      },
+      "shutdown_ms": {
+        "median": 0.709542,
+        "min": 0.638209,
+        "max": 0.713583
+      },
+      "process_seconds": {
+        "median": 0.7325207919930108,
+        "min": 0.7190110419760458,
+        "max": 0.7718212909530848
+      },
+      "cpu_user_seconds": {
+        "median": 0.235035,
+        "min": 0.219031,
+        "max": 0.23593699999999998
+      },
+      "cpu_system_seconds": {
+        "median": 0.12229799999999999,
+        "min": 0.12161,
+        "max": 0.127241
+      },
+      "cpu_average_cores": {
+        "median": 0.4747201086953148,
+        "min": 0.4705467499497572,
+        "max": 0.4868735521208289
+      },
+      "peak_rss_bytes": {
+        "median": 91783168,
+        "min": 91766784,
+        "max": 91799552
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 1,
+        "min": 0,
+        "max": 1
+      },
+      "payload_io_us": {
+        "median": 164129,
+        "min": 162031,
+        "max": 173652
+      },
+      "checkpoint_wait_us": {
+        "median": 291429,
+        "min": 279362,
+        "max": 296210
+      }
+    },
+    {
+      "kind": "v1",
+      "tasks": 4,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 17.350962671234882,
+        "min": 16.90627579578217,
+        "max": 17.374961220868165
+      },
+      "download_seconds": {
+        "median": 7.377112292,
+        "min": 7.366922917,
+        "max": 7.571152958
+      },
+      "shutdown_ms": {
+        "median": 3.006125,
+        "min": 1.630666,
+        "max": 3.082917
+      },
+      "process_seconds": {
+        "median": 7.690946083981544,
+        "min": 7.6662717089639045,
+        "max": 7.921720125013962
+      },
+      "cpu_user_seconds": {
+        "median": 1.49851,
+        "min": 1.383189,
+        "max": 1.515726
+      },
+      "cpu_system_seconds": {
+        "median": 2.728427,
+        "min": 2.5289099999999998,
+        "max": 2.765445
+      },
+      "cpu_average_cores": {
+        "median": 0.5404345183164944,
+        "min": 0.5103000713405081,
+        "max": 0.5495990940313219
+      },
+      "peak_rss_bytes": {
+        "median": 93880320,
+        "min": 93831168,
+        "max": 93978624
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 275,
+        "min": 273,
+        "max": 278
+      },
+      "payload_io_us": {
+        "median": 3923001,
+        "min": 3920962,
+        "max": 3925668
+      },
+      "checkpoint_wait_us": {
+        "median": 24695894,
+        "min": 24672468,
+        "max": 25419471
+      }
+    },
+    {
+      "kind": "v1",
+      "tasks": 4,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 76.40246843697486,
+        "min": 54.458827105775,
+        "max": 77.5129447026413
+      },
+      "download_seconds": {
+        "median": 1.675338541,
+        "min": 1.651337083,
+        "max": 2.3503995
+      },
+      "shutdown_ms": {
+        "median": 1.509708,
+        "min": 1.453375,
+        "max": 1.522291
+      },
+      "process_seconds": {
+        "median": 1.975793415971566,
+        "min": 1.9754675830481574,
+        "max": 2.770395917003043
+      },
+      "cpu_user_seconds": {
+        "median": 0.656099,
+        "min": 0.6355259999999999,
+        "max": 0.844317
+      },
+      "cpu_system_seconds": {
+        "median": 0.5101439999999999,
+        "min": 0.495341,
+        "max": 0.636782
+      },
+      "cpu_average_cores": {
+        "median": 0.5798531317792829,
+        "min": 0.5346163668917843,
+        "max": 0.5828696000282231
+      },
+      "peak_rss_bytes": {
+        "median": 112394240,
+        "min": 110854144,
+        "max": 113229824
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 9,
+        "min": 9,
+        "max": 15
+      },
+      "payload_io_us": {
+        "median": 849797,
+        "min": 843603,
+        "max": 1199392
+      },
+      "checkpoint_wait_us": {
+        "median": 5300438,
+        "min": 5185833,
+        "max": 7466644
+      }
+    },
+    {
+      "kind": "v2",
+      "tasks": 1,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 22.130293781005424,
+        "min": 21.757352098918975,
+        "max": 23.077903610447873
+      },
+      "download_seconds": {
+        "median": 1.445981708,
+        "min": 1.38660775,
+        "max": 1.470767208
+      },
+      "shutdown_ms": {
+        "median": 2.641333,
+        "min": 1.226417,
+        "max": 3.507333
+      },
+      "process_seconds": {
+        "median": 1.6483015840058215,
+        "min": 1.5917450829874724,
+        "max": 1.6768485420034267
+      },
+      "cpu_user_seconds": {
+        "median": 0.363076,
+        "min": 0.34305399999999997,
+        "max": 0.37868399999999997
+      },
+      "cpu_system_seconds": {
+        "median": 0.331816,
+        "min": 0.298969,
+        "max": 0.349445
+      },
+      "cpu_average_cores": {
+        "median": 0.42158061773575645,
+        "min": 0.40334536406735233,
+        "max": 0.43422466714260477
+      },
+      "peak_rss_bytes": {
+        "median": 86917120,
+        "min": 86458368,
+        "max": 87031808
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "payload_io_us": {
+        "median": 609517,
+        "min": 585034,
+        "max": 619289
+      },
+      "checkpoint_wait_us": {
+        "median": 646483,
+        "min": 644169,
+        "max": 675992
+      }
+    },
+    {
+      "kind": "v2",
+      "tasks": 1,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 77.32693673957974,
+        "min": 77.00098025857291,
+        "max": 78.0010761710978
+      },
+      "download_seconds": {
+        "median": 0.413827333,
+        "min": 0.41025075,
+        "max": 0.415579125
+      },
+      "shutdown_ms": {
+        "median": 0.00033299999999999996,
+        "min": 0.000292,
+        "max": 1.0885
+      },
+      "process_seconds": {
+        "median": 0.580742291000206,
+        "min": 0.5795541660045274,
+        "max": 0.5896957079530694
+      },
+      "cpu_user_seconds": {
+        "median": 0.240116,
+        "min": 0.239999,
+        "max": 0.241758
+      },
+      "cpu_system_seconds": {
+        "median": 0.09086699999999999,
+        "min": 0.088987,
+        "max": 0.093377
+      },
+      "cpu_average_cores": {
+        "median": 0.5666937040751578,
+        "min": 0.5653356392184078,
+        "max": 0.5739325493821084
+      },
+      "peak_rss_bytes": {
+        "median": 90816512,
+        "min": 90734592,
+        "max": 92487680
+      },
+      "accepted_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "committed_bytes": {
+        "median": 33554432,
+        "min": 33554432,
+        "max": 33554432
+      },
+      "payload_wait_us": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "payload_io_us": {
+        "median": 163825,
+        "min": 163636,
+        "max": 165478
+      },
+      "checkpoint_wait_us": {
+        "median": 138137,
+        "min": 138098,
+        "max": 140286
+      }
+    },
+    {
+      "kind": "v2",
+      "tasks": 4,
+      "piece_kib": 256,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 29.434224195771623,
+        "min": 29.055490283165902,
+        "max": 29.87077099125195
+      },
+      "download_seconds": {
+        "median": 4.34867925,
+        "min": 4.285125417,
+        "max": 4.405363625
+      },
+      "shutdown_ms": {
+        "median": 1.802667,
+        "min": 1.685,
+        "max": 3.619583
+      },
+      "process_seconds": {
+        "median": 4.782108791987412,
+        "min": 4.7093981669750065,
+        "max": 4.825525208027102
+      },
+      "cpu_user_seconds": {
+        "median": 1.294308,
+        "min": 1.29377,
+        "max": 1.32433
+      },
+      "cpu_system_seconds": {
+        "median": 1.554769,
+        "min": 1.504601,
+        "max": 1.581492
+      },
+      "cpu_average_cores": {
+        "median": 0.5966395109097583,
+        "min": 0.5942098970572882,
+        "max": 0.6013664943839216
+      },
+      "peak_rss_bytes": {
+        "median": 93159424,
+        "min": 93077504,
+        "max": 93601792
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 4,
+        "min": 0,
+        "max": 4
+      },
+      "payload_io_us": {
+        "median": 3759835,
+        "min": 3725184,
+        "max": 3845377
+      },
+      "checkpoint_wait_us": {
+        "median": 12842107,
+        "min": 12630917,
+        "max": 12959551
+      }
+    },
+    {
+      "kind": "v2",
+      "tasks": 4,
+      "piece_kib": 1024,
+      "samples": 3,
+      "verified_mib_per_second": {
+        "median": 125.01800283658426,
+        "min": 123.09631962440237,
+        "max": 126.12308878601456
+      },
+      "download_seconds": {
+        "median": 1.023852542,
+        "min": 1.014881583,
+        "max": 1.039836125
+      },
+      "shutdown_ms": {
+        "median": 0.060208,
+        "min": 0.00033299999999999996,
+        "max": 1.342167
+      },
+      "process_seconds": {
+        "median": 1.4072043750202283,
+        "min": 1.3976127909845673,
+        "max": 1.4327590839820914
+      },
+      "cpu_user_seconds": {
+        "median": 0.7267589999999999,
+        "min": 0.720638,
+        "max": 0.742285
+      },
+      "cpu_system_seconds": {
+        "median": 0.367361,
+        "min": 0.355471,
+        "max": 0.370616
+      },
+      "cpu_average_cores": {
+        "median": 0.7775132165747226,
+        "min": 0.7616451448118265,
+        "max": 0.7854507393472486
+      },
+      "peak_rss_bytes": {
+        "median": 108609536,
+        "min": 108609536,
+        "max": 109379584
+      },
+      "accepted_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "committed_bytes": {
+        "median": 134217728,
+        "min": 134217728,
+        "max": 134217728
+      },
+      "payload_wait_us": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "payload_io_us": {
+        "median": 1078096,
+        "min": 1066238,
+        "max": 1080602
+      },
+      "checkpoint_wait_us": {
+        "median": 2554389,
+        "min": 2506708,
+        "max": 2622810
+      }
+    }
+  ]
+}
