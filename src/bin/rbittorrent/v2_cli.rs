@@ -6,9 +6,8 @@ use rbittorrent::magnet::V2MagnetLink;
 use rbittorrent::peer::session::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
-    TrackerPreparationCleanup, create_peer_id, prepare_v2_magnet_with_connector,
-    prepare_v2_torrent_file, run_prepared_v2_torrent_with_super_seed_and_shutdown,
-    spawn_v2_dht_runtime,
+    PreparationContext, TrackerPreparationCleanup, create_peer_id,
+    run_prepared_v2_torrent_with_super_seed_and_shutdown, spawn_v2_dht_runtime,
 };
 use rbittorrent::tracker::public_list::append_public_tracker_tier;
 use rbittorrent::tracker::tracker_manager::TrackerManager;
@@ -59,25 +58,21 @@ pub(crate) async fn run_v2_cli(
         } else {
             (None, None)
         };
+        let context = PreparationContext::new(prepare_tracker, local_peer_id)
+            .with_tracker_source_ips(tracker_source_ips);
         let prepared = match magnet {
             Some(magnet) => {
-                prepare_v2_magnet_with_connector(
-                    magnet,
-                    &connector,
-                    download_directory,
-                    &prepare_tracker,
-                    dht_handle.as_ref(),
-                    local_peer_id,
-                    listener_address.port(),
-                    &tracker_source_ips,
-                    Duration::from_secs(15),
-                    Duration::from_secs(10),
-                    Duration::from_secs(60),
-                    1024 * 1024,
-                )
-                .await?
+                context
+                    .prepare_v2_magnet(
+                        magnet,
+                        &connector,
+                        download_directory,
+                        dht_handle.as_ref(),
+                        listener_address.port(),
+                    )
+                    .await?
             }
-            None => prepare_v2_torrent_file(source, download_directory).await?,
+            None => context.prepare_v2_file(source, download_directory).await?,
         };
         Ok::<_, Box<dyn std::error::Error>>((
             listener,

@@ -1,4 +1,5 @@
 mod app;
+mod application;
 mod auth;
 mod collector;
 mod config;
@@ -39,7 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let collector = collector::CollectorManager::with_pool(
         download_directory.clone(),
         pool,
-        torrent_manager.clone(),
+        torrent_manager.network_services(),
+        torrent_manager.discovery_policy(),
     )
     .await
     .map_err(std::io::Error::other)?;
@@ -49,11 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.dht = Some(dht.clone());
     state.collector = Some(collector.clone());
     let settings = state.load_settings().await?;
-    state.restore_managed_tasks().await?;
-    torrent_manager
-        .restore_pending_tasks()
-        .await
-        .map_err(std::io::Error::other)?;
+    state.restore_tasks().restore_inventory().await?;
     let restored_ids: Vec<_> = torrent_manager
         .list()
         .await
@@ -65,15 +63,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_running(config.enable_discovery)
         .await
         .map_err(std::io::Error::other)?;
-    if settings.auto_resume_interrupted {
-        for (id, error) in torrent_manager
-            .restart_interrupted(state.download_directory.clone())
-            .await
-        {
-            eprintln!("failed to restore interrupted torrent task {id}: {error}");
-        }
+    for (id, error) in state
+        .restore_tasks()
+        .resume_interrupted(settings.auto_resume_interrupted)
+        .await
+    {
+        eprintln!("failed to restore interrupted torrent task {id}: {error}");
     }
-    state.managed_sources.cleanup_orphaned_uploads().await?;
+    state.restore_tasks().cleanup_orphaned_uploads().await?;
     let (harvest_stop, mut harvest_cancel) = tokio::sync::watch::channel(false);
     let harvest_state = state.clone();
     let harvest = tokio::spawn(async move {

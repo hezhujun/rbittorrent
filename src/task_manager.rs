@@ -14,6 +14,7 @@ use crate::dht::runtime::DhtRuntimeHandle;
 use crate::file_manager::{FileManager, V2FileManager};
 use crate::lsd::SharedLsdService;
 use crate::magnet::MagnetDocument;
+use crate::network_services::NetworkServices;
 use crate::peer::session::{SharedDownloadState, SharedV2DownloadState};
 use crate::peer::transport::{
     OutboundPeerConnectionEvent, OutboundPeerConnectionStatus, OutboundPeerConnector,
@@ -23,8 +24,7 @@ use crate::pending_task_store::{PendingTaskStore, SavedPendingTask, SavedPending
 pub use crate::task_source::TorrentTaskSourceType;
 use crate::task_stop_store::{TaskStopReasonStore, TorrentTaskStopReason};
 use crate::torrent_runner::{
-    PreparedTorrent, TrackerPreparationCleanup, create_peer_id,
-    prepare_torrent_with_dht_handle_and_services_using_tracker, prepare_v2_torrent_file,
+    PreparationContext, PrepareOutcome, PreparedTorrent, TrackerPreparationCleanup, create_peer_id,
     run_prepared_torrent, run_prepared_v2_torrent_with_shared_state,
 };
 use crate::tracker::response::PeerInfo;
@@ -58,6 +58,7 @@ pub enum TorrentTaskStopError {
     PendingStatePersistenceFailed(String),
     StopReasonPersistenceFailed(String),
     CheckpointFailed(String),
+    WorkerFailed(String),
     ShutdownReceiverDropped,
 }
 
@@ -78,6 +79,7 @@ impl std::fmt::Display for TorrentTaskStopError {
             Self::CheckpointFailed(error) => {
                 write!(formatter, "failed to checkpoint torrent state: {error}")
             }
+            Self::WorkerFailed(error) => write!(formatter, "metadata worker failed: {error}"),
             Self::ShutdownReceiverDropped => {
                 formatter.write_str("torrent task shutdown receiver was dropped")
             }
@@ -252,12 +254,22 @@ pub struct TorrentFileSnapshot {
     pub size: u64,
 }
 
+mod discovery_policy;
+pub use discovery_policy::{DiscoveryPolicy, DiscoveryPolicySnapshot};
+
+mod control;
+mod metadata_workers;
+use control::TaskControlResult;
+
 type StopCheckpointResult = Option<Result<(), String>>;
+type PendingSourceWriteResult = Option<Result<(), TorrentTaskPeerError>>;
 
 struct TorrentTaskEntry {
     status: TorrentTaskStatus,
     terminal_failure_after_shutdown: Option<String>,
     stop_checkpoint: Option<watch::Receiver<StopCheckpointResult>>,
+    pending_source_write: Option<watch::Receiver<PendingSourceWriteResult>>,
+    control: Option<watch::Receiver<TaskControlResult>>,
     shutdown: watch::Sender<bool>,
     _shutdown_receiver: watch::Receiver<bool>,
     state: TorrentTaskState,
@@ -311,14 +323,9 @@ impl PeerDiagnostics {
 pub struct TorrentTaskManager {
     shutting_down: Arc<AtomicBool>,
     registration: Arc<Mutex<()>>,
+    metadata_workers: Arc<metadata_workers::MetadataWorkers>,
     tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
-    dht_runtime: Option<DhtRuntimeHandle>,
-    shared_dht: Arc<RwLock<Option<crate::dht::shared::SharedDhtPool>>>,
-    peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
-    // Keep a lazy pool generation alive for as long as its peer listeners exist.
-    peer_dht_lease: Arc<Mutex<Option<DhtRuntimeHandle>>>,
-    lsd_service: Arc<Mutex<[Option<crate::lsd::WeakLsdService>; 2]>>,
-    utp_service: Arc<Mutex<Option<SharedUtpService>>>,
+    network: NetworkServices,
     pending_store: Option<PendingTaskStore>,
     stop_reason_store: Option<TaskStopReasonStore>,
     public_trackers: Arc<RwLock<Vec<String>>>,
@@ -328,18 +335,21 @@ pub struct TorrentTaskManager {
 
 impl TorrentTaskManager {
     pub async fn configure_shared_dht(&self, pool: crate::dht::shared::SharedDhtPool) {
-        *self.shared_dht.write().await = Some(pool);
+        self.network.configure_shared_dht(pool).await;
     }
+
     async fn download_dht(&self) -> Result<Option<DhtRuntimeHandle>, String> {
-        if let Some(runtime) = &self.dht_runtime {
-            return Ok(Some(runtime.clone()));
-        }
-        let pool = self.shared_dht.read().await.clone();
-        match pool {
-            Some(pool) => pool.acquire().await.map(Some),
-            None => Ok(None),
-        }
+        self.network.download_dht().await
     }
+
+    pub fn network_services(&self) -> NetworkServices {
+        self.network.clone()
+    }
+
+    pub fn discovery_policy(&self) -> DiscoveryPolicy {
+        DiscoveryPolicy::new(self)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -501,6 +511,8 @@ impl TorrentTaskManager {
                     status,
                     terminal_failure_after_shutdown: None,
                     stop_checkpoint: None,
+                    pending_source_write: None,
+                    control: None,
                     shutdown,
                     _shutdown_receiver: shutdown_receiver,
                     state: TorrentTaskState::PendingMetadata {
@@ -521,45 +533,21 @@ impl TorrentTaskManager {
     }
 
     pub fn using_dht_runtime(mut self, runtime: DhtRuntimeHandle) -> Self {
-        self.dht_runtime = Some(runtime);
+        self.network = self.network.using_dht_runtime(runtime);
         self
     }
 
-    pub fn with_dht_runtime(dht_runtime: DhtRuntimeHandle) -> Self {
+    pub fn with_dht_runtime(runtime: DhtRuntimeHandle) -> Self {
         Self {
-            shutting_down: Arc::default(),
-            registration: Arc::default(),
-            tasks: Arc::default(),
-            dht_runtime: Some(dht_runtime),
-            shared_dht: Arc::default(),
-            peer_dht_lease: Arc::default(),
-            peer_listener: Arc::default(),
-            lsd_service: Arc::default(),
-            utp_service: Arc::default(),
-            pending_store: None,
-            stop_reason_store: None,
-            public_trackers: Arc::default(),
-            max_working_trackers: Arc::default(),
-            tracker_telemetry: Arc::default(),
+            network: NetworkServices::default().using_dht_runtime(runtime),
+            ..Self::default()
         }
     }
 
-    pub fn with_peer_listener(peer_listener: crate::peer::session::SharedPeerListener) -> Self {
+    pub fn with_peer_listener(listener: crate::peer::session::SharedPeerListener) -> Self {
         Self {
-            shutting_down: Arc::default(),
-            registration: Arc::default(),
-            tasks: Arc::default(),
-            dht_runtime: None,
-            shared_dht: Arc::default(),
-            peer_dht_lease: Arc::default(),
-            peer_listener: Arc::new(Mutex::new(Some(peer_listener))),
-            lsd_service: Arc::default(),
-            utp_service: Arc::default(),
-            pending_store: None,
-            stop_reason_store: None,
-            public_trackers: Arc::default(),
-            max_working_trackers: Arc::default(),
-            tracker_telemetry: Arc::default(),
+            network: NetworkServices::with_peer_listener(listener),
+            ..Self::default()
         }
     }
 
@@ -599,6 +587,8 @@ impl TorrentTaskManager {
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
                 stop_checkpoint: None,
+                pending_source_write: None,
+                control: None,
                 shutdown,
                 _shutdown_receiver: shutdown_receiver,
                 state: TorrentTaskState::V1(Arc::new(Mutex::new(
@@ -643,6 +633,8 @@ impl TorrentTaskManager {
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
                 stop_checkpoint: None,
+                pending_source_write: None,
+                control: None,
                 shutdown,
                 _shutdown_receiver: shutdown_receiver,
                 state: TorrentTaskState::V2(Arc::new(Mutex::new(SharedV2DownloadState::new(
@@ -754,6 +746,8 @@ impl TorrentTaskManager {
                     status,
                     terminal_failure_after_shutdown: None,
                     stop_checkpoint: None,
+                    pending_source_write: None,
+                    control: None,
                     shutdown: shutdown.clone(),
                     _shutdown_receiver: shutdown_receiver,
                     state: TorrentTaskState::V2(Arc::clone(&shared_state)),
@@ -770,12 +764,15 @@ impl TorrentTaskManager {
         let tasks = Arc::clone(&self.tasks);
         let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = task(Arc::clone(&shared_state), task_shutdown).await;
+            let result = task(Arc::clone(&shared_state), task_shutdown.clone()).await;
             let partial_failure = shared_state.lock().await.partial_persistence_error();
             let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
+            if !entry.shutdown.same_channel(&task_shutdown) {
+                return;
+            }
             let cancellation_requested =
                 entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
             if let Some(error) = partial_failure {
@@ -811,7 +808,9 @@ impl TorrentTaskManager {
         download_directory: PathBuf,
         shutdown: watch::Sender<bool>,
     ) -> Result<String, String> {
-        let mut prepared = prepare_v2_torrent_file(&source, &download_directory)
+        let tracker = Arc::new(TrackerManager::new());
+        let mut prepared = PreparationContext::new(Arc::clone(&tracker), create_peer_id())
+            .prepare_v2_file(&source, &download_directory)
             .await
             .map_err(|error| error.to_string())?;
         let configured_public_trackers = self.public_trackers().await;
@@ -822,7 +821,6 @@ impl TorrentTaskManager {
             prepared.file_manager.metainfo.private,
         );
         prepared.magnet_tracker_bootstrap = public_trackers_added > 0;
-        let tracker = Arc::new(TrackerManager::new());
         tracker.telemetry().configure(
             &prepared.tracker_tiers,
             &configured_public_trackers.into_iter().collect(),
@@ -1066,24 +1064,44 @@ impl TorrentTaskManager {
         local_peer_id: [u8; 20],
         shutdown: watch::Sender<bool>,
     ) -> Result<String, String> {
+        self.start_torrent_with_tracker_and_shutdown_outcome(
+            source,
+            download_directory,
+            tracker,
+            local_peer_id,
+            shutdown,
+        )
+        .await?
+        .into_result()
+        .map_err(|reason| reason.to_string())
+    }
+
+    async fn start_torrent_with_tracker_and_shutdown_outcome(
+        &self,
+        source: String,
+        download_directory: PathBuf,
+        tracker: Arc<TrackerManager>,
+        local_peer_id: [u8; 20],
+        shutdown: watch::Sender<bool>,
+    ) -> Result<PrepareOutcome<String>, String> {
         let source_type = classify_source(&source);
         let dht_runtime = self.download_dht().await?;
         let peer_listener = self.peer_listener().await?;
         let lsd_service = self.lsd_service(&peer_listener).await?;
         let utp_service = self.utp_service(&peer_listener).await?;
-        let mut prepared = prepare_torrent_with_dht_handle_and_services_using_tracker(
-            source.clone(),
-            download_directory,
-            dht_runtime,
-            peer_listener,
-            Some(lsd_service),
-            Some(utp_service),
-            tracker,
-            local_peer_id,
-            self.public_trackers().await,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let prepared = PreparationContext::new(tracker, local_peer_id)
+            .with_dht_handle(dht_runtime)
+            .with_shared_services(peer_listener, Some(lsd_service), Some(utp_service))
+            .with_public_trackers(self.public_trackers().await)
+            .prepare(source.clone(), download_directory)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut prepared = match prepared {
+            PrepareOutcome::Ready(prepared) => prepared,
+            PrepareOutcome::ContinueMetadata(reason) => {
+                return Ok(PrepareOutcome::ContinueMetadata(reason));
+            }
+        };
         let private = prepared
             .input
             .shared_state
@@ -1124,6 +1142,7 @@ impl TorrentTaskManager {
             },
         )
         .await
+        .map(PrepareOutcome::Ready)
     }
 
     pub async fn add_torrent(
@@ -1141,7 +1160,7 @@ impl TorrentTaskManager {
             None
         };
         let worker_cleanup = tracker_cleanup.clone();
-        self.add_pending_with(
+        self.add_pending_with_outcome(
             id,
             name,
             source_type,
@@ -1155,7 +1174,7 @@ impl TorrentTaskManager {
                     match worker_cleanup {
                         Some(cleanup) => {
                             manager
-                                .start_torrent_with_tracker_and_shutdown(
+                                .start_torrent_with_tracker_and_shutdown_outcome(
                                     source,
                                     download_directory,
                                     cleanup.tracker(),
@@ -1166,7 +1185,7 @@ impl TorrentTaskManager {
                         }
                         None => {
                             manager
-                                .start_torrent_with_tracker_and_shutdown(
+                                .start_torrent_with_tracker_and_shutdown_outcome(
                                     source,
                                     download_directory,
                                     Arc::new(TrackerManager::new()),
@@ -1235,6 +1254,40 @@ impl TorrentTaskManager {
     where
         F: Fn(Self, String, watch::Sender<bool>) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        self.add_pending_with_outcome(
+            id,
+            name,
+            source_type,
+            is_v2,
+            source,
+            tracker_cleanup,
+            move |manager, source, shutdown| {
+                let worker = worker.clone();
+                async move {
+                    worker(manager, source, shutdown)
+                        .await
+                        .map(PrepareOutcome::Ready)
+                }
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_pending_with_outcome<F, Fut>(
+        &self,
+        id: String,
+        name: String,
+        source_type: TorrentTaskSourceType,
+        is_v2: Option<bool>,
+        source: String,
+        tracker_cleanup: Option<TrackerPreparationCleanup>,
+        worker: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(Self, String, watch::Sender<bool>) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<PrepareOutcome<String>, String>> + Send + 'static,
     {
         // Serialize competing registrations without holding the task registry over I/O.
         let _registration = self.registration.lock().await;
@@ -1309,6 +1362,8 @@ impl TorrentTaskManager {
                     },
                     terminal_failure_after_shutdown: None,
                     stop_checkpoint: None,
+                    pending_source_write: None,
+                    control: None,
                     shutdown,
                     _shutdown_receiver: shutdown_receiver.clone(),
                     state: TorrentTaskState::PendingMetadata {
@@ -1339,16 +1394,23 @@ impl TorrentTaskManager {
 
         let manager = self.clone();
         let pending_id = id.clone();
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             let retryable = source_type == TorrentTaskSourceType::Magnet;
             let mut attempt = 1_u32;
             let mut shutdown_open = true;
             loop {
                 let source = {
-                    let tasks = manager.tasks.lock().await;
+                    let tasks =
+                        Self::lock_after_pending_source_write(&manager.tasks, &pending_id).await;
                     let Some(entry) = tasks.get(&pending_id) else {
                         return;
                     };
+                    if *shutdown_receiver.borrow()
+                        || !entry.shutdown.same_channel(&worker_shutdown)
+                        || entry.status != TorrentTaskStatus::ResolvingMetadata
+                    {
+                        return;
+                    }
                     entry.source.clone().unwrap_or_else(|| source.clone())
                 };
                 let worker_future =
@@ -1373,10 +1435,49 @@ impl TorrentTaskManager {
                     }
                 };
                 match result {
-                    Ok(actual_id) => {
-                        if let Some(store) = &manager.pending_store
-                            && let Err(error) = store.remove(&pending_id).await
+                    Ok(PrepareOutcome::ContinueMetadata(_)) => {
+                        if let Some(cleanup) = &tracker_cleanup {
+                            cleanup.cleanup().await;
+                        }
+                        let tasks =
+                            Self::lock_after_pending_source_write(&manager.tasks, &pending_id)
+                                .await;
+                        if *shutdown_receiver.borrow()
+                            || !tasks.get(&pending_id).is_some_and(|entry| {
+                                entry.shutdown.same_channel(&worker_shutdown)
+                                    && entry.status == TorrentTaskStatus::ResolvingMetadata
+                            })
                         {
+                            return;
+                        }
+                        drop(tasks);
+                        tracing::debug!(task_id = %pending_id, attempt,
+                            "continuing unfinished metadata traversal without retry delay");
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Ok(PrepareOutcome::Ready(actual_id)) => {
+                        // Serialize durable handoff cleanup with an admitted peer
+                        // save without holding the registry over pending-store I/O.
+                        let (finished, pending) = watch::channel(None);
+                        {
+                            let mut tasks =
+                                Self::lock_after_pending_source_write(&manager.tasks, &pending_id)
+                                    .await;
+                            let Some(entry) = tasks.get_mut(&pending_id) else {
+                                return;
+                            };
+                            if !entry.shutdown.same_channel(&worker_shutdown) {
+                                return;
+                            }
+                            entry.pending_source_write = Some(pending.clone());
+                        }
+                        let removal = if let Some(store) = &manager.pending_store {
+                            store.remove(&pending_id).await.map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(error) = &removal {
                             manager
                                 .fail_handoff_after_pending_remove(
                                     &pending_id,
@@ -1385,71 +1486,57 @@ impl TorrentTaskManager {
                                     &worker_shutdown,
                                 )
                                 .await;
-                            return;
                         }
-                        if actual_id != pending_id {
+                        {
                             let mut tasks = manager.tasks.lock().await;
-                            if tasks.get(&pending_id).is_some_and(|entry| {
-                                matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
-                            }) {
-                                tasks.remove(&pending_id);
+                            if let Some(entry) = tasks.get_mut(&pending_id)
+                                && entry
+                                    .pending_source_write
+                                    .as_ref()
+                                    .is_some_and(|current| current.same_channel(&pending))
+                            {
+                                entry.pending_source_write = None;
+                                if removal.is_ok()
+                                    && actual_id != pending_id
+                                    && matches!(
+                                        entry.state,
+                                        TorrentTaskState::PendingMetadata { .. }
+                                    )
+                                {
+                                    tasks.remove(&pending_id);
+                                }
                             }
                         }
+                        // Handoff failures are already published on the affected task(s).
+                        finished.send_replace(Some(Ok(())));
                         return;
                     }
                     Err(error) if retryable => {
                         if let Some(cleanup) = &tracker_cleanup {
                             cleanup.cleanup().await;
                         }
-                        if crate::magnet_bootstrap::metadata_traversal_needs_continuation(&error) {
-                            // The SQLite sweep retains the unfinished cursor. This is
-                            // another bounded slice of the same traversal, not a failed pass.
-                            let tasks = manager.tasks.lock().await;
-                            if *shutdown_receiver.borrow()
-                                || !tasks.get(&pending_id).is_some_and(|entry| {
-                                    entry.status == TorrentTaskStatus::ResolvingMetadata
-                                })
-                            {
-                                return;
-                            }
-                            drop(tasks);
-                            tracing::debug!(task_id = %pending_id, attempt,
-                                "continuing unfinished metadata traversal without retry delay");
-                            tokio::task::yield_now().await;
-                            continue;
-                        }
                         let delay = metadata_retry_delay(attempt);
                         let next_retry_at = unix_timestamp_now().saturating_add(delay.as_secs());
-                        {
-                            let mut tasks = manager.tasks.lock().await;
-                            let Some(entry) = tasks.get_mut(&pending_id) else {
-                                return;
-                            };
-                            if entry.status != TorrentTaskStatus::ResolvingMetadata {
-                                return;
-                            }
-                            if let Some(store) = &manager.pending_store {
-                                let mut saved = saved_task.clone();
-                                saved.source = entry.source.clone().unwrap_or(saved.source);
-                                saved.state = SavedPendingTaskStatus::WaitingForRetry {
+                        if !manager
+                            .transition_pending(
+                                &pending_id,
+                                &worker_shutdown,
+                                TorrentTaskStatus::ResolvingMetadata,
+                                TorrentTaskStatus::WaitingForRetry {
                                     attempt,
                                     next_retry_at,
                                     last_error: error.clone(),
-                                };
-                                if let Err(persist_error) = store.upsert(saved).await {
-                                    entry.status = TorrentTaskStatus::Failed {
-                                        error: format!(
-                                            "failed to persist metadata retry state: {persist_error}"
-                                        ),
-                                    };
-                                    return;
-                                }
-                            }
-                            entry.status = TorrentTaskStatus::WaitingForRetry {
-                                attempt,
-                                next_retry_at,
-                                last_error: error.clone(),
-                            };
+                                },
+                                SavedPendingTaskStatus::WaitingForRetry {
+                                    attempt,
+                                    next_retry_at,
+                                    last_error: error.clone(),
+                                },
+                                "failed to persist metadata retry state",
+                            )
+                            .await
+                        {
+                            return;
                         }
                         let sleep = tokio::time::sleep(delay);
                         tokio::pin!(sleep);
@@ -1466,61 +1553,47 @@ impl TorrentTaskManager {
                                 }
                             }
                         }
-                        let mut tasks = manager.tasks.lock().await;
-                        let Some(entry) = tasks.get_mut(&pending_id) else {
-                            return;
-                        };
-                        if !matches!(entry.status, TorrentTaskStatus::WaitingForRetry { .. }) {
+                        if !manager
+                            .transition_pending(
+                                &pending_id,
+                                &worker_shutdown,
+                                TorrentTaskStatus::WaitingForRetry {
+                                    attempt,
+                                    next_retry_at,
+                                    last_error: error.clone(),
+                                },
+                                TorrentTaskStatus::ResolvingMetadata,
+                                SavedPendingTaskStatus::ResolvingMetadata,
+                                "failed to persist metadata retry state",
+                            )
+                            .await
+                        {
                             return;
                         }
-                        if let Some(store) = &manager.pending_store {
-                            let mut saved = saved_task.clone();
-                            saved.source = entry.source.clone().unwrap_or(saved.source);
-                            saved.state = SavedPendingTaskStatus::ResolvingMetadata;
-                            if let Err(persist_error) = store.upsert(saved).await {
-                                entry.status = TorrentTaskStatus::Failed {
-                                    error: format!(
-                                        "failed to persist metadata retry state: {persist_error}"
-                                    ),
-                                };
-                                return;
-                            }
-                        }
-                        entry.status = TorrentTaskStatus::ResolvingMetadata;
                         attempt = attempt.saturating_add(1);
                     }
                     Err(error) => {
                         if let Some(cleanup) = &tracker_cleanup {
                             cleanup.cleanup().await;
                         }
-                        let mut tasks = manager.tasks.lock().await;
-                        let Some(entry) = tasks.get_mut(&pending_id) else {
-                            return;
-                        };
-                        if entry.status != TorrentTaskStatus::ResolvingMetadata {
-                            return;
-                        }
-                        if let Some(store) = &manager.pending_store {
-                            let mut saved = saved_task.clone();
-                            saved.source = entry.source.clone().unwrap_or(saved.source);
-                            saved.state = SavedPendingTaskStatus::Failed {
-                                error: error.clone(),
-                            };
-                            if let Err(persist_error) = store.upsert(saved).await {
-                                entry.status = TorrentTaskStatus::Failed {
-                                    error: format!(
-                                        "failed to persist failed pending torrent state: {persist_error}"
-                                    ),
-                                };
-                                return;
-                            }
-                        }
-                        entry.status = TorrentTaskStatus::Failed { error };
+                        manager
+                            .transition_pending(
+                                &pending_id,
+                                &worker_shutdown,
+                                TorrentTaskStatus::ResolvingMetadata,
+                                TorrentTaskStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                SavedPendingTaskStatus::Failed { error },
+                                "failed to persist failed pending torrent state",
+                            )
+                            .await;
                         return;
                     }
                 }
             }
         });
+        self.metadata_workers.register(id.clone(), worker).await;
         Ok(id)
     }
 
@@ -1570,118 +1643,28 @@ impl TorrentTaskManager {
     }
 
     async fn peer_listener(&self) -> Result<crate::peer::session::SharedPeerListener, String> {
-        let mut peer_listener = self.peer_listener.lock().await;
-        if let Some(listener) = peer_listener.as_ref() {
-            return Ok(listener.clone());
-        }
-        let runtime = self.download_dht().await?;
-        let Some(runtime) = runtime else {
-            let (listener, service) = crate::peer::transport::bind_peer_services_on_same_port(
-                std::net::Ipv4Addr::UNSPECIFIED.into(),
-                &[6881, 6882, 6883, 0],
-                std::time::Duration::from_secs(15),
-                1024 * 1024,
-            )
-            .await
-            .map_err(|error| format!("failed to bind shared peer services: {error}"))?;
-            *self.utp_service.lock().await = Some(service);
-            *peer_listener = Some(listener.clone());
-            return Ok(listener);
-        };
-        let address = runtime.local_address();
-        let ip = (*address.ip()).into();
-        let ports = [address.port()];
-        let listener = crate::peer::session::SharedPeerListener::bind(
-            ip,
-            &ports,
-            std::time::Duration::from_secs(15),
-        )
-        .await
-        .map_err(|error| format!("failed to bind shared peer listener: {error}"))?;
-        if self.dht_runtime.is_none() {
-            // Publish both services only after the fixed TCP port and shared UDP
-            // subscription succeed. Never fall back to a different peer port.
-            let endpoint = runtime
-                .shared_udp(address.into())
-                .ok_or("shared DHT UDP endpoint is unavailable")?;
-            let service = SharedUtpService::from_shared_udp_with_inbound_router(
-                endpoint,
-                listener.router(),
-                listener.handshake_timeout(),
-                1024 * 1024,
-            )
-            .map_err(|error| format!("failed to attach shared uTP service: {error}"))?;
-            *self.peer_dht_lease.lock().await = Some(runtime);
-            *self.utp_service.lock().await = Some(service);
-        }
-        *peer_listener = Some(listener.clone());
-        Ok(listener)
+        self.network.peer_listener().await
     }
 
     async fn lsd_service(
         &self,
-        peer_listener: &crate::peer::session::SharedPeerListener,
+        listener: &crate::peer::session::SharedPeerListener,
     ) -> Result<SharedLsdService, String> {
-        self.acquire_lsd(peer_listener.local_addr().map_err(|e| e.to_string())?)
-            .await
+        self.network.lsd_service(listener).await
     }
+
     pub async fn acquire_lsd(
         &self,
         address: std::net::SocketAddr,
     ) -> Result<SharedLsdService, String> {
-        let mut slots = self.lsd_service.lock().await;
-        let lsd_service = &mut slots[usize::from(address.is_ipv6())];
-        if let Some(service) = lsd_service.as_ref().and_then(|service| service.upgrade()) {
-            if address.port() != 0 {
-                service.set_listener_port(address.port());
-            }
-            return Ok(service);
-        }
-        let service = SharedLsdService::bind_shared(address)
-            .await
-            .map_err(|error| format!("failed to bind shared LSD service: {error}"))?;
-        *lsd_service = Some(service.downgrade());
-        Ok(service)
+        self.network.acquire_lsd(address).await
     }
 
     async fn utp_service(
         &self,
-        peer_listener: &crate::peer::session::SharedPeerListener,
+        listener: &crate::peer::session::SharedPeerListener,
     ) -> Result<SharedUtpService, String> {
-        let mut utp_service = self.utp_service.lock().await;
-        if let Some(service) = utp_service.as_ref() {
-            return Ok(service.clone());
-        }
-        let listener_address = peer_listener
-            .local_addr()
-            .map_err(|error| format!("failed to read peer listener address: {error}"))?;
-        let runtime = self.download_dht().await?;
-        let endpoint = runtime
-            .as_ref()
-            .and_then(|runtime| runtime.shared_udp(listener_address));
-        let shares_dht = endpoint.is_some();
-        let service = if let Some(endpoint) = endpoint {
-            SharedUtpService::from_shared_udp_with_inbound_router(
-                endpoint,
-                peer_listener.router(),
-                peer_listener.handshake_timeout(),
-                1024 * 1024,
-            )
-        } else {
-            SharedUtpService::bind_with_inbound_router(
-                listener_address,
-                peer_listener.router(),
-                peer_listener.handshake_timeout(),
-                1024 * 1024,
-            )
-            .await
-        }
-        .map_err(|error| format!("failed to bind shared uTP service: {error}"))?;
-        if shares_dht && self.dht_runtime.is_none() {
-            *self.peer_dht_lease.lock().await = runtime;
-        }
-        *utp_service = Some(service.clone());
-        Ok(service)
+        self.network.utp_service(listener).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1719,6 +1702,8 @@ impl TorrentTaskManager {
                     status,
                     terminal_failure_after_shutdown: None,
                     stop_checkpoint: None,
+                    pending_source_write: None,
+                    control: None,
                     shutdown: shutdown.clone(),
                     _shutdown_receiver: shutdown.subscribe(),
                     state: TorrentTaskState::V1(Arc::clone(&shared_state)),
@@ -1749,12 +1734,15 @@ impl TorrentTaskManager {
         let tasks = Arc::clone(&self.tasks);
         let task_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let result = task(Arc::clone(&shared_state), task_shutdown).await;
+            let result = task(Arc::clone(&shared_state), task_shutdown.clone()).await;
             let partial_failure = shared_state.lock().await.partial_persistence_error();
             let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
             let Some(entry) = tasks.get_mut(&id) else {
                 return;
             };
+            if !entry.shutdown.same_channel(&task_shutdown) {
+                return;
+            }
             let cancellation_requested =
                 entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
             if let Some(error) = partial_failure {
@@ -1786,6 +1774,12 @@ impl TorrentTaskManager {
                 return Err("service is shutting down".to_owned());
             }
             if tasks.get(id).is_some_and(|entry| {
+                matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
+                    && !entry.shutdown.same_channel(shutdown)
+            }) {
+                return Err("pending task generation has changed".into());
+            }
+            if tasks.get(id).is_some_and(|entry| {
                 matches!(
                     entry.status,
                     TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
@@ -1796,7 +1790,7 @@ impl TorrentTaskManager {
             }
             Ok(())
         };
-        let tasks = self.tasks.lock().await;
+        let tasks = Self::lock_after_pending_source_write(&self.tasks, id).await;
         validate(&tasks)?;
         // Pending registration already persisted running intent. Clearing it again
         // during handoff could erase a concurrent user pause or shutdown marker.
@@ -1810,7 +1804,7 @@ impl TorrentTaskManager {
         if let Some(store) = &self.stop_reason_store {
             store.remove(id).await.map_err(|error| error.to_string())?;
         }
-        let tasks = self.tasks.lock().await;
+        let tasks = Self::lock_after_pending_source_write(&self.tasks, id).await;
         validate(&tasks)?;
         Ok(tasks)
     }
@@ -1820,7 +1814,7 @@ impl TorrentTaskManager {
         id: &str,
     ) -> tokio::sync::MutexGuard<'a, HashMap<String, TorrentTaskEntry>> {
         loop {
-            let entries = tasks.lock().await;
+            let entries = Self::lock_after_pending_source_write(tasks, id).await;
             let Some(entry) = entries.get(id) else {
                 return entries;
             };
@@ -1866,84 +1860,9 @@ impl TorrentTaskManager {
         reason: TorrentTaskStopReason,
     ) -> Result<(), TorrentTaskStopError> {
         if let Some(checkpoint) = self.begin_stop(id, reason).await? {
-            Self::persist_stop_checkpoint(checkpoint).await?;
+            Self::wait_for_stop_checkpoint(checkpoint).await?;
         }
         Ok(())
-    }
-
-    // Notify every task before waiting on any task's shared state or checkpoint.
-    async fn begin_stop(
-        &self,
-        id: &str,
-        reason: TorrentTaskStopReason,
-    ) -> Result<Option<PendingStopCheckpoint>, TorrentTaskStopError> {
-        let (shutdown, checkpoint) = {
-            let mut tasks = self.tasks.lock().await;
-            let entry = tasks.get_mut(id).ok_or(TorrentTaskStopError::NotFound)?;
-            if matches!(
-                entry.status,
-                TorrentTaskStatus::ResolvingMetadata | TorrentTaskStatus::WaitingForRetry { .. }
-            ) {
-                if let Some(store) = &self.pending_store {
-                    let saved = saved_pending_task(entry, id, SavedPendingTaskStatus::Stopped)
-                        .ok_or_else(|| {
-                            TorrentTaskStopError::PendingStatePersistenceFailed(
-                                "pending task source is unavailable".to_owned(),
-                            )
-                        })?;
-                    store.upsert(saved).await.map_err(|error| {
-                        TorrentTaskStopError::PendingStatePersistenceFailed(error.to_string())
-                    })?;
-                }
-                if let Some(store) = &self.stop_reason_store {
-                    store.set(id, reason).await.map_err(|error| {
-                        TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string())
-                    })?;
-                }
-                entry.status = TorrentTaskStatus::Stopped;
-                entry.stop_reason = Some(reason);
-                let shutdown = entry.shutdown.clone();
-                drop(tasks);
-                shutdown
-                    .send(true)
-                    .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped)?;
-                return Ok(None);
-            }
-            if entry.status != TorrentTaskStatus::Running {
-                return Err(TorrentTaskStopError::NotRunning);
-            }
-            let checkpoint = match &entry.state {
-                TorrentTaskState::PendingMetadata { .. } => {
-                    return Err(TorrentTaskStopError::NotRunning);
-                }
-                TorrentTaskState::V1(shared_state) => {
-                    TorrentTaskCheckpoint::V1(Arc::clone(shared_state))
-                }
-                TorrentTaskState::V2(shared_state) => {
-                    TorrentTaskCheckpoint::V2(Arc::clone(shared_state))
-                }
-            };
-            if let Some(store) = &self.stop_reason_store {
-                store.set(id, reason).await.map_err(|error| {
-                    TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string())
-                })?;
-            }
-            let (finished, pending) = watch::channel(None);
-            entry.stop_checkpoint = Some(pending);
-            entry.status = TorrentTaskStatus::Stopping;
-            entry.stop_reason = Some(reason);
-            (
-                entry.shutdown.clone(),
-                PendingStopCheckpoint {
-                    state: checkpoint,
-                    finished,
-                },
-            )
-        };
-        shutdown
-            .send(true)
-            .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped)?;
-        Ok(Some(checkpoint))
     }
 
     async fn persist_stop_checkpoint(
@@ -1991,9 +1910,33 @@ impl TorrentTaskManager {
     }
 
     pub async fn stop_all_for_service_shutdown(&self) -> Vec<(String, TorrentTaskStopError)> {
-        let (ids, checkpoints) = {
+        let (ids, checkpoints, source_writes, controls, existing_checkpoints) = {
             let mut tasks = self.tasks.lock().await;
             self.shutting_down.store(true, Ordering::Release);
+            let source_writes = tasks
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .pending_source_write
+                        .clone()
+                        .map(|pending| (id.clone(), pending))
+                })
+                .collect::<Vec<_>>();
+            let controls = tasks
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry.control.clone().map(|pending| (id.clone(), pending))
+                })
+                .collect::<Vec<_>>();
+            let existing_checkpoints = tasks
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .stop_checkpoint
+                        .clone()
+                        .map(|pending| (id.clone(), pending))
+                })
+                .collect::<Vec<_>>();
             let mut ids = Vec::new();
             let mut checkpoints = Vec::new();
             for (id, entry) in tasks.iter_mut() {
@@ -2029,29 +1972,80 @@ impl TorrentTaskManager {
                 ids.push(id.clone());
             }
             ids.sort();
-            (ids, checkpoints)
+            (
+                ids,
+                checkpoints,
+                source_writes,
+                controls,
+                existing_checkpoints,
+            )
         };
         tracing::info!(
             task_count = ids.len(),
             "all active tasks notified of service shutdown"
         );
-        let reasons = async {
-            if let Some(store) = &self.stop_reason_store {
-                store
-                    .set_many(&ids, TorrentTaskStopReason::ServiceShutdown)
-                    .await
-            } else {
-                Ok(())
+        let controls = async {
+            let mut errors = Vec::new();
+            for (id, mut pending) in controls {
+                if let Err(error) = Self::wait_for_task_control(&mut pending).await {
+                    errors.push((id, error));
+                }
             }
+            errors
         };
-        let saves = Self::persist_stop_checkpoints(checkpoints);
+        let saves = async {
+            let mut errors = Self::persist_stop_checkpoints(checkpoints).await;
+            for (id, pending) in existing_checkpoints {
+                if let Err(error) = Self::wait_for_stop_checkpoint(pending).await {
+                    errors.push((id, error));
+                }
+            }
+            errors
+        };
         // Already admitted registrations finish their durable intent, but cannot
         // publish workers after the shutdown barrier above. Never delay cancellation.
         let registrations = self.registration.lock();
-        let (reason_result, mut errors, _registrations) =
-            tokio::join!(reasons, saves, registrations);
+        let pending_sources = async {
+            let mut errors = Vec::new();
+            for (id, mut pending) in source_writes {
+                if let Err(error) = Self::wait_for_pending_source_write(&mut pending).await {
+                    errors.push((
+                        id,
+                        TorrentTaskStopError::PendingStatePersistenceFailed(error.to_string()),
+                    ));
+                }
+            }
+            errors
+        };
+        let (control_errors, mut errors, _registrations, source_errors) =
+            tokio::join!(controls, saves, registrations, pending_sources);
+        errors.extend(control_errors);
+        errors.extend(source_errors);
+        // The admission barrier is permanent; late worker cleanup may still
+        // need registration, so do not retain that mutex while joining it.
+        drop(_registrations);
+        errors.extend(self.metadata_workers.drain().await);
+        // An already accepted explicit pause keeps its user intent. Its durable
+        // operation must finish before shutdown reasons can be written.
+        let reason_ids = {
+            let tasks = self.tasks.lock().await;
+            ids.into_iter()
+                .filter(|id| {
+                    tasks.get(id).is_some_and(|entry| {
+                        entry.stop_reason == Some(TorrentTaskStopReason::ServiceShutdown)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let reason_result = if let Some(store) = &self.stop_reason_store {
+            store
+                .set_many(&reason_ids, TorrentTaskStopReason::ServiceShutdown)
+                .await
+        } else {
+            Ok(())
+        };
         if let Err(error) = reason_result {
-            for id in ids {
+            for id in reason_ids {
                 errors.push((
                     id,
                     TorrentTaskStopError::StopReasonPersistenceFailed(error.to_string()),
@@ -2091,7 +2085,16 @@ impl TorrentTaskManager {
                 Err(error) => errors.push((id, error)),
             }
         }
-        errors.extend(Self::persist_stop_checkpoints(checkpoints).await);
+        let mut waits = stream::iter(checkpoints)
+            .map(|(id, checkpoint)| async move {
+                (id, Self::wait_for_stop_checkpoint(checkpoint).await)
+            })
+            .buffer_unordered(8);
+        while let Some((id, result)) = waits.next().await {
+            if let Err(error) = result {
+                errors.push((id, error));
+            }
+        }
         errors.sort_by(|left, right| left.0.cmp(&right.0));
         errors
     }
@@ -2144,73 +2147,13 @@ impl TorrentTaskManager {
         self.remove_with_files(id, false).await
     }
 
-    pub async fn remove_with_files(
-        &self,
-        id: &str,
-        delete_files: bool,
-    ) -> Result<(), TorrentTaskRemoveError> {
-        let mut tasks = self.tasks.lock().await;
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(TorrentTaskRemoveError::Active);
-        }
-        let entry = tasks.get(id).ok_or(TorrentTaskRemoveError::NotFound)?;
-        let status = &entry.status;
-        if matches!(
-            status,
-            TorrentTaskStatus::ResolvingMetadata
-                | TorrentTaskStatus::WaitingForRetry { .. }
-                | TorrentTaskStatus::Running
-                | TorrentTaskStatus::Stopping
-        ) {
-            return Err(TorrentTaskRemoveError::Active);
-        }
-        if delete_files {
-            let result = match &entry.state {
-                TorrentTaskState::V1(shared) => {
-                    let file = shared.lock().await.file_manager.file().clone();
-                    crate::file_manager::payload_delete::delete_v1(&file).await
-                }
-                TorrentTaskState::V2(shared) => {
-                    let file = shared.lock().await.file_manager.file().clone();
-                    crate::file_manager::payload_delete::delete_v2(&file).await
-                }
-                TorrentTaskState::PendingMetadata { .. } => Ok(()),
-            };
-            result.map_err(|error| {
-                TorrentTaskRemoveError::PayloadDeletionFailed(error.to_string())
-            })?;
-        }
-        if let Some(store) = &self.pending_store {
-            store.remove(id).await.map_err(|error| {
-                TorrentTaskRemoveError::PendingStatePersistenceFailed(error.to_string())
-            })?;
-        }
-        if let Some(store) = &self.stop_reason_store {
-            store.remove(id).await.map_err(|error| {
-                TorrentTaskRemoveError::StopReasonPersistenceFailed(error.to_string())
-            })?;
-        }
-        if let TorrentTaskState::V2(shared_state) = &entry.state {
-            let file_manager = shared_state.lock().await.file_manager.checkpoint_copy();
-            file_manager
-                .release_payload_reservations()
-                .await
-                .map_err(|error| {
-                    TorrentTaskRemoveError::PayloadReservationReleaseFailed(error.to_string())
-                })?;
-        }
-        tasks.remove(id);
-        self.tracker_telemetry.write().await.remove(id);
-        Ok(())
-    }
-
     pub async fn restart(
         &self,
         id: &str,
         download_directory: PathBuf,
     ) -> Result<(), TorrentTaskRestartError> {
         let (source, state, removed_pending) = {
-            let mut tasks = self.tasks.lock().await;
+            let mut tasks = Self::lock_after_pending_source_write(&self.tasks, id).await;
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(TorrentTaskRestartError::StartFailed(
                     "service is shutting down".into(),
@@ -2327,6 +2270,109 @@ impl TorrentTaskManager {
         errors
     }
 
+    async fn wait_for_pending_source_write(
+        pending: &mut watch::Receiver<PendingSourceWriteResult>,
+    ) -> Result<(), TorrentTaskPeerError> {
+        pending
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| TorrentTaskPeerError::PersistenceFailed)?
+            .as_ref()
+            .expect("completion is present")
+            .clone()
+    }
+
+    async fn lock_after_pending_source_write<'a>(
+        tasks: &'a Mutex<HashMap<String, TorrentTaskEntry>>,
+        id: &str,
+    ) -> tokio::sync::MutexGuard<'a, HashMap<String, TorrentTaskEntry>> {
+        loop {
+            let mut entries = tasks.lock().await;
+            if let Some(mut control) = entries.get(id).and_then(|entry| entry.control.clone()) {
+                drop(entries);
+                let _ = Self::wait_for_task_control(&mut control).await;
+                entries = tasks.lock().await;
+                if let Some(entry) = entries.get_mut(id)
+                    && entry
+                        .control
+                        .as_ref()
+                        .is_some_and(|current| current.same_channel(&control))
+                {
+                    entry.control = None;
+                }
+                drop(entries);
+                continue;
+            }
+            let Some(mut pending) = entries
+                .get(id)
+                .and_then(|entry| entry.pending_source_write.clone())
+            else {
+                return entries;
+            };
+            drop(entries);
+            let _ = Self::wait_for_pending_source_write(&mut pending).await;
+            let mut entries = tasks.lock().await;
+            if let Some(entry) = entries.get_mut(id)
+                && entry
+                    .pending_source_write
+                    .as_ref()
+                    .is_some_and(|current| current.same_channel(&pending))
+            {
+                entry.pending_source_write = None;
+                return entries;
+            }
+            // Removal or a newer operation may have won while this waiter was asleep.
+        }
+    }
+
+    fn spawn_pending_source_write(
+        &self,
+        entry: &mut TorrentTaskEntry,
+        saved: SavedPendingTask,
+        endpoint: String,
+    ) -> watch::Receiver<PendingSourceWriteResult> {
+        let (finished, pending) = watch::channel(None);
+        entry.pending_source_write = Some(pending.clone());
+        let generation = entry.shutdown.clone();
+        let expected = pending.clone();
+        let tasks = Arc::clone(&self.tasks);
+        let store = self
+            .pending_store
+            .clone()
+            .expect("persisted source update has a store");
+        tokio::spawn(async move {
+            let result = store
+                .upsert(saved.clone())
+                .await
+                .map_err(|_| TorrentTaskPeerError::PersistenceFailed);
+            let mut entries = tasks.lock().await;
+            let result = if let Some(entry) = entries.get_mut(&saved.id)
+                && entry.shutdown.same_channel(&generation)
+                && entry
+                    .pending_source_write
+                    .as_ref()
+                    .is_some_and(|current| current.same_channel(&expected))
+            {
+                if result.is_ok() {
+                    entry.source = Some(saved.source);
+                    entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
+                        observed_at: unix_timestamp_now(),
+                        source: TorrentPeerDiagnosticSource::Manual,
+                        endpoint,
+                        status: TorrentPeerDiagnosticStatus::Queued,
+                        message: "manual peer saved for the next metadata attempt; restart stopped or failed tasks to use it".into(),
+                    });
+                }
+                entry.pending_source_write = None;
+                result
+            } else {
+                Err(TorrentTaskPeerError::NotFound)
+            };
+            finished.send_replace(Some(result));
+        });
+        pending
+    }
+
     pub async fn add_manual_peer(
         &self,
         id: &str,
@@ -2335,11 +2381,14 @@ impl TorrentTaskManager {
         let peer = parse_manual_peer_endpoint(endpoint)?;
         let endpoint = format_peer_endpoint(&peer);
         let sender = {
-            let mut tasks = self.tasks.lock().await;
+            let mut tasks = Self::lock_after_pending_source_write(&self.tasks, id).await;
             let entry = tasks.get_mut(id).ok_or(TorrentTaskPeerError::NotFound)?;
             if matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
                 && entry.source_type == TorrentTaskSourceType::Magnet
             {
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err(TorrentTaskPeerError::NotRunning);
+                }
                 let state = match &entry.status {
                     TorrentTaskStatus::ResolvingMetadata => {
                         SavedPendingTaskStatus::ResolvingMetadata
@@ -2381,11 +2430,10 @@ impl TorrentTaskManager {
                 }
                 source.query_pairs_mut().append_pair("x.pe", &endpoint);
                 saved.source = source.into();
-                if let Some(store) = &self.pending_store {
-                    store
-                        .upsert(saved.clone())
-                        .await
-                        .map_err(|_| TorrentTaskPeerError::PersistenceFailed)?;
+                if self.pending_store.is_some() {
+                    let mut completion = self.spawn_pending_source_write(entry, saved, endpoint);
+                    drop(tasks);
+                    return Self::wait_for_pending_source_write(&mut completion).await;
                 }
                 entry.source = Some(saved.source);
                 entry.peer_diagnostics.push(TorrentPeerDiagnosticSnapshot {
@@ -3591,6 +3639,17 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_recording_tracker_with_stop_gate(expected_requests, None).await
+    }
+
+    async fn spawn_recording_tracker_with_stop_gate(
+        expected_requests: usize,
+        stop_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -3617,6 +3676,14 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&request).into_owned());
+                if request
+                    .windows(b"event=stopped".len())
+                    .any(|part| part == b"event=stopped")
+                    && let Some((entered, release)) = &stop_gate
+                {
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 let body = b"d8:intervali60e5:peers0:e";
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3737,6 +3804,1004 @@ mod tests {
         assert_eq!(snapshot.message, "connection refused");
     }
 
+    async fn terminal_magnet_fixture(manager: &TorrentTaskManager) -> String {
+        let source = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let (id, name, source_type) = pending_source_identity(&source).unwrap();
+        manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .upsert(SavedPendingTask {
+                id: id.clone(),
+                name,
+                source,
+                source_type,
+                is_v2: None,
+                created_at: 1,
+                state: SavedPendingTaskStatus::Stopped,
+            })
+            .await
+            .unwrap();
+        manager.restore_pending_tasks().await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn pending_transition_slow_store_releases_registry_and_merges_peer_save() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let generation = {
+            let mut entries = manager.tasks.lock().await;
+            let entry = entries.get_mut(&id).unwrap();
+            entry.status = TorrentTaskStatus::ResolvingMetadata;
+            entry.shutdown.clone()
+        };
+        let blocked = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let next = TorrentTaskStatus::WaitingForRetry {
+            attempt: 1,
+            next_retry_at: 100,
+            last_error: "no peers".into(),
+        };
+        let transition = manager.transition_pending(
+            &id,
+            &generation,
+            TorrentTaskStatus::ResolvingMetadata,
+            next.clone(),
+            SavedPendingTaskStatus::WaitingForRetry {
+                attempt: 1,
+                next_retry_at: 100,
+                last_error: "no peers".into(),
+            },
+            "retry persistence",
+        );
+        tokio::pin!(transition);
+        assert!(futures_util::poll!(&mut transition).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::ResolvingMetadata
+        );
+        let peer = manager.add_manual_peer(&id, "peer.example:6881");
+        tokio::pin!(peer);
+        assert!(futures_util::poll!(&mut peer).is_pending());
+        drop(blocked);
+        assert!(transition.await);
+        peer.await.unwrap();
+        assert_eq!(manager.get(&id).await.unwrap().status, next);
+        let saved = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(manual_peers_in(&saved[&id].source), ["peer.example:6881"]);
+        assert!(matches!(
+            saved[&id].state,
+            SavedPendingTaskStatus::WaitingForRetry { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn admitted_user_stop_survives_caller_cancel_and_shutdown_with_durable_priority() {
+        for block_reason in [false, true] {
+            let directory = tempdir().unwrap();
+            let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+            let id = "pause-race";
+            manager
+                .add_pending_with(
+                    id.into(),
+                    id.into(),
+                    TorrentTaskSourceType::Magnet,
+                    None,
+                    format!("magnet:?xt=urn:btih:{}", "ab".repeat(20)),
+                    None,
+                    |_, _, _| std::future::pending::<Result<String, String>>(),
+                )
+                .await
+                .unwrap();
+            let cancel = manager.tasks.lock().await[id].shutdown.subscribe();
+            let blocked = if block_reason {
+                manager
+                    .stop_reason_store
+                    .as_ref()
+                    .unwrap()
+                    .hold_write_lock()
+                    .await
+            } else {
+                manager
+                    .pending_store
+                    .as_ref()
+                    .unwrap()
+                    .hold_write_lock()
+                    .await
+            };
+            let mut stop = Box::pin(manager.stop(id));
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            if block_reason {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let saved = manager
+                            .pending_store
+                            .as_ref()
+                            .unwrap()
+                            .load()
+                            .await
+                            .unwrap();
+                        if matches!(saved[id].state, SavedPendingTaskStatus::Stopped) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            drop(stop);
+            let shutdown = manager.stop_all_for_service_shutdown();
+            tokio::pin!(shutdown);
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            assert!(
+                *cancel.borrow(),
+                "cancel must precede control persistence waits"
+            );
+            assert!(manager.tasks.try_lock().is_ok());
+            drop(blocked);
+            assert!(shutdown.await.is_empty());
+            assert_eq!(
+                manager.stop_reason(id).await,
+                Some(TorrentTaskStopReason::UserStopped)
+            );
+            assert_eq!(
+                manager
+                    .stop_reason_store
+                    .as_ref()
+                    .unwrap()
+                    .get(id)
+                    .await
+                    .unwrap(),
+                Some(TorrentTaskStopReason::UserStopped)
+            );
+            assert!(matches!(
+                manager
+                    .pending_store
+                    .as_ref()
+                    .unwrap()
+                    .load()
+                    .await
+                    .unwrap()[id]
+                    .state,
+                SavedPendingTaskStatus::Stopped
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_remove_is_drained_and_cannot_be_resurrected_by_peer_save() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let blocked = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let mut remove = Box::pin(manager.remove(&id));
+        assert!(futures_util::poll!(&mut remove).is_pending());
+        drop(remove);
+        let peer = manager.add_manual_peer(&id, "peer.example:6881");
+        tokio::pin!(peer);
+        assert!(futures_util::poll!(&mut peer).is_pending());
+        let shutdown = manager.stop_all_for_service_shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert_eq!(manager.list().await.len(), 1);
+        assert!(manager.tasks.try_lock().is_ok());
+        drop(blocked);
+        assert!(shutdown.await.is_empty());
+        assert_eq!(peer.await, Err(TorrentTaskPeerError::NotFound));
+        assert!(manager.get(&id).await.is_none());
+        assert!(
+            manager
+                .pending_store
+                .as_ref()
+                .unwrap()
+                .load()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_cancelled_remove_is_reported_by_shutdown_and_keeps_record() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let store = manager.pending_store.as_ref().unwrap();
+        let blocked = store.hold_write_lock().await;
+        let mut remove = Box::pin(manager.remove(&id));
+        assert!(futures_util::poll!(&mut remove).is_pending());
+        drop(remove);
+        let shutdown = manager.stop_all_for_service_shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        tokio::fs::write(
+            directory.path().join(".rbittorrent/pending-tasks.json"),
+            b"broken JSON",
+        )
+        .await
+        .unwrap();
+        drop(blocked);
+        let errors = shutdown.await;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, id);
+        assert!(matches!(
+            errors[0].1,
+            TorrentTaskStopError::PendingStatePersistenceFailed(_)
+        ));
+        assert!(manager.get(&id).await.is_some());
+        assert!(manager.tasks.lock().await[&id].control.is_none());
+    }
+
+    #[tokio::test]
+    async fn removal_waiting_for_v2_state_does_not_block_other_task_reads() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::new();
+        let file = v2_file_manager(directory.path().to_path_buf());
+        let id = file.file().id.clone();
+        manager
+            .restore_v2_stopped(id.clone(), file, "source".into())
+            .await
+            .unwrap();
+        manager
+            .restore_stopped("other".into(), file_manager("other"), "source".into())
+            .await
+            .unwrap();
+        let shared = manager.v2_shared_state(&id).await.unwrap();
+        let blocked = shared.lock().await;
+        let remove = manager.remove(&id);
+        tokio::pin!(remove);
+        assert!(futures_util::poll!(&mut remove).is_pending());
+        tokio::task::yield_now().await;
+        assert!(manager.tasks.try_lock().is_ok());
+        assert!(manager.get("other").await.is_some());
+        drop(blocked);
+        remove.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_running_worker_result_cannot_change_replaced_generation() {
+        let manager = TorrentTaskManager::new();
+        let finish = Arc::new(tokio::sync::Notify::new());
+        manager
+            .start("generation".into(), file_manager("generation"), {
+                let finish = Arc::clone(&finish);
+                move |_, _| async move {
+                    finish.notified().await;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let old = {
+            let mut entries = manager.tasks.lock().await;
+            let entry = entries.get_mut("generation").unwrap();
+            let old = entry.shutdown.clone();
+            let (shutdown, receiver) = watch::channel(false);
+            entry.shutdown = shutdown;
+            entry._shutdown_receiver = receiver;
+            entry.status = TorrentTaskStatus::Failed {
+                error: "new generation".into(),
+            };
+            old
+        };
+        finish.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while old.sender_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.get("generation").await.unwrap().status,
+            TorrentTaskStatus::Failed {
+                error: "new generation".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_running_registration_rejects_an_old_generation() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        manager.tasks.lock().await.get_mut(&id).unwrap().status =
+            TorrentTaskStatus::ResolvingMetadata;
+        let (old, _) = watch::channel(false);
+        let result = manager.lock_for_running_registration(&id, &old).await;
+        assert_eq!(result.err().unwrap(), "pending task generation has changed");
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_slow_save_leaves_registry_available() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let save = manager.add_manual_peer(&id, "peer.example:6881");
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        let available = manager.tasks.try_lock().is_ok();
+        drop(disk);
+        save.await.unwrap();
+        assert!(
+            available,
+            "slow peer persistence must not hold the task registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_slow_save_leaves_registry_available() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let source = format!("magnet:?xt=urn:btih:{}", "ac".repeat(20));
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        manager
+            .add_pending_with(
+                id.clone(),
+                name,
+                kind,
+                None,
+                source,
+                None,
+                |_, _, _| async { std::future::pending().await },
+            )
+            .await
+            .unwrap();
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let save = manager.add_manual_peer(&id, "peer.example:6881");
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        let available = manager.tasks.try_lock().is_ok();
+        drop(disk);
+        save.await.unwrap();
+        manager.stop(&id).await.unwrap();
+        assert!(
+            available,
+            "active peer persistence must not hold the task registry"
+        );
+    }
+
+    async fn controlled_pending_magnet(
+        manager: &TorrentTaskManager,
+    ) -> (
+        String,
+        Arc<tokio::sync::Notify>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let source = format!("magnet:?xt=urn:btih:{}", "ad".repeat(20));
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (attempts, observed) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .add_pending_with(id.clone(), name, kind, None, source, None, {
+                let release = release.clone();
+                move |_, source, _| {
+                    let release = release.clone();
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.send(source).unwrap();
+                        release.notified().await;
+                        Err("metadata unavailable".into())
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        (id, release, observed)
+    }
+
+    async fn wait_for_metadata_retry(manager: &TorrentTaskManager, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    manager.get(id).await.unwrap().status,
+                    TorrentTaskStatus::WaitingForRetry { .. }
+                ) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker must publish retry state");
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_save_precedes_retry_and_timer_reads_latest_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (id, release, mut attempts) = controlled_pending_magnet(&manager).await;
+        attempts.recv().await.unwrap();
+        let store = manager.pending_store.as_ref().unwrap();
+        let disk = store.hold_write_lock().await;
+        let first = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        release.notify_one();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            manager.tasks.try_lock().is_ok(),
+            "retry must wait outside the registry"
+        );
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::ResolvingMetadata
+        );
+        drop(disk);
+        first.await.unwrap();
+        wait_for_metadata_retry(&manager, &id).await;
+        let saved = store.load().await.unwrap();
+        assert_eq!(manual_peers_in(&saved[&id].source), vec!["127.0.0.1:6881"]);
+        assert!(matches!(
+            saved[&id].state,
+            SavedPendingTaskStatus::WaitingForRetry { .. }
+        ));
+
+        let disk = store.hold_write_lock().await;
+        let second = manager.add_manual_peer(&id, "127.0.0.1:6882");
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+        assert!(
+            manager.tasks.try_lock().is_ok(),
+            "expired retry must wait outside the registry"
+        );
+        assert!(attempts.try_recv().is_err());
+        drop(disk);
+        second.await.unwrap();
+        let source = tokio::time::timeout(std::time::Duration::from_secs(2), attempts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            manual_peers_in(&source),
+            vec!["127.0.0.1:6881", "127.0.0.1:6882"]
+        );
+        let saved = store.load().await.unwrap();
+        assert_eq!(saved[&id].source, source);
+        assert_eq!(saved[&id].state, SavedPendingTaskStatus::ResolvingMetadata);
+        manager.stop(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_stop_waits_for_save_and_preserves_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (id, _release, mut attempts) = controlled_pending_magnet(&manager).await;
+        attempts.recv().await.unwrap();
+        let store = manager.pending_store.as_ref().unwrap();
+        let disk = store.hold_write_lock().await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        let stop = manager.stop(&id);
+        tokio::pin!(save, stop);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        drop(disk);
+        save.await.unwrap();
+        stop.await.unwrap();
+        let saved = store.load().await.unwrap();
+        assert_eq!(saved[&id].state, SavedPendingTaskStatus::Stopped);
+        assert_eq!(manual_peers_in(&saved[&id].source), vec!["127.0.0.1:6881"]);
+        let snapshot = manager.get(&id).await.unwrap();
+        assert_eq!(snapshot.status, TorrentTaskStatus::Stopped);
+        assert_eq!(
+            snapshot.stop_reason,
+            Some(TorrentTaskStopReason::UserStopped)
+        );
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_shutdown_drains_cancelled_save_without_starting_worker() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (id, _release, mut attempts) = controlled_pending_magnet(&manager).await;
+        // Do not yield between registration and save admission: the first worker
+        // must wait for the source before it is allowed to start an attempt.
+        let store = manager.pending_store.as_ref().unwrap();
+        let disk = store.hold_write_lock().await;
+        let mut save = Box::pin(manager.add_manual_peer(&id, "127.0.0.1:6881"));
+        assert!(futures_util::poll!(&mut save).is_pending());
+        drop(save);
+        let shutdown = manager.stop_all_for_service_shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.tasks.try_lock().is_ok());
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        assert!(attempts.try_recv().is_err());
+        drop(disk);
+        assert!(shutdown.await.is_empty());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), attempts.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let saved = store.load().await.unwrap();
+        assert_eq!(manual_peers_in(&saved[&id].source), vec!["127.0.0.1:6881"]);
+        // Shutdown preserves recovery intent; publishing the source must not
+        // restore ResolvingMetadata in memory after cancellation.
+        assert_eq!(saved[&id].state, SavedPendingTaskStatus::ResolvingMetadata);
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_handoff_waits_then_removes_pending_record() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let source = format!("magnet:?xt=urn:btih:{}", "ae".repeat(20));
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (finished, mut completion) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .add_pending_with(id.clone(), name, kind, None, source, None, {
+                let id = id.clone();
+                let ready = ready.clone();
+                let release = release.clone();
+                move |manager, source, shutdown| {
+                    let id = id.clone();
+                    let ready = ready.clone();
+                    let release = release.clone();
+                    let finished = finished.clone();
+                    async move {
+                        ready.notify_one();
+                        release.notified().await;
+                        manager
+                            .start_shared(
+                                id.clone(),
+                                Arc::new(Mutex::new(SharedDownloadState::from_file_manager(
+                                    file_manager(&id),
+                                ))),
+                                shutdown,
+                                TorrentTaskSourceType::Magnet,
+                                Some(source),
+                                None,
+                                None,
+                                |_, shutdown| async move {
+                                    let _ = shutdown.subscribe().wait_for(|stop| *stop).await;
+                                    Ok(())
+                                },
+                            )
+                            .await?;
+                        finished.send(()).unwrap();
+                        Ok(id)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        ready.notified().await;
+        let store = manager.pending_store.as_ref().unwrap();
+        let disk = store.hold_write_lock().await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        release.notify_one();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(manager.tasks.try_lock().is_ok());
+        assert!(completion.try_recv().is_err());
+        drop(disk);
+        save.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), completion.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while store.load().await.unwrap().contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Running
+        );
+        manager.stop(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_failed_save_does_not_poison_retry_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (id, release, mut attempts) = controlled_pending_magnet(&manager).await;
+        let original = attempts.recv().await.unwrap();
+        let store = manager.pending_store.as_ref().unwrap();
+        let path = directory.path().join(".rbittorrent/pending-tasks.json");
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let disk = store.hold_write_lock().await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        tokio::fs::write(&path, b"invalid json").await.unwrap();
+        drop(disk);
+        assert_eq!(save.await, Err(TorrentTaskPeerError::PersistenceFailed));
+        {
+            let entries = manager.tasks.lock().await;
+            assert_eq!(entries[&id].source.as_deref(), Some(original.as_str()));
+            assert!(entries[&id].peer_diagnostics.snapshot().is_empty());
+            assert!(entries[&id].pending_source_write.is_none());
+        }
+        tokio::fs::write(&path, bytes).await.unwrap();
+        release.notify_one();
+        wait_for_metadata_retry(&manager, &id).await;
+        assert_eq!(store.load().await.unwrap()[&id].source, original);
+        manager.stop(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_manual_peer_old_retry_cannot_overwrite_new_generation() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let (id, release, mut attempts) = controlled_pending_magnet(&manager).await;
+        attempts.recv().await.unwrap();
+        let store = manager.pending_store.as_ref().unwrap();
+        let mut newer = store.load().await.unwrap().remove(&id).unwrap();
+        newer.source.push_str("&x.pe=127.0.0.1:6881");
+        newer.created_at += 1;
+        store.upsert(newer.clone()).await.unwrap();
+        let old_generation = {
+            let mut entries = manager.tasks.lock().await;
+            let entry = entries.get_mut(&id).unwrap();
+            let old = entry.shutdown.clone();
+            let (sender, receiver) = watch::channel(false);
+            entry.shutdown = sender;
+            entry._shutdown_receiver = receiver;
+            entry.source = Some(newer.source.clone());
+            // The new generation has the same active status; only channel
+            // identity distinguishes the stale failure from a current one.
+            assert_eq!(entry.status, TorrentTaskStatus::ResolvingMetadata);
+            old
+        };
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while old_generation.receiver_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.load().await.unwrap()[&id], newer);
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::ResolvingMetadata
+        );
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+    }
+
+    fn manual_peers_in(source: &str) -> Vec<String> {
+        Url::parse(source)
+            .unwrap()
+            .query_pairs()
+            .filter(|(key, _)| key == "x.pe")
+            .map(|(_, value)| value.into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_concurrent_saves_merge_without_blocking_reads() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        manager
+            .restore_checkpoint_stopped("other".into(), file_manager("other"), None)
+            .await
+            .unwrap();
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let first = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        let second = manager.add_manual_peer(&id, "127.0.0.1:6882");
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.list())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.get("other"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(disk);
+        first.await.unwrap();
+        second.await.unwrap();
+        let tasks = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(
+            manual_peers_in(&tasks[&id].source),
+            vec!["127.0.0.1:6881", "127.0.0.1:6882"]
+        );
+        assert_eq!(
+            manager.tasks.lock().await[&id].source.as_ref(),
+            Some(&tasks[&id].source)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_cancelled_caller_is_drained_by_shutdown() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let mut save = Box::pin(manager.add_manual_peer(&id, "127.0.0.1:6881"));
+        assert!(futures_util::poll!(&mut save).is_pending());
+        drop(save);
+        let shutdown = manager.stop_all_for_service_shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        assert!(manager.shutting_down.load(Ordering::Acquire));
+        drop(disk);
+        assert!(shutdown.await.is_empty());
+        let saved = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(manual_peers_in(&saved[&id].source), vec!["127.0.0.1:6881"]);
+        let entries = manager.tasks.lock().await;
+        assert_eq!(entries[&id].source.as_ref(), Some(&saved[&id].source));
+        assert_eq!(entries[&id].status, TorrentTaskStatus::Stopped);
+        assert!(entries[&id].pending_source_write.is_none());
+        drop(entries);
+        assert_eq!(
+            manager.add_manual_peer(&id, "127.0.0.1:6882").await,
+            Err(TorrentTaskPeerError::NotRunning)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_failed_save_keeps_memory_and_releases_waiters() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let before = manager.tasks.lock().await[&id].source.clone();
+        let store = manager.pending_store.as_ref().unwrap();
+        let disk = store.hold_write_lock().await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        tokio::fs::write(
+            directory.path().join(".rbittorrent/pending-tasks.json"),
+            b"invalid json",
+        )
+        .await
+        .unwrap();
+        drop(disk);
+        assert_eq!(save.await, Err(TorrentTaskPeerError::PersistenceFailed));
+        let entries =
+            TorrentTaskManager::lock_after_pending_source_write(&manager.tasks, &id).await;
+        assert_eq!(entries[&id].source, before);
+        assert!(entries[&id].peer_diagnostics.snapshot().is_empty());
+        assert!(entries[&id].pending_source_write.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_remove_waits_and_does_not_resurrect_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:6881");
+        let remove = manager.remove(&id);
+        tokio::pin!(save, remove);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        assert!(futures_util::poll!(&mut remove).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        drop(disk);
+        save.await.unwrap();
+        remove.await.unwrap();
+        assert!(manager.get(&id).await.is_none());
+        assert!(
+            manager
+                .pending_store
+                .as_ref()
+                .unwrap()
+                .load()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_manual_peer_restart_waits_and_uses_persisted_source() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let disk = manager
+            .pending_store
+            .as_ref()
+            .unwrap()
+            .hold_write_lock()
+            .await;
+        let save = manager.add_manual_peer(&id, "127.0.0.1:1");
+        let restart = manager.restart(&id, directory.path().to_path_buf());
+        tokio::pin!(save, restart);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        assert!(futures_util::poll!(&mut restart).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        drop(disk);
+        save.await.unwrap();
+        restart.await.unwrap();
+        let source = manager.tasks.lock().await[&id].source.clone().unwrap();
+        assert_eq!(manual_peers_in(&source), vec!["127.0.0.1:1"]);
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_source_wait_preserves_newer_notification_and_handles_closed_sender() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let id = terminal_magnet_fixture(&manager).await;
+        let (old_sender, old) = watch::channel(None);
+        let (new_sender, new) = watch::channel(None);
+        manager
+            .tasks
+            .lock()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .pending_source_write = Some(old);
+        let waiting = TorrentTaskManager::lock_after_pending_source_write(&manager.tasks, &id);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        manager
+            .tasks
+            .lock()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .pending_source_write = Some(new.clone());
+        old_sender.send_replace(Some(Ok(())));
+        drop(old_sender);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(
+            manager.tasks.lock().await[&id]
+                .pending_source_write
+                .as_ref()
+                .unwrap()
+                .same_channel(&new)
+        );
+        drop(new_sender);
+        let entries = waiting.await;
+        assert!(entries[&id].pending_source_write.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_source_old_handoff_cannot_remove_new_generation_record() {
+        let directory = tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(directory.path());
+        let source = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        manager
+            .add_pending_with(id.clone(), name, kind, None, source, None, {
+                let id = id.clone();
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |_, _, _| {
+                    let id = id.clone();
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(id)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        entered.notified().await;
+        let store = manager.pending_store.as_ref().unwrap();
+        let mut newer = store.load().await.unwrap().remove(&id).unwrap();
+        newer.source.push_str("&x.pe=127.0.0.1:6881");
+        newer.created_at += 1;
+        store.upsert(newer.clone()).await.unwrap();
+        let old_generation = {
+            let mut tasks = manager.tasks.lock().await;
+            let entry = tasks.get_mut(&id).unwrap();
+            let old = entry.shutdown.clone();
+            let (sender, receiver) = watch::channel(false);
+            entry.shutdown = sender;
+            entry._shutdown_receiver = receiver;
+            entry.source = Some(newer.source.clone());
+            entry.status = TorrentTaskStatus::Stopped;
+            old
+        };
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while old_generation.receiver_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.load().await.unwrap()[&id], newer);
+        assert_eq!(
+            manager.tasks.lock().await[&id].source.as_ref(),
+            Some(&newer.source)
+        );
+    }
+
     #[tokio::test]
     async fn pending_manual_peer_survives_restore_and_deduplicates() {
         let directory = tempfile::tempdir().unwrap();
@@ -3826,6 +4891,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_policy_snapshot_preserves_public_private_and_pending_identity_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = TorrentTaskManager::with_pending_task_store(root.path());
+        let public_v1 = "a".repeat(40);
+        manager
+            .restore_stopped(public_v1.clone(), file_manager(&public_v1), "source".into())
+            .await
+            .unwrap();
+        let public_hybrid = format!("{}-{}", "b".repeat(40), "c".repeat(64));
+        let mut public_file = file_manager(&public_hybrid);
+        public_file.total_size = 9;
+        manager
+            .restore_stopped(public_hybrid, public_file, "source".into())
+            .await
+            .unwrap();
+        let private_hybrid = format!("{}-{}", "d".repeat(40), "e".repeat(64));
+        let mut private_file = file_manager(&private_hybrid);
+        private_file.metainfo.private = true;
+        manager
+            .restore_stopped(private_hybrid, private_file, "source".into())
+            .await
+            .unwrap();
+        let mut private_v2 = v2_file_manager(root.path().into());
+        private_v2.metainfo.private = true;
+        private_v2.id = "f".repeat(64);
+        manager
+            .restore_v2_stopped("f".repeat(64), private_v2, "source".into())
+            .await
+            .unwrap();
+        let mut public_v2 = v2_file_manager(root.path().into());
+        public_v2.id = "1".repeat(64);
+        manager
+            .restore_v2_stopped("1".repeat(64), public_v2, "source".into())
+            .await
+            .unwrap();
+        let pending_id = terminal_magnet_fixture(&manager).await;
+        manager
+            .set_public_trackers(vec!["https://tracker.example/announce".into()])
+            .await;
+
+        let snapshot = manager.discovery_policy().snapshot().await;
+        assert_eq!(
+            snapshot.public_hashes,
+            HashMap::from([(public_v1, 1), ("b".repeat(40), 9)])
+        );
+        assert_eq!(
+            snapshot.private_hashes,
+            std::collections::HashSet::from(["d".repeat(40), "e".repeat(40), "f".repeat(40),])
+        );
+        assert!(!snapshot.public_hashes.contains_key(&pending_id));
+        assert_eq!(
+            snapshot.public_trackers,
+            vec!["https://tracker.example/announce"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_policy_snapshot_never_samples_transfer_rates_or_tracker_telemetry() {
+        let manager = TorrentTaskManager::new();
+        let id = "a".repeat(40);
+        manager
+            .restore_stopped(id.clone(), file_manager(&id), "source".into())
+            .await
+            .unwrap();
+        let shared = manager.shared_state(&id).await.unwrap();
+        let mut reference = SharedDownloadState::new(file_manager("reference").file().clone());
+        // Fallback cumulative sampling is intentionally deferred until the UI
+        // asks. A policy read must not attribute this delta to an earlier second.
+        shared.lock().await.file_manager.downloaded = 150;
+        reference.file_manager.downloaded = 150;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        let telemetry_guard = manager.tracker_telemetry.write().await;
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.discovery_policy().snapshot(),
+        )
+        .await
+        .expect("policy must not acquire tracker telemetry");
+        assert_eq!(snapshot.public_hashes.get(&id), Some(&1));
+        drop(telemetry_guard);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            shared.lock().await.sample_transfer_rates(),
+            reference.sample_transfer_rates()
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            shared.lock().await.sample_transfer_rates(),
+            reference.sample_transfer_rates()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_policy_waits_for_task_state_without_holding_the_registry() {
+        let manager = TorrentTaskManager::new();
+        let id = "a".repeat(40);
+        manager
+            .restore_stopped(id.clone(), file_manager(&id), "source".into())
+            .await
+            .unwrap();
+        let shared = manager.shared_state(&id).await.unwrap();
+        let guard = shared.lock().await;
+        let policy = manager.discovery_policy();
+        let mut snapshot = Box::pin(policy.snapshot());
+        assert!(futures_util::poll!(snapshot.as_mut()).is_pending());
+        assert!(manager.tasks.try_lock().is_ok());
+        drop(guard);
+        assert_eq!(snapshot.await.public_hashes.get(&id), Some(&1));
+    }
+
+    #[tokio::test]
     async fn manager_reuses_one_peer_listener_for_all_torrents() {
         let manager = TorrentTaskManager::new();
 
@@ -3835,6 +5011,7 @@ mod tests {
         assert_eq!(first.local_addr().unwrap(), second.local_addr().unwrap());
         assert_eq!(
             manager
+                .network
                 .peer_listener
                 .lock()
                 .await
@@ -3852,7 +5029,7 @@ mod tests {
         let listener = manager.peer_listener().await.unwrap();
         let service =
             crate::lsd::SharedLsdService::without_socket(listener.local_addr().unwrap().port());
-        manager.lsd_service.lock().await[0] = Some(service.downgrade());
+        manager.network.lsd_service.lock().await[0] = Some(service.downgrade());
 
         let first = manager.lsd_service(&listener).await.unwrap();
         let second = manager.lsd_service(&listener).await.unwrap();
@@ -3912,9 +5089,9 @@ mod tests {
                 .unwrap()
                 .contains("failed to bind")
         );
-        assert!(manager.peer_listener.lock().await.is_none());
-        assert!(manager.utp_service.lock().await.is_none());
-        assert!(manager.peer_dht_lease.lock().await.is_none());
+        assert!(manager.network.peer_listener.lock().await.is_none());
+        assert!(manager.network.utp_service.lock().await.is_none());
+        assert!(manager.network.peer_dht_lease.lock().await.is_none());
         tokio::time::timeout(std::time::Duration::from_secs(2), pool.wait_if_idle())
             .await
             .unwrap();
@@ -3991,6 +5168,7 @@ mod tests {
         assert_eq!(first.local_addr().unwrap(), second.local_addr().unwrap());
         assert_eq!(
             manager
+                .network
                 .utp_service
                 .lock()
                 .await
@@ -4900,7 +6078,14 @@ mod tests {
         let shared = manager.v2_shared_state(&id).await.unwrap();
         let wire_info_hash =
             Metainfo::truncate_v2_info_hash(shared.lock().await.file_manager.file().info_hash);
-        let listener = manager.peer_listener.lock().await.as_ref().unwrap().clone();
+        let listener = manager
+            .network
+            .peer_listener
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .clone();
         let _route = listener.register(wire_info_hash, 1).await.unwrap();
         listener.unregister(&wire_info_hash).await;
     }
@@ -4913,7 +6098,7 @@ mod tests {
         tokio::fs::write(&source, pure_v2_torrent_bytes())
             .await
             .unwrap();
-        let prepared = prepare_v2_torrent_file(&source, directory.path())
+        let prepared = crate::torrent_runner::prepare_v2_torrent_file(&source, directory.path())
             .await
             .unwrap();
         let id = prepared.file_manager.file().id.clone();
@@ -5002,6 +6187,8 @@ mod tests {
             )
             .await
             .unwrap();
+        let shared = manager.shared_state("task").await.unwrap();
+        let blocked_checkpoint = shared.lock().await;
         let checkpoint = manager
             .begin_stop("task", TorrentTaskStopReason::UserStopped)
             .await
@@ -5020,7 +6207,8 @@ mod tests {
             .await
             .is_err()
         );
-        TorrentTaskManager::persist_stop_checkpoint(checkpoint)
+        drop(blocked_checkpoint);
+        TorrentTaskManager::wait_for_stop_checkpoint(checkpoint)
             .await
             .unwrap();
         manager.wait_for_terminal("task").await;
@@ -5819,24 +7007,234 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ordinary_error_with_continuation_text_still_uses_retry_backoff() {
+        use crate::magnet_bootstrap::MetadataContinuation;
+        for reason in [
+            MetadataContinuation::UnfinishedCandidates,
+            MetadataContinuation::ActivePeers,
+            MetadataContinuation::ActiveTracker,
+        ] {
+            let manager = TorrentTaskManager::new();
+            let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let source = format!("magnet:?xt=urn:btih:{}", "bb".repeat(20));
+            let (id, name, kind) = pending_source_identity(&source).unwrap();
+            manager
+                .add_pending_with(id.clone(), name, kind, None, source, None, {
+                    let calls = Arc::clone(&calls);
+                    move |_, _, _| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async move { Err(reason.to_string()) }
+                    }
+                })
+                .await
+                .unwrap();
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                manager.get(&id).await.unwrap().status,
+                TorrentTaskStatus::WaitingForRetry { attempt: 1, .. }
+            ));
+            manager.stop(&id).await.unwrap();
+            assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_removed_metadata_worker_without_delaying_other_cancellation() {
+        let manager = TorrentTaskManager::new();
+        let info_hash = [0x61; 20];
+        let source = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
+        let (id, name, kind) = pending_source_identity(&source).unwrap();
+        let stopped_started = Arc::new(tokio::sync::Notify::new());
+        let release_stopped = Arc::new(tokio::sync::Notify::new());
+        let (tracker_url, _, tracker_task) = spawn_recording_tracker_with_stop_gate(
+            2,
+            Some((Arc::clone(&stopped_started), Arc::clone(&release_stopped))),
+        )
+        .await;
+        let tracker = Arc::new(TrackerManager::new());
+        let peer_id = [0x62; 20];
+        tracker
+            .request_tiers(
+                &mut [vec![tracker_url]],
+                &TrackerRequestParam {
+                    info_hash,
+                    peer_id,
+                    ip: None,
+                    port: 6881,
+                    uploaded: 0,
+                    downloaded: 0,
+                    left: 1,
+                    event: Some(TrackerAnnouncementEvent::Started),
+                },
+                &mut std::collections::HashSet::new(),
+            )
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        manager
+            .add_pending_with(
+                id.clone(),
+                name,
+                kind,
+                None,
+                source.clone(),
+                Some(TrackerPreparationCleanup::new(tracker, info_hash, peer_id)),
+                {
+                    let entered = Arc::clone(&entered);
+                    move |_, _, _| {
+                        let entered = Arc::clone(&entered);
+                        async move {
+                            entered.notify_one();
+                            std::future::pending::<Result<String, String>>().await
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        entered.notified().await;
+        manager.stop(&id).await.unwrap();
+        stopped_started.notified().await;
+        manager.remove(&id).await.unwrap();
+        manager.wait_for_all_terminal().await;
+        manager
+            .add_pending_with(
+                "other".into(),
+                "other".into(),
+                kind,
+                None,
+                source,
+                None,
+                |_, _, _| std::future::pending::<Result<String, String>>(),
+            )
+            .await
+            .unwrap();
+        let cancelled = manager.tasks.lock().await["other"].shutdown.subscribe();
+        let shutdown = manager.stop_all_for_service_shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(*cancelled.borrow());
+        assert!(manager.tasks.try_lock().is_ok());
+        assert!(manager.get(&id).await.is_none());
+        release_stopped.notify_one();
+        assert!(shutdown.await.is_empty());
+        tracker_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_shutdown_waits_for_same_metadata_worker_completion() {
+        let manager = TorrentTaskManager::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        manager
+            .metadata_workers
+            .register(
+                "shared".into(),
+                tokio::spawn({
+                    let release = Arc::clone(&release);
+                    async move {
+                        release.notified().await;
+                        panic!("shared worker failure");
+                    }
+                }),
+            )
+            .await;
+        let first = manager.stop_all_for_service_shutdown();
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let second = manager.stop_all_for_service_shutdown();
+        tokio::pin!(second);
+        assert!(
+            futures_util::poll!(&mut second).is_pending(),
+            "a concurrent shutdown must join the same unfinished metadata worker"
+        );
+        release.notify_one();
+        let first = first.await;
+        let second = second.await;
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0].1, TorrentTaskStopError::WorkerFailed(message)
+            if message.contains("shared worker failure"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_cannot_detach_metadata_worker_completion() {
+        let manager = TorrentTaskManager::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        manager
+            .metadata_workers
+            .register(
+                "retained".into(),
+                tokio::spawn({
+                    let release = Arc::clone(&release);
+                    async move {
+                        release.notified().await;
+                    }
+                }),
+            )
+            .await;
+        let mut first = Box::pin(manager.stop_all_for_service_shutdown());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        let second = manager.stop_all_for_service_shutdown();
+        tokio::pin!(second);
+        assert!(
+            futures_util::poll!(&mut second).is_pending(),
+            "cancelled shutdown must leave a joinable metadata worker owner"
+        );
+        release.notify_one();
+        assert!(second.await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaped_metadata_worker_panics_remain_observable_at_shutdown() {
+        let manager = TorrentTaskManager::new();
+        let failed = tokio::spawn(async {
+            panic!("metadata cleanup panic fixture");
+        });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        manager
+            .metadata_workers
+            .register("old".into(), failed)
+            .await;
+        manager
+            .metadata_workers
+            .register("next".into(), tokio::spawn(async {}))
+            .await;
+        let errors = manager.stop_all_for_service_shutdown().await;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "old");
+        assert!(
+            matches!(&errors[0].1, TorrentTaskStopError::WorkerFailed(message)
+            if message.contains("metadata cleanup panic fixture"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn incomplete_metadata_sweeps_continue_without_delay_or_backoff_increment() {
         let manager = TorrentTaskManager::new();
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let source = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213".to_owned();
         let (id, name, kind) = pending_source_identity(&source).unwrap();
         let started = tokio::time::Instant::now();
-        manager.add_pending_with(id.clone(), name, kind, None, source, None, {
+        manager.add_pending_with_outcome(id.clone(), name, kind, None, source, None, {
             let calls = calls.clone();
             move |_, _, _| {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
-                    Err(if n % 4 == 3 {
-                        "all metadata trackers and peers exhausted; next retry starts a new traversal"
+                    if n % 4 == 3 {
+                        Err("all metadata trackers and peers exhausted; next retry starts a new traversal".to_owned())
                     } else {
-                        ["metadata traversal round expired; unfinished candidates retained",
-                         "metadata traversal round expired; active peers retained",
-                         "metadata traversal round expired; active tracker retained"][(n % 4) as usize]
-                    }.to_owned())
+                        use crate::magnet_bootstrap::MetadataContinuation::*;
+                        Ok(PrepareOutcome::ContinueMetadata(
+                            [UnfinishedCandidates, ActivePeers, ActiveTracker][(n % 4) as usize]))
+                    }
                 }
             }
         }).await.unwrap();
@@ -5872,7 +7270,7 @@ mod tests {
         let source = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213".to_owned();
         let (id, name, kind) = pending_source_identity(&source).unwrap();
         manager
-            .add_pending_with(
+            .add_pending_with_outcome(
                 id.clone(),
                 name,
                 kind,
@@ -5880,7 +7278,9 @@ mod tests {
                 source,
                 None,
                 |_, _, _| async {
-                    Err("metadata traversal round expired; active peers retained".into())
+                    Ok(PrepareOutcome::ContinueMetadata(
+                        crate::magnet_bootstrap::MetadataContinuation::ActivePeers,
+                    ))
                 },
             )
             .await

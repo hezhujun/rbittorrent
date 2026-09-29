@@ -1,6 +1,5 @@
 use rbittorrent::torrent_runner::{
-    TrackerPreparationCleanup, create_peer_id,
-    prepare_torrent_with_dht_and_tracker_sources_and_mse_using_tracker, run_prepared_torrent,
+    PreparationContext, TrackerPreparationCleanup, create_peer_id, run_prepared_torrent,
 };
 use rbittorrent::tracker::public_list::append_public_tracker_tier;
 use rbittorrent::tracker::tracker_manager::TrackerManager;
@@ -70,16 +69,13 @@ pub(crate) async fn run_v1_cli(
     let prepare_tracker = Arc::clone(&tracker);
     let mse_enabled = network.mse_enabled;
     let preparation = async move {
-        prepare_torrent_with_dht_and_tracker_sources_and_mse_using_tracker(
-            source,
-            download_directory,
-            dht.into_runtime_config().await?,
-            tracker_source_ips,
-            mse_enabled,
-            prepare_tracker,
-            local_peer_id,
-        )
-        .await
+        let outcome = PreparationContext::new(prepare_tracker, local_peer_id)
+            .with_dht_config(dht.into_runtime_config().await?)
+            .with_tracker_source_ips(tracker_source_ips)
+            .with_mse(mse_enabled)
+            .prepare(source, download_directory)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(outcome.into_result()?)
     };
     let mut prepared = match run_until_shutdown(preparation, shutdown.subscribe()).await {
         None => {

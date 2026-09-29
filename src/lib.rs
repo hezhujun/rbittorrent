@@ -12,6 +12,7 @@ pub mod magnet;
 pub mod magnet_bootstrap;
 pub mod metainfo;
 pub mod nat;
+pub mod network_services;
 pub mod peer;
 pub mod pending_task_store;
 pub mod task_manager;

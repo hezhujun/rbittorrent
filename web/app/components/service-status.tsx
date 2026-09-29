@@ -2,7 +2,8 @@
 import type { Message } from '../lib/i18n';
 import { useI18n } from './language-provider';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { watchRequest } from '../lib/watch-request';
 import { checkServiceHealth, type ServiceHealth } from '../lib/health';
 import { fetchServiceSettings, preparePublicTrackers, updateServiceSettings } from '../lib/settings';
 
@@ -21,39 +22,32 @@ export function ServiceStatus() {
   const [autoResumeInterrupted, setAutoResumeInterrupted] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState<Message>();
-  const refresh = useCallback(async () => {
+  const [refreshKey, setRefreshKey] = useState(0);
+  function refresh() {
     setStatus('checking');
     setDownloadDirectory(undefined);
-    const nextStatus = await checkServiceHealth();
-    setStatus(nextStatus);
-    if (nextStatus === 'online') {
-      const settings = await fetchServiceSettings().catch(() => undefined);
-      setDownloadDirectory(settings?.downloadDirectory);
-      setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
-      setMaxWorkingTrackers(settings?.maxWorkingTrackers ?? 32);
-      setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
-    }
-  }, []);
+    setRefreshKey(value => value + 1);
+  }
 
-  useEffect(() => {
-    let active = true;
-    void checkServiceHealth().then(async (result) => {
-      if (!active) return;
-      setStatus(result);
-      if (result === 'online') {
-        const settings = await fetchServiceSettings().catch(() => undefined);
-        if (active) {
-          setDownloadDirectory(settings?.downloadDirectory);
-          setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
-          setMaxWorkingTrackers(settings?.maxWorkingTrackers ?? 32);
-          setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
-        }
+  useEffect(() => watchRequest(
+    async signal => {
+      const status = await checkServiceHealth(undefined, signal);
+      const settings = status === 'online' && !signal.aborted
+        ? await fetchServiceSettings(undefined, signal).catch(() => undefined)
+        : undefined;
+      return { status, settings };
+    },
+    ({ status, settings }) => {
+      setStatus(status);
+      if (status === 'online') {
+        setDownloadDirectory(settings?.downloadDirectory);
+        setPublicTrackers(settings?.publicTrackers.join('\n') ?? '');
+        setMaxWorkingTrackers(settings?.maxWorkingTrackers ?? 32);
+        setAutoResumeInterrupted(settings?.autoResumeInterrupted ?? true);
       }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+    },
+    () => setStatus('offline'),
+  ), [refreshKey]);
   const [eyebrow, title, detail] = statusCopy[status];
 
   return (

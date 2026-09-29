@@ -758,6 +758,170 @@ mod tests {
         );
     }
 
+    const UPLOAD_TEST_METAINFO: &[u8] = b"d8:announce27:http://127.0.0.1:1/announce4:infod6:lengthi0e4:name9:empty.bin12:piece lengthi16384e6:pieces0:ee";
+
+    fn upload_request(body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/torrents/upload")
+            .header(header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn upload_torrent_rejects_invalid_and_oversized_input_before_writing() {
+        for (body, expected) in [
+            (b"not bencode".to_vec(), StatusCode::BAD_REQUEST),
+            (vec![0; 4 * 1024 * 1024 + 1], StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let manager = rbittorrent::task_manager::TorrentTaskManager::new();
+            let state = AppState::new(manager.clone(), directory.path().to_path_buf());
+            let response = router(state).oneshot(upload_request(body)).await.unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(manager.list().await.is_empty());
+            assert!(!directory.path().join(".rbittorrent").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_torrent_pending_failure_restores_previous_source() {
+        for previous in [None, Some("uploads/previous.torrent")] {
+            let directory = tempfile::tempdir().unwrap();
+            let manager = rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(
+                directory.path(),
+            );
+            let state = AppState::new(manager.clone(), directory.path().to_path_buf());
+            let sources = state.managed_sources.clone();
+            let id = rbittorrent::metainfo::MetainfoDocument::parse(UPLOAD_TEST_METAINFO)
+                .unwrap()
+                .identity()
+                .persistent_id();
+            let root = directory.path().join(".rbittorrent");
+            tokio::fs::create_dir_all(&root).await.unwrap();
+            tokio::fs::write(root.join("pending-tasks.json"), b"invalid json")
+                .await
+                .unwrap();
+            if let Some(previous) = previous {
+                sources
+                    .record(id.clone(), previous.to_owned())
+                    .await
+                    .unwrap();
+            }
+            let response = router(state)
+                .oneshot(upload_request(UPLOAD_TEST_METAINFO.to_vec()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"]["code"], "torrent_start_failed");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("failed to persist pending torrent task:")
+            );
+            assert_eq!(
+                sources.load().await.unwrap().get(&id).map(String::as_str),
+                previous
+            );
+            assert!(manager.list().await.is_empty());
+            assert_eq!(
+                tokio::fs::read(root.join("pending-tasks.json"))
+                    .await
+                    .unwrap(),
+                b"invalid json"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_torrent_source_failure_does_not_register_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(
+            directory.path(),
+        );
+        let state = AppState::new(manager.clone(), directory.path().to_path_buf());
+        let root = directory.path().join(".rbittorrent");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let registry = root.join("managed-sources.json");
+        tokio::fs::write(&registry, b"invalid json").await.unwrap();
+        let response = router(state)
+            .oneshot(upload_request(UPLOAD_TEST_METAINFO.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "managed_source_failed");
+        assert!(manager.list().await.is_empty());
+        assert!(!root.join("pending-tasks.json").exists());
+        assert_eq!(tokio::fs::read(registry).await.unwrap(), b"invalid json");
+    }
+
+    #[tokio::test]
+    async fn upload_torrent_concurrent_duplicate_keeps_accepted_source() {
+        use sha2::{Digest, Sha256};
+        let directory = tempfile::tempdir().unwrap();
+        let manager = rbittorrent::task_manager::TorrentTaskManager::with_pending_task_store(
+            directory.path(),
+        );
+        let state = AppState::new(manager.clone(), directory.path().to_path_buf());
+        let sources = state.managed_sources.clone();
+        let app = router(state);
+        // Same info identity, different raw metainfo and upload filenames.
+        let bodies = [
+            UPLOAD_TEST_METAINFO.to_vec(),
+            String::from_utf8(UPLOAD_TEST_METAINFO.to_vec())
+                .unwrap()
+                .replace(":1/", ":2/")
+                .into_bytes(),
+        ];
+        let (first, second) = tokio::join!(
+            app.clone().oneshot(upload_request(bodies[0].clone())),
+            app.oneshot(upload_request(bodies[1].clone()))
+        );
+        let responses = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|response| response.status() == StatusCode::CREATED)
+                .count(),
+            1
+        );
+        assert_eq!(
+            responses
+                .iter()
+                .filter(|response| response.status() == StatusCode::UNPROCESSABLE_ENTITY)
+                .count(),
+            1
+        );
+        let winner = responses
+            .iter()
+            .position(|response| response.status() == StatusCode::CREATED)
+            .unwrap();
+        let id = rbittorrent::metainfo::MetainfoDocument::parse(&bodies[winner])
+            .unwrap()
+            .identity()
+            .persistent_id();
+        let expected = format!(
+            "uploads/{}.torrent",
+            hex::encode(Sha256::digest(&bodies[winner]))
+        );
+        assert_eq!(sources.load().await.unwrap().get(&id), Some(&expected));
+        assert_eq!(
+            tokio::fs::read(directory.path().join(".rbittorrent").join(expected))
+                .await
+                .unwrap(),
+            bodies[winner]
+        );
+        assert_eq!(manager.list().await.len(), 1);
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        manager.wait_for_terminal(&id).await;
+    }
+
     #[tokio::test]
     async fn upload_torrent_rejects_empty_body() {
         let response = test_router()
@@ -1602,6 +1766,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_retries_source_failure_after_removing_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            directory.path().to_path_buf(),
+        );
+        state
+            .torrent_manager
+            .restore_stopped(
+                "leftover".into(),
+                test_file_manager("leftover"),
+                "unused.torrent".into(),
+            )
+            .await
+            .unwrap();
+        let source = directory
+            .path()
+            .join(".rbittorrent/uploads/leftover.torrent");
+        tokio::fs::create_dir_all(source.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&source, b"torrent").await.unwrap();
+        let registry = directory.path().join(".rbittorrent/managed-sources.json");
+        tokio::fs::write(&registry, b"invalid-json").await.unwrap();
+        let app = router(state.clone());
+        let request = || {
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/torrents/leftover")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            "managed_source_failed"
+        );
+        assert!(state.torrent_manager.get("leftover").await.is_none());
+        assert!(source.exists());
+        tokio::fs::write(&registry, br#"{"leftover":"uploads/leftover.torrent"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!source.exists());
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

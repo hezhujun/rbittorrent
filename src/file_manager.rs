@@ -1,11 +1,21 @@
+mod cache_store;
 mod checkpoint_codec;
+mod payload_policy;
+use payload_policy::PayloadPolicy;
+mod checkpoint_store;
+use cache_store::CacheStore;
+#[cfg(test)]
+use cache_store::peer_cache_write_lock;
+#[cfg(test)]
+use checkpoint_store::MAX_PENDING_CHECKPOINTS;
+use checkpoint_store::{CheckpointStore, TASK_STATE_WRITE_LOCK};
 pub(crate) mod payload_delete;
 
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
@@ -14,25 +24,7 @@ use crate::metainfo::{Metainfo, MetainfoFile, MetainfoV2};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
 
-static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-type PeerCacheLocks = HashMap<[u8; 20], std::sync::Weak<tokio::sync::Mutex<()>>>;
-static PEER_CACHE_WRITE_LOCKS: std::sync::LazyLock<std::sync::Mutex<PeerCacheLocks>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-fn peer_cache_write_lock(info_hash: [u8; 20]) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    let mut locks = PEER_CACHE_WRITE_LOCKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(lock) = locks.get(&info_hash).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(info_hash, std::sync::Arc::downgrade(&lock));
-    lock
-}
 static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
     tokio::sync::Mutex<HashMap<PathBuf, String>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -774,40 +766,26 @@ impl FileItem {
     }
 }
 
-// Weak queue entries disappear with cancelled callers. No background task may
-// outlive the download lifecycle or acknowledge an uncommitted checkpoint.
-const MAX_PENDING_CHECKPOINTS: usize = 64;
-
-struct CheckpointRequest {
-    file: FileItem,
-    result: std::sync::Mutex<Option<Result<(), String>>>,
-}
-
+/// Compatibility facade: callers retain their mutable path and loaded inventory.
 pub struct RuntimeDataManager {
-    checkpoint_codec: checkpoint_codec::CheckpointCodec,
     pub data_path: String,
     pub files: HashMap<String, FileItem>,
-    checkpoint_slots: tokio::sync::Semaphore,
-    checkpoint_pending: std::sync::Mutex<Vec<std::sync::Weak<CheckpointRequest>>>,
-    checkpoint_writer: tokio::sync::Mutex<()>,
+    checkpoints: CheckpointStore,
 }
 
 impl RuntimeDataManager {
     pub fn new(data_path: String) -> Self {
         Self {
             data_path,
-            checkpoint_codec: checkpoint_codec::CheckpointCodec::default(),
             files: HashMap::new(),
-            checkpoint_slots: tokio::sync::Semaphore::new(MAX_PENDING_CHECKPOINTS),
-            checkpoint_pending: std::sync::Mutex::new(Vec::new()),
-            checkpoint_writer: tokio::sync::Mutex::new(()),
+            checkpoints: CheckpointStore::new(),
         }
     }
 
     /// Opt in to compact progress records referencing immutable metadata blobs.
     /// Reading a versioned checkpoint also preserves this format on later writes.
     pub fn with_split_checkpoints(self) -> Self {
-        self.checkpoint_codec.enable();
+        self.checkpoints.enable_split();
         self
     }
 
@@ -815,422 +793,98 @@ impl RuntimeDataManager {
         &self,
         path: &Path,
     ) -> Result<FileItem, Box<dyn std::error::Error>> {
-        prepare_sensitive_file_for_read(path, &path.with_extension("tmp")).await?;
-        self.checkpoint_codec
-            .decode_file(path, &tokio::fs::read(path).await?)
+        self.checkpoints
+            .at(&self.data_path)
+            .read_file_state(path)
             .await
     }
-
     pub async fn load_data(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-        let path = Path::new(&self.data_path);
-        prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
-        let data = match tokio::fs::read(&self.data_path).await {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.files.clear();
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let mut files = self.checkpoint_codec.decode_manifest(path, &data).await?;
-        for file in files.values_mut() {
-            file.migrate_missing_piece_selection();
-        }
-        self.files = files;
+        self.files = self.checkpoints.at(&self.data_path).load_data().await?;
         Ok(())
     }
-
     pub async fn save_data(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-        let path = Path::new(&self.data_path);
-        let state_directory = path
-            .parent()
-            .ok_or("file manager data path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        let data = self
-            .checkpoint_codec
-            .encode_manifest(path, &self.files)
-            .await?;
-        write_owner_only_atomic(path, &data).await?;
-        Ok(())
+        self.checkpoints
+            .at(&self.data_path)
+            .save_data(&self.files)
+            .await
     }
-
     pub async fn save_file_state(&self, file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
         self.save_completed_file_state(file).await
     }
-
     async fn save_file_state_exact(
         &self,
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-        let manifest_path = Path::new(&self.data_path);
-        prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
-            .await?;
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
-            Ok(data) => {
-                self.checkpoint_codec
-                    .decode_manifest(manifest_path, &data)
-                    .await?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        files.insert(file.id.clone(), file.clone());
-
-        let state_directory = manifest_path
-            .parent()
-            .ok_or("file manager data path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        let encoded = self
-            .checkpoint_codec
-            .encode_manifest(manifest_path, &files)
-            .await?;
-        write_owner_only_atomic(manifest_path, &encoded).await?;
-
-        let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
-        let task_path =
-            Path::new(download_directory).join(format!("{}.rbittorrent", file.metainfo.info.name));
-        let encoded = self.checkpoint_codec.encode_file(&task_path, file).await?;
-        write_owner_only_atomic(&task_path, &encoded).await?;
-        Ok(())
+        self.checkpoints
+            .at(&self.data_path)
+            .save_file_state_exact(file)
+            .await
     }
-
     pub(crate) async fn save_completed_file_state(
         &self,
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let _slot = self.checkpoint_slots.acquire().await?;
-        let request = std::sync::Arc::new(CheckpointRequest {
-            file: file.clone(),
-            result: std::sync::Mutex::new(None),
-        });
-        {
-            let mut pending = self
-                .checkpoint_pending
-                .lock()
-                .expect("checkpoint queue poisoned");
-            pending.retain(|entry| entry.strong_count() != 0);
-            pending.push(std::sync::Arc::downgrade(&request));
-        }
-        let _writer = self.checkpoint_writer.lock().await;
-        if let Some(result) = request
-            .result
-            .lock()
-            .expect("checkpoint result poisoned")
-            .take()
-        {
-            return result.map_err(Into::into);
-        }
-        // Serialize with exact recovery saves and task removal before retaining
-        // other callers. Cancelled requests then cannot resurrect removed tasks.
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-        let mut batch: Vec<_> = self
-            .checkpoint_pending
-            .lock()
-            .expect("checkpoint queue poisoned")
-            .drain(..)
-            .filter_map(|entry| entry.upgrade())
-            .collect();
-        // A cancelled leader may have drained this request without committing it.
-        // Its caller still owns the snapshot and can safely retry under the lock.
-        if !batch
-            .iter()
-            .any(|entry| std::sync::Arc::ptr_eq(entry, &request))
-        {
-            batch.push(request.clone());
-        }
-        let mut groups: HashMap<String, (FileItem, Vec<std::sync::Arc<CheckpointRequest>>)> =
-            HashMap::new();
-        for entry in batch {
-            let validation = Self::validate_completed_file_state(&entry.file);
-            if let Err(error) = validation {
-                *entry.result.lock().expect("checkpoint result poisoned") =
-                    Some(Err(error.to_string()));
-                continue;
-            }
-            if let Some((merged, callers)) = groups.get_mut(&entry.file.id) {
-                if let Err(error) = Self::merge_completed_file_state(merged, &entry.file) {
-                    *entry.result.lock().expect("checkpoint result poisoned") =
-                        Some(Err(error.to_string()));
-                    continue;
-                }
-                callers.push(entry);
-            } else {
-                groups.insert(entry.file.id.clone(), (entry.file.clone(), vec![entry]));
-            }
-        }
-        for (snapshot, callers) in groups.into_values() {
-            let started = tokio::time::Instant::now();
-            let count = callers.len();
-            let result = self
-                .write_completed_file_state(&snapshot)
-                .await
-                .map_err(|error| error.to_string());
-            tracing::debug!(
-                requests = count,
-                elapsed_us = started.elapsed().as_micros() as u64,
-                success = result.is_ok(),
-                "checkpoint batch timing"
-            );
-            for caller in callers {
-                *caller.result.lock().expect("checkpoint result poisoned") = Some(result.clone());
-            }
-        }
-        request
-            .result
-            .lock()
-            .expect("checkpoint result poisoned")
-            .take()
-            .expect("checkpoint batch omitted its caller")
-            .map_err(Into::into)
-    }
-
-    async fn write_completed_file_state(
-        &self,
-        file: &FileItem,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let manifest_path = Path::new(&self.data_path);
-        prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
-            .await?;
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(&self.data_path).await {
-            Ok(data) => {
-                self.checkpoint_codec
-                    .decode_manifest(manifest_path, &data)
-                    .await?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let mut merged = file.clone();
-        if let Some(persisted) = files.get(&file.id) {
-            Self::merge_completed_file_state(&mut merged, persisted)?;
-        } else {
-            Self::validate_completed_file_state(&merged)?;
-        }
-        files.insert(merged.id.clone(), merged.clone());
-
-        let state_directory = manifest_path
-            .parent()
-            .ok_or("file manager data path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        let encoded = self
-            .checkpoint_codec
-            .encode_manifest(manifest_path, &files)
-            .await?;
-        write_owner_only_atomic(manifest_path, &encoded).await?;
-
-        let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
-        let task_path = Path::new(download_directory)
-            .join(format!("{}.rbittorrent", merged.metainfo.info.name));
-        let encoded = self
-            .checkpoint_codec
-            .encode_file(&task_path, &merged)
-            .await?;
-        write_owner_only_atomic(&task_path, &encoded).await?;
-        Ok(())
-    }
-
-    fn merge_completed_file_state(
-        snapshot: &mut FileItem,
-        persisted: &FileItem,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if snapshot.id != persisted.id
-            || snapshot.metainfo.info != persisted.metainfo.info
-            || snapshot.dir_path != persisted.dir_path
-            || snapshot.total_size != persisted.total_size
-        {
-            return Err("persisted file identity does not match completed snapshot".into());
-        }
-        if snapshot.selected_pieces != persisted.selected_pieces {
-            return Err("persisted piece selection does not match completed snapshot".into());
-        }
-        Self::validate_completed_file_state(snapshot)?;
-        Self::validate_completed_file_state(persisted)?;
-        for piece_index in 0..snapshot.verified_pieces.len() {
-            let completed =
-                snapshot.verified_pieces[piece_index] || persisted.verified_pieces[piece_index];
-            snapshot.finished_pieces[piece_index] = completed;
-            snapshot.verified_pieces[piece_index] = completed;
-        }
-        snapshot.downloaded = snapshot.downloaded.max(persisted.downloaded);
-        snapshot.uploaded = snapshot.uploaded.max(persisted.uploaded);
-        snapshot.refresh_selection_progress();
-        Ok(())
-    }
-
-    fn validate_completed_file_state(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        let piece_count = file.metainfo.info.pieces.len();
-        if file.selected_pieces.len() != piece_count
-            || file.finished_pieces.len() != piece_count
-            || file.verified_pieces.len() != piece_count
-        {
-            return Err("completed file piece state length does not match metadata".into());
-        }
-        if file.finished_pieces != file.verified_pieces {
-            return Err("completed file finished and verified piece states differ".into());
-        }
-        Ok(())
+        self.checkpoints
+            .at(&self.data_path)
+            .save_completed_file_state(file)
+            .await
     }
 
     pub fn metadata_path(&self, info_hash: [u8; 20]) -> PathBuf {
-        let state_directory = Path::new(&self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join(format!("{}.metadata", hex::encode(info_hash)))
+        CacheStore::new(&self.data_path).metadata_path(info_hash)
     }
 
     pub fn peers_path(&self, info_hash: [u8; 20]) -> PathBuf {
-        let state_directory = Path::new(&self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join(format!("{}.peers.json", hex::encode(info_hash)))
+        CacheStore::new(&self.data_path).peers_path(info_hash)
     }
 
     pub fn dht_routing_path(&self) -> PathBuf {
-        let state_directory = Path::new(&self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join("dht-routing.json")
+        CacheStore::new(&self.data_path).dht_routing_path()
     }
 
     pub fn dht_routing6_path(&self) -> PathBuf {
-        let state_directory = Path::new(&self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join("dht-routing6.json")
+        CacheStore::new(&self.data_path).dht_routing6_path()
     }
 
     pub async fn save_dht_routing_snapshot(
         &self,
         snapshot: &[RoutingNodeSnapshot],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
-        let snapshot = Self::normalize_dht_routing_snapshot(snapshot.to_vec())?;
-        let path = self.dht_routing_path();
-        let state_directory = path
-            .parent()
-            .ok_or("DHT routing snapshot path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-
-        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
-        Ok(path)
+        CacheStore::new(&self.data_path)
+            .save_dht_routing_snapshot(snapshot)
+            .await
     }
 
     pub async fn load_dht_routing_snapshot(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        let path = self.dht_routing_path();
-        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
-        let encoded = match tokio::fs::read(path).await {
-            Ok(encoded) => encoded,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let snapshot: Vec<RoutingNodeSnapshot> = serde_json::from_slice(&encoded)?;
-        Self::normalize_dht_routing_snapshot(snapshot)
-    }
-
-    fn normalize_dht_routing_snapshot(
-        mut snapshot: Vec<RoutingNodeSnapshot>,
-    ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        let mut node_ids = HashSet::new();
-        let mut addresses = HashSet::new();
-        for node in &snapshot {
-            if node.address.port() == 0 {
-                return Err("DHT routing node port must be positive".into());
-            }
-            if !node_ids.insert(node.id) {
-                return Err("DHT routing snapshot contains duplicate node ID".into());
-            }
-            if !addresses.insert(node.address) {
-                return Err("DHT routing snapshot contains duplicate node address".into());
-            }
-        }
-        snapshot.sort_by_key(|node| (node.id, node.address));
-        Ok(snapshot)
+        CacheStore::new(&self.data_path)
+            .load_dht_routing_snapshot()
+            .await
     }
 
     pub async fn save_dht_routing_snapshot6(
         &self,
         snapshot: &[RoutingNodeSnapshot6],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
-        let snapshot = Self::normalize_dht_routing_snapshot6(snapshot.to_vec())?;
-        let path = self.dht_routing6_path();
-        let state_directory = path
-            .parent()
-            .ok_or("IPv6 DHT routing snapshot path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
-        Ok(path)
+        CacheStore::new(&self.data_path)
+            .save_dht_routing_snapshot6(snapshot)
+            .await
     }
 
     pub async fn load_dht_routing_snapshot6(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        let path = self.dht_routing6_path();
-        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
-        let encoded = match tokio::fs::read(path).await {
-            Ok(encoded) => encoded,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let snapshot: Vec<RoutingNodeSnapshot6> = serde_json::from_slice(&encoded)?;
-        Self::normalize_dht_routing_snapshot6(snapshot)
-    }
-
-    fn normalize_dht_routing_snapshot6(
-        mut snapshot: Vec<RoutingNodeSnapshot6>,
-    ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        let mut node_ids = HashSet::new();
-        let mut addresses = HashSet::new();
-        for node in &snapshot {
-            if node.address.port() == 0 {
-                return Err("IPv6 DHT routing node port must be positive".into());
-            }
-            if !node_ids.insert(node.id) {
-                return Err("IPv6 DHT routing snapshot contains duplicate node ID".into());
-            }
-            if !addresses.insert(node.address) {
-                return Err("IPv6 DHT routing snapshot contains duplicate node address".into());
-            }
-        }
-        snapshot.sort_by_key(|node| (node.id, node.address));
-        Ok(snapshot)
+        CacheStore::new(&self.data_path)
+            .load_dht_routing_snapshot6()
+            .await
     }
 
     pub async fn load_peers(
         &self,
         info_hash: [u8; 20],
     ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
-        self.load_peers_unlocked(info_hash).await
-    }
-
-    async fn load_peers_unlocked(
-        &self,
-        info_hash: [u8; 20],
-    ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
-        let path = self.peers_path(info_hash);
-        cleanup_legacy_temporary(&path.with_extension("peers.tmp")).await?;
-        // Bound both the encoded legacy file and the decoded in-memory cache.
-        // New files are normalized to 4096 endpoints before serialization.
-        const MAX_PEER_CACHE_BYTES: u64 = 8 * 1024 * 1024;
-        let file = match tokio::fs::File::open(path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut encoded = Vec::new();
-        file.take(MAX_PEER_CACHE_BYTES + 1)
-            .read_to_end(&mut encoded)
-            .await?;
-        if encoded.len() as u64 > MAX_PEER_CACHE_BYTES {
-            return Err("peer cache exceeds 8 MiB read limit".into());
-        }
-        let peers: Vec<CachedPeer> = serde_json::from_slice(&encoded)?;
-        Self::normalize_cached_peers(peers)
+        CacheStore::new(&self.data_path).load_peers(info_hash).await
     }
 
     pub async fn save_peers(
@@ -1238,25 +892,9 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         peers: &[CachedPeer],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
-        self.save_peers_unlocked(info_hash, peers).await
-    }
-
-    async fn save_peers_unlocked(
-        &self,
-        info_hash: [u8; 20],
-        peers: &[CachedPeer],
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let peers = Self::normalize_cached_peers(peers.to_vec())?;
-        let path = self.peers_path(info_hash);
-        let state_directory = path
-            .parent()
-            .ok_or("peer cache path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-
-        let encoded = serde_json::to_vec_pretty(&peers)?;
-        write_owner_only_atomic(&path, &encoded).await?;
-        Ok(path)
+        CacheStore::new(&self.data_path)
+            .save_peers(info_hash, peers)
+            .await
     }
 
     pub async fn merge_peers(
@@ -1264,30 +902,19 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         peers: impl IntoIterator<Item = CachedPeer>,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let peers = peers.into_iter().collect::<Vec<_>>();
-        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
-        let mut merged = self.load_peers_unlocked(info_hash).await?;
-        merged.extend(peers);
-        self.save_peers_unlocked(info_hash, &merged).await
+        CacheStore::new(&self.data_path)
+            .merge_peers(info_hash, peers)
+            .await
     }
 
-    /// Retain a public metadata supplier even when the bounded peer cache is full.
-    /// The caller must validate metadata identity and privacy before calling this.
     pub async fn save_metadata_supplier(
         &self,
         info_hash: [u8; 20],
         supplier: CachedPeer,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = peer_cache_write_lock(info_hash).lock_owned().await;
-        let mut peers = self.load_peers_unlocked(info_hash).await?;
-        if !peers
-            .iter()
-            .any(|p| p.peer.ip == supplier.peer.ip && p.peer.port == supplier.peer.port)
-        {
-            peers.truncate(crate::peer::candidates::MAX_PEER_CANDIDATES - 1);
-            peers.insert(0, supplier);
-        }
-        self.save_peers_unlocked(info_hash, &peers).await
+        CacheStore::new(&self.data_path)
+            .save_metadata_supplier(info_hash, supplier)
+            .await
     }
 
     pub async fn record_successful_peer(
@@ -1296,7 +923,8 @@ impl RuntimeDataManager {
         peer: PeerInfo,
         successful_at: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.record_peer_evidence(info_hash, peer, successful_at, false)
+        CacheStore::new(&self.data_path)
+            .record_successful_peer(info_hash, peer, successful_at)
             .await
     }
 
@@ -1306,106 +934,18 @@ impl RuntimeDataManager {
         peer: PeerInfo,
         verified_at: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.record_peer_evidence(info_hash, peer, verified_at, true)
+        CacheStore::new(&self.data_path)
+            .record_verified_peer(info_hash, peer, verified_at)
             .await
-    }
-
-    async fn record_peer_evidence(
-        &self,
-        info_hash: [u8; 20],
-        peer: PeerInfo,
-        observed_at: u64,
-        verified: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut writing = false;
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            // Waiting for this lock is cancellable. Once held, a separate task keeps
-            // it through rename even if the save operation's deadline expires.
-            // Otherwise a late filesystem rename could overwrite a newer merge.
-            let guard = peer_cache_write_lock(info_hash).lock_owned().await;
-            writing = true;
-            let manager = Self::new(self.data_path.clone());
-            tokio::spawn(async move {
-                let _guard = guard;
-                let mut peers = manager
-                    .load_peers_unlocked(info_hash)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                peers.push(CachedPeer {
-                    peer,
-                    source: PeerSource::SuccessfulConnection,
-                    last_successful_at: (!verified).then_some(observed_at),
-                    last_verified_at: verified.then_some(observed_at),
-                });
-                manager
-                    .save_peers_unlocked(info_hash, &peers)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok::<(), String>(())
-            })
-            .await?
-            .map_err(std::io::Error::other)?;
-            Ok::<(), Box<dyn std::error::Error>>(())
-        })
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "successful peer cache save exceeded one second (stage={})",
-                    if writing { "write" } else { "lock_wait" }
-                ),
-            )
-        })?
-    }
-
-    fn normalize_cached_peers(
-        peers: Vec<CachedPeer>,
-    ) -> Result<Vec<CachedPeer>, Box<dyn std::error::Error>> {
-        let mut unique = Vec::<CachedPeer>::new();
-        let mut indices = HashMap::<(IpAddr, u16), usize>::new();
-        for cached in peers {
-            if cached.peer.port == 0 {
-                return Err("cached peer port must be positive".into());
-            }
-            let ip: IpAddr = cached
-                .peer
-                .ip
-                .parse()
-                .map_err(|_| "cached peer IP address is invalid")?;
-            let key = (ip, cached.peer.port);
-            if let Some(index) = indices.get(&key).copied() {
-                let existing = &mut unique[index];
-                if existing.peer.peer_id.is_none() {
-                    existing.peer.peer_id = cached.peer.peer_id;
-                }
-                existing.last_successful_at =
-                    existing.last_successful_at.max(cached.last_successful_at);
-                existing.last_verified_at = existing.last_verified_at.max(cached.last_verified_at);
-            } else {
-                indices.insert(key, unique.len());
-                unique.push(cached);
-            }
-        }
-        let capacity = crate::peer::candidates::MAX_PEER_CANDIDATES;
-        unique.sort_by_key(|p| std::cmp::Reverse(p.last_verified_at));
-        unique.truncate(capacity);
-        Ok(unique)
     }
 
     pub async fn load_metadata(
         &self,
         info_hash: [u8; 20],
     ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-        let path = self.metadata_path(info_hash);
-        cleanup_legacy_temporary(&path.with_extension("metadata.tmp")).await?;
-        let metadata = match tokio::fs::read(path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        Self::verify_metadata(&metadata, info_hash)?;
-        Ok(Some(metadata))
+        CacheStore::new(&self.data_path)
+            .load_metadata(info_hash)
+            .await
     }
 
     pub async fn save_metadata(
@@ -1413,26 +953,9 @@ impl RuntimeDataManager {
         info_hash: [u8; 20],
         metadata: &[u8],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        Self::verify_metadata(metadata, info_hash)?;
-        let path = self.metadata_path(info_hash);
-        let state_directory = path
-            .parent()
-            .ok_or("metadata cache path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-
-        write_owner_only_atomic(&path, metadata).await?;
-        Ok(path)
-    }
-
-    fn verify_metadata(
-        metadata: &[u8],
-        expected_info_hash: [u8; 20],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let actual_info_hash: [u8; 20] = Sha1::digest(metadata).into();
-        if actual_info_hash != expected_info_hash {
-            return Err("cached metadata does not match the expected info hash".into());
-        }
-        Ok(())
+        CacheStore::new(&self.data_path)
+            .save_metadata(info_hash, metadata)
+            .await
     }
 }
 
@@ -1468,10 +991,10 @@ impl RuntimeDataManager {
         }
 
         if let Some(restored) = self.files.get(&file.id) {
-            Self::validate_restored_file(&file, restored)?;
+            PayloadPolicy::validate_restored_file(&file, restored)?;
             let mut updated = restored.clone();
             let selection_changed =
-                Self::merge_piece_selection(&mut updated, &file.selected_pieces)?;
+                PayloadPolicy::merge_piece_selection(&mut updated, &file.selected_pieces)?;
             Self::validate_restored_payload_paths(&updated).await?;
             let disk_state_changed = Self::revalidate_restored_pieces(&mut updated).await?;
             if updated.verified_pieces.iter().all(|verified| *verified) {
@@ -1496,7 +1019,8 @@ impl RuntimeDataManager {
         if download_info_path.exists() {
             let buffer = tokio::fs::read(&download_info_path).await?;
             let file_item = self
-                .checkpoint_codec
+                .checkpoints
+                .at(&self.data_path)
                 .decode_file(&download_info_path, &buffer)
                 .await
                 .map_err(|error| error.to_string());
@@ -1506,8 +1030,8 @@ impl RuntimeDataManager {
                     if file_item.id != file.id {
                         return Err("file id not match".into());
                     }
-                    Self::validate_restored_file(&file, &file_item)?;
-                    Self::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
+                    PayloadPolicy::validate_restored_file(&file, &file_item)?;
+                    PayloadPolicy::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
                     Self::validate_restored_payload_paths(&file_item).await?;
                     Self::revalidate_restored_pieces(&mut file_item).await?;
                     if file_item.verified_pieces.iter().all(|verified| *verified) {
@@ -1557,7 +1081,7 @@ impl RuntimeDataManager {
         {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::lexically_normalize_absolute_path(download_directory)?
+                PayloadPolicy::lexically_normalize_absolute_path(download_directory)?
             }
             Err(error) => return Err(error.into()),
         };
@@ -1600,7 +1124,7 @@ impl RuntimeDataManager {
             match tokio::fs::canonicalize(&file.download_directory).await {
                 Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Self::lexically_normalize_absolute_path(&file.download_directory)?
+                    PayloadPolicy::lexically_normalize_absolute_path(&file.download_directory)?
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -1614,30 +1138,6 @@ impl RuntimeDataManager {
         payload_paths.sort_unstable();
         payload_paths.dedup();
         Ok(payload_paths)
-    }
-
-    fn lexically_normalize_absolute_path(
-        path: &Path,
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let mut normalized = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                    normalized.push(component.as_os_str());
-                }
-                Component::CurDir => {}
-                Component::ParentDir if normalized.pop() => {}
-                Component::ParentDir => {
-                    return Err("download directory escapes the filesystem root".into());
-                }
-            }
-        }
-        Ok(normalized)
     }
 
     fn ensure_payload_reservations_available(
@@ -1963,26 +1463,6 @@ impl RuntimeDataManager {
         Ok(())
     }
 
-    fn merge_piece_selection(
-        file: &mut FileItem,
-        requested_selection: &[bool],
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        if file.selected_pieces.len() != requested_selection.len() {
-            return Err("selected piece counts must match when merging tasks".into());
-        }
-        let mut changed = false;
-        for (selected, requested) in file.selected_pieces.iter_mut().zip(requested_selection) {
-            if *requested && !*selected {
-                *selected = true;
-                changed = true;
-            }
-        }
-        if changed {
-            file.refresh_selection_progress();
-        }
-        Ok(changed)
-    }
-
     async fn revalidate_restored_pieces(
         file: &mut FileItem,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2019,64 +1499,13 @@ impl RuntimeDataManager {
         Ok(changed || file.left != previous_left || file.status != previous_status)
     }
 
-    fn validate_restored_file(
-        current: &FileItem,
-        restored: &FileItem,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if restored.id != current.id {
-            return Err("restored file info hash does not match".into());
-        }
-        if restored.metainfo.info != current.metainfo.info {
-            return Err("restored file metadata does not match".into());
-        }
-        if restored.dir_path != current.dir_path {
-            return Err("restored file download directory does not match".into());
-        }
-        if restored.total_size != current.total_size {
-            return Err("restored file total size does not match".into());
-        }
-        let piece_count = current.metainfo.info.pieces.len();
-        if restored.selected_pieces.len() != piece_count
-            || restored.finished_pieces.len() != piece_count
-            || restored.verified_pieces.len() != piece_count
-        {
-            return Err("restored file piece state length does not match metadata".into());
-        }
-        if restored.finished_pieces != restored.verified_pieces {
-            return Err("restored finished and verified piece states differ".into());
-        }
-
-        let expected_left = restored
-            .selected_total_bytes()
-            .saturating_sub(restored.selected_verified_bytes());
-        if restored.left != expected_left {
-            return Err("restored left bytes do not match verified pieces".into());
-        }
-        Ok(())
-    }
-
     pub async fn remove_file(&mut self, file_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         let in_memory_file = self.files.remove(file_id);
-        let persisted_file = {
-            let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
-            let path = Path::new(&self.data_path);
-            prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
-            let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
-                Ok(data) => self.checkpoint_codec.decode_manifest(path, &data).await?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-                Err(error) => return Err(error.into()),
-            };
-            let persisted_file = files.remove(file_id);
-            if persisted_file.is_some() {
-                let state_directory = path
-                    .parent()
-                    .ok_or("file manager data path has no parent directory")?;
-                tokio::fs::create_dir_all(state_directory).await?;
-                let encoded = self.checkpoint_codec.encode_manifest(path, &files).await?;
-                write_owner_only_atomic(path, &encoded).await?;
-            }
-            persisted_file
-        };
+        let persisted_file = self
+            .checkpoints
+            .at(&self.data_path)
+            .remove_file(file_id)
+            .await?;
         if let Some(file) = persisted_file.or(in_memory_file) {
             Self::release_payload_reservations(&file).await?;
         }
@@ -2868,6 +2297,38 @@ mod tests {
             manager.load_metadata(info_hash).await.unwrap(),
             Some(metadata.to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn repository_facade_follows_mutated_public_path_and_preserves_inventory_on_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("first/files.json");
+        let second_path = directory.path().join("second/files.json");
+        let mut manager = RuntimeDataManager::new(first_path.to_string_lossy().into_owned());
+        let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
+        manager.files.insert(file.id.clone(), file.clone());
+        manager.save_data().await.unwrap();
+        let metadata = b"unchanged raw metadata";
+        let info_hash = sha1(metadata);
+        let first_metadata = manager.save_metadata(info_hash, metadata).await.unwrap();
+
+        manager.data_path = second_path.to_string_lossy().into_owned();
+        manager.save_file_state(&file).await.unwrap();
+        let second_metadata = manager.save_metadata(info_hash, metadata).await.unwrap();
+        let peers_path = manager.save_peers(info_hash, &[]).await.unwrap();
+        assert_eq!(second_metadata.parent(), second_path.parent());
+        assert_eq!(peers_path.parent(), second_path.parent());
+        assert_ne!(first_metadata, second_metadata);
+        assert!(first_metadata.exists());
+        assert!(first_path.exists());
+        manager.load_data().await.unwrap();
+        assert_eq!(manager.files[&file.id], file);
+
+        tokio::fs::write(&second_path, b"invalid-json")
+            .await
+            .unwrap();
+        assert!(manager.load_data().await.is_err());
+        assert_eq!(manager.files[&file.id], file);
     }
 
     #[tokio::test]
@@ -4168,7 +3629,7 @@ mod tests {
         second.finished_pieces[1] = true;
         second.verified_pieces[1] = true;
         second.uploaded = 9;
-        let guard = manager.checkpoint_writer.lock().await;
+        let guard = manager.checkpoints.checkpoint_writer.lock().await;
         let mut one = Box::pin(manager.save_file_state(&first));
         let mut two = Box::pin(manager.save_file_state(&second));
         assert!(futures_util::poll!(one.as_mut()).is_pending());
@@ -4206,7 +3667,7 @@ mod tests {
                 .into_owned(),
         );
         let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
-        let writer = manager.checkpoint_writer.lock().await;
+        let writer = manager.checkpoints.checkpoint_writer.lock().await;
         let disk = TASK_STATE_WRITE_LOCK.lock().await;
         let mut leader = Box::pin(manager.save_file_state(&file));
         let mut follower = Box::pin(manager.save_file_state(&file));
@@ -4229,28 +3690,31 @@ mod tests {
         let path = directory.path().join("files.json");
         let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
         let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
-        let writer = manager.checkpoint_writer.lock().await;
+        let writer = manager.checkpoints.checkpoint_writer.lock().await;
         let mut pending = Vec::new();
         for _ in 0..MAX_PENDING_CHECKPOINTS + 10 {
             let mut future = Box::pin(manager.save_file_state(&file));
             assert!(futures_util::poll!(future.as_mut()).is_pending());
             pending.push(future);
         }
-        assert_eq!(manager.checkpoint_slots.available_permits(), 0);
+        assert_eq!(manager.checkpoints.checkpoint_slots.available_permits(), 0);
         assert_eq!(
-            manager.checkpoint_pending.lock().unwrap().len(),
+            manager.checkpoints.checkpoint_pending.lock().unwrap().len(),
             MAX_PENDING_CHECKPOINTS
         );
         drop(pending);
         assert_eq!(
-            manager.checkpoint_slots.available_permits(),
+            manager.checkpoints.checkpoint_slots.available_permits(),
             MAX_PENDING_CHECKPOINTS
         );
         let mut other = file.clone();
         other.id = "other".into();
         let mut save = Box::pin(manager.save_file_state(&other));
         assert!(futures_util::poll!(save.as_mut()).is_pending());
-        assert_eq!(manager.checkpoint_pending.lock().unwrap().len(), 1);
+        assert_eq!(
+            manager.checkpoints.checkpoint_pending.lock().unwrap().len(),
+            1
+        );
         drop(writer);
         save.await.unwrap();
         let files: HashMap<String, FileItem> =
@@ -4266,7 +3730,7 @@ mod tests {
         tokio::fs::create_dir(&path).await.unwrap();
         let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
         let file = single_file_item(directory.path(), "piece.bin", 5, vec![sha1(b"hello")], 5);
-        let writer = manager.checkpoint_writer.lock().await;
+        let writer = manager.checkpoints.checkpoint_writer.lock().await;
         let mut first = Box::pin(manager.save_file_state(&file));
         let mut second = Box::pin(manager.save_file_state(&file));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
@@ -4392,7 +3856,7 @@ mod tests {
             last_successful_at: Some(u64::from(port)),
             last_verified_at: None,
         });
-        let normalized = RuntimeDataManager::normalize_cached_peers(peers.into()).unwrap();
+        let normalized = CacheStore::normalize_cached_peers(peers.into()).unwrap();
         assert_eq!(normalized[0].peer.port, 1);
     }
 
@@ -4445,7 +3909,7 @@ mod tests {
                 last_verified_at: last_successful_at,
             })
             .collect();
-        let normalized = RuntimeDataManager::normalize_cached_peers(cached).unwrap();
+        let normalized = CacheStore::normalize_cached_peers(cached).unwrap();
         assert_eq!(
             normalized
                 .iter()
@@ -4504,7 +3968,7 @@ mod tests {
             last_successful_at: Some(99),
             last_verified_at: Some(99),
         });
-        let normalized = RuntimeDataManager::normalize_cached_peers(peers).unwrap();
+        let normalized = CacheStore::normalize_cached_peers(peers).unwrap();
         assert_eq!(normalized.len(), 4096);
         assert!(
             normalized

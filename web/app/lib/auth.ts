@@ -1,8 +1,6 @@
+import { isAuthStatus, isSessionResponse, type AuthStatus } from './contracts/auth';
+export type { AuthStatus } from './contracts/auth';
 import { backendFetch, getActiveBackend } from './backends';
-export type AuthStatus = {
-  enabled: boolean;
-};
-
 export type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 function tokenKey(backend = getActiveBackend()): string { return `rbittorrent.authToken${backend ? ':' + backend : ''}`; }
@@ -20,19 +18,19 @@ export class UnauthorizedError extends Error {
   }
 }
 
-export function getAuthToken(): string | undefined {
+export function getAuthToken(backend = getActiveBackend()): string | undefined {
   if (typeof window === 'undefined') return undefined;
-  const saved = window.localStorage.getItem(tokenKey());
+  const saved = window.localStorage.getItem(tokenKey(backend));
   if (saved === null) return undefined;
   try {
     const session: unknown = JSON.parse(saved);
     if (!isRecord(session) || typeof session.token !== 'string' || typeof session.expiresAt !== 'number' || session.expiresAt <= Date.now()) {
-      clearAuthToken();
+      clearAuthToken(backend);
       return undefined;
     }
     return session.token;
   } catch {
-    clearAuthToken();
+    clearAuthToken(backend);
     return undefined;
   }
 }
@@ -42,18 +40,22 @@ export function setAuthToken(token: string, expiresInSeconds = sessionSeconds, b
   window.localStorage.setItem(tokenKey(backend), JSON.stringify(session));
 }
 
-export function clearAuthToken(): void {
-  if (typeof window !== 'undefined') window.localStorage.removeItem(tokenKey());
+export function clearAuthToken(backend = getActiveBackend()): void {
+  if (typeof window !== 'undefined') window.localStorage.removeItem(tokenKey(backend));
 }
 
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  const token = getAuthToken();
+  const backend = getActiveBackend();
+  const token = getAuthToken(backend);
   if (token) headers.set('authorization', `Bearer ${token}`);
   const response = await backendFetch(input, { ...init, headers });
   if (response.status === 401) {
-    clearAuthToken();
-    window.dispatchEvent(new Event('rbittorrent:auth-required'));
+    // A cancelled or superseded session must not log out a newer session.
+    if (!init.signal?.aborted && getAuthToken(backend) === token) {
+      clearAuthToken(backend);
+      if (getActiveBackend() === backend) window.dispatchEvent(new Event('rbittorrent:auth-required'));
+    }
     throw new UnauthorizedError();
   }
   return response;
@@ -63,13 +65,14 @@ export async function fetchAuthStatus(fetcher: Fetcher = backendFetch, signal?: 
   const response = await fetcher('/api/v1/auth/status', { cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error(`Auth status request failed: ${response.status}`);
   const payload: unknown = await response.json();
-  if (!isRecord(payload) || typeof payload.enabled !== 'boolean') {
+  if (!isAuthStatus(payload)) {
     throw new Error('Invalid auth status response');
   }
   return { enabled: payload.enabled };
 }
 
 export async function login(password: string, fetcher: Fetcher = backendFetch): Promise<string> {
+  const backend = getActiveBackend();
   const response = await fetcher('/api/v1/auth/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -80,7 +83,7 @@ export async function login(password: string, fetcher: Fetcher = backendFetch): 
   if (!isSessionResponse(payload)) {
     throw new Error('Invalid login response');
   }
-  setAuthToken(payload.token, payload.expiresInSeconds);
+  setAuthToken(payload.token, payload.expiresInSeconds, backend);
   return payload.token;
 }
 
@@ -89,6 +92,7 @@ export async function changePassword(
   newPassword: string,
   fetcher: Fetcher = apiFetch,
 ): Promise<void> {
+  const backend = getActiveBackend();
   const response = await fetcher('/api/v1/auth/password', {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
@@ -99,16 +103,7 @@ export async function changePassword(
     throw new Error(readErrorMessage(payload) ?? (response.status === 401 ? 'Current password is incorrect' : 'Password update failed'));
   }
   if (!isSessionResponse(payload)) throw new Error('Invalid password update response');
-  setAuthToken(payload.token, payload.expiresInSeconds);
-}
-
-function isSessionResponse(value: unknown): value is { token: string; expiresInSeconds: number } {
-  return isRecord(value)
-    && typeof value.token === 'string'
-    && value.token.length > 0
-    && typeof value.expiresInSeconds === 'number'
-    && Number.isInteger(value.expiresInSeconds)
-    && value.expiresInSeconds > 0;
+  setAuthToken(payload.token, payload.expiresInSeconds, backend);
 }
 
 function readErrorMessage(value: unknown): string | undefined {

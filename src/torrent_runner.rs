@@ -55,6 +55,9 @@ use crate::tracker::tracker_manager::{
 };
 use crate::web_seed::{download_from_web_seeds_with_checkpoint, parse_web_seed_urls};
 
+mod preparation;
+pub use preparation::{PreparationContext, PreparationFailure, PrepareOutcome};
+
 pub fn redact_source_for_log(source: &str) -> String {
     let Ok(url) = url::Url::parse(source) else {
         return source.to_owned();
@@ -2947,31 +2950,29 @@ async fn prepare_torrent_with_discovery_and_cleanup(
     local_peer_id: [u8; 20],
     metadata_public_trackers: Vec<String>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
-    let cleanup =
-        TrackerPreparationCleanup::for_source(&source, Arc::clone(&tracker), local_peer_id)?;
-    let result = prepare_torrent_with_discovery(
-        source,
-        download_directory,
+    // This public-wrapper path historically returned parsing errors directly,
+    // then wrapped errors from actual preparation in io::Error::other.
+    TrackerPreparationCleanup::for_source(&source, Arc::clone(&tracker), local_peer_id)?;
+    let result = PreparationContext {
         dht_runtime,
-        configured_tracker_source_ips,
+        tracker_source_ips: configured_tracker_source_ips,
         mse_enabled,
-        shared_peer_listener,
-        shared_lsd_service,
-        shared_utp_service,
+        peer_listener: shared_peer_listener,
+        lsd_service: shared_lsd_service,
+        utp_service: shared_utp_service,
         tracker,
         local_peer_id,
         metadata_public_trackers,
-    )
-    .await
-    .map_err(|error| error.to_string());
-    let error = match result {
-        Ok(prepared) => return Ok(prepared),
-        Err(error) => error,
-    };
-    if let Some(cleanup) = cleanup {
-        cleanup.cleanup().await;
     }
-    Err(std::io::Error::other(error).into())
+    .prepare(source, download_directory)
+    .await;
+    match result {
+        Ok(PrepareOutcome::Ready(prepared)) => Ok(prepared),
+        Ok(PrepareOutcome::ContinueMetadata(reason)) => {
+            Err(std::io::Error::other(reason.to_string()).into())
+        }
+        Err(error) => Err(std::io::Error::other(error.to_string()).into()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

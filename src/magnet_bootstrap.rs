@@ -15,17 +15,26 @@ use crate::peer::transport::OutboundPeerConnector;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{TrackerHttpClient, TrackerManager};
 
-// Task preparation currently returns textual errors. Keep this control boundary
-// exact and centralized; arbitrary peer/Tracker messages must not trigger a hot retry.
-const METADATA_ROUND_CONTINUATIONS: [&str; 3] = [
-    "metadata traversal round expired; unfinished candidates retained",
-    "metadata traversal round expired; active peers retained",
-    "metadata traversal round expired; active tracker retained",
-];
-
-pub(crate) fn metadata_traversal_needs_continuation(error: &str) -> bool {
-    METADATA_ROUND_CONTINUATIONS.contains(&error)
+/// A bounded traversal slice ended while its durable sweep still has work.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MetadataContinuation {
+    UnfinishedCandidates,
+    ActivePeers,
+    ActiveTracker,
 }
+
+impl std::fmt::Display for MetadataContinuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnfinishedCandidates => {
+                "metadata traversal round expired; unfinished candidates retained"
+            }
+            Self::ActivePeers => "metadata traversal round expired; active peers retained",
+            Self::ActiveTracker => "metadata traversal round expired; active tracker retained",
+        })
+    }
+}
+impl Error for MetadataContinuation {}
 
 #[derive(Debug)]
 pub struct MagnetBootstrapResult {
@@ -600,7 +609,7 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
     let mut announce: Option<MagnetTrackerAnnounce> = None;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err(METADATA_ROUND_CONTINUATIONS[0].into());
+            return Err(MetadataContinuation::UnfinishedCandidates.into());
         }
         let batch = store.peers().await?;
         if !batch.is_empty() {
@@ -651,7 +660,7 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
             while let Some((id, peer, origin, result)) =
                 tokio::time::timeout_at(deadline, jobs.next())
                     .await
-                    .map_err(|_| METADATA_ROUND_CONTINUATIONS[1])?
+                    .map_err(|_| MetadataContinuation::ActivePeers)?
             {
                 match result {
                     Err(error) => {
@@ -772,7 +781,7 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                     .map_err(|e| e.to_string())
             })
             .await
-            .map_err(|_| METADATA_ROUND_CONTINUATIONS[2])?;
+            .map_err(|_| MetadataContinuation::ActiveTracker)?;
             match result {
                 Ok(next) => {
                     let mut peers = match &next.response {

@@ -3,9 +3,10 @@ import { useI18n } from './language-provider';
 import { useEffect, useState, type ReactNode, type FormEvent } from 'react';
 import { restoreBackendSelection, saveBackendSelection, setActiveBackend } from '../lib/backends';
 
+import { watchRequest } from '../lib/watch-request';
+import { isBackend, isSessionResponse, type Backend } from '../lib/contracts/auth';
 import { setAuthToken } from '../lib/auth';
 
-type Backend = { id: string; name: string };
 export function BackendProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const [backends, setBackends] = useState<Backend[]>([]);
@@ -26,7 +27,7 @@ export function BackendProvider({ children }: { children: ReactNode }) {
       });
       if (!login.ok) throw new Error(login.status === 401 ? 'Default backend login failed. Check its password.' : 'Cannot connect to the default backend. Check its address and connection.');
       const session = await login.json();
-      if (!session || typeof session !== 'object' || !('token' in session) || typeof session.token !== 'string' || !('expiresInSeconds' in session) || typeof session.expiresInSeconds !== 'number') throw new Error('Invalid login response');
+      if (!isSessionResponse(session)) throw new Error('Invalid login response');
       setAuthToken(session.token, session.expiresInSeconds, backends[0].id);
       setPassword('');
       const response = await fetch('/api/backends', {
@@ -35,25 +36,28 @@ export function BackendProvider({ children }: { children: ReactNode }) {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result && typeof result === 'object' && 'error' in result && typeof result.error === 'string' ? result.error : 'Unable to save service');
-      if (!result || typeof result !== 'object' || !('id' in result) || typeof result.id !== 'string' || !('name' in result) || typeof result.name !== 'string') throw new Error('Invalid service response');
+      if (!isBackend(result)) throw new Error('Invalid service response');
       setBackends([...backends, { id: result.id, name: result.name }]); setName(''); setUrl('');
       setNotice('Service saved. Select it above to connect and sign in.');
     } catch (error) { setError(error instanceof Error ? error.message : 'Unable to save service'); }
     finally { setSaving(false); }
   }
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/backends', { cache: 'no-store', credentials: 'omit' }).then(async (response) => {
+  useEffect(() => watchRequest(
+    async signal => {
+      const response = await fetch('/api/backends', { cache: 'no-store', credentials: 'omit', signal });
       if (!response.ok) throw new Error('Unable to load backend services');
-      const entries: Backend[] = await response.json();
-      if (cancelled) return;
+      const entries: unknown = await response.json();
+      if (!Array.isArray(entries) || !entries.every(isBackend)) throw new Error('Invalid service response');
+      return entries;
+    },
+    entries => {
       const id = restoreBackendSelection(entries);
       setActiveBackend(id);
       setSelected(id);
       setBackends(entries);
-    }).catch(() => { if (!cancelled) setError('Unable to load backend services. Check the Web configuration and reload.'); });
-    return () => { cancelled = true; };
-  }, []);
+    },
+    () => setError('Unable to load backend services. Check the Web configuration and reload.'),
+  ), []);
   return <>
     <div className="backend-selector">
       <label>{t("Backend service")}{' '}

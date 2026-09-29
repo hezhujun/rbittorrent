@@ -3,6 +3,7 @@ import { PeerTable } from './peer-table';
 import { useI18n } from './language-provider';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { watchRequest } from '../lib/watch-request';
 import { pollTorrentDetail } from '../lib/poll-torrent-detail';
 import {
   fetchTorrents,
@@ -79,33 +80,15 @@ export function TorrentList({
     setReloadKey((key) => key + 1);
   }
 
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const load = async () => {
-      try {
-        const torrents = await fetchTorrents();
-        if (!active) return;
-        setState(torrentListLoaded(torrents));
-        const refreshDelay = torrentRefreshDelay(torrents, addSubmissionPending);
-        if (refreshDelay !== null) {
-          timer = setTimeout(() => void load(), refreshDelay);
-        }
-      } catch {
-        if (!active) return;
-        setState(torrentListUnavailable);
-        const refreshDelay = addSubmissionPending ? 250 : 1_000;
-        timer = setTimeout(() => void load(), refreshDelay);
-      }
-    };
-
-    void load();
-    return () => {
-      active = false;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [externalRefreshKey, reloadKey, addSubmissionPending]);
+  useEffect(() => watchRequest(
+    signal => fetchTorrents(undefined, signal),
+    torrents => setState(torrentListLoaded(torrents)),
+    () => setState(torrentListUnavailable),
+    {
+      successDelay: torrents => torrentRefreshDelay(torrents, addSubmissionPending),
+      failureDelay: addSubmissionPending ? 250 : 1000,
+    },
+  ), [externalRefreshKey, reloadKey, addSubmissionPending]);
 
   const torrents = state.torrents;
   const overview = torrents ? summarizeTorrents(torrents) : undefined;
@@ -303,7 +286,7 @@ function TorrentRow({
   useEffect(() => {
     if (!detailOpen || !live) return;
     return pollTorrentDetail(
-      () => fetchTorrent(torrent.id),
+      signal => fetchTorrent(torrent.id, undefined, signal),
       (updated) => { setDetail({ kind: 'ready', torrent: updated }); setDetailRefreshError(undefined); },
       () => setDetailRefreshError('Could not refresh details; showing the last received data'),
     );

@@ -1,10 +1,5 @@
-export type ServiceSettings = {
-  downloadDirectory: string;
-  publicTrackers: string[];
-  maxWorkingTrackers: number;
-  autoResumeInterrupted: boolean;
-};
-
+import { isServiceSettings, type ServiceSettings } from './contracts/service';
+export type { ServiceSettings } from './contracts/service';
 import { apiFetch, type Fetcher } from './auth';
 
 export type PreparedPublicTrackers = {
@@ -12,18 +7,11 @@ export type PreparedPublicTrackers = {
   invalidCount: number;
 };
 
-export async function fetchServiceSettings(fetcher: Fetcher = apiFetch): Promise<ServiceSettings> {
-  const response = await fetcher('/api/v1/settings', { cache: 'no-store' });
+export async function fetchServiceSettings(fetcher: Fetcher = apiFetch, signal?: AbortSignal): Promise<ServiceSettings> {
+  const response = await fetcher('/api/v1/settings', { cache: 'no-store', ...(signal ? { signal } : {}) });
   if (!response.ok) throw new Error(`Settings request failed: ${response.status}`);
   const payload: unknown = await response.json();
-  if (!isRecord(payload) || typeof payload.downloadDirectory !== 'string' || !payload.downloadDirectory ||
-      !Array.isArray(payload.publicTrackers) || !payload.publicTrackers.every((item) => typeof item === 'string')) {
-    throw new Error('Invalid service settings response');
-  }
-  if (typeof payload.autoResumeInterrupted !== 'boolean') {
-    throw new Error('Invalid service settings response');
-  }
-  if (!isPositiveInteger(payload.maxWorkingTrackers)) throw new Error('Invalid service settings response');
+  if (!isServiceSettings(payload, true)) throw new Error('Invalid service settings response');
   return { downloadDirectory: payload.downloadDirectory, publicTrackers: payload.publicTrackers, maxWorkingTrackers: payload.maxWorkingTrackers, autoResumeInterrupted: payload.autoResumeInterrupted };
 }
 
@@ -42,13 +30,8 @@ export async function updateServiceSettings(
     throw new Error(readErrorMessage(payload) ?? `Settings update failed: ${response.status}`);
   }
   const payload: unknown = await response.json();
-  if (!isRecord(payload) || typeof payload.downloadDirectory !== 'string' ||
-      !Array.isArray(payload.publicTrackers) || !payload.publicTrackers.every((item) => typeof item === 'string')) {
-    throw new Error('Invalid service settings response');
-  }
-  if (typeof payload.autoResumeInterrupted !== 'boolean') throw new Error('Invalid service settings response');
-  if (!isPositiveInteger(payload.maxWorkingTrackers)) throw new Error('Invalid service settings response');
-  return payload as ServiceSettings;
+  if (!isServiceSettings(payload)) throw new Error('Invalid service settings response');
+  return payload;
 }
 
 export function normalizePublicTrackers(trackers: string[]): string[] {
@@ -86,8 +69,4 @@ function readErrorMessage(value: unknown): string | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }

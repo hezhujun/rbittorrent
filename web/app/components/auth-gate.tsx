@@ -4,6 +4,7 @@ import { useI18n } from './language-provider';
 import { FormEvent, ReactNode, useEffect, useReducer, useState } from 'react';
 import { clearAuthToken, fetchAuthStatus, getAuthToken, login } from '../lib/auth';
 
+import { watchRequest } from '../lib/watch-request';
 import { accessState } from '../lib/access-state';
 
 type AuthGateProps = {
@@ -20,24 +21,15 @@ export function AuthGate({ children }: AuthGateProps) {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function check() {
-      try {
-        const status = await fetchAuthStatus(undefined, controller.signal);
-        if (cancelled) return;
+    const stop = watchRequest(
+      signal => fetchAuthStatus(undefined, signal),
+      status => {
         setUnavailable(false);
         dispatch({ type: 'available', enabled: status.enabled, hasToken: Boolean(getAuthToken()) });
-      } catch {
-        if (cancelled) return;
-        setUnavailable(true);
-        dispatch({ type: 'unavailable' });
-      } finally {
-        if (!cancelled) timer = setTimeout(() => void check(), 5000);
-      }
-    }
-    void check();
+      },
+      () => { setUnavailable(true); dispatch({ type: 'unavailable' }); },
+      { successDelay: 5000, failureDelay: 5000 },
+    );
     const requireAuth = () => {
       clearAuthToken();
       dispatch({ type: 'unauthorized' });
@@ -45,9 +37,7 @@ export function AuthGate({ children }: AuthGateProps) {
     };
     window.addEventListener('rbittorrent:auth-required', requireAuth);
     return () => {
-      cancelled = true;
-      controller.abort();
-      clearTimeout(timer);
+      stop();
       window.removeEventListener('rbittorrent:auth-required', requireAuth);
     };
   }, [retry]);

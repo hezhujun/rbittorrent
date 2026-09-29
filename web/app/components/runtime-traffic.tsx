@@ -3,30 +3,19 @@ import { useI18n } from './language-provider';
 
 import { useEffect, useState } from 'react';
 import { fetchTraffic, type TrafficTotals } from '../lib/traffic';
+import { watchRequest } from '../lib/watch-request';
 import { formatBytes } from '../lib/torrents';
 
 export function RuntimeTraffic() {
   const { t } = useI18n();
   const [totals, setTotals] = useState<TrafficTotals>();
   const [offline, setOffline] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = async () => {
-      try {
-        const value = await fetchTraffic(controller.signal);
-        if (controller.signal.aborted) return;
-        setTotals(value);
-        setOffline(false);
-      } catch {
-        if (controller.signal.aborted) return;
-        setOffline(true);
-      }
-      timer = setTimeout(() => void load(), 1_000);
-    };
-    void load();
-    return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer); };
-  }, []);
+  useEffect(() => watchRequest(
+    signal => fetchTraffic(signal),
+    value => { setTotals(value); setOffline(false); },
+    () => setOffline(true),
+    { successDelay: 1000, failureDelay: 1000 },
+  ), []);
   return (
     <section className="runtime-traffic" aria-label={t("Current service traffic")}>
       <div className="runtime-traffic__heading">

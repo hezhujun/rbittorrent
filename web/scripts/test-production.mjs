@@ -1,4 +1,4 @@
-// Run after npm run build, with loopback port 3000 free.
+// Run after npm run build. Fixtures use isolated loopback ports.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -32,18 +32,24 @@ test('production serves compiled pages and preserves API requests and auth respo
   let child;
   let exit;
   try {
-    api.listen(3000, '127.0.0.1');
+    api.listen(0, '127.0.0.1');
     await once(api, 'listening');
     second.listen(0, '127.0.0.1');
     await once(second, 'listening');
-    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', '5188'], {
-      cwd: new URL('..', import.meta.url), env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: 'http://127.0.0.1:3000' }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) }, stdio: ['ignore', 'pipe', 'pipe'],
+    const reservation = createServer();
+    reservation.listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    const webPort = reservation.address().port;
+    await new Promise(resolve => reservation.close(resolve));
+    const apiUrl = `http://127.0.0.1:${api.address().port}`;
+    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', String(webPort)], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: apiUrl }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     exit = once(child, 'exit');
     let logs = '';
     child.stdout.on('data', (chunk) => { logs += chunk; });
     child.stderr.on('data', (chunk) => { logs += chunk; });
-    const base = 'http://127.0.0.1:5188';
+    const base = `http://127.0.0.1:${webPort}`;
     let page;
     for (let attempt = 0; attempt < 60; attempt++) {
       if (child.exitCode !== null) throw new Error(logs);
@@ -85,9 +91,9 @@ test('production serves compiled pages and preserves API requests and auth respo
     assert.equal(oversized.status, 413);
     assert.equal(requests.length, count);
     child.kill('SIGTERM'); await exit;
-    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', '5188'], {
+    child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', String(webPort)], {
       cwd: new URL('..', import.meta.url), stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: 'http://127.0.0.1:3000' }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) },
+      env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: apiUrl }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) },
     });
     exit = once(child, 'exit');
     child.stdout.on('data', (chunk) => { logs += chunk; });

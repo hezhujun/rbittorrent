@@ -2,6 +2,8 @@
 
 ## 架构分析与渐进演进设计（2026-09-28）
 
+- [x] 2026-09-29 按用户授权由子 agent 完成九个迁移阶段，主 agent 独立审查与验收：应用用例、每任务控制、typed preparation/worker 收尾、共享网络 owner/窄策略、上传与片提交、存储仓储、Web 请求与契约。完整 Rust 1781 passed / 9 ignored、严格全目标 Clippy、Web 168 单测与生产代理/真实 Chrome 交互通过。专题说明、先失败后通过的修复证据、Rust enum 兼容变化及未部署边界见[集中结果](architecture-optimization-progress-2026-09-29.md)。以下逐步状态保留为历史记录，不表示当前仍未迁移。
+
 - [x] 核对 e560477 当前源码，梳理 CLI/service/Web、任务、metadata、peer/传输、发现、存储/恢复、停机与遥测；区分源码事实、设计判断和历史验收。
 - [x] 给出目标边界、所有权、持久化契约、架构图、迁移风险与验证/回滚方案，见 [架构分析](architecture-analysis-2026-09-28.md)。
 - [x] 后续授权实施首个独立切片：在 `codex/extract-transfer-rate` 提取共享速度采样器及 5 项算法测试，保持五个完整秒加权算法、可见性和调用时机。
@@ -9,7 +11,13 @@
 - [x] 第二个独立切片：原样提取 `TorrentTaskSourceType` 到私有 `task_source` 模块，Manager 重导出保留公开路径，pending store 直接引用独立类型，移除其对 Manager 的反向依赖；分类规则与 JSON 格式保持，见 [实施与验证](task-source-type-extraction-2026-09-28.md)。第二步代码与验证文档已提交为 `8166fb9`，未部署。
 - [x] 第二步迁移前后各 11 项兼容/存储/分类测试及严格全目标 Clippy 通过；定向格式/diff 通过，全库 fmt 与原有两处差异一致。
 
-- [x] 第三个独立切片：在源码目录的 `codex/extract-transfer-rate` 提取 Tracker 脱敏策略，registry 不再依赖 Manager，旧公开路径和脱敏算法保持；前后各 10 项定向测试、严格全目标 Clippy 及定向格式/diff 通过。本次提交收录第三步代码与验证文档，未部署，见 [实施与验证](tracker-redaction-extraction-2026-09-29.md)。
+- [x] 第三个独立切片：在源码目录的 `codex/extract-transfer-rate` 提取 Tracker 脱敏策略，registry 不再依赖 Manager，旧公开路径和脱敏算法保持；前后各 10 项定向测试、严格全目标 Clippy 及定向格式/diff 通过。第三步已提交为 `8698e08`，未部署，见 [实施与验证](tracker-redaction-extraction-2026-09-29.md)。
+
+- [x] 第四个独立切片：提取上传登记应用用例，HTTP 与用例分离，保留同一任务锁、来源替换/条件回滚及错误契约；迁移前 15、后 16 项定向测试、前后各 2 项进程重启测试和严格 Clippy 通过。旧 dca0 worktree 已删除，使用源码目录 target；本步未提交、未部署，见 [实施与验证](upload-registration-extraction-2026-09-29.md)。
+
+- [x] 第五个独立切片：终态 pending magnet 手动 peer 保存移出全局任务锁，使用每任务完成通知协调取消、重启/删除、停机与 metadata 交接代际；活跃解析/重试路径尚未迁移。97 项任务/存储、16 项上传、6 项串行进程回归与严格 Clippy 通过；首次并行进程超时及复跑边界见 [验证](terminal-pending-peer-control-2026-09-29.md)。本步与第四步均未提交、未部署。
+
+- [x] 第六个独立切片：活跃解析/等待重试的 pending magnet 手动 peer 保存接入锁外 worker，重试、暂停和交接先等待同任务保存，重新核验取消与代际。104 项任务/存储、6 项串行服务进程、16 项上传/来源管理测试及严格全目标 Clippy 通过；重试状态和暂停状态本身的锁内 I/O 仍待迁移，见 [实施与验证](active-pending-peer-control-2026-09-29.md)。本步及第四、第五步尚未提交、未部署。
 
 ## Peer 库存同步（2026-09-28）
 

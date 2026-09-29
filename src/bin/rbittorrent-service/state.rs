@@ -5,12 +5,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::managed_sources::ManagedSourceRegistry;
 use crate::public_trackers::{PublicTrackerSettings, ServiceSettings};
-use rbittorrent::{
-    file_manager::{FileManager, RuntimeDataManager},
-    metainfo::MetainfoDocument,
-    task_manager::TorrentTaskManager,
-    torrent_runner::prepare_v2_torrent_file,
-};
+use rbittorrent::task_manager::TorrentTaskManager;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -44,6 +39,20 @@ impl AppState {
             auto_resume_interrupted: Arc::new(RwLock::new(true)),
             settings_reload_lock: Arc::default(),
         }
+    }
+
+    pub(crate) async fn upload_torrent(
+        &self,
+        body: &[u8],
+    ) -> Result<String, crate::application::upload::UploadTorrentError> {
+        crate::application::upload::UploadTorrent::new(
+            &self.torrent_manager,
+            &self.managed_sources,
+            &self.download_directory,
+            &self.managed_task_lock,
+        )
+        .execute(body)
+        .await
     }
 
     pub(crate) async fn load_settings(
@@ -174,144 +183,28 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) async fn cleanup_removed_managed_task(
+    pub(crate) fn restore_tasks(&self) -> crate::application::restore::RestoreTasks<'_> {
+        crate::application::restore::RestoreTasks::new(
+            &self.torrent_manager,
+            &self.managed_sources,
+            &self.download_directory,
+        )
+    }
+
+    pub(crate) async fn remove_torrent(
         &self,
         id: &str,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let mut cleaned = false;
-        let mut runtime_data = RuntimeDataManager::new(
-            self.download_directory
-                .join(".rbittorrent/files.json")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        runtime_data.load_data().await?;
-        let v1_task_state = runtime_data.files.get(id).and_then(|file| {
-            file.dir_path.as_ref().map(|directory| {
-                PathBuf::from(directory).join(format!("{}.rbittorrent", file.metainfo.info.name))
-            })
-        });
-        if let Some(path) = v1_task_state {
-            cleaned = true;
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            runtime_data.remove_file(id).await?;
-        }
-        let v2_checkpoint = self
-            .download_directory
-            .join(".rbittorrent")
-            .join(format!("{id}.v2.json"));
-        match tokio::fs::remove_file(v2_checkpoint).await {
-            Ok(()) => cleaned = true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        cleaned |= self.managed_sources.remove_and_cleanup_source(id).await?;
-        Ok(cleaned)
+        delete_files: bool,
+    ) -> Result<(), crate::application::remove::RemoveTorrentError> {
+        crate::application::remove::RemoveTorrent::new(
+            &self.torrent_manager,
+            &self.managed_sources,
+            &self.download_directory,
+            &self.managed_task_lock,
+        )
+        .execute(id, delete_files, self.collect_discovered_trackers())
+        .await
     }
-
-    pub(crate) async fn restore_managed_tasks(&self) -> Result<usize, Box<dyn std::error::Error>> {
-        let sources = self.managed_sources.load().await?;
-        let mut runtime_data = RuntimeDataManager::new(
-            self.download_directory
-                .join(".rbittorrent/files.json")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        runtime_data.load_data().await?;
-        let mut restored = 0;
-        for (id, relative_path) in &sources {
-            let source_path = self.managed_sources.resolve(relative_path)?;
-            if !tokio::fs::try_exists(&source_path).await? {
-                continue;
-            }
-            let source = source_path.to_string_lossy().into_owned();
-            if let Some(file) = runtime_data.files.get(id).cloned() {
-                self.torrent_manager
-                    .restore_stopped(id.clone(), FileManager::new(file), source)
-                    .await?;
-            } else {
-                let v2_state_path = self
-                    .download_directory
-                    .join(".rbittorrent")
-                    .join(format!("{id}.v2.json"));
-                if !tokio::fs::try_exists(v2_state_path).await? {
-                    continue;
-                }
-                let encoded = tokio::fs::read(&source_path).await?;
-                let document = MetainfoDocument::parse(&encoded)?;
-                if !matches!(&document, MetainfoDocument::V2 { .. })
-                    || document.identity().persistent_id() != *id
-                {
-                    return Err("managed pure v2 source id does not match resume state".into());
-                }
-                let prepared =
-                    prepare_v2_torrent_file(&source_path, &self.download_directory).await?;
-                self.torrent_manager
-                    .restore_v2_stopped(id.clone(), prepared.file_manager, source)
-                    .await?;
-            }
-            restored += 1;
-        }
-        // Resolved magnets leave pending-tasks, but never enter managed-sources.
-        // The checkpoint remains the authoritative task record after that handoff.
-        for (id, file) in runtime_data.files {
-            if sources.contains_key(&id) {
-                continue;
-            }
-            let source = checkpoint_restart_source(&file);
-            self.torrent_manager
-                .restore_checkpoint_stopped(id, FileManager::new(file), source)
-                .await?;
-            restored += 1;
-        }
-        tracing::info!(restored, "restored checkpoint tasks");
-        Ok(restored)
-    }
-}
-
-fn checkpoint_restart_source(file: &rbittorrent::file_manager::FileItem) -> Option<String> {
-    if let Some(path) = &file.metainfo_file_path {
-        return Some(path.clone());
-    }
-    let (v1, v2) = match file.id.split_once('-') {
-        Some((v1, v2)) => (v1, Some(v2)),
-        None => (file.id.as_str(), None),
-    };
-    if v1.len() != 40
-        || !v1.bytes().all(|b| b.is_ascii_hexdigit())
-        || v2.is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return None;
-    }
-    let mut trackers = file
-        .metainfo
-        .announce_list
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>();
-    if !file.metainfo.announce.is_empty() && !trackers.contains(&file.metainfo.announce) {
-        trackers.push(file.metainfo.announce.clone());
-    }
-    // A private checkpoint without its Tracker must never become a public magnet.
-    if file.metainfo.private && trackers.is_empty() {
-        return None;
-    }
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    query.append_pair("xt", &format!("urn:btih:{v1}"));
-    if let Some(v2) = v2 {
-        query.append_pair("xt", &format!("urn:btmh:1220{v2}"));
-    }
-    for tracker in trackers {
-        query.append_pair("tr", &tracker);
-    }
-    Some(format!("magnet:?{}", query.finish()))
 }
 
 #[cfg(test)]
@@ -328,6 +221,12 @@ mod tests {
     use rbittorrent::task_manager::TorrentTaskStatus;
 
     use super::*;
+    use crate::application::restore::checkpoint_restart_source;
+    use rbittorrent::{
+        file_manager::{FileManager, RuntimeDataManager},
+        metainfo::MetainfoDocument,
+        torrent_runner::prepare_v2_torrent_file,
+    };
 
     fn file(id: &str, directory: &Path) -> FileItem {
         FileItem {
@@ -480,11 +379,13 @@ mod tests {
             .save_file_state(&file(id, root.path()))
             .await
             .unwrap();
-        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
-        state.torrent_manager.remove(id).await.unwrap();
-        state.cleanup_removed_managed_task(id).await.unwrap();
+        assert_eq!(state.restore_tasks().restore_managed().await.unwrap(), 1);
+        state.remove_torrent(id, false).await.unwrap();
         let restarted = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
-        assert_eq!(restarted.restore_managed_tasks().await.unwrap(), 0);
+        assert_eq!(
+            restarted.restore_tasks().restore_managed().await.unwrap(),
+            0
+        );
         assert!(restarted.torrent_manager.list().await.is_empty());
     }
 
@@ -503,7 +404,7 @@ mod tests {
         saved.downloaded = 123;
         saved.metainfo.announce = "https://tracker.example/secret/announce?key=a&b=c".into();
         runtime.save_file_state(&saved).await.unwrap();
-        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
+        assert_eq!(state.restore_tasks().restore_managed().await.unwrap(), 1);
         let task = state.torrent_manager.get(id).await.unwrap();
         assert_eq!(task.status, TorrentTaskStatus::Stopped);
         assert_eq!(task.downloaded_bytes, 123);
@@ -543,7 +444,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
+        assert_eq!(state.restore_tasks().restore_managed().await.unwrap(), 1);
         assert_eq!(
             state.torrent_manager.get("restored").await.unwrap().status,
             TorrentTaskStatus::Stopped
@@ -575,7 +476,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.restore_managed_tasks().await.unwrap(), 1);
+        assert_eq!(state.restore_tasks().restore_managed().await.unwrap(), 1);
         let snapshot = state.torrent_manager.get(&id).await.unwrap();
         assert_eq!(snapshot.status, TorrentTaskStatus::Stopped);
         assert_eq!(snapshot.name, "bundle");
@@ -607,7 +508,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.restore_managed_tasks().await.unwrap(), 0);
+        assert_eq!(state.restore_tasks().restore_managed().await.unwrap(), 0);
         assert!(state.torrent_manager.get(&id).await.is_none());
         assert!(
             !tokio::fs::try_exists(root.path().join(format!(".rbittorrent/{id}.v2.json")))
@@ -640,7 +541,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(state.restore_managed_tasks().await.is_err());
+        assert!(state.restore_tasks().restore_managed().await.is_err());
         assert!(state.torrent_manager.get(&id).await.is_none());
         assert_eq!(tokio::fs::read(checkpoint).await.unwrap(), b"not-json");
     }
@@ -673,7 +574,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(state.restore_managed_tasks().await.is_err());
+        assert!(state.restore_tasks().restore_managed().await.is_err());
         assert!(state.torrent_manager.get(&registered_id).await.is_none());
         assert!(
             !tokio::fs::try_exists(
@@ -683,5 +584,109 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    async fn save_pending(root: &Path, id: &str) {
+        use rbittorrent::pending_task_store::{
+            PendingTaskStore, SavedPendingTask, SavedPendingTaskStatus,
+        };
+        PendingTaskStore::new(root)
+            .upsert(SavedPendingTask {
+                id: id.into(),
+                name: "pending metadata".into(),
+                source: format!("magnet:?xt=urn:btih:{id}"),
+                source_type: rbittorrent::task_manager::TorrentTaskSourceType::Magnet,
+                is_v2: None,
+                created_at: 1,
+                state: SavedPendingTaskStatus::Stopped,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_inventory_keeps_checkpoint_authority_over_duplicate_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "ab".repeat(20);
+        let runtime = RuntimeDataManager::new(
+            root.path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut saved = file(&id, root.path());
+        saved.downloaded = 123;
+        runtime.save_file_state(&saved).await.unwrap();
+        save_pending(root.path(), &id).await;
+        let state = AppState::new(
+            TorrentTaskManager::with_pending_task_store(root.path()),
+            root.path().to_path_buf(),
+        );
+        state.restore_tasks().restore_inventory().await.unwrap();
+        let tasks = state.torrent_manager.list().await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].downloaded_bytes, 123);
+        assert_eq!(tasks[0].name, format!("{id}.bin"));
+        assert!(
+            state
+                .restore_tasks()
+                .resume_interrupted(false)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            state.torrent_manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_inventory_rejects_bad_registry_before_restoring_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "cd".repeat(20);
+        save_pending(root.path(), &id).await;
+        tokio::fs::write(
+            root.path().join(".rbittorrent/managed-sources.json"),
+            b"not-json",
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(
+            TorrentTaskManager::with_pending_task_store(root.path()),
+            root.path().to_path_buf(),
+        );
+        assert!(state.restore_tasks().restore_inventory().await.is_err());
+        assert!(state.torrent_manager.list().await.is_empty());
+        assert!(
+            rbittorrent::pending_task_store::PendingTaskStore::new(root.path())
+                .load()
+                .await
+                .unwrap()
+                .contains_key(&id)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_inventory_does_not_fall_back_when_managed_source_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "ef".repeat(20);
+        let runtime = RuntimeDataManager::new(
+            root.path()
+                .join(".rbittorrent/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        runtime
+            .save_file_state(&file(&id, root.path()))
+            .await
+            .unwrap();
+        let state = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        state
+            .managed_sources
+            .record(id, "uploads/missing.torrent".into())
+            .await
+            .unwrap();
+        state.restore_tasks().restore_inventory().await.unwrap();
+        assert!(state.torrent_manager.list().await.is_empty());
     }
 }

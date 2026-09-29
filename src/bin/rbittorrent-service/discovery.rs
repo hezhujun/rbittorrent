@@ -18,7 +18,9 @@ use rbittorrent::{
         store::{DiscoveryDetail, DiscoveryPage, DiscoveryStore},
         worker::{self, DiscoveryControl},
     },
+    network_services::NetworkServices,
     peer::transport::{OutboundPeerConnector, SharedUtpService},
+    task_manager::DiscoveryPolicy,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -129,11 +131,12 @@ impl RunningDht {
     }
     pub async fn start_workers(
         &mut self,
-        manager: rbittorrent::task_manager::TorrentTaskManager,
+        network: NetworkServices,
+        policy: DiscoveryPolicy,
     ) -> Result<(), String> {
         self.shutdown.send_replace(false);
         *self.state.control.error.write().await = None;
-        self.state.sync_private(&manager).await;
+        self.state.sync_policy(&policy).await;
         let options = self.state.store.options().await?;
         let connector = if options.metadata_fetch {
             let utp = SharedUtpService::bind("0.0.0.0:0")
@@ -144,7 +147,7 @@ impl RunningDht {
             OutboundPeerConnector::tcp_only()
         };
         let lsd = if options.lsd {
-            Some(manager.acquire_lsd("0.0.0.0:0".parse().unwrap()).await?)
+            Some(network.acquire_lsd("0.0.0.0:0".parse().unwrap()).await?)
         } else {
             None
         };
@@ -160,7 +163,7 @@ impl RunningDht {
         let state = self.state.clone();
         let mut shutdown = self.shutdown.subscribe();
         self.workers.push(tokio::spawn(async move {
-            loop {tokio::select! {biased; _=shutdown.changed()=>break, _=tokio::time::sleep(Duration::from_secs(1))=>state.sync_private(&manager).await}}
+            loop {tokio::select! {biased; _=shutdown.changed()=>break, _=tokio::time::sleep(Duration::from_secs(1))=>state.sync_policy(&policy).await}}
         }));
         Ok(())
     }
@@ -211,33 +214,17 @@ impl Drop for RunningDht {
     }
 }
 impl DiscoveryState {
-    async fn sync_private(&self, manager: &rbittorrent::task_manager::TorrentTaskManager) {
-        let mut hashes = std::collections::HashSet::new();
-        let mut public = std::collections::HashMap::new();
-        for task in manager.list().await {
-            if !task.private {
-                if matches!(task.protocol, "v1" | "hybrid")
-                    && let Some(hash) = task.id.get(..40)
-                {
-                    public.insert(hash.to_owned(), task.total_bytes);
-                }
-                continue;
-            }
-            // Hybrid persistent identities contain both hashes; v2 wire keys use their first 20 bytes.
-            for hash in task.id.split('-') {
-                if hash.len() >= 40 {
-                    hashes.insert(hash[..40].to_owned());
-                }
-            }
-        }
+    async fn sync_policy(&self, policy: &DiscoveryPolicy) {
+        let snapshot = policy.snapshot().await;
+        let hashes = snapshot.private_hashes;
         for hash in &hashes {
             if let Err(error) = self.store.exclude(hash.clone()).await {
                 *self.control.error.write().await = Some(error);
             }
         }
         *self.control.private_hashes.write().await = hashes;
-        *self.control.public_hashes.write().await = public;
-        *self.control.public_trackers.write().await = manager.public_trackers().await;
+        *self.control.public_hashes.write().await = snapshot.public_hashes;
+        *self.control.public_trackers.write().await = snapshot.public_trackers;
     }
 }
 async fn discovery(state: &AppState) -> Result<DiscoveryState, ApiError> {
@@ -514,7 +501,8 @@ mod tests {
         let collector = crate::collector::CollectorManager::with_pool(
             root.path().into(),
             pool.clone(),
-            tasks.clone(),
+            tasks.network_services(),
+            tasks.discovery_policy(),
         )
         .await
         .unwrap();
@@ -762,7 +750,9 @@ mod tests {
             })
             .await
             .unwrap();
-        dht.start_workers(manager.clone()).await.unwrap();
+        dht.start_workers(manager.network_services(), manager.discovery_policy())
+            .await
+            .unwrap();
         let mut state = AppState::new(manager.clone(), root.path().into());
         state.discovery = Some(dht.state.clone());
         let router = crate::app::router(state);

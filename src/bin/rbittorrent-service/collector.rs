@@ -1,5 +1,10 @@
 use crate::discovery::{DiscoveryState, RunningDht};
-use rbittorrent::{discovery::store::DiscoveryStore, task_manager::TorrentTaskManager};
+#[cfg(test)]
+use rbittorrent::task_manager::TorrentTaskManager;
+use rbittorrent::{
+    discovery::store::DiscoveryStore, network_services::NetworkServices,
+    task_manager::DiscoveryPolicy,
+};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 #[cfg(test)]
@@ -13,7 +18,8 @@ pub(crate) struct CollectorManager {
 
 struct Inner {
     pool: rbittorrent::dht::shared::SharedDhtPool,
-    manager: TorrentTaskManager,
+    network: NetworkServices,
+    policy: DiscoveryPolicy,
     running: Option<RunningDht>,
     closed: bool,
 }
@@ -31,19 +37,27 @@ impl CollectorManager {
                 .into_owned(),
         );
         manager.configure_shared_dht(pool.clone()).await;
-        Self::with_pool(root, pool, manager).await
+        Self::with_pool(
+            root,
+            pool,
+            manager.network_services(),
+            manager.discovery_policy(),
+        )
+        .await
     }
     pub async fn with_pool(
         root: PathBuf,
         pool: rbittorrent::dht::shared::SharedDhtPool,
-        manager: TorrentTaskManager,
+        network: NetworkServices,
+        policy: DiscoveryPolicy,
     ) -> Result<Self, String> {
         let store = DiscoveryStore::open(&root).await?;
         Ok(Self {
             store,
             inner: Arc::new(Mutex::new(Inner {
                 pool,
-                manager,
+                network,
+                policy,
                 running: None,
                 closed: false,
             })),
@@ -65,7 +79,9 @@ impl CollectorManager {
         if enabled && inner.running.is_none() {
             let mut running = RunningDht::start_shared(self.store.clone(), &inner.pool).await?;
             self.store.set_enabled(true).await?;
-            running.start_workers(inner.manager.clone()).await?;
+            running
+                .start_workers(inner.network.clone(), inner.policy.clone())
+                .await?;
             inner.running = Some(running);
         } else if !enabled && let Some(mut running) = inner.running.take() {
             running.stop().await;
@@ -93,18 +109,19 @@ impl CollectorManager {
         if inner.closed {
             return Err("collector is shutting down".into());
         }
-        let manager = inner.manager.clone();
+        let network = inner.network.clone();
+        let policy = inner.policy.clone();
         if let Some(running) = inner.running.as_mut() {
             running.stop_workers().await;
         }
         if let Err(error) = self.store.set_options(options).await {
             if let Some(running) = inner.running.as_mut() {
-                let _ = running.start_workers(manager).await;
+                let _ = running.start_workers(network, policy).await;
             }
             return Err(error);
         }
         if let Some(running) = inner.running.as_mut() {
-            running.start_workers(manager).await?;
+            running.start_workers(network, policy).await?;
         }
         Ok(())
     }

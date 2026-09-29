@@ -1,6 +1,12 @@
 # rbittorrent 协作指南
 
-2026-09-29 架构第三步：按用户要求，开发分支 codex/extract-transfer-rate 已切到源码目录 /home/user/rbittorrent，后续直接在该目录修改；前两步提交为 0eacd28、8166fb9。Tracker URL/错误脱敏函数、私有辅助函数与常量、5 项纯测试原样提取到私有 tracker/redaction.rs；registry 直接引用策略模块，Manager 重导出保留旧公开路径。前后各 10 项策略/错误日志/公开接口测试及严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍为原有 discovery/store.rs 两处差异。本次提交收录第三步代码与验证文档，未部署，见 docs/tracker-redaction-extraction-2026-09-29.md。
+2026-09-29 架构九阶段验收完成：用户授权子 agent 实现全部迁移阶段，主 agent 统一审查；当前继续在源码目录 codex/extract-transfer-rate 开发。应用用例、每任务控制、typed preparation/metadata worker收尾、网络资源/窄采集策略、片提交/上传规则、仓储与 Web 请求生命周期均已整合。完整串行 Rust 1781 passed / 9 ignored、严格全目标 Clippy、Web 168 单测及生产代理/真实隔离浏览器通过；fmt 仅起始既有两处差异。修复了布局失败丢重试字节及取消/并发 shutdown 丢 join 所有权；新增 WorkerFailed Rust enum variant，HTTP 契约保持。第四及后续切片由本次架构优化提交收录，未推送、未部署；当前事实与兼容边界见 docs/architecture-optimization-progress-2026-09-29.md，下列逐步记录为历史快照。
+
+2026-09-29 架构第五步：仅 Stopped/Failed pending magnet 的手动 peer 保存改为独立 worker，全局 tasks 锁外落盘，成功后校验 shutdown 代际及操作通知再更新来源/诊断。重复添加、Restart/Remove/运行态替换在锁外等待同任务完成通知；请求取消不截断已接收保存，服务停机先通知全部下载再排空保存。metadata 交接清理共用通知并拒绝旧代际删除新记录。活跃解析/重试路径仍保留旧锁内 I/O，不宣称全局锁迁移完成。阻塞回归先失败后通过，97 项任务/存储、16 项上传、6 项串行进程回归及严格 Clippy 通过；首次并行进程回归一项超时，单项及串行复跑通过，根因未定。第四/五步均未提交、未部署，见 docs/terminal-pending-peer-control-2026-09-29.md。
+
+2026-09-29 架构第四步：源码目录 codex/extract-transfer-rate 继续开发，旧 dca0 worktree 已在确认干净后删除。HTTP 上传的解析、文件保存、来源登记、Manager 注册和失败回滚提取到 application/upload.rs；AppState 仅装配四个借用依赖，handler 保留 Content-Type 与响应映射，4 MiB 路由上限保持。沿用同一任务锁、原 ID/文件名/落盘顺序及条件回滚；错误枚举映射回原状态/code/文案。迁移前 15、后 16 项上传/存储/错误测试，前后各 2 项真实服务重启测试及严格全目标 Clippy 通过；全库 fmt 仅原有两处差异。本步未提交、未部署，二次回滚 I/O 失败仅验证错误映射，见 docs/upload-registration-extraction-2026-09-29.md。
+
+2026-09-29 架构第三步：按用户要求，开发分支 codex/extract-transfer-rate 已切到源码目录 /home/user/rbittorrent，后续直接在该目录修改；前两步提交为 0eacd28、8166fb9。Tracker URL/错误脱敏函数、私有辅助函数与常量、5 项纯测试原样提取到私有 tracker/redaction.rs；registry 直接引用策略模块，Manager 重导出保留旧公开路径。前后各 10 项策略/错误日志/公开接口测试及严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍为原有 discovery/store.rs 两处差异。第三步已提交为 `8698e08`，未部署，见 docs/tracker-redaction-extraction-2026-09-29.md。
 
 2026-09-28 架构第二步：第一步已提交 0eacd28；同一 codex/extract-transfer-rate 分支原样提取 TorrentTaskSourceType 到私有 task_source.rs，task_manager 以 pub use 保留旧公开路径，pending_task_store 直接依赖独立类型。四种 JSON 名称、来源分类及 pending 字段/状态不变，不需数据迁移。迁移前后 3 项固定 JSON/公开路径兼容测试与 8 项既有存储/分类测试、严格全目标 Clippy 通过；本步格式/diff 通过，全库 fmt 仍仅原有 discovery/store.rs 两处差异。第二步代码与验证文档已提交为 `8166fb9`，未部署，见 docs/task-source-type-extraction-2026-09-28.md。
 

@@ -11,9 +11,7 @@ use tokio::sync::RwLock;
 use tracing::Instrument;
 
 use crate::encryption::accept_mse;
-use crate::file_manager::{
-    FileDownloadStatus, FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager,
-};
+use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager};
 use crate::metainfo::{
     Metainfo, MetainfoV2, MetainfoV2Skeleton, V2_LEAF_BLOCK_LENGTH,
     verify_v2_piece_layer_hash_block,
@@ -35,54 +33,18 @@ use crate::peer::pex::{
 use crate::peer::piece_availability::{
     PeerPieceAvailability, PieceAvailabilityCounts, PieceClaims, encode_bitfield,
 };
+use crate::peer::piece_commit::{self, PieceCommitLocks};
 use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
 use crate::peer::super_seed::SuperSeedRegistry;
 use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, TexTrackerState, tracker_list_hash};
 use crate::peer::transfer_rate::TransferRateSampler;
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
+pub use crate::peer::upload::piece_response_for_request;
+use crate::peer::upload::{UploadAdmission, UploadFile, upload_admission};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
-
-// Both torrent layouts share upload admission, bounded full-duplex writes,
-// Fast rejection and success-only accounting. Only the disk layout differs.
-enum UploadFile<'a> {
-    V1(&'a FileItem),
-    V2(&'a V2FileItem),
-}
-
-impl UploadFile<'_> {
-    fn uploaded(&self) -> u64 {
-        match self {
-            Self::V1(file) => file.uploaded,
-            Self::V2(file) => file.uploaded,
-        }
-    }
-
-    async fn response(&self, request: &PeerMessage) -> Result<PeerMessage, Box<dyn Error>> {
-        match self {
-            Self::V1(file) => piece_response_for_request(file, request).await,
-            Self::V2(file) => {
-                let PeerMessage::Request {
-                    piece_index,
-                    begin,
-                    length,
-                } = request
-                else {
-                    return Err("expected request message".into());
-                };
-                let block =
-                    FileManager::read_v2_upload_block(file, *piece_index, *begin, *length).await?;
-                Ok(PeerMessage::Piece {
-                    piece_index: *piece_index,
-                    begin: *begin,
-                    block,
-                })
-            }
-        }
-    }
-}
 
 pub struct RoutedInboundPeer {
     pub stream: PeerTransport,
@@ -626,19 +588,6 @@ async fn persist_partial_cache(cache: PartialPieceCache) -> Result<(), String> {
     failure.map_or(Ok(()), |error| {
         Err(format!("partial piece persistence failed: {error}"))
     })
-}
-
-/// Eight independent commit lanes: equal piece indices always share a lane.
-/// Distinct file ranges can flush concurrently without allowing endgame double writes.
-#[derive(Default)]
-struct PieceCommitLocks {
-    lanes: [tokio::sync::Mutex<()>; 8],
-}
-
-impl PieceCommitLocks {
-    async fn lock(&self, index: u32) -> tokio::sync::MutexGuard<'_, ()> {
-        self.lanes[index as usize % self.lanes.len()].lock().await
-    }
 }
 
 pub struct SharedDownloadState {
@@ -3382,18 +3331,19 @@ where
             }
             state.file_manager.file().clone()
         };
-        let previous_downloaded = snapshot.downloaded;
-        let previous_left = snapshot.left;
         self.wait_stage = "payload_write";
         let disk_started = tokio::time::Instant::now();
-        self.persist_completed_piece(&mut snapshot).await?;
+        let Some(commit) =
+            piece_commit::persist_v1(&mut self.completed_piece, &mut snapshot).await?
+        else {
+            return Ok(None);
+        };
         let disk_time = disk_started.elapsed();
         self.payload_wait_us = self.payload_wait_us.saturating_add(wait.as_micros() as u64);
         self.payload_io_us = self
             .payload_io_us
             .saturating_add(disk_time.as_micros() as u64);
-        let downloaded_delta = snapshot.downloaded - previous_downloaded;
-        let completed_bytes = previous_left - snapshot.left;
+        let completed_bytes = commit.completed_bytes();
         let mut state = shared.lock().await;
         let final_piece = state
             .file_manager
@@ -3403,28 +3353,16 @@ where
             .all(|(i, done)| i == index as usize || *done);
         if final_piece {
             drop(state);
-            FileManager::finish_payload_layout(&snapshot).await?;
+            if let Err(error) = FileManager::finish_payload_layout(&snapshot).await {
+                self.completed_piece = Some(commit.into_completed());
+                return Err(error);
+            }
             state = shared.lock().await;
         }
-        let downloaded = state
-            .file_manager
-            .downloaded
-            .checked_add(downloaded_delta)
-            .ok_or("downloaded byte count overflow")?;
-        let left = state
-            .file_manager
-            .left
-            .checked_sub(completed_bytes)
-            .ok_or("piece length exceeds bytes left")?;
-        state.file_manager.finished_pieces[index as usize] = true;
-        state.file_manager.verified_pieces[index as usize] = true;
-        state.file_manager.downloaded = downloaded;
-        state.file_manager.left = left;
-        state.file_manager.status = if left == 0 {
-            FileDownloadStatus::Completed
-        } else {
-            FileDownloadStatus::Downloading
-        };
+        if let Err(error) = commit.publish_v1(state.file_manager.file_mut()) {
+            self.completed_piece = Some(commit.into_completed());
+            return Err(error);
+        }
         self.committed_payload_bytes = self.committed_payload_bytes.saturating_add(completed_bytes);
         state.claims.complete(index as usize)?;
         state.partial_downloads.pieces.remove(&index);
@@ -3464,16 +3402,26 @@ where
         };
         self.wait_stage = "payload_write";
         let started = tokio::time::Instant::now();
-        let previous_downloaded = snapshot.downloaded;
-        self.persist_completed_v2_piece_without_checkpoint(&mut snapshot)
-            .await?;
+        let Some(commit) =
+            piece_commit::persist_v2(&mut self.completed_piece, &mut snapshot, false).await?
+        else {
+            return Ok(None);
+        };
         self.payload_io_us = self
             .payload_io_us
             .saturating_add(started.elapsed().as_micros() as u64);
-        self.committed_payload_bytes = self
-            .committed_payload_bytes
-            .saturating_add(snapshot.downloaded - previous_downloaded);
-        let completed_bytes = snapshot.downloaded - previous_downloaded;
+        self.finish_shared_v2_commit(shared, &snapshot, commit)
+            .await
+    }
+
+    // The caller retains this piece's commit lane through layout and publication.
+    async fn finish_shared_v2_commit(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedV2DownloadState>,
+        snapshot: &V2FileManager,
+        commit: piece_commit::PayloadCommit,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
+        let index = commit.index();
         let mut state = shared.lock().await;
         let final_piece = state
             .file_manager
@@ -3483,32 +3431,24 @@ where
             .all(|(i, done)| i == index as usize || *done);
         if final_piece {
             drop(state);
-            FileManager::materialize_v2_empty_files(
+            if let Err(error) = FileManager::materialize_v2_empty_files(
                 &snapshot.metainfo,
                 &snapshot.download_directory,
             )
-            .await?;
+            .await
+            {
+                self.completed_piece = Some(commit.into_completed());
+                return Err(error);
+            }
             state = shared.lock().await;
         }
-        let downloaded = state
-            .file_manager
-            .downloaded
-            .checked_add(completed_bytes)
-            .ok_or("downloaded byte count overflow")?;
-        let left = state
-            .file_manager
-            .left
-            .checked_sub(completed_bytes)
-            .ok_or("piece length exceeds bytes left")?;
-        state.file_manager.finished_pieces[index as usize] = true;
-        state.file_manager.verified_pieces[index as usize] = true;
-        state.file_manager.downloaded = downloaded;
-        state.file_manager.left = left;
-        state.file_manager.status = if left == 0 {
-            FileDownloadStatus::Completed
-        } else {
-            FileDownloadStatus::Downloading
-        };
+        if let Err(error) = commit.publish_v2(&mut state.file_manager) {
+            self.completed_piece = Some(commit.into_completed());
+            return Err(error);
+        }
+        self.committed_payload_bytes = self
+            .committed_payload_bytes
+            .saturating_add(commit.completed_bytes());
         state.claims.complete(index as usize)?;
         state.partial_downloads.pieces.remove(&index);
         self.held_claims.remove(&index);
@@ -3520,73 +3460,20 @@ where
         &mut self,
         file: &mut FileItem,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        let Some((piece_index, piece, received_bytes)) = self.completed_piece.take() else {
-            return Ok(None);
-        };
-        if let Err(error) = FileManager::verify_and_write_piece_with_downloaded_bytes(
-            file,
-            u64::from(piece_index),
-            &piece,
-            received_bytes,
-        )
-        .await
-        {
-            self.completed_piece = Some((piece_index, piece, received_bytes));
-            return Err(error);
-        }
-        tracing::debug!(
-            piece_index,
-            piece_length = piece.len(),
-            "piece hash verified and persisted"
-        );
-        Ok(Some(piece_index))
+        Ok(piece_commit::persist_v1(&mut self.completed_piece, file)
+            .await?
+            .map(|commit| commit.index()))
     }
 
     pub async fn persist_completed_v2_piece(
         &mut self,
         file: &mut V2FileManager,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        self.persist_completed_v2_piece_with_checkpoint(file, true)
-            .await
-    }
-
-    async fn persist_completed_v2_piece_without_checkpoint(
-        &mut self,
-        file: &mut V2FileManager,
-    ) -> Result<Option<u32>, Box<dyn Error>> {
-        self.persist_completed_v2_piece_with_checkpoint(file, false)
-            .await
-    }
-
-    async fn persist_completed_v2_piece_with_checkpoint(
-        &mut self,
-        file: &mut V2FileManager,
-        checkpoint: bool,
-    ) -> Result<Option<u32>, Box<dyn Error>> {
-        let Some((piece_index, piece, received_bytes)) = self.completed_piece.take() else {
-            return Ok(None);
-        };
-        if received_bytes != u64::try_from(piece.len())? {
-            self.completed_piece = Some((piece_index, piece, received_bytes));
-            return Err("v2 received byte count does not match assembled piece".into());
-        }
-        let result = if checkpoint {
-            file.verify_and_write_piece(usize::try_from(piece_index)?, &piece)
-                .await
-        } else {
-            file.verify_and_write_piece_without_checkpoint(usize::try_from(piece_index)?, &piece)
-                .await
-        };
-        if let Err(error) = result {
-            self.completed_piece = Some((piece_index, piece, received_bytes));
-            return Err(error);
-        }
-        tracing::debug!(
-            piece_index,
-            piece_length = piece.len(),
-            "v2 piece hash verified and persisted"
-        );
-        Ok(Some(piece_index))
+        Ok(
+            piece_commit::persist_v2(&mut self.completed_piece, file, true)
+                .await?
+                .map(|commit| commit.index()),
+        )
     }
 
     pub async fn send_next_upload(&mut self, file: &mut FileItem) -> Result<bool, Box<dyn Error>> {
@@ -3615,27 +3502,25 @@ where
         let Some(request) = self.pending_uploads.requests.front().cloned() else {
             return Ok(None);
         };
-        let allowed_while_choked = matches!(
+        match upload_admission(
             &request,
-            PeerMessage::Request { piece_index, .. }
-                if self.fast_extension_enabled && self.local_allowed_fast.contains(piece_index)
-        );
-        let allowed_by_super_seed = matches!(
-            &request,
-            PeerMessage::Request { piece_index, .. }
-                if !self.super_seed_enabled || self.super_seed_piece == Some(*piece_index)
-        );
-        if !allowed_by_super_seed {
-            if self.fast_extension_enabled {
-                let reject = reject_for_request(&request)
-                    .expect("pending uploads contain only request messages");
-                self.write_wire(&reject).await?;
+            self.state.am_choking,
+            self.fast_extension_enabled,
+            &self.local_allowed_fast,
+            self.super_seed_enabled,
+            self.super_seed_piece,
+        ) {
+            UploadAdmission::Discard => {
+                if self.fast_extension_enabled {
+                    let reject = reject_for_request(&request)
+                        .expect("pending uploads contain only request messages");
+                    self.write_wire(&reject).await?;
+                }
+                self.pending_uploads.pop_next();
+                return Ok(None);
             }
-            self.pending_uploads.pop_next();
-            return Ok(None);
-        }
-        if self.state.am_choking && !allowed_while_choked {
-            return Ok(None);
+            UploadAdmission::Wait => return Ok(None),
+            UploadAdmission::Serve => {}
         }
         match file
             .response(&request)
@@ -7556,47 +7441,6 @@ where
     }
 
     Err("peer did not send a complete piece".into())
-}
-
-pub async fn piece_response_for_request(
-    file: &FileItem,
-    request: &PeerMessage,
-) -> Result<PeerMessage, Box<dyn Error>> {
-    let PeerMessage::Request {
-        piece_index,
-        begin,
-        length,
-    } = request
-    else {
-        return Err("expected request message".into());
-    };
-    if *length == 0 {
-        return Err("request length must be positive".into());
-    }
-
-    let verified = file
-        .verified_pieces
-        .get(usize::try_from(*piece_index)?)
-        .ok_or("piece index out of range")?;
-    if !verified {
-        return Err("requested piece is not verified".into());
-    }
-
-    let piece = FileManager::read_piece_from_file(file, u64::from(*piece_index)).await?;
-    let block_start = usize::try_from(*begin)?;
-    let block_end = block_start
-        .checked_add(usize::try_from(*length)?)
-        .ok_or("request block range overflow")?;
-    let block = piece
-        .get(block_start..block_end)
-        .ok_or("request block range exceeds piece")?
-        .to_vec();
-
-    Ok(PeerMessage::Piece {
-        piece_index: *piece_index,
-        begin: *begin,
-        block,
-    })
 }
 
 pub async fn handle_upload_request<S>(
@@ -15884,6 +15728,390 @@ mod tests {
         assert_eq!(restored.verified_pieces, vec![true]);
         assert_eq!(restored.downloaded, 5);
         assert_eq!(restored.left, 0);
+    }
+
+    fn unverified_v2_commit_fixture(path: &std::path::Path) -> V2FileManager {
+        let metainfo = MetainfoV2 {
+            announce: String::new(),
+            announce_list: None,
+            nodes: None,
+            private: false,
+            info: MetainfoV2Content {
+                name: "commit".to_owned(),
+                piece_length: 16 * 1024,
+                files: vec![MetainfoV2File {
+                    path: vec!["payload.bin".to_owned()],
+                    length: 5,
+                    pieces_root: calculate_v2_file_root(b"hello"),
+                }],
+            },
+            piece_layers: Default::default(),
+        };
+        V2FileManager::new(V2FileItem::new(metainfo, [0x74; 32], path.to_path_buf()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn payload_receipt_rejects_corruption_and_preserves_retry_bytes_in_both_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut v1 = upload_file_item(directory.path(), false);
+        v1.downloaded = 0;
+        v1.left = 5;
+        let mut v2 = unverified_v2_commit_fixture(directory.path());
+        let expected = Some((0, b"wrong".to_vec(), 5));
+        let mut completed = expected.clone();
+        assert!(
+            piece_commit::persist_v1(&mut completed, &mut v1)
+                .await
+                .is_err()
+        );
+        assert_eq!(completed, expected);
+        assert_eq!(v1.verified_pieces, vec![false]);
+        assert_eq!((v1.downloaded, v1.left), (0, 5));
+        assert!(!directory.path().join("upload.bin").exists());
+        assert!(
+            piece_commit::persist_v2(&mut completed, &mut v2, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(completed, expected);
+        assert_eq!(v2.verified_pieces, vec![false]);
+        assert_eq!((v2.downloaded, v2.left), (0, 5));
+        assert!(!directory.path().join("payload.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn payload_receipt_does_not_acknowledge_v2_checkpoint_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_directory = directory.path().join("state");
+        let mut manager = unverified_v2_commit_fixture(directory.path());
+        manager.enable_persistence(&state_directory).await.unwrap();
+        let checkpoint = state_directory.join(format!("{}.v2.json", manager.id));
+        let mut completed = Some((0, b"hello".to_vec(), 5));
+        let receipt = piece_commit::persist_v2(&mut completed, &mut manager, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.index(), 0);
+        assert_eq!(receipt.completed_bytes(), 5);
+        assert!(completed.is_none());
+        assert_eq!(
+            tokio::fs::read(directory.path().join("payload.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(manager.verified_pieces, vec![true]);
+        assert!(
+            !checkpoint.exists(),
+            "payload receipt must not claim checkpoint persistence"
+        );
+        manager.persist_state().await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(checkpoint).await.unwrap()).unwrap();
+        assert_eq!(saved["verified_pieces"], serde_json::json!([true]));
+    }
+
+    #[tokio::test]
+    async fn payload_v2_public_commit_still_requires_checkpoint_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_directory = directory.path().join("state");
+        let mut manager = unverified_v2_commit_fixture(directory.path());
+        manager.enable_persistence(&state_directory).await.unwrap();
+        tokio::fs::write(&state_directory, b"blocks checkpoint directory")
+            .await
+            .unwrap();
+        let (stream, _) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        assert!(
+            session
+                .persist_completed_v2_piece(&mut manager)
+                .await
+                .is_err()
+        );
+        assert_eq!(session.completed_piece, Some((0, b"hello".to_vec(), 5)));
+        // Payload verification already succeeded; the public operation still
+        // reports the independent checkpoint failure rather than returning an ack.
+        assert_eq!(manager.verified_pieces, vec![true]);
+        assert_eq!(
+            tokio::fs::read(directory.path().join("payload.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_shared_layout_failure_preserves_retry_bytes_and_success_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = upload_file_item(directory.path(), false);
+        file.downloaded = 0;
+        file.left = 5;
+        let path = directory.path().join("upload.bin");
+        tokio::fs::write(&path, b"xxxxxxxxxx").await.unwrap();
+        let mut state = SharedDownloadState::new(file);
+        let mut available = PeerPieceAvailability::new(1);
+        available.apply_have_all();
+        state
+            .claims
+            .claim_next_selected(&available, &[true])
+            .unwrap();
+        let mut completions = state.completed_pieces.subscribe();
+        let shared = tokio::sync::Mutex::new(state);
+        let (stream, _) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+
+        let error = session.persist_shared_piece(&shared).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed payload exceeds expected length")
+        );
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            b"helloxxxxx",
+            "verified bytes were written before final layout validation failed"
+        );
+        assert_eq!(
+            shared.lock().await.file_manager.verified_pieces,
+            vec![false]
+        );
+        assert!(matches!(
+            completions.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(session.committed_payload_bytes, 0);
+        assert_eq!(session.completed_piece, Some((0, b"hello".to_vec(), 5)));
+
+        tokio::fs::write(&path, b"hello").await.unwrap();
+        assert_eq!(
+            session.persist_shared_piece(&shared).await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(completions.try_recv().unwrap(), 0);
+        assert!(session.completed_piece.is_none());
+        assert_eq!(session.committed_payload_bytes, 5);
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        assert_eq!(session.persist_shared_piece(&shared).await.unwrap(), None);
+        assert_eq!(session.committed_payload_bytes, 5);
+        let state = shared.lock().await;
+        assert_eq!(state.file_manager.verified_pieces, vec![true]);
+        assert_eq!(
+            (state.file_manager.downloaded, state.file_manager.left),
+            (5, 0)
+        );
+        assert!(matches!(
+            completions.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn payload_shared_v2_layout_failure_preserves_retry_bytes_and_success_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut file = unverified_v2_commit_fixture(directory.path());
+        file.metainfo.info.files.push(MetainfoV2File {
+            path: vec!["empty.bin".into()],
+            length: 0,
+            pieces_root: None,
+        });
+        let blocked = directory.path().join("empty.bin");
+        tokio::fs::create_dir(&blocked).await.unwrap();
+        let mut state = SharedV2DownloadState::new(file);
+        let mut available = PeerPieceAvailability::new(1);
+        available.apply_have_all();
+        state
+            .claims
+            .claim_next_selected(&available, &[true])
+            .unwrap();
+        let shared = tokio::sync::Mutex::new(state);
+        let (stream, _) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        assert!(session.persist_shared_v2_piece(&shared).await.is_err());
+        assert_eq!(
+            tokio::fs::read(directory.path().join("payload.bin"))
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            shared.lock().await.file_manager.verified_pieces,
+            vec![false]
+        );
+        assert_eq!(session.completed_piece, Some((0, b"hello".to_vec(), 5)));
+        assert_eq!(session.committed_payload_bytes, 0);
+
+        tokio::fs::remove_dir(&blocked).await.unwrap();
+        assert_eq!(
+            session.persist_shared_v2_piece(&shared).await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(tokio::fs::metadata(&blocked).await.unwrap().len(), 0);
+        assert!(session.completed_piece.is_none());
+        assert_eq!(session.committed_payload_bytes, 5);
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        assert_eq!(
+            session.persist_shared_v2_piece(&shared).await.unwrap(),
+            None
+        );
+        assert_eq!(session.committed_payload_bytes, 5);
+        let state = shared.lock().await;
+        assert_eq!(state.file_manager.verified_pieces, vec![true]);
+        assert_eq!(
+            (state.file_manager.downloaded, state.file_manager.left),
+            (5, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_shared_v2_late_layout_failure_preserves_receipt_and_retry_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut metainfo = unverified_v2_commit_fixture(directory.path())
+            .metainfo
+            .clone();
+        metainfo.info.files.push(MetainfoV2File {
+            path: vec!["second.bin".into()],
+            length: 5,
+            pieces_root: calculate_v2_file_root(b"world"),
+        });
+        metainfo.info.files.push(MetainfoV2File {
+            path: vec!["empty.bin".into()],
+            length: 0,
+            pieces_root: None,
+        });
+        let file = V2FileManager::new(
+            V2FileItem::new(metainfo, [0x75; 32], directory.path().to_path_buf()).unwrap(),
+        );
+        let mut snapshot = file.checkpoint_copy();
+        let mut completed = Some((1, b"world".to_vec(), 5));
+        // This snapshot still sees the other piece as missing, so persisting this
+        // piece cannot yet attempt the torrent's final empty-file layout.
+        let receipt = piece_commit::persist_v2(&mut completed, &mut snapshot, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed.is_none());
+        assert_eq!(
+            tokio::fs::read(directory.path().join("second.bin"))
+                .await
+                .unwrap(),
+            b"world"
+        );
+        let mut state = SharedV2DownloadState::new(file);
+        // Model another lane publishing its piece while this lane writes payload.
+        tokio::fs::write(directory.path().join("payload.bin"), b"hello")
+            .await
+            .unwrap();
+        state.file_manager.finished_pieces[0] = true;
+        state.file_manager.verified_pieces[0] = true;
+        state.file_manager.downloaded = 5;
+        state.file_manager.left = 5;
+        let mut available = PeerPieceAvailability::new(2);
+        available.apply_have_all();
+        assert_eq!(
+            state
+                .claims
+                .claim_next_selected(&available, &[true; 2])
+                .unwrap(),
+            Some(0)
+        );
+        state.claims.complete(0).unwrap();
+        assert_eq!(
+            state
+                .claims
+                .claim_next_selected(&available, &[true; 2])
+                .unwrap(),
+            Some(1)
+        );
+        let locks = state.piece_commit_lock.clone();
+        let lane = locks.lock(1).await;
+        let mut completions = state.completed_pieces.subscribe();
+        let shared = tokio::sync::Mutex::new(state);
+        let blocked = directory.path().join("empty.bin");
+        tokio::fs::create_dir(&blocked).await.unwrap();
+        let (stream, _) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+        assert!(
+            session
+                .finish_shared_v2_commit(&shared, &snapshot, receipt)
+                .await
+                .is_err()
+        );
+        assert_eq!(session.completed_piece, Some((1, b"world".to_vec(), 5)));
+        assert_eq!(session.committed_payload_bytes, 0);
+        assert_eq!(
+            shared.lock().await.file_manager.verified_pieces,
+            vec![true, false]
+        );
+        assert!(matches!(
+            completions.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        drop(lane);
+
+        tokio::fs::remove_dir(&blocked).await.unwrap();
+        assert_eq!(
+            session.persist_shared_v2_piece(&shared).await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(session.committed_payload_bytes, 5);
+        assert!(session.completed_piece.is_none());
+        assert_eq!(completions.try_recv().unwrap(), 1);
+        session.completed_piece = Some((1, b"world".to_vec(), 5));
+        assert_eq!(
+            session.persist_shared_v2_piece(&shared).await.unwrap(),
+            None
+        );
+        assert_eq!(session.committed_payload_bytes, 5);
+        let state = shared.lock().await;
+        assert_eq!(state.file_manager.verified_pieces, vec![true, true]);
+        assert_eq!(
+            (state.file_manager.downloaded, state.file_manager.left),
+            (10, 0)
+        );
+        assert!(matches!(
+            completions.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn payload_v2_commit_wait_is_unlocked_and_duplicate_completion_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = SharedV2DownloadState::new(unverified_v2_commit_fixture(directory.path()));
+        let mut available = PeerPieceAvailability::new(1);
+        available.apply_have_all();
+        state
+            .claims
+            .claim_next_selected(&available, &[true])
+            .unwrap();
+        let commit = state.piece_commit_lock.clone();
+        let gate = commit.lock(0).await;
+        let shared = tokio::sync::Mutex::new(state);
+        let (stream, _) = tokio::io::duplex(64);
+        let mut session =
+            PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        let mut save = Box::pin(session.persist_shared_v2_piece(&shared));
+        assert!(futures_util::poll!(save.as_mut()).is_pending());
+        assert!(shared.try_lock().is_ok());
+        drop(gate);
+        assert_eq!(save.await.unwrap(), Some(0));
+        session.completed_piece = Some((0, b"hello".to_vec(), 5));
+        assert_eq!(
+            session.persist_shared_v2_piece(&shared).await.unwrap(),
+            None
+        );
+        let state = shared.lock().await;
+        assert_eq!(state.file_manager.verified_pieces, vec![true]);
+        assert_eq!(state.file_manager.downloaded, 5);
+        assert_eq!(state.file_manager.left, 0);
     }
 
     #[tokio::test]

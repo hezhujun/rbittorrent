@@ -38,4 +38,4 @@ rustfmt --edition 2024 --check --config skip_children=true src/tracker/mod.rs sr
 - 定向格式检查与 `git diff --check` 通过。全库 `cargo fmt --check` 仍报告 `discovery/store.rs` 两处历史差异，迁移前后报告逐字一致。
 - macOS debug lib test 链接器仍有既有 `__eh_frame` compact unwind 表大小 warning；迁移前后测试二进制均成功运行。
 
-本次提交收录第三步代码与验证文档，未部署；未运行完整 Rust/Web 回归、性能基准或公网试验。后续分支收尾仍需完整验证。
+第三步已提交为 `8698e08`，未部署；未运行完整 Rust/Web 回归、性能基准或公网试验。后续分支收尾仍需完整验证。

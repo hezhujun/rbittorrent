@@ -93,6 +93,20 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn from_upload_error(error: crate::application::upload::UploadTorrentError) -> Self {
+        use crate::application::upload::UploadTorrentError;
+        match error {
+            UploadTorrentError::InvalidFile(message) => Self::invalid_torrent_file(message),
+            UploadTorrentError::StartFailed(message) => Self::torrent_start_failed(message),
+            UploadTorrentError::SourceFailed(message) => Self::managed_source_failed(message),
+            UploadTorrentError::RollbackFailed { start, rollback } => {
+                Self::managed_source_failed(format!(
+                    "torrent start failed: {start}; managed source rollback failed: {rollback}"
+                ))
+            }
+        }
+    }
+
     pub(crate) fn invalid_torrent_file(message: String) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -188,6 +202,7 @@ impl ApiError {
             TorrentTaskStopError::PendingStatePersistenceFailed(_)
             | TorrentTaskStopError::StopReasonPersistenceFailed(_)
             | TorrentTaskStopError::CheckpointFailed(_)
+            | TorrentTaskStopError::WorkerFailed(_)
             | TorrentTaskStopError::ShutdownReceiverDropped => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "task_stop_failed")
             }
@@ -212,6 +227,19 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "restart_all_failed",
             message,
+        }
+    }
+
+    pub(crate) fn from_remove_torrent_error(
+        error: crate::application::remove::RemoveTorrentError,
+    ) -> Self {
+        match error {
+            crate::application::remove::RemoveTorrentError::Task(error) => {
+                Self::from_remove_error(error)
+            }
+            crate::application::remove::RemoveTorrentError::Source(error) => {
+                Self::managed_source_failed(error)
+            }
         }
     }
 
@@ -298,6 +326,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upload_torrent_errors_keep_http_contract_and_both_rollback_causes() {
+        use crate::application::upload::UploadTorrentError;
+        for (error, status, code, message) in [
+            (
+                UploadTorrentError::InvalidFile("invalid metadata".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_torrent_file",
+                "invalid metadata",
+            ),
+            (
+                UploadTorrentError::StartFailed("registration failed".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "torrent_start_failed",
+                "registration failed",
+            ),
+            (
+                UploadTorrentError::SourceFailed("disk full".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "managed_source_failed",
+                "disk full",
+            ),
+            (
+                UploadTorrentError::RollbackFailed {
+                    start: "registration failed".into(),
+                    rollback: "disk full".into(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "managed_source_failed",
+                "torrent start failed: registration failed; managed source rollback failed: disk full",
+            ),
+        ] {
+            let error = ApiError::from_upload_error(error);
+            assert_eq!(error.status, status);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
     fn stop_errors_map_to_stable_http_statuses_and_codes() {
         let not_found = ApiError::from_stop_error(TorrentTaskStopError::NotFound);
         assert_eq!(not_found.status, StatusCode::NOT_FOUND);
@@ -310,6 +377,12 @@ mod tests {
         let internal = ApiError::from_stop_error(TorrentTaskStopError::ShutdownReceiverDropped);
         assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(internal.code, "task_stop_failed");
+
+        let worker =
+            ApiError::from_stop_error(TorrentTaskStopError::WorkerFailed("panic fixture".into()));
+        assert_eq!(worker.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(worker.code, "task_stop_failed");
+        assert_eq!(worker.message, "metadata worker failed: panic fixture");
 
         let persistence = ApiError::from_stop_error(
             TorrentTaskStopError::PendingStatePersistenceFailed("disk full".to_owned()),

@@ -5,13 +5,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use rbittorrent::task_manager::{
-    TorrentFileSnapshot, TorrentPeerDiagnosticSnapshot, TorrentPeerSnapshot,
-    TorrentTaskRemoveError, TorrentTaskSnapshot, TorrentTaskSourceType, TorrentTaskStatus,
-    TorrentTrackerSnapshot,
+    TorrentFileSnapshot, TorrentPeerDiagnosticSnapshot, TorrentPeerSnapshot, TorrentTaskSnapshot,
+    TorrentTaskSourceType, TorrentTaskStatus, TorrentTrackerSnapshot,
 };
 use rbittorrent::task_stop_store::TorrentTaskStopReason;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -205,67 +203,10 @@ pub(crate) async fn upload_torrent(
     if !is_torrent {
         return Err(ApiError::unsupported_media_type("application/x-bittorrent"));
     }
-    if body.is_empty() {
-        return Err(ApiError::invalid_torrent_file(
-            "torrent file must not be empty".to_owned(),
-        ));
-    }
-    let document = rbittorrent::metainfo::MetainfoDocument::parse(&body)
-        .map_err(|error| ApiError::invalid_torrent_file(error.to_string()))?;
-    let is_v2 = matches!(
-        &document,
-        rbittorrent::metainfo::MetainfoDocument::V2 { .. }
-    );
-    let name = match &document {
-        rbittorrent::metainfo::MetainfoDocument::V1 { metainfo, .. } => metainfo.info.name.clone(),
-        rbittorrent::metainfo::MetainfoDocument::V2 { metainfo, .. } => metainfo.info.name.clone(),
-        rbittorrent::metainfo::MetainfoDocument::Hybrid { metainfo_v1, .. } => {
-            metainfo_v1.info.name.clone()
-        }
-    };
-    let persistent_id = document.identity().persistent_id();
-    let _managed_task_guard = state.managed_task_lock.lock().await;
-    let uploads = state.download_directory.join(".rbittorrent/uploads");
-    tokio::fs::create_dir_all(&uploads)
+    let id = state
+        .upload_torrent(&body)
         .await
-        .map_err(|error| ApiError::torrent_start_failed(error.to_string()))?;
-    let file_name = format!("{}.torrent", hex::encode(Sha256::digest(&body)));
-    let path = uploads.join(&file_name);
-    tokio::fs::write(&path, &body)
-        .await
-        .map_err(|error| ApiError::torrent_start_failed(error.to_string()))?;
-    let relative_path = format!("uploads/{file_name}");
-    let previous_source = state
-        .managed_sources
-        .replace(persistent_id.clone(), relative_path.clone())
-        .await
-        .map_err(|error| ApiError::managed_source_failed(error.to_string()))?;
-    let source = path.to_string_lossy().into_owned();
-    let start = state
-        .torrent_manager
-        .add_torrent_file(
-            persistent_id.clone(),
-            name,
-            source,
-            state.download_directory,
-            is_v2,
-        )
-        .await;
-    let id = match start {
-        Ok(id) => id,
-        Err(error) => {
-            state
-                .managed_sources
-                .rollback_replace(&persistent_id, &relative_path, previous_source)
-                .await
-                .map_err(|rollback_error| {
-                    ApiError::managed_source_failed(format!(
-                        "torrent start failed: {error}; managed source rollback failed: {rollback_error}"
-                    ))
-                })?;
-            return Err(ApiError::torrent_start_failed(error));
-        }
-    };
+        .map_err(ApiError::from_upload_error)?;
     Ok((StatusCode::CREATED, Json(AddTorrentResponse { id })))
 }
 
@@ -382,29 +323,11 @@ pub(crate) async fn remove_torrent(
     Path(id): Path<String>,
     Query(options): Query<RemoveOptions>,
 ) -> Result<StatusCode, ApiError> {
-    let _managed_task_guard = state.managed_task_lock.lock().await;
-    // A short-lived task may be removed before the periodic harvest runs.
-    if let Err(error) = state.collect_discovered_trackers().await {
-        tracing::warn!(%error, "failed to save discovered trackers before task removal");
-    }
-    let manager_removed = match state
-        .torrent_manager
-        .remove_with_files(&id, options.delete_files)
+    state
+        .remove_torrent(&id, options.delete_files)
         .await
-    {
-        Ok(()) => true,
-        Err(TorrentTaskRemoveError::NotFound) => false,
-        Err(error) => return Err(ApiError::from_remove_error(error)),
-    };
-    let artifacts_removed = state
-        .cleanup_removed_managed_task(&id)
-        .await
-        .map_err(|error| ApiError::managed_source_failed(error.to_string()))?;
-    if manager_removed || artifacts_removed {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::task_not_found())
-    }
+        .map_err(ApiError::from_remove_torrent_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

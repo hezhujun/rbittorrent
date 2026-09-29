@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
 import { formatBytes } from '../lib/torrents';
 import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } from '../lib/discovery';
+import { watchRequest } from '../lib/watch-request';
 import { watchDiscovery } from '../lib/watch-discovery';
 import { copyText } from '../lib/clipboard';
 
@@ -36,12 +37,11 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     { repeat: !query && offset === 0 },
   ), [query, offset, requestKey]);
   // Settings failures must not discard successful search results.
-  useEffect(() => {
-    let cancelled = false;
-    void fetchCollectorOptions().then(value => { if (!cancelled) setOptions(value); })
-      .catch(() => { if (!cancelled) setError('Could not load collector settings'); });
-    return () => { cancelled = true; };
-  }, [reload]);
+  useEffect(() => watchRequest(
+    signal => fetchCollectorOptions(undefined, signal),
+    setOptions,
+    () => setError('Could not load collector settings'),
+  ), [reload]);
   useEffect(() => () => { generation.current++; }, []);
   async function mutate(action: () => Promise<void>) {
     setPending(true); setError(''); setMessage('');

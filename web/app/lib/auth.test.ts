@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiFetch, changePassword, clearAuthToken, fetchAuthStatus, getAuthToken, login } from './auth';
+import { apiFetch, changePassword, clearAuthToken, fetchAuthStatus, getAuthToken, login, setAuthToken } from './auth';
+
+import { setActiveBackend } from './backends';
 
 const storage = new Map<string, string>();
 
@@ -8,6 +10,8 @@ describe('auth API helpers', () => {
     clearAuthToken();
     vi.restoreAllMocks();
     storage.clear();
+    setActiveBackend('');
+    vi.unstubAllGlobals();
   });
 
   it('validates auth status responses', async () => {
@@ -62,6 +66,56 @@ describe('auth API helpers', () => {
     const [, init] = fetcher.mock.calls[0];
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer abc123');
     expect(getAuthToken()).toBeUndefined();
+    expect(window.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'rbittorrent:auth-required' }));
+  });
+
+  it('does not let an old backend 401 clear or expire the selected backend session', async () => {
+    installWindow();
+    setActiveBackend('first'); setAuthToken('first-token');
+    let finish!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const request = apiFetch('/api/v1/torrents');
+    setActiveBackend('second'); setAuthToken('second-token');
+    finish(new Response('', { status: 401 }));
+    await expect(request).rejects.toThrow('Login required');
+    expect(getAuthToken()).toBe('second-token');
+    expect(getAuthToken('first')).toBeUndefined();
+    expect(window.dispatchEvent).not.toHaveBeenCalled();
+  });
+
+  it('does not let a cancelled request 401 log out its backend', async () => {
+    installWindow(); setAuthToken('current');
+    const controller = new AbortController();
+    let finish!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const request = apiFetch('/api/v1/torrents', { signal: controller.signal });
+    controller.abort(); finish(new Response('', { status: 401 }));
+    await expect(request).rejects.toThrow('Login required');
+    expect(getAuthToken()).toBe('current');
+    expect(window.dispatchEvent).not.toHaveBeenCalled();
+  });
+
+  it('does not let a superseded token 401 clear the replacement session', async () => {
+    installWindow(); setAuthToken('old');
+    let finish!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const request = apiFetch('/api/v1/torrents');
+    setAuthToken('new'); finish(new Response('', { status: 401 }));
+    await expect(request).rejects.toThrow('Login required');
+    expect(getAuthToken()).toBe('new');
+    expect(window.dispatchEvent).not.toHaveBeenCalled();
+  });
+
+  it.each(['login', 'password'])('keeps a late %s response in the initiating backend', async action => {
+    installWindow(); setActiveBackend('first');
+    let finish!: (response: Response) => void;
+    const fetcher = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const request = action === 'login' ? login('secret', fetcher) : changePassword('old', 'new', fetcher);
+    setActiveBackend('second'); setAuthToken('second-token');
+    finish(Response.json({ token: 'first-token', expiresInSeconds: 86400 }));
+    await request;
+    expect(getAuthToken()).toBe('second-token');
+    expect(getAuthToken('first')).toBe('first-token');
   });
 
   it('removes an expired local session', () => {
