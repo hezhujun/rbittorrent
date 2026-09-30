@@ -25,6 +25,40 @@ python3 tools/download-baseline/run.py \
 
 上面的本轮正式矩阵为 12 个组合（三格式 × 两布局 × 两任务数，256 KiB/片），各预热一次、测量三次，运行顺序按轮次轮换。`--storage-layouts` 默认 `isolated`，原有 `--piece-kib 256,1024` 参数仍支持。只生成当前组合的 payload，不将所有下载保留在磁盘。请保证 scratch 与输出目录有充足空间，并保持机器其它负载可比。
 
+## 平衡的新旧版本配对
+
+`compare.py` 直接复用同目录 `run.py` 的进程执行、资源计量、fixture/日志校验及单版汇总，不复制临时驱动，也不修改旧源码目录中的 runner。先分别保留两个 release binary 及各自实际构建时的源码 checkout，再运行：
+
+```sh
+python3 tools/download-baseline/test_compare.py
+python3 tools/download-baseline/compare.py \
+  --before-binary /tmp/download-before \
+  --before-source-root /path/to/before-checkout \
+  --after-binary /tmp/download-after \
+  --after-source-root /path/to/after-checkout \
+  --output /tmp/rb-download-comparison \
+  --kinds v2 --tasks 1 --mib 256 --piece-kib 256 \
+  --storage-layouts isolated,shared --checkpoint-timing off \
+  --warmups 1 --repetitions 4 --timeout 300
+```
+
+这也是默认矩阵：两个布局、每任务256 MiB、单任务、256 KiB/片、关闭细分计时；每 case 每版预热一次，正式配对四次，共20次 fixture。四任务对照可另开输出目录使用 `--tasks 4 --mib 64`，避免同时把大单任务数据量扩成四倍。`--timeout` 是每次 fixture 的上限，不是整场实验时限。所有 binary 都须支持当前 fixture 参数和校验 JSON；遇到旧的不兼容结果会明确失败。启动前要求双方 harness 源码哈希相同，并预检任务数只能1/4、每任务不超过4096 MiB、片长为16至16384 KiB的2次幂。
+
+formal 次数必须为正偶数。每个 case 的版本顺序严格按轮次交替：before→after、after→before、before→after、after→before。case 位置另行旋转，不参与版本顺序的奇偶计算；因此每个 case 都有同样多的 before-first 和 after-first 配对。一次 pair 的两次测量紧邻执行，只配对相同 case/iteration 的样本，warmup 完整保存但排除于统计。执行器会保留慢样本，不重试失败来替换它们。
+
+来源记录必须准确：`--before-source-root` 和 `--after-source-root` 必须分别指向各 binary 的构建来源，不能把当前工作区用于描述旧 binary。工具会在首次测量前分别记录 Git HEAD、完整 production diff、binary/harness/source-runner SHA-256；`executed_runner_sha256` 与 `compare_sha256` 单列本次实际使用的测量工具。每个 sample 执行前后重新检查相应来源及工具是否变化，变化则拒收样本。**显式源码路径是调用者对构建来源的声明；这些哈希不能独自证明任意二进制确实由指定源码构建。** 应保留构建时的指纹并独立核对，勿在测量中替换 binary 或修改对应源码。指纹检查发生在 fixture 测量区间之外。
+
+配对输出独立于单版 `run.py` 的目录格式：
+
+- `metadata.json`：compare schema 1、双方 provenance、实际执行工具哈希、环境、timeout、完整计划顺序及构建来源限制。
+- `before.production.diff`、`after.production.diff`：各自源码根的完整生产差异，包含未跟踪 `src` 文件。
+- `results.jsonl`：全部成功/失败样本；包含 `variant`、`iteration`、`pair_index`、`order`、`warmup`、`status` 与原始目录。成功样本使用既有完整校验，失败样本只有上下文及错误，不能作为零值测量。
+- `pairs.jsonl`：每个完整成功 pair 的两次吞吐、原始目录、吞吐 `after/before` 与变化百分比、下载时长 `after/before`。吞吐比大于1表示改善，时长比小于1表示改善。
+- `summary.json`：仅全场成功时生成。每 case 记录正式 pair 数、顺序列表、两种先后次数、改善/回退次数、配对吞吐比的中位/最小/最大值，以及双方吞吐中位数和其中位数之比；两种比值口径不能混称。另附排除 warmup 的单版完整指标汇总。
+- 每 sample 目录直接保存 `command.json`、`stdout.jsonl`、`stderr.log`。失败、中断或 timeout 会保留已有样本和原始输出、写 `failure.json` 并非零退出；不会生成伪完整成功汇总，也不会自动继续下一对。沿用 `run.py` 对当前 fixture 进程组的回收逻辑。
+
+关闭 checkpoint timing 时，锁/原子写细分指标保持 `null`，只能观察整体耗时与会话累计等待；不能据此声称已定位某次慢样本的 `sync_data` 原因。少量 pair 的中位、最值不是统计显著性证明，也不能用整次下载吞吐估算片级 P95。保留全部轮次、检查顺序效应，并沿用上述缓存、CPU/RSS与本地 loopback 限制。
+
 ## 存储布局与计时对照
 
 例程参数 `--storage-layout isolated|shared` 默认 `isolated`；Python 的 `--storage-layouts` 可选择一个布局或两个布局构成矩阵。每任务始终独立创建生产 RuntimeDataManager/TrackerManager，不人为共享队列或修改 checkpoint 合批策略。

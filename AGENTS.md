@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-30 纯 v2 单任务慢样本复核完成：新增显式双源码/二进制的平衡配对工具，子 agent 实现并独立核验，主 agent 统一测量。256 MiB/任务、INFO 主组单任务中位变化 +1.14% / −1.83%，最差配对 −5.80%；四任务64 MiB/任务对照约 +21% / +21%。46次（10预热、36正式）、11.5GiB内容校验及22 Python测试通过；另有1容量试跑和8烟雾。未复现旧约−28%降幅，不表示已消除；诊断目录解析约1.3%粗略上界，不引入身份缓存，OS/Tokio根因未确认。生产Rust与fixture不改，本轮不重跑Rust/Clippy；后续待复现再窄化排队/syscall诊断。详见docs/v2-single-task-latency-analysis-2026-09-30.md，未推送、未部署。
+
 2026-09-30 纯 v2 checkpoint 资源锁隔离完成：Unix 规范文件名使用父目录 dev/ino+basename 共锁，exact/completed 保持语义；异常文件名、非Unix、目录不可读时全局 gate 回退，Weak 注册表与目录句柄按操作释放。修复0300权限兼容及测试并行持锁/日志capture边界。最终Rust 1801 passed/9 ignored、v2并行130、Python13、严格Clippy与9烟雾通过，fmt仅既有两处。三轮112次、8.75GiB内容校验；最终平衡组四任务吞吐中位数约+21%/+17%，单任务无稳定收益且保留慢样本，不外推公网。下一项长时低日志配对定位单任务慢样本与sync延迟；v1/hybrid锁不变。详见docs/v2-checkpoint-lock-isolation-2026-09-30.md，未推送、未部署。
 
 2026-09-30 Checkpoint 细分定位完成：专用 DEBUG target rbittorrent::checkpoint_timing 分别记录 caller/batch/storage，主原子写细分 prepare/write_flush/sync_data/rename；默认 INFO 不输出，锁/I/O顺序/权限/ACK不变。基线增加isolated/shared与on/off、schema2及严格守恒，shared的v1/hybrid验证完整共享manifest，v2仍独立resume。24烟雾、48主矩阵、4关闭对照均通过，主矩阵与关闭对照合计4.25GiB校验；完整Rust复跑1792 passed/9 ignored、运行器11测试与严格Clippy通过，首次旧DHT good节点断言失败后定向和全量复跑通过，原因未确认。四任务v2每组全局锁等待18.65–20.06ms、主写8.37–8.96ms，下一项仅实验按实际checkpoint资源身份隔离v2写锁，exact/completed同锁、路径别名与Remove生命周期需验证；v1/hybrid暂保留全局。计时是重叠集合，不作墙钟占比；state_writes不含metadata blob，sync_data不是父目录fsync。报告docs/checkpoint-cost-analysis-2026-09-30.md，未推送、未部署。
