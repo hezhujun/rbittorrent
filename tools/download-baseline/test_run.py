@@ -44,7 +44,9 @@ class Measurements(unittest.TestCase):
                   'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
                   'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS, *runner.CHECKPOINT_METRICS)
         def row(value, warmup=False, tasks=1, layout='isolated', timing='on'):
-            return {'kind': 'v1', 'storage_layout': layout, 'checkpoint_timing': timing, 'tasks': tasks, 'piece_kib': 256, 'warmup': warmup,
+            return {'kind': 'v1', 'storage_layout': layout, 'checkpoint_timing': timing,
+                    'checkpoint_event_schema': 1 if timing == 'on' else None,
+                    'checkpoint_lock_scope': 'global' if timing == 'on' else None, 'tasks': tasks, 'piece_kib': 256, 'warmup': warmup,
                     **dict.fromkeys(fields, value)}
         summary = runner.aggregate([row(999, True), row(2), row(8), row(6), row(50, tasks=4)])
         self.assertEqual(summary[0]['samples'], 3)
@@ -89,7 +91,7 @@ class Measurements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.load_fixture(path, 'v2', 4, 1, 256)
 
-    def checkpoint_log(self, task_ids=('a',), backend='v1'):
+    def checkpoint_log(self, task_ids=('a',), backend='v1', schema=1, scope=None):
         lines = []
         for task_id in task_ids:
             for event, fields in runner.CHECKPOINT_FIELDS.items():
@@ -101,10 +103,15 @@ class Measurements(unittest.TestCase):
                 for count in ('state_write_attempts', 'state_writes'):
                     if count in values:
                         values[count] = 1 if backend == 'v2' else 2
+                if event == 'batch' and schema == 1:
+                    values['global_lock_wait_us'] = values.pop('write_lock_wait_us')
+                    del values['lock_resolve_us']
+                lock_field = (f'lock_scope="{scope or ("resource" if backend == "v2" else "global")}" '
+                              if event == 'batch' and schema == 2 else '')
                 lines.append(f'DEBUG peer_session{{task_id={task_id}}}: '
                     f'rbittorrent::checkpoint_timing: checkpoint {event} timing '
-                    f'schema=1 backend="{backend}" task_id={task_id} completed=true success=true '
-                    + ' '.join(f'{field}={value}' for field, value in values.items()))
+                    f'schema={schema} backend="{backend}" task_id={task_id} completed=true success=true '
+                    + lock_field + ' '.join(f'{field}={value}' for field, value in values.items()))
         return '\n'.join(lines)
 
     def test_checkpoint_layers_are_independent_and_ignore_other_logs(self):
@@ -120,9 +127,48 @@ class Measurements(unittest.TestCase):
         self.assertEqual(runner.checkpoint_metrics(self.checkpoint_log(backend='v2'), 'v2', {'a'})
                          ['checkpoint_storage_events'], 1)
 
+    def test_checkpoint_schema_compatibility_keeps_scope_and_unknown_resolution(self):
+        legacy = runner.checkpoint_metrics(self.checkpoint_log(backend='v2'), 'v2', {'a'})
+        current = runner.checkpoint_metrics(self.checkpoint_log(backend='v2', schema=2), 'v2', {'a'})
+        self.assertEqual(legacy['checkpoint_event_schema'], 1)
+        self.assertEqual(legacy['checkpoint_lock_scope'], 'global')
+        self.assertEqual(legacy['checkpoint_batch_write_lock_wait_us'], 2)
+        self.assertIsNone(legacy['checkpoint_batch_lock_resolve_us'])
+        self.assertNotIn('checkpoint_batch_global_lock_wait_us', current)
+        self.assertEqual(current['checkpoint_event_schema'], 2)
+        self.assertEqual(current['checkpoint_lock_scope'], 'resource')
+        self.assertEqual(current['checkpoint_batch_write_lock_wait_us'], 2)
+        self.assertEqual(current['checkpoint_batch_lock_resolve_us'], 2)
+        global_v1 = runner.checkpoint_metrics(self.checkpoint_log(schema=2), 'v1', {'a'})
+        self.assertEqual(global_v1['checkpoint_lock_scope'], 'global')
+        fallback = runner.checkpoint_metrics(self.checkpoint_log(backend='v2', schema=2, scope='global'), 'v2', {'a'})
+        self.assertEqual(fallback['checkpoint_lock_scope'], 'global')
+        fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
+                  'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
+                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
+        common = {'kind': 'v2', 'storage_layout': 'shared', 'checkpoint_timing': 'on',
+                  'tasks': 1, 'piece_kib': 256, 'warmup': False, **dict.fromkeys(fields, 1)}
+        groups = runner.aggregate([{**common, **legacy}, {**common, **current}, {**common, **fallback}])
+        self.assertEqual(len(groups), 3)
+        self.assertIsNone(groups[0]['checkpoint_batch_lock_resolve_us'])
+
+    def test_checkpoint_schema_two_rejects_missing_scope_and_mixed_semantics(self):
+        current = self.checkpoint_log(backend='v2', schema=2)
+        invalid = [current.replace('lock_scope="resource" ', ''),
+                   current.replace('lock_scope="resource"', 'lock_scope="unknown"'),
+                   current.replace('lock_resolve_us=2', ''),
+                   current.replace('write_lock_wait_us=2', 'global_lock_wait_us=2'),
+                   current + '\n' + self.checkpoint_log(backend='v2'),
+                   current + '\n' + self.checkpoint_log(backend='v2', schema=2, scope='global')]
+        for log in invalid:
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                runner.checkpoint_metrics(log, 'v2', {'a'})
+        with self.assertRaises(ValueError):
+            runner.checkpoint_metrics(self.checkpoint_log(schema=2, scope='resource'), 'v1', {'a'})
+
     def test_checkpoint_validation_rejects_missing_failed_or_malformed_events(self):
         valid = self.checkpoint_log()
-        invalid = ['', valid.replace('schema=1', 'schema=2'),
+        invalid = ['', valid.replace('schema=1', 'schema=3'),
                    valid.replace('completed=true', 'completed=false'),
                    valid.replace('success=true', 'success=false'),
                    valid.replace('atomic_sync_us=2', 'atomic_sync_us=-1'),

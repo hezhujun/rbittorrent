@@ -1,17 +1,24 @@
 # rbittorrent 学习路线与当前状态
 
+## 纯 v2 checkpoint 资源锁隔离（2026-09-30）
+
+- [x] 子 agent 实现、主 agent 验收：按实际目录身份与文件名隔离独立 resume，exact/completed 同锁，保留全局 fallback 和 Stop/Remove 排空；修复0300权限兼容与测试并行边界。
+- [x] 最终 Rust 1801 passed / 9 ignored、v2 并行 130、Python 13、严格全目标 Clippy 与 9 烟雾组合通过；fmt 仅既有两处。
+- [x] 三轮 112 次运行、8.75 GiB 内容校验，全部样本及首次失败/修复证据保留。最终平衡组四任务吞吐中位数约 +21% / +17%；单任务无稳定收益且仍有慢样本，见[完整验收](v2-checkpoint-lock-isolation-2026-09-30.md)。未推送、未部署。
+- [ ] 下一项优先长时、关闭细分日志的配对测量，定位单任务慢样本及 sync 延迟，再评估目录身份缓存；v1/hybrid 暂留全局锁。
+
 ## Checkpoint 成本定位（2026-09-30）
 
 - [x] 拆分容量/writer/全局锁等待、读取/合并/codec和原子写子阶段，保持合批、取消与ACK；新增合批守恒、真实失败及v2落盘测试。
 - [x] 增加共享目录基线及on/off控制：24烟雾、48主矩阵、4关闭计时对照通过，主矩阵与关闭对照合计4.25GiB独立内容校验；完整Rust复跑1792 passed / 9 ignored、运行器11测试、严格Clippy通过，首次DHT断言失败和复跑边界见[报告](checkpoint-cost-analysis-2026-09-30.md)。
-- [ ] 下一项仅验证纯v2按实际checkpoint资源身份锁隔离；同资源exact/completed与生命周期保护保持，覆盖路径别名、恢复、取消和删除交错，再跑同矩阵。v1/hybrid暂留全局锁。
+- [x] 纯 v2 资源锁隔离已完成，见上方最新记录；同资源 exact/completed 与生命周期保护保持，v1/hybrid 暂留全局锁。
 
 
 ## 下载性能基线（2026-09-30）
 
 - [x] 子 agent 实现本地真实 TCP fixture，主 agent 审查并统一验收；v1/hybrid/v2、1/4 任务、256/1024 KiB piece，正式 36 样本与 12 预热全部通过，保存源码指纹和原始数据。
 - [x] 修复压测发现的 hybrid 二进制 layer 解析与私有会话停止竞态；六项停止边界、两项 layer 回归及完整 Rust 1789 passed / 9 ignored、运行器 6 tests、严格 Clippy 通过。
-- [x] 已完成 checkpoint 锁等待与实际持久化成本拆分及共享 manifest 对照，见上方成本定位记录；尚无性能策略变更或公网提速结论。
+- [x] 已完成 checkpoint 锁等待与实际持久化成本拆分及共享 manifest 对照，见上方成本定位记录；后续纯 v2 资源锁隔离见最新记录，尚无公网提速结论。
 - 方法、12 组结果、波动、CPU/RSS 口径、复现命令与测试边界见 [基线报告](download-performance-baseline-2026-09-30.md)。未部署。
 
 ## 架构分析与渐进演进设计（2026-09-28）

@@ -1,6 +1,7 @@
 mod cache_store;
 mod checkpoint_codec;
 mod checkpoint_timing;
+mod v2_checkpoint_lock;
 use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
 mod payload_policy;
 use payload_policy::PayloadPolicy;
@@ -26,7 +27,6 @@ use crate::metainfo::{Metainfo, MetainfoFile, MetainfoV2};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
 
-static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
     tokio::sync::Mutex<HashMap<PathBuf, String>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -158,8 +158,11 @@ pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::MutexGuard
 }
 
 #[cfg(test)]
-pub(crate) async fn lock_v2_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {
-    V2_TASK_STATE_WRITE_LOCK.lock().await
+pub(crate) async fn lock_v2_task_state_writes_for_test(
+    path: &Path,
+) -> Result<impl Send + use<>, Box<dyn std::error::Error>> {
+    let serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;
+    Ok((v2_checkpoint_lock::acquire(path).await?, serial))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,11 +386,7 @@ impl V2FileManager {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
-        let _write_guard = V2_TASK_STATE_WRITE_LOCK.lock().await;
-        let directory = path
-            .parent()
-            .ok_or("v2 resume state path has no parent directory")?;
-        tokio::fs::create_dir_all(directory).await?;
+        let _write_guard = v2_checkpoint_lock::acquire(path).await?;
         let state = V2ResumeState {
             info_hash: self.file.info_hash,
             total_size: self.file.total_size,
@@ -408,19 +407,21 @@ impl V2FileManager {
         let mut caller = Timing::new(TimingKind::Caller, "v2", &self.file.id);
         let mut batch = Timing::new(TimingKind::Batch, "v2", &self.file.id);
         batch.requests = 1;
-        let _write_guard = measure(
-            &mut batch.global_lock_wait_us,
-            V2_TASK_STATE_WRITE_LOCK.lock(),
-        )
-        .await;
+        let write_guard = match v2_checkpoint_lock::acquire(path).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                batch.finish(false);
+                caller.finish(false);
+                return Err(error.into());
+            }
+        };
+        batch.write_lock_wait_us = write_guard.wait_us;
+        batch.lock_resolve_us = write_guard.resolve_us;
+        batch.lock_scope = write_guard.scope;
         batch.groups = 1;
         let mut timing = Timing::new(TimingKind::Storage, "v2", &self.file.id);
         timing.requests = 1;
         let result = async {
-            let directory = path
-                .parent()
-                .ok_or("v2 resume state path has no parent directory")?;
-            measure(&mut timing.prepare_us, tokio::fs::create_dir_all(directory)).await?;
             let merge_clock = Clock::start();
             let mut state = V2ResumeState {
                 info_hash: self.file.info_hash,
@@ -5812,6 +5813,196 @@ mod tests {
         assert_eq!(persisted.verified_pieces, vec![true, true]);
         assert_eq!(persisted.downloaded, 17);
         assert_eq!(persisted.uploaded, 6);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_resource_lock_exact_and_completed_share_identity_without_blocking_other_files() {
+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("new-state");
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(
+                single_v2_metainfo(&["data.bin"], b"hello"),
+                [0x81; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        manager.enable_persistence(&state).await.unwrap();
+        assert!(
+            !state.exists(),
+            "enable_persistence must retain its read-only setup behavior"
+        );
+        manager.finished_pieces[0] = true;
+        manager.verified_pieces[0] = true;
+        manager.left = 0;
+        let snapshot = manager.checkpoint_copy();
+        let held = v2_checkpoint_lock::acquire(manager.state_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut exact = Box::pin(manager.persist_state_exact());
+        let mut completed = Box::pin(snapshot.persist_completed_state());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut exact => panic!("exact escaped resource lock: {result:?}"),
+                result = &mut completed => panic!("completed escaped resource lock: {result:?}"),
+                () = async {
+                    while held.other_resource_owners() < 2 { tokio::task::yield_now().await; }
+                } => (),
+            }
+        })
+        .await
+        .expect("both APIs must reach the same resource queue");
+        let mut other = V2FileManager::new(
+            V2FileItem::new(
+                single_v2_metainfo(&["other.bin"], b"world"),
+                [0x82; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        other.enable_persistence(&state).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            other.persist_completed_state(),
+        )
+        .await
+        .expect("an independent checkpoint must not wait for this resource")
+        .unwrap();
+        assert!(other.state_path.as_ref().unwrap().exists());
+        assert!(!manager.state_path.as_ref().unwrap().exists());
+        // Cancel only the queued exact save; the surviving completion can commit.
+        drop(exact);
+        drop(held);
+        completed.await.unwrap();
+        let persisted: V2ResumeState = serde_json::from_slice(
+            &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.verified_pieces, vec![true]);
+        // Exact recovery still clears stale completion, rather than union merging it.
+        manager.finished_pieces[0] = false;
+        manager.verified_pieces[0] = false;
+        manager.persist_state_exact().await.unwrap();
+        let persisted: V2ResumeState = serde_json::from_slice(
+            &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.verified_pieces, vec![false]);
+    }
+
+    #[tokio::test]
+    async fn v2_resource_lock_preserves_custom_ids_and_recovers_from_resolution_and_write_errors() {
+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;
+        use tracing::instrument::WithSubscriber;
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("blocked-state");
+        let mut file = V2FileItem::new(
+            single_v2_metainfo(&["data.bin"], b"hello"),
+            [0x83; 32],
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        file.id = "Custom-任意-ID".to_owned();
+        let mut manager = V2FileManager::new(file);
+        manager.enable_persistence(&state).await.unwrap();
+        tokio::fs::write(&state, b"not a directory").await.unwrap();
+        let (subscriber, events) = checkpoint_timing::capture::subscriber();
+        assert!(
+            manager
+                .persist_completed_state()
+                .with_subscriber(subscriber)
+                .await
+                .is_err()
+        );
+        {
+            let rows = events.lock().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .all(|row| row["completed"] == "true" && row["success"] == "false")
+            );
+        }
+        tokio::fs::remove_file(&state).await.unwrap();
+        // Force an existing checkpoint read failure, then prove the guard is released.
+        tokio::fs::create_dir_all(manager.state_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert!(manager.persist_completed_state().await.is_err());
+        tokio::fs::remove_dir(manager.state_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        manager.persist_completed_state().await.unwrap();
+        assert!(state.join("Custom-任意-ID.v2.json").exists());
+        let persisted: V2ResumeState = serde_json::from_slice(
+            &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.info_hash, [0x83; 32]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_resource_lock_preserves_write_only_directory_checkpoint_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let mut manager = V2FileManager::new(
+            V2FileItem::new(
+                single_v2_metainfo(&["data.bin"], b"hello"),
+                [0x84; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        manager.enable_persistence(&state).await.unwrap();
+        manager.persist_state_exact().await.unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Restore permissions even if an assertion unwinds, so TempDir can clean up.
+        struct RestorePermissions(std::path::PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let restore = RestorePermissions(state.clone());
+        let read_denied = std::fs::File::open(&state)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        let held = v2_checkpoint_lock::acquire(manager.state_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        // Root/privileged test environments may still open the directory.
+        assert_eq!(held.scope, if read_denied { "global" } else { "resource" });
+        drop(held);
+        manager.finished_pieces[0] = true;
+        manager.verified_pieces[0] = true;
+        manager.persist_completed_state().await.unwrap();
+        let persisted: V2ResumeState = serde_json::from_slice(
+            &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.verified_pieces, vec![true]);
+        manager.finished_pieces[0] = false;
+        manager.verified_pieces[0] = false;
+        manager.persist_state_exact().await.unwrap();
+        let persisted: V2ResumeState = serde_json::from_slice(
+            &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.verified_pieces, vec![false]);
+        drop(restore);
     }
 
     #[tokio::test]

@@ -50,7 +50,9 @@ pub(super) struct Timing<'a> {
     success: bool,
     pub(super) slot_wait_us: u64,
     pub(super) writer_wait_us: u64,
-    pub(super) global_lock_wait_us: u64,
+    pub(super) write_lock_wait_us: u64,
+    pub(super) lock_resolve_us: u64,
+    pub(super) lock_scope: &'static str,
     pub(super) grouping_us: u64,
     pub(super) requests: usize,
     pub(super) groups: usize,
@@ -71,7 +73,9 @@ impl<'a> Timing<'a> {
             success: false,
             slot_wait_us: 0,
             writer_wait_us: 0,
-            global_lock_wait_us: 0,
+            write_lock_wait_us: 0,
+            lock_resolve_us: 0,
+            lock_scope: "global",
             grouping_us: 0,
             requests: 0,
             groups: 0,
@@ -95,18 +99,19 @@ impl Drop for Timing<'_> {
         let elapsed_us = self.clock.elapsed_us();
         match self.kind {
             Kind::Caller => tracing::debug!(target: "rbittorrent::checkpoint_timing",
-                schema = 1, backend = self.backend, task_id = self.task_id,
+                schema = 2, backend = self.backend, task_id = self.task_id,
                 completed = self.completed, success = self.success, elapsed_us,
                 slot_wait_us = self.slot_wait_us, writer_wait_us = self.writer_wait_us,
                 "checkpoint caller timing"),
             Kind::Batch => tracing::debug!(target: "rbittorrent::checkpoint_timing",
-                schema = 1, backend = self.backend, task_id = self.task_id,
+                schema = 2, backend = self.backend, task_id = self.task_id,
                 completed = self.completed, success = self.success, elapsed_us,
-                global_lock_wait_us = self.global_lock_wait_us, grouping_us = self.grouping_us,
+                write_lock_wait_us = self.write_lock_wait_us, lock_resolve_us = self.lock_resolve_us,
+                lock_scope = self.lock_scope, grouping_us = self.grouping_us,
                 requests = self.requests, groups = self.groups,
                 "checkpoint batch timing"),
             Kind::Storage => tracing::debug!(target: "rbittorrent::checkpoint_timing",
-                schema = 1, backend = self.backend, task_id = self.task_id,
+                schema = 2, backend = self.backend, task_id = self.task_id,
                 completed = self.completed, success = self.success, elapsed_us,
                 requests = self.requests, read_decode_us = self.read_decode_us,
                 merge_us = self.merge_us, encode_prepare_us = self.encode_prepare_us,
@@ -124,7 +129,7 @@ impl Drop for Timing<'_> {
 pub(super) mod capture {
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        sync::{Arc, LazyLock, Mutex},
     };
     use tracing::{
         Event, Subscriber,
@@ -159,7 +164,15 @@ pub(super) mod capture {
             self.0.lock().unwrap().push(fields.0);
         }
     }
+    // tracing-core's single-dispatch fast path initializes callsite interest
+    // using the registering thread's default dispatcher. Parallel tests without
+    // a scoped subscriber can otherwise cache `never` for our shared callsites.
+    // Keep a silent second dispatch alive so registration consults the registry.
+    static SILENT_DISPATCH: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
     pub(crate) fn subscriber() -> (tracing::Dispatch, Events) {
+        LazyLock::force(&SILENT_DISPATCH);
         let events = Events::default();
         (
             tracing::Dispatch::new(
@@ -167,5 +180,23 @@ pub(super) mod capture {
             ),
             events,
         )
+    }
+
+    #[test]
+    fn checkpoint_timing_capture_registers_callsites_without_a_thread_subscriber() {
+        fn emit() {
+            tracing::debug!(target: "rbittorrent::checkpoint_timing",
+                "capture callsite initialized outside subscriber");
+        }
+        let (subscriber, events) = subscriber();
+        // This unique callsite first runs on a thread without our dispatcher.
+        std::thread::spawn(emit).join().unwrap();
+        tracing::dispatcher::with_default(&subscriber, emit);
+        let rows = events.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["message"],
+            "capture callsite initialized outside subscriber"
+        );
     }
 }

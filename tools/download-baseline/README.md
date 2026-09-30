@@ -47,13 +47,13 @@ python3 tools/download-baseline/run.py \
 
 ## 结果文件
 
-- `metadata.json`：schema 版本 2、机器/解释器、工具链、源码基点、binary/harness/runner SHA-256、布局、计时开关、精确日志级别、线程覆盖与命令参数。
+- `metadata.json`：runner metadata schema 版本 3、机器/解释器、工具链、源码基点、binary/harness/runner SHA-256、布局、计时开关、精确日志级别、线程覆盖与命令参数。
 - `production.diff`：相对源码基点的全部 `src`、`Cargo.toml`、`Cargo.lock` 跟踪差异，以及 `src` 下未跟踪文件的新增 diff；对应哈希也写入 metadata，避免漏掉未提交的新计时模块。
 - `results.jsonl`：每次完整原始测量，包括预热标志。
 - `summary.json`：排除预热后的每组合中位数、最小值和最大值。三次测量不报告看似精确的 p95。
 - 每组合子目录的 `stdout.jsonl` 与 `stderr.log`：fixture 原始结果与生产日志。任一验证失败退出非零并写 `failure.txt`，不生成完整成功汇总。
 
-JSON 例程结果也使用 `schema_version=2`，必须包含布局、计时模式和每任务 persistent ID；旧 binary 缺少这些字段时明确拒绝，不会默认解释为 isolated。汇总按格式、布局、计时模式、任务数和片长分组。
+JSON 例程结果也使用 `schema_version=2`，必须包含布局、计时模式和每任务 persistent ID；旧 binary 缺少这些字段时明确拒绝，不会默认解释为 isolated。例程 JSON schema 仍为 2；runner metadata schema 为 3。汇总按格式、布局、计时模式、实际计时事件 schema、锁作用域、任务数和片长分组，不把不同锁模型混成一个中位数。
 
 ## 测量口径
 
@@ -77,13 +77,17 @@ fixture 的 v1/hybrid 准备流程沿用 loopback LSD/uTP socket，但 private t
 
 ## Checkpoint 细分事件
 
-启用细分时只解析 `rbittorrent::checkpoint_timing` target、schema 1 的以下 DEBUG 事件，未知事件/版本、缺字段、非法数值、`completed=false` 或 `success=false` 都拒绝作为干净样本。caller 和 storage 必须覆盖所有本次任务；每个事件都有 backend、task ID、完成与成功标志。
+启用细分时只解析 `rbittorrent::checkpoint_timing` target、schema 1 或 2 的以下 DEBUG 事件，未知事件/版本、缺字段、非法数值、`completed=false` 或 `success=false` 都拒绝作为干净样本。caller 和 storage 必须覆盖所有本次任务；每个事件都有 backend、task ID、完成与成功标志。
 
 | 事件 | 记录粒度 | 汇总字段 |
 | --- | --- | --- |
 | `checkpoint caller timing` | 每次 completed-write API 调用 | `elapsed_us`、`slot_wait_us`、`writer_wait_us`；v2 后两个值为 0 |
-| `checkpoint batch timing` | 每个实际 leader/全局锁持有周期 | `global_lock_wait_us`、`grouping_us`、`requests`、`groups`、`elapsed_us` |
+| `checkpoint batch timing` | 每个实际 leader/写锁持有周期 | `write_lock_wait_us`、`lock_resolve_us`（schema 2）、`lock_scope`（schema 2）、`grouping_us`、`requests`、`groups`、`elapsed_us` |
 | `checkpoint storage timing` | 每个真实存储组 | `read_decode_us`、`merge_us`、`encode_prepare_us`、`prepare_us`、`atomic_write_us`、原子写子阶段、`requests`、状态写次数及 `elapsed_us` |
+
+schema 1 的 batch 输入字段 `global_lock_wait_us` 在 runner 中归一化为 `checkpoint_batch_write_lock_wait_us`，并明确标记 `checkpoint_event_schema=1`、`checkpoint_lock_scope="global"`。旧日志没有路径锁解析计时，`checkpoint_batch_lock_resolve_us` 输出 `null`，不是零。
+
+schema 2 使用 `write_lock_wait_us`，并从 batch 的 `lock_scope` 记录真实作用域：`global` 表示进程级协调，`resource` 表示规范化后同一状态文件的资源锁。当前 v1/hybrid 仍为 global；Unix 上满足标准 v2 ID 的路径使用 resource，非 Unix 或兼容 ID 路径可能退回 global。`lock_resolve_us` 是 mkdir/open/metadata 等锁定位准备，独立于等待锁的时间，不能合并后仍称作 global wait。每个结果保留实际 schema/scope；同一 fixture 中混用版本或作用域会明确拒绝。off 模式二者与细分数值一同为 `null`。
 
 结果字段统一加 `checkpoint_caller_`、`checkpoint_batch_`、`checkpoint_storage_` 前缀，另记各类 `events` 次数。计时覆盖整个 fixture 中进入这些 completed-write API 的调用，包括经过该路径的 setup/shutdown；exact restore、save_data、remove 等未插桩 API 不在分母内，不能把它们解释为只有下载期间的计数或全部磁盘操作。
 

@@ -179,7 +179,7 @@ impl CheckpointAccess<'_> {
         // other callers. Cancelled requests then cannot resurrect removed tasks.
         let mut batch_timing = Timing::new(TimingKind::Batch, "v1", &file.id);
         let _write_guard = measure(
-            &mut batch_timing.global_lock_wait_us,
+            &mut batch_timing.write_lock_wait_us,
             TASK_STATE_WRITE_LOCK.lock(),
         )
         .await;

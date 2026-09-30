@@ -13168,6 +13168,10 @@ mod tests {
             .enable_persistence(temp_dir.path().join(".rbittorrent"))
             .await
             .unwrap();
+        let checkpoint_path = temp_dir
+            .path()
+            .join(".rbittorrent")
+            .join(format!("{}.v2.json", file_manager.file().id));
         let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(file_manager));
         let (first_stream, mut first_peer) = tokio::io::duplex(128);
         let (second_stream, mut second_peer) = tokio::io::duplex(128);
@@ -13193,7 +13197,9 @@ mod tests {
                 .unwrap();
         }
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;
+        let checkpoint_guard = lock_v2_task_state_writes_for_test(&checkpoint_path)
+            .await
+            .unwrap();
         let first_run = first.run_with_shared_v2_state(&shared, shutdown.clone(), 0);
         let second_run = second.run_with_shared_v2_state(&shared, shutdown, 1);
         let peers = async {
@@ -17016,6 +17022,10 @@ mod tests {
             .enable_persistence(temp_dir.path().join(".rbittorrent"))
             .await
             .unwrap();
+        let checkpoint_path = temp_dir
+            .path()
+            .join(".rbittorrent")
+            .join(format!("{}.v2.json", file_manager.file().id));
         let state = SharedV2DownloadState::new(file_manager);
         let mut completed = state.subscribe_completed_pieces();
         let shared = tokio::sync::Mutex::new(state);
@@ -17029,7 +17039,9 @@ mod tests {
             .unwrap()
             .apply_bitfield(&[0b1000_0000])
             .unwrap();
-        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;
+        let checkpoint_guard = lock_v2_task_state_writes_for_test(&checkpoint_path)
+            .await
+            .unwrap();
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
 
         let runner = session.run_with_shared_v2_state(&shared, shutdown, 0);

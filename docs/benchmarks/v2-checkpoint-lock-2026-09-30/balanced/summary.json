@@ -1,0 +1,1729 @@
+{
+  "design": "one warmup and four formal pairs per case, rotating cases; each case has two before-after and two after-before formal pairs; wrapper warmup overrides nested runner one-sample marker",
+  "provenance": {
+    "after": {
+      "fingerprint": {
+        "git_head": "9e3d4a3ff781748752dc8d9cd0fcaf854683e7ab",
+        "production_dirty": true,
+        "production_diff_sha256": "5a8b27b1d15d5fbafde9a872e3b2314f85bf9580de95b81f20f9558a2bdc5406",
+        "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+        "runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65",
+        "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e"
+      },
+      "metadata": {
+        "schema_version": 3,
+        "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+        "machine": "arm64",
+        "logical_cpus": 8,
+        "python": "3.14.7",
+        "git_head": "9e3d4a3ff781748752dc8d9cd0fcaf854683e7ab",
+        "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+        "runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65",
+        "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+        "production_dirty": true,
+        "production_diff_sha256": "5a8b27b1d15d5fbafde9a872e3b2314f85bf9580de95b81f20f9558a2bdc5406",
+        "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+        "build_profile_required": "release",
+        "rust_log": "info,rbittorrent::checkpoint_timing=debug",
+        "storage_layouts": [
+          "isolated"
+        ],
+        "checkpoint_timing": "on",
+        "checkpoint_event_schemas_supported": [
+          1,
+          2
+        ],
+        "checkpoint_lock_normalization": "schema 1 global_lock_wait_us -> write_lock_wait_us; scope=global; lock_resolve_us=null",
+        "checkpoint_timing_scope": "whole fixture completed checkpoint API calls; excludes exact APIs",
+        "tokio_worker_threads_override": null,
+        "mib_per_task": 32,
+        "warmups": 0,
+        "repetitions": 1,
+        "cpu_rss_scope": "whole fixture process including local seeds, setup, validation and cleanup",
+        "wait_scope": "session sums; overlap across sessions; not wall-time percentages",
+        "cache_policy": "fresh payload directory per invocation; no OS cache eviction",
+        "command": [
+          "/home/user/rbittorrent/tools/download-baseline/run.py",
+          "--binary",
+          "/tmp/rb-v2-lock-after-binary",
+          "--output",
+          "/tmp/rb-v2-lock-balanced-20260930/000-after-isolated-t1",
+          "--kinds",
+          "v2",
+          "--storage-layouts",
+          "isolated",
+          "--checkpoint-timing",
+          "on",
+          "--mib",
+          "32",
+          "--tasks",
+          "1",
+          "--piece-kib",
+          "256",
+          "--warmups",
+          "0",
+          "--repetitions",
+          "1"
+        ]
+      },
+      "diff": "diff --git a/src/file_manager.rs b/src/file_manager.rs\nindex 117773c..01a2e58 100644\n--- a/src/file_manager.rs\n+++ b/src/file_manager.rs\n@@ -1,6 +1,7 @@\n mod cache_store;\n mod checkpoint_codec;\n mod checkpoint_timing;\n+mod v2_checkpoint_lock;\n use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};\n mod payload_policy;\n use payload_policy::PayloadPolicy;\n@@ -26,7 +27,6 @@ use crate::metainfo::{Metainfo, MetainfoFile, MetainfoV2};\n use crate::peer::block::verify_piece_hash;\n use crate::tracker::response::PeerInfo;\n \n-static V2_TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());\n static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<\n     tokio::sync::Mutex<HashMap<PathBuf, String>>,\n > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));\n@@ -158,8 +158,11 @@ pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::MutexGuard\n }\n \n #[cfg(test)]\n-pub(crate) async fn lock_v2_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {\n-    V2_TASK_STATE_WRITE_LOCK.lock().await\n+pub(crate) async fn lock_v2_task_state_writes_for_test(\n+    path: &Path,\n+) -> Result<impl Send + use<>, Box<dyn std::error::Error>> {\n+    let serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;\n+    Ok((v2_checkpoint_lock::acquire(path).await?, serial))\n }\n \n #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n@@ -383,11 +386,7 @@ impl V2FileManager {\n         let Some(path) = &self.state_path else {\n             return Ok(());\n         };\n-        let _write_guard = V2_TASK_STATE_WRITE_LOCK.lock().await;\n-        let directory = path\n-            .parent()\n-            .ok_or(\"v2 resume state path has no parent directory\")?;\n-        tokio::fs::create_dir_all(directory).await?;\n+        let _write_guard = v2_checkpoint_lock::acquire(path).await?;\n         let state = V2ResumeState {\n             info_hash: self.file.info_hash,\n             total_size: self.file.total_size,\n@@ -408,19 +407,21 @@ impl V2FileManager {\n         let mut caller = Timing::new(TimingKind::Caller, \"v2\", &self.file.id);\n         let mut batch = Timing::new(TimingKind::Batch, \"v2\", &self.file.id);\n         batch.requests = 1;\n-        let _write_guard = measure(\n-            &mut batch.global_lock_wait_us,\n-            V2_TASK_STATE_WRITE_LOCK.lock(),\n-        )\n-        .await;\n+        let write_guard = match v2_checkpoint_lock::acquire(path).await {\n+            Ok(guard) => guard,\n+            Err(error) => {\n+                batch.finish(false);\n+                caller.finish(false);\n+                return Err(error.into());\n+            }\n+        };\n+        batch.write_lock_wait_us = write_guard.wait_us;\n+        batch.lock_resolve_us = write_guard.resolve_us;\n+        batch.lock_scope = write_guard.scope;\n         batch.groups = 1;\n         let mut timing = Timing::new(TimingKind::Storage, \"v2\", &self.file.id);\n         timing.requests = 1;\n         let result = async {\n-            let directory = path\n-                .parent()\n-                .ok_or(\"v2 resume state path has no parent directory\")?;\n-            measure(&mut timing.prepare_us, tokio::fs::create_dir_all(directory)).await?;\n             let merge_clock = Clock::start();\n             let mut state = V2ResumeState {\n                 info_hash: self.file.info_hash,\n@@ -5814,6 +5815,196 @@ mod tests {\n         assert_eq!(persisted.uploaded, 6);\n     }\n \n+    #[cfg(unix)]\n+    #[tokio::test]\n+    async fn v2_resource_lock_exact_and_completed_share_identity_without_blocking_other_files() {\n+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;\n+        let directory = tempfile::tempdir().unwrap();\n+        let state = directory.path().join(\"new-state\");\n+        let mut manager = V2FileManager::new(\n+            V2FileItem::new(\n+                single_v2_metainfo(&[\"data.bin\"], b\"hello\"),\n+                [0x81; 32],\n+                directory.path().to_path_buf(),\n+            )\n+            .unwrap(),\n+        );\n+        manager.enable_persistence(&state).await.unwrap();\n+        assert!(\n+            !state.exists(),\n+            \"enable_persistence must retain its read-only setup behavior\"\n+        );\n+        manager.finished_pieces[0] = true;\n+        manager.verified_pieces[0] = true;\n+        manager.left = 0;\n+        let snapshot = manager.checkpoint_copy();\n+        let held = v2_checkpoint_lock::acquire(manager.state_path.as_ref().unwrap())\n+            .await\n+            .unwrap();\n+        let mut exact = Box::pin(manager.persist_state_exact());\n+        let mut completed = Box::pin(snapshot.persist_completed_state());\n+        tokio::time::timeout(std::time::Duration::from_secs(2), async {\n+            tokio::select! {\n+                result = &mut exact => panic!(\"exact escaped resource lock: {result:?}\"),\n+                result = &mut completed => panic!(\"completed escaped resource lock: {result:?}\"),\n+                () = async {\n+                    while held.other_resource_owners() < 2 { tokio::task::yield_now().await; }\n+                } => (),\n+            }\n+        })\n+        .await\n+        .expect(\"both APIs must reach the same resource queue\");\n+        let mut other = V2FileManager::new(\n+            V2FileItem::new(\n+                single_v2_metainfo(&[\"other.bin\"], b\"world\"),\n+                [0x82; 32],\n+                directory.path().to_path_buf(),\n+            )\n+            .unwrap(),\n+        );\n+        other.enable_persistence(&state).await.unwrap();\n+        tokio::time::timeout(\n+            std::time::Duration::from_secs(2),\n+            other.persist_completed_state(),\n+        )\n+        .await\n+        .expect(\"an independent checkpoint must not wait for this resource\")\n+        .unwrap();\n+        assert!(other.state_path.as_ref().unwrap().exists());\n+        assert!(!manager.state_path.as_ref().unwrap().exists());\n+        // Cancel only the queued exact save; the surviving completion can commit.\n+        drop(exact);\n+        drop(held);\n+        completed.await.unwrap();\n+        let persisted: V2ResumeState = serde_json::from_slice(\n+            &tokio::fs::read(manager.state_path.as_ref().unwrap())\n+                .await\n+                .unwrap(),\n+        )\n+        .unwrap();\n+        assert_eq!(persisted.verified_pieces, vec![true]);\n+        // Exact recovery still clears stale completion, rather than union merging it.\n+        manager.finished_pieces[0] = false;\n+        manager.verified_pieces[0] = false;\n+        manager.persist_state_exact().await.unwrap();\n+        let persisted: V2ResumeState = serde_json::from_slice(\n+            &tokio::fs::read(manager.state_path.as_ref().unwrap())\n+                .await\n+                .unwrap(),\n+        )\n+        .unwrap();\n+        assert_eq!(persisted.verified_pieces, vec![false]);\n+    }\n+\n+    #[tokio::test]\n+    async fn v2_resource_lock_preserves_custom_ids_and_recovers_from_resolution_and_write_errors() {\n+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;\n+        use tracing::instrument::WithSubscriber;\n+        let directory = tempfile::tempdir().unwrap();\n+        let state = directory.path().join(\"blocked-state\");\n+        let mut file = V2FileItem::new(\n+            single_v2_metainfo(&[\"data.bin\"], b\"hello\"),\n+            [0x83; 32],\n+            directory.path().to_path_buf(),\n+        )\n+        .unwrap();\n+        file.id = \"Custom-\u4efb\u610f-ID\".to_owned();\n+        let mut manager = V2FileManager::new(file);\n+        manager.enable_persistence(&state).await.unwrap();\n+        tokio::fs::write(&state, b\"not a directory\").await.unwrap();\n+        let (subscriber, events) = checkpoint_timing::capture::subscriber();\n+        assert!(\n+            manager\n+                .persist_completed_state()\n+                .with_subscriber(subscriber)\n+                .await\n+                .is_err()\n+        );\n+        {\n+            let rows = events.lock().unwrap();\n+            assert_eq!(rows.len(), 2);\n+            assert!(\n+                rows.iter()\n+                    .all(|row| row[\"completed\"] == \"true\" && row[\"success\"] == \"false\")\n+            );\n+        }\n+        tokio::fs::remove_file(&state).await.unwrap();\n+        // Force an existing checkpoint read failure, then prove the guard is released.\n+        tokio::fs::create_dir_all(manager.state_path.as_ref().unwrap())\n+            .await\n+            .unwrap();\n+        assert!(manager.persist_completed_state().await.is_err());\n+        tokio::fs::remove_dir(manager.state_path.as_ref().unwrap())\n+            .await\n+            .unwrap();\n+        manager.persist_completed_state().await.unwrap();\n+        assert!(state.join(\"Custom-\u4efb\u610f-ID.v2.json\").exists());\n+        let persisted: V2ResumeState = serde_json::from_slice(\n+            &tokio::fs::read(manager.state_path.as_ref().unwrap())\n+                .await\n+                .unwrap(),\n+        )\n+        .unwrap();\n+        assert_eq!(persisted.info_hash, [0x83; 32]);\n+    }\n+\n+    #[cfg(unix)]\n+    #[tokio::test]\n+    async fn v2_resource_lock_preserves_write_only_directory_checkpoint_access() {\n+        use std::os::unix::fs::PermissionsExt;\n+        let _serial = v2_checkpoint_lock::TEST_SERIAL.lock().await;\n+        let directory = tempfile::tempdir().unwrap();\n+        let state = directory.path().join(\"state\");\n+        let mut manager = V2FileManager::new(\n+            V2FileItem::new(\n+                single_v2_metainfo(&[\"data.bin\"], b\"hello\"),\n+                [0x84; 32],\n+                directory.path().to_path_buf(),\n+            )\n+            .unwrap(),\n+        );\n+        manager.enable_persistence(&state).await.unwrap();\n+        manager.persist_state_exact().await.unwrap();\n+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o300)).unwrap();\n+        // Restore permissions even if an assertion unwinds, so TempDir can clean up.\n+        struct RestorePermissions(std::path::PathBuf);\n+        impl Drop for RestorePermissions {\n+            fn drop(&mut self) {\n+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));\n+            }\n+        }\n+        let restore = RestorePermissions(state.clone());\n+        let read_denied = std::fs::File::open(&state)\n+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);\n+        let held = v2_checkpoint_lock::acquire(manager.state_path.as_ref().unwrap())\n+            .await\n+            .unwrap();\n+        // Root/privileged test environments may still open the directory.\n+        assert_eq!(held.scope, if read_denied { \"global\" } else { \"resource\" });\n+        drop(held);\n+        manager.finished_pieces[0] = true;\n+        manager.verified_pieces[0] = true;\n+        manager.persist_completed_state().await.unwrap();\n+        let persisted: V2ResumeState = serde_json::from_slice(\n+            &tokio::fs::read(manager.state_path.as_ref().unwrap())\n+                .await\n+                .unwrap(),\n+        )\n+        .unwrap();\n+        assert_eq!(persisted.verified_pieces, vec![true]);\n+        manager.finished_pieces[0] = false;\n+        manager.verified_pieces[0] = false;\n+        manager.persist_state_exact().await.unwrap();\n+        let persisted: V2ResumeState = serde_json::from_slice(\n+            &tokio::fs::read(manager.state_path.as_ref().unwrap())\n+                .await\n+                .unwrap(),\n+        )\n+        .unwrap();\n+        assert_eq!(persisted.verified_pieces, vec![false]);\n+        drop(restore);\n+    }\n+\n     #[tokio::test]\n     async fn v2_resume_state_rejects_a_different_full_info_hash() {\n         let temp_dir = tempfile::tempdir().unwrap();\ndiff --git a/src/file_manager/checkpoint_store.rs b/src/file_manager/checkpoint_store.rs\nindex 696d7f2..fc0f0cb 100644\n--- a/src/file_manager/checkpoint_store.rs\n+++ b/src/file_manager/checkpoint_store.rs\n@@ -179,7 +179,7 @@ impl CheckpointAccess<'_> {\n         // other callers. Cancelled requests then cannot resurrect removed tasks.\n         let mut batch_timing = Timing::new(TimingKind::Batch, \"v1\", &file.id);\n         let _write_guard = measure(\n-            &mut batch_timing.global_lock_wait_us,\n+            &mut batch_timing.write_lock_wait_us,\n             TASK_STATE_WRITE_LOCK.lock(),\n         )\n         .await;\ndiff --git a/src/file_manager/checkpoint_timing.rs b/src/file_manager/checkpoint_timing.rs\nindex f1c5ee9..d21dace 100644\n--- a/src/file_manager/checkpoint_timing.rs\n+++ b/src/file_manager/checkpoint_timing.rs\n@@ -50,7 +50,9 @@ pub(super) struct Timing<'a> {\n     success: bool,\n     pub(super) slot_wait_us: u64,\n     pub(super) writer_wait_us: u64,\n-    pub(super) global_lock_wait_us: u64,\n+    pub(super) write_lock_wait_us: u64,\n+    pub(super) lock_resolve_us: u64,\n+    pub(super) lock_scope: &'static str,\n     pub(super) grouping_us: u64,\n     pub(super) requests: usize,\n     pub(super) groups: usize,\n@@ -71,7 +73,9 @@ impl<'a> Timing<'a> {\n             success: false,\n             slot_wait_us: 0,\n             writer_wait_us: 0,\n-            global_lock_wait_us: 0,\n+            write_lock_wait_us: 0,\n+            lock_resolve_us: 0,\n+            lock_scope: \"global\",\n             grouping_us: 0,\n             requests: 0,\n             groups: 0,\n@@ -95,18 +99,19 @@ impl Drop for Timing<'_> {\n         let elapsed_us = self.clock.elapsed_us();\n         match self.kind {\n             Kind::Caller => tracing::debug!(target: \"rbittorrent::checkpoint_timing\",\n-                schema = 1, backend = self.backend, task_id = self.task_id,\n+                schema = 2, backend = self.backend, task_id = self.task_id,\n                 completed = self.completed, success = self.success, elapsed_us,\n                 slot_wait_us = self.slot_wait_us, writer_wait_us = self.writer_wait_us,\n                 \"checkpoint caller timing\"),\n             Kind::Batch => tracing::debug!(target: \"rbittorrent::checkpoint_timing\",\n-                schema = 1, backend = self.backend, task_id = self.task_id,\n+                schema = 2, backend = self.backend, task_id = self.task_id,\n                 completed = self.completed, success = self.success, elapsed_us,\n-                global_lock_wait_us = self.global_lock_wait_us, grouping_us = self.grouping_us,\n+                write_lock_wait_us = self.write_lock_wait_us, lock_resolve_us = self.lock_resolve_us,\n+                lock_scope = self.lock_scope, grouping_us = self.grouping_us,\n                 requests = self.requests, groups = self.groups,\n                 \"checkpoint batch timing\"),\n             Kind::Storage => tracing::debug!(target: \"rbittorrent::checkpoint_timing\",\n-                schema = 1, backend = self.backend, task_id = self.task_id,\n+                schema = 2, backend = self.backend, task_id = self.task_id,\n                 completed = self.completed, success = self.success, elapsed_us,\n                 requests = self.requests, read_decode_us = self.read_decode_us,\n                 merge_us = self.merge_us, encode_prepare_us = self.encode_prepare_us,\n@@ -124,7 +129,7 @@ impl Drop for Timing<'_> {\n pub(super) mod capture {\n     use std::{\n         collections::HashMap,\n-        sync::{Arc, Mutex},\n+        sync::{Arc, LazyLock, Mutex},\n     };\n     use tracing::{\n         Event, Subscriber,\n@@ -159,7 +164,15 @@ pub(super) mod capture {\n             self.0.lock().unwrap().push(fields.0);\n         }\n     }\n+    // tracing-core's single-dispatch fast path initializes callsite interest\n+    // using the registering thread's default dispatcher. Parallel tests without\n+    // a scoped subscriber can otherwise cache `never` for our shared callsites.\n+    // Keep a silent second dispatch alive so registration consults the registry.\n+    static SILENT_DISPATCH: LazyLock<tracing::Dispatch> =\n+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));\n+\n     pub(crate) fn subscriber() -> (tracing::Dispatch, Events) {\n+        LazyLock::force(&SILENT_DISPATCH);\n         let events = Events::default();\n         (\n             tracing::Dispatch::new(\n@@ -168,4 +181,22 @@ pub(super) mod capture {\n             events,\n         )\n     }\n+\n+    #[test]\n+    fn checkpoint_timing_capture_registers_callsites_without_a_thread_subscriber() {\n+        fn emit() {\n+            tracing::debug!(target: \"rbittorrent::checkpoint_timing\",\n+                \"capture callsite initialized outside subscriber\");\n+        }\n+        let (subscriber, events) = subscriber();\n+        // This unique callsite first runs on a thread without our dispatcher.\n+        std::thread::spawn(emit).join().unwrap();\n+        tracing::dispatcher::with_default(&subscriber, emit);\n+        let rows = events.lock().unwrap();\n+        assert_eq!(rows.len(), 1);\n+        assert_eq!(\n+            rows[0][\"message\"],\n+            \"capture callsite initialized outside subscriber\"\n+        );\n+    }\n }\ndiff --git a/src/peer/session.rs b/src/peer/session.rs\nindex 8865d97..d68057e 100644\n--- a/src/peer/session.rs\n+++ b/src/peer/session.rs\n@@ -13168,6 +13168,10 @@ mod tests {\n             .enable_persistence(temp_dir.path().join(\".rbittorrent\"))\n             .await\n             .unwrap();\n+        let checkpoint_path = temp_dir\n+            .path()\n+            .join(\".rbittorrent\")\n+            .join(format!(\"{}.v2.json\", file_manager.file().id));\n         let shared = tokio::sync::Mutex::new(SharedV2DownloadState::new(file_manager));\n         let (first_stream, mut first_peer) = tokio::io::duplex(128);\n         let (second_stream, mut second_peer) = tokio::io::duplex(128);\n@@ -13193,7 +13197,9 @@ mod tests {\n                 .unwrap();\n         }\n         let (_stop, shutdown) = tokio::sync::watch::channel(false);\n-        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;\n+        let checkpoint_guard = lock_v2_task_state_writes_for_test(&checkpoint_path)\n+            .await\n+            .unwrap();\n         let first_run = first.run_with_shared_v2_state(&shared, shutdown.clone(), 0);\n         let second_run = second.run_with_shared_v2_state(&shared, shutdown, 1);\n         let peers = async {\n@@ -17016,6 +17022,10 @@ mod tests {\n             .enable_persistence(temp_dir.path().join(\".rbittorrent\"))\n             .await\n             .unwrap();\n+        let checkpoint_path = temp_dir\n+            .path()\n+            .join(\".rbittorrent\")\n+            .join(format!(\"{}.v2.json\", file_manager.file().id));\n         let state = SharedV2DownloadState::new(file_manager);\n         let mut completed = state.subscribe_completed_pieces();\n         let shared = tokio::sync::Mutex::new(state);\n@@ -17029,7 +17039,9 @@ mod tests {\n             .unwrap()\n             .apply_bitfield(&[0b1000_0000])\n             .unwrap();\n-        let checkpoint_guard = lock_v2_task_state_writes_for_test().await;\n+        let checkpoint_guard = lock_v2_task_state_writes_for_test(&checkpoint_path)\n+            .await\n+            .unwrap();\n         let (_stop, shutdown) = tokio::sync::watch::channel(false);\n \n         let runner = session.run_with_shared_v2_state(&shared, shutdown, 0);\ndiff --git a/src/task_manager.rs b/src/task_manager.rs\nindex 68ef5b6..8574f97 100644\n--- a/src/task_manager.rs\n+++ b/src/task_manager.rs\n@@ -6027,6 +6027,108 @@ mod tests {\n         assert_eq!(state[\"uploaded\"], 3);\n     }\n \n+    #[tokio::test]\n+    async fn cancelled_v2_stop_cannot_remove_before_resource_checkpoint_finishes() {\n+        let manager = TorrentTaskManager::new();\n+        let directory = tempdir().unwrap();\n+        let mut file_manager = v2_file_manager(directory.path().to_path_buf());\n+        let id = file_manager.file().id.clone();\n+        let state_directory = directory.path().join(\"state\");\n+        file_manager\n+            .enable_persistence(&state_directory)\n+            .await\n+            .unwrap();\n+        file_manager.persist_state().await.unwrap();\n+        let state_path = state_directory.join(format!(\"{id}.v2.json\"));\n+        let checkpoint_guard = crate::file_manager::lock_v2_task_state_writes_for_test(&state_path)\n+            .await\n+            .unwrap();\n+        let (updated, state_updated) = tokio::sync::oneshot::channel();\n+        let (cancelled, cancellation_observed) = tokio::sync::oneshot::channel();\n+        manager\n+            .start_v2(\n+                id.clone(),\n+                file_manager,\n+                move |shared, shutdown| async move {\n+                    {\n+                        let mut state = shared.lock().await;\n+                        state.file_manager.downloaded = 1;\n+                        state.file_manager.uploaded = 3;\n+                        state.file_manager.left = 0;\n+                        state.file_manager.finished_pieces = vec![true];\n+                        state.file_manager.verified_pieces = vec![true];\n+                    }\n+                    updated.send(()).unwrap();\n+                    let mut shutdown = shutdown.subscribe();\n+                    shutdown\n+                        .wait_for(|stop| *stop)\n+                        .await\n+                        .map_err(|error| error.to_string())?;\n+                    cancelled.send(()).unwrap();\n+                    Ok(())\n+                },\n+            )\n+            .await\n+            .unwrap();\n+        state_updated.await.unwrap();\n+        let mut caller = Box::pin(manager.stop(&id));\n+        assert!(futures_util::poll!(&mut caller).is_pending());\n+        drop(caller);\n+        tokio::time::timeout(std::time::Duration::from_secs(1), cancellation_observed)\n+            .await\n+            .expect(\"accepted Stop must notify the runner after its caller is cancelled\")\n+            .unwrap();\n+        // Give the owned checkpoint worker a turn. Its lifecycle must stay\n+        // pending behind the held state-file lock, with no shared-state guard.\n+        tokio::task::yield_now().await;\n+        let checkpoint = {\n+            let entries = manager.tasks.lock().await;\n+            assert_eq!(entries[&id].status, TorrentTaskStatus::Stopping);\n+            entries[&id].stop_checkpoint.clone().unwrap()\n+        };\n+        assert!(checkpoint.borrow().is_none());\n+        let shared = manager.v2_shared_state(&id).await.unwrap();\n+        assert!(shared.try_lock().is_ok());\n+        let mut terminal = Box::pin(manager.wait_for_terminal(&id));\n+        assert!(futures_util::poll!(&mut terminal).is_pending());\n+        assert_eq!(\n+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.remove(&id))\n+                .await\n+                .expect(\"Remove must reject the stopping task without waiting for disk\")\n+                .unwrap_err(),\n+            TorrentTaskRemoveError::Active\n+        );\n+        let old: serde_json::Value =\n+            serde_json::from_slice(&tokio::fs::read(&state_path).await.unwrap()).unwrap();\n+        assert_eq!(old[\"downloaded\"], 0);\n+        assert_eq!(old[\"verified_pieces\"], serde_json::json!([false]));\n+\n+        drop(checkpoint_guard);\n+        TorrentTaskManager::wait_for_stop_checkpoint(checkpoint)\n+            .await\n+            .unwrap();\n+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut terminal)\n+            .await\n+            .expect(\"terminal state must follow completed checkpoint persistence\");\n+        drop(terminal);\n+        let saved: serde_json::Value =\n+            serde_json::from_slice(&tokio::fs::read(&state_path).await.unwrap()).unwrap();\n+        assert_eq!(saved[\"downloaded\"], 1);\n+        assert_eq!(saved[\"uploaded\"], 3);\n+        assert_eq!(saved[\"verified_pieces\"], serde_json::json!([true]));\n+        assert_eq!(saved[\"finished_pieces\"], serde_json::json!([true]));\n+        manager.remove(&id).await.unwrap();\n+        assert!(manager.get(&id).await.is_none());\n+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());\n+        manager.wait_for_all_terminal().await;\n+        // Manager Remove does not delete checkpoint files. Simulate the storage\n+        // owner's later explicit deletion only after the lifecycle was drained.\n+        tokio::fs::remove_file(&state_path).await.unwrap();\n+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());\n+        manager.wait_for_all_terminal().await;\n+        assert!(!tokio::fs::try_exists(&state_path).await.unwrap());\n+    }\n+\n     #[tokio::test]\n     async fn manager_rejects_a_mismatched_v2_start_id() {\n         let manager = TorrentTaskManager::new();\ndiff --git a/src/file_manager/v2_checkpoint_lock.rs b/src/file_manager/v2_checkpoint_lock.rs\nnew file mode 100644\nindex 0000000..3c8bdb5\n--- /dev/null\n+++ b/src/file_manager/v2_checkpoint_lock.rs\n@@ -0,0 +1,361 @@\n+//! Operation-scoped v2 checkpoint locks. Atomic replacement changes the leaf inode,\n+//! so Unix keys use a pinned parent directory identity and a generated basename.\n+//! Public non-generated IDs and non-Unix platforms retain a conservative global\n+//! gate. This does not replace task lifecycle admission or protect against external\n+//! directory replacement while an operation is in flight.\n+use super::Clock;\n+use std::{io, path::Path};\n+use tokio::sync::{RwLock, RwLockWriteGuard};\n+\n+static GATE: RwLock<()> = RwLock::const_new(());\n+\n+// Only tests that deliberately hold a checkpoint guard across another acquire,\n+// or queue the fallback writer, participate. Production never takes this lock.\n+#[cfg(test)]\n+pub(super) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());\n+\n+#[cfg(unix)]\n+use std::{\n+    collections::HashMap,\n+    os::unix::fs::MetadataExt,\n+    sync::{Arc, LazyLock, Mutex, Weak},\n+};\n+#[cfg(unix)]\n+use tokio::sync::{OwnedMutexGuard, RwLockReadGuard};\n+\n+#[cfg(unix)]\n+#[derive(Clone, Debug, Eq, Hash, PartialEq)]\n+struct Key {\n+    device: u64,\n+    directory: u64,\n+    basename: [u8; 64],\n+}\n+#[cfg(unix)]\n+struct Resource {\n+    lock: Arc<tokio::sync::Mutex<()>>,\n+    // Pin the directory, not the replaceable state file, through wait and write.\n+    _parent: tokio::fs::File,\n+}\n+#[cfg(unix)]\n+static RESOURCES: LazyLock<Mutex<HashMap<Key, Weak<Resource>>>> =\n+    LazyLock::new(|| Mutex::new(HashMap::new()));\n+\n+#[cfg(unix)]\n+fn generated_basename(path: &Path) -> Option<[u8; 64]> {\n+    let name = path.file_name()?.to_str()?.strip_suffix(\".v2.json\")?;\n+    if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {\n+        return None;\n+    }\n+    let mut basename = [0; 64];\n+    for (out, byte) in basename.iter_mut().zip(name.bytes()) {\n+        *out = byte.to_ascii_lowercase();\n+    }\n+    Some(basename)\n+}\n+\n+// Order is gate -> parent lookup -> short registry lookup -> resource lock.\n+// No operation holding a resource ever upgrades the gate to a writer.\n+enum Pending {\n+    #[cfg(unix)]\n+    Resource {\n+        resource: Arc<Resource>,\n+        gate: RwLockReadGuard<'static, ()>,\n+    },\n+    Global {\n+        gate: RwLockWriteGuard<'static, ()>,\n+    },\n+}\n+struct Request {\n+    pending: Pending,\n+    wait_us: u64,\n+    resolve_us: u64,\n+}\n+\n+enum Held {\n+    #[cfg(unix)]\n+    Resource {\n+        // Release the lock before its directory pin, and the gate last.\n+        _lock: OwnedMutexGuard<()>,\n+        _resource: Arc<Resource>,\n+        _gate: RwLockReadGuard<'static, ()>,\n+    },\n+    Global {\n+        _gate: RwLockWriteGuard<'static, ()>,\n+    },\n+}\n+pub(super) struct Guard {\n+    pub(super) wait_us: u64,\n+    pub(super) resolve_us: u64,\n+    pub(super) scope: &'static str,\n+    _held: Held,\n+}\n+\n+impl Request {\n+    async fn prepare(path: &Path) -> io::Result<Self> {\n+        let directory = path\n+            .parent()\n+            .ok_or_else(|| io::Error::other(\"v2 resume state path has no parent directory\"))?;\n+        let directory = if directory.as_os_str().is_empty() {\n+            Path::new(\".\")\n+        } else {\n+            directory\n+        };\n+        #[cfg(unix)]\n+        if let Some(basename) = generated_basename(path) {\n+            let wait = Clock::start();\n+            let gate = GATE.read().await;\n+            let wait_us = wait.elapsed_us();\n+            let resolve = Clock::start();\n+            // Creation stays in persistence, never enable_persistence. It must\n+            // precede parent identity lookup for a previously absent directory.\n+            tokio::fs::create_dir_all(directory).await?;\n+            let parent = match tokio::fs::File::open(directory).await {\n+                Ok(parent) => parent,\n+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {\n+                    // A writable/searchable directory need not be readable. The\n+                    // old writer supported it: retain that behavior under the\n+                    // conservative gate when its identity cannot be pinned.\n+                    // Release the reader first; never upgrade the fair gate.\n+                    drop(gate);\n+                    return Self::prepare_global(directory, wait_us, resolve.elapsed_us()).await;\n+                }\n+                Err(error) => return Err(error),\n+            };\n+            let metadata = parent.metadata().await?;\n+            let key = Key {\n+                device: metadata.dev(),\n+                directory: metadata.ino(),\n+                basename,\n+            };\n+            let resource = {\n+                let mut registry = RESOURCES.lock().unwrap_or_else(|error| error.into_inner());\n+                registry.retain(|_, resource| resource.strong_count() != 0);\n+                match registry.get(&key).and_then(Weak::upgrade) {\n+                    Some(resource) => resource,\n+                    None => {\n+                        let resource = Arc::new(Resource {\n+                            lock: Arc::new(tokio::sync::Mutex::new(())),\n+                            _parent: parent,\n+                        });\n+                        registry.insert(key, Arc::downgrade(&resource));\n+                        resource\n+                    }\n+                }\n+            };\n+            return Ok(Self {\n+                pending: Pending::Resource { resource, gate },\n+                wait_us,\n+                resolve_us: resolve.elapsed_us(),\n+            });\n+        }\n+        Self::prepare_global(directory, 0, 0).await\n+    }\n+\n+    async fn prepare_global(\n+        directory: &Path,\n+        prior_wait_us: u64,\n+        prior_resolve_us: u64,\n+    ) -> io::Result<Self> {\n+        let wait = Clock::start();\n+        let gate = GATE.write().await;\n+        let wait_us = wait.elapsed_us();\n+        let resolve = Clock::start();\n+        tokio::fs::create_dir_all(directory).await?;\n+        Ok(Self {\n+            pending: Pending::Global { gate },\n+            wait_us: prior_wait_us.saturating_add(wait_us),\n+            resolve_us: prior_resolve_us.saturating_add(resolve.elapsed_us()),\n+        })\n+    }\n+\n+    async fn lock(self) -> Guard {\n+        match self.pending {\n+            #[cfg(unix)]\n+            Pending::Resource { resource, gate } => {\n+                let wait = Clock::start();\n+                let lock = Arc::clone(&resource.lock).lock_owned().await;\n+                Guard {\n+                    wait_us: self.wait_us.saturating_add(wait.elapsed_us()),\n+                    resolve_us: self.resolve_us,\n+                    scope: \"resource\",\n+                    _held: Held::Resource {\n+                        _lock: lock,\n+                        _resource: resource,\n+                        _gate: gate,\n+                    },\n+                }\n+            }\n+            Pending::Global { gate } => Guard {\n+                wait_us: self.wait_us,\n+                resolve_us: self.resolve_us,\n+                scope: \"global\",\n+                _held: Held::Global { _gate: gate },\n+            },\n+        }\n+    }\n+}\n+\n+pub(super) async fn acquire(path: &Path) -> io::Result<Guard> {\n+    Ok(Request::prepare(path).await?.lock().await)\n+}\n+\n+#[cfg(all(test, unix))]\n+impl Guard {\n+    pub(super) fn other_resource_owners(&self) -> usize {\n+        match &self._held {\n+            Held::Resource {\n+                _resource: resource,\n+                ..\n+            } => Arc::strong_count(resource).saturating_sub(1),\n+            Held::Global { .. } => 0,\n+        }\n+    }\n+}\n+\n+#[cfg(all(test, unix))]\n+mod tests {\n+    use super::*;\n+    use futures_util::poll;\n+\n+    fn filename(value: u8) -> String {\n+        format!(\"{}.v2.json\", hex::encode([value; 32]))\n+    }\n+    fn resource(request: &Request) -> &Arc<Resource> {\n+        match &request.pending {\n+            Pending::Resource { resource, .. } => resource,\n+            Pending::Global { .. } => panic!(\"expected a generated resource name\"),\n+        }\n+    }\n+\n+    #[tokio::test]\n+    async fn v2_resource_lock_serializes_aliases_across_atomic_leaf_replacement() {\n+        let _serial = TEST_SERIAL.lock().await;\n+        let cwd = std::env::current_dir().unwrap();\n+        let directory = tempfile::tempdir_in(&cwd).unwrap();\n+        let parent = directory.path().join(\"MiXeD\");\n+        let path = parent.join(filename(0xab));\n+        assert!(!parent.exists());\n+        let first = Request::prepare(&path).await.unwrap();\n+        let owner = Arc::clone(resource(&first));\n+        let held = first.lock().await;\n+        assert!(parent.is_dir());\n+        let alias = directory.path().join(\"alias\");\n+        std::os::unix::fs::symlink(&parent, &alias).unwrap();\n+        let relative = path.strip_prefix(&cwd).unwrap().to_path_buf();\n+        let mut aliases = vec![\n+            relative,\n+            alias.join(filename(0xab)),\n+            parent.join(format!(\n+                \"{}.v2.json\",\n+                hex::encode([0xab; 32]).to_uppercase()\n+            )),\n+        ];\n+        let case_parent = directory.path().join(\"mixed\");\n+        if case_parent.exists() {\n+            aliases.push(case_parent.join(filename(0xab)));\n+        }\n+        for alias in aliases {\n+            let same = Request::prepare(&alias).await.unwrap();\n+            assert!(Arc::ptr_eq(&owner, resource(&same)));\n+            let mut waiting = Box::pin(same.lock());\n+            assert!(poll!(&mut waiting).is_pending());\n+            drop(waiting);\n+        }\n+        tokio::fs::write(&path, b\"old\").await.unwrap();\n+        let replacement = parent.join(\"replacement\");\n+        tokio::fs::write(&replacement, b\"new\").await.unwrap();\n+        tokio::fs::rename(replacement, &path).await.unwrap();\n+        let same = Request::prepare(&path).await.unwrap();\n+        assert!(Arc::ptr_eq(&owner, resource(&same)));\n+        let mut waiting = Box::pin(same.lock());\n+        assert!(poll!(&mut waiting).is_pending());\n+        drop(held);\n+        drop(waiting.await);\n+    }\n+\n+    #[tokio::test]\n+    async fn v2_resource_lock_separates_files_and_pins_replaced_parent_identity() {\n+        let _serial = TEST_SERIAL.lock().await;\n+        let directory = tempfile::tempdir().unwrap();\n+        let parent = directory.path().join(\"state\");\n+        let first = Request::prepare(&parent.join(filename(1))).await.unwrap();\n+        let owner = Arc::clone(resource(&first));\n+        let held = first.lock().await;\n+        let other = Request::prepare(&parent.join(filename(2))).await.unwrap();\n+        assert!(!Arc::ptr_eq(&owner, resource(&other)));\n+        let mut other = Box::pin(other.lock());\n+        assert!(poll!(&mut other).is_ready());\n+        // Retaining the old directory handle prevents inode reuse. Recreating a\n+        // path denotes a different parent; external replacement is not fenced.\n+        tokio::fs::rename(&parent, directory.path().join(\"old-state\"))\n+            .await\n+            .unwrap();\n+        let replacement = Request::prepare(&parent.join(filename(1))).await.unwrap();\n+        assert!(!Arc::ptr_eq(&owner, resource(&replacement)));\n+        assert_ne!(\n+            owner._parent.metadata().await.unwrap().ino(),\n+            resource(&replacement)\n+                ._parent\n+                .metadata()\n+                .await\n+                .unwrap()\n+                .ino()\n+        );\n+        drop(replacement.lock().await);\n+        drop(held);\n+    }\n+\n+    #[tokio::test]\n+    async fn v2_resource_lock_fallback_conflicts_with_generated_names_and_cancels_cleanly() {\n+        let _serial = TEST_SERIAL.lock().await;\n+        let directory = tempfile::tempdir().unwrap();\n+        let generated = directory.path().join(filename(3));\n+        let arbitrary = directory.path().join(\"Custom-\u4efb\u610f-ID.v2.json\");\n+        assert!(generated_basename(&arbitrary).is_none());\n+        let normal = acquire(&generated).await.unwrap();\n+        let mut fallback = Box::pin(acquire(&arbitrary));\n+        assert!(poll!(&mut fallback).is_pending());\n+        // Dropping the queued global writer must not strand the gate.\n+        drop(fallback);\n+        drop(normal);\n+        let fallback = acquire(&arbitrary).await.unwrap();\n+        assert_eq!(fallback.scope, \"global\");\n+        let mut normal = Box::pin(acquire(&generated));\n+        assert!(poll!(&mut normal).is_pending());\n+        drop(normal);\n+        drop(fallback);\n+        assert_eq!(acquire(&generated).await.unwrap().scope, \"resource\");\n+    }\n+\n+    #[tokio::test]\n+    async fn v2_resource_lock_reclaims_expired_registry_entries() {\n+        let _serial = TEST_SERIAL.lock().await;\n+        let directory = tempfile::tempdir().unwrap();\n+        let metadata = tokio::fs::metadata(directory.path()).await.unwrap();\n+        for value in 0..32 {\n+            drop(\n+                acquire(&directory.path().join(filename(value)))\n+                    .await\n+                    .unwrap(),\n+            );\n+        }\n+        // Each lookup sweeps dead weak entries. Only the last expired entry can\n+        // remain for this otherwise idle parent; history does not grow the map.\n+        let count = RESOURCES\n+            .lock()\n+            .unwrap()\n+            .keys()\n+            .filter(|key| key.device == metadata.dev() && key.directory == metadata.ino())\n+            .count();\n+        assert!(count <= 1);\n+        let elsewhere = tempfile::tempdir().unwrap();\n+        let _other = acquire(&elsewhere.path().join(filename(1))).await.unwrap();\n+        assert!(\n+            !RESOURCES\n+                .lock()\n+                .unwrap()\n+                .keys()\n+                .any(|key| key.device == metadata.dev() && key.directory == metadata.ino())\n+        );\n+    }\n+}\n"
+    },
+    "before": {
+      "fingerprint": {
+        "git_head": "9e3d4a3ff781748752dc8d9cd0fcaf854683e7ab",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "binary_sha256": "4f2419cddb16a9a6d8434d79d29070cfb55e31b67e0b40c65cbad2f35d8ff6c6",
+        "runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65",
+        "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e"
+      },
+      "metadata": {
+        "schema_version": 3,
+        "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+        "machine": "arm64",
+        "logical_cpus": 8,
+        "python": "3.14.7",
+        "git_head": "9e3d4a3ff781748752dc8d9cd0fcaf854683e7ab",
+        "binary_sha256": "4f2419cddb16a9a6d8434d79d29070cfb55e31b67e0b40c65cbad2f35d8ff6c6",
+        "runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65",
+        "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+        "build_profile_required": "release",
+        "rust_log": "info,rbittorrent::checkpoint_timing=debug",
+        "storage_layouts": [
+          "isolated"
+        ],
+        "checkpoint_timing": "on",
+        "checkpoint_event_schemas_supported": [
+          1,
+          2
+        ],
+        "checkpoint_lock_normalization": "schema 1 global_lock_wait_us -> write_lock_wait_us; scope=global; lock_resolve_us=null",
+        "checkpoint_timing_scope": "whole fixture completed checkpoint API calls; excludes exact APIs",
+        "tokio_worker_threads_override": null,
+        "mib_per_task": 32,
+        "warmups": 0,
+        "repetitions": 1,
+        "cpu_rss_scope": "whole fixture process including local seeds, setup, validation and cleanup",
+        "wait_scope": "session sums; overlap across sessions; not wall-time percentages",
+        "cache_policy": "fresh payload directory per invocation; no OS cache eviction",
+        "command": [
+          "/tmp/rb-v2-lock-reference-20260930/tools/download-baseline/run.py",
+          "--binary",
+          "/tmp/rb-v2-lock-before-binary",
+          "--output",
+          "/tmp/rb-v2-lock-balanced-20260930/001-before-isolated-t1",
+          "--kinds",
+          "v2",
+          "--storage-layouts",
+          "isolated",
+          "--checkpoint-timing",
+          "on",
+          "--mib",
+          "32",
+          "--tasks",
+          "1",
+          "--piece-kib",
+          "256",
+          "--warmups",
+          "0",
+          "--repetitions",
+          "1"
+        ]
+      },
+      "diff": ""
+    }
+  },
+  "variants": {
+    "before": [
+      {
+        "kind": "v2",
+        "storage_layout": "isolated",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 1,
+        "checkpoint_lock_scope": "global",
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 21.83856673428106,
+          "min": 21.64827363041189,
+          "max": 22.92874127470665
+        },
+        "download_seconds": {
+          "median": 1.465335771,
+          "min": 1.395628291,
+          "max": 1.478177916
+        },
+        "shutdown_ms": {
+          "median": 0.740437,
+          "min": 0.0006670000000000001,
+          "max": 2.62
+        },
+        "process_seconds": {
+          "median": 1.6598125630116556,
+          "min": 1.5729639590135776,
+          "max": 1.664189165981952
+        },
+        "cpu_user_seconds": {
+          "median": 0.35064300000000004,
+          "min": 0.314002,
+          "max": 0.378631
+        },
+        "cpu_system_seconds": {
+          "median": 0.323337,
+          "min": 0.287047,
+          "max": 0.358467
+        },
+        "cpu_average_cores": {
+          "median": 0.40858672151868813,
+          "min": 0.3770501332240209,
+          "max": 0.4428246590375845
+        },
+        "peak_rss_bytes": {
+          "median": 86982656.0,
+          "min": 86605824,
+          "max": 87146496
+        },
+        "accepted_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "committed_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "payload_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "payload_io_us": {
+          "median": 609273.0,
+          "min": 599964,
+          "max": 615644
+        },
+        "checkpoint_wait_us": {
+          "median": 672020.0,
+          "min": 653489,
+          "max": 712868
+        },
+        "checkpoint_caller_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 668992.5,
+          "min": 651064,
+          "max": 710484
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_groups": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 665183.0,
+          "min": 648711,
+          "max": 707748
+        },
+        "checkpoint_storage_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 11895.0,
+          "min": 10015,
+          "max": 12929
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 85.5,
+          "min": 50,
+          "max": 116
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 1490.5,
+          "min": 1363,
+          "max": 1776
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 5047.0,
+          "min": 4136,
+          "max": 12932
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 638744.5,
+          "min": 623937,
+          "max": 675557
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 41543.5,
+          "min": 36489,
+          "max": 65558
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 27089.5,
+          "min": 20219,
+          "max": 35082
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 494802.5,
+          "min": 475609,
+          "max": 521956
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 73052.0,
+          "min": 67155,
+          "max": 80103
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 657498.5,
+          "min": 643273,
+          "max": 701551
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "isolated",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 1,
+        "checkpoint_lock_scope": "global",
+        "tasks": 4,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 27.53832127516291,
+          "min": 27.124414470906906,
+          "max": 28.04905407030397
+        },
+        "download_seconds": {
+          "median": 4.648394271,
+          "min": 4.56343375,
+          "max": 4.718995875
+        },
+        "shutdown_ms": {
+          "median": 2.6782915,
+          "min": 0.0007080000000000001,
+          "max": 3.1610829999999996
+        },
+        "process_seconds": {
+          "median": 5.086880145478062,
+          "min": 5.0146067080204375,
+          "max": 5.1743302079848945
+        },
+        "cpu_user_seconds": {
+          "median": 1.303351,
+          "min": 1.242379,
+          "max": 1.350852
+        },
+        "cpu_system_seconds": {
+          "median": 1.77569,
+          "min": 1.734359,
+          "max": 1.803443
+        },
+        "cpu_average_cores": {
+          "median": 0.6046203053666965,
+          "min": 0.5936134523249771,
+          "max": 0.6110507094216109
+        },
+        "peak_rss_bytes": {
+          "median": 93659136.0,
+          "min": 93487104,
+          "max": 93913088
+        },
+        "accepted_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "committed_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "payload_wait_us": {
+          "median": 6.0,
+          "min": 2,
+          "max": 8
+        },
+        "payload_io_us": {
+          "median": 4138252.5,
+          "min": 3946321,
+          "max": 4293543
+        },
+        "checkpoint_wait_us": {
+          "median": 13713997.0,
+          "min": 13448056,
+          "max": 13739428
+        },
+        "checkpoint_caller_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 13670640.0,
+          "min": 13403097,
+          "max": 13673623
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 9085325.0,
+          "min": 8946264,
+          "max": 9171569
+        },
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_groups": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 13605836.0,
+          "min": 13331008,
+          "max": 13617273
+        },
+        "checkpoint_storage_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 63635.5,
+          "min": 62465,
+          "max": 64504
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 468.5,
+          "min": 413,
+          "max": 540
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 7789.0,
+          "min": 7549,
+          "max": 8013
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 37494.5,
+          "min": 36374,
+          "max": 38220
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 4196454.0,
+          "min": 4057098,
+          "max": 4250024
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 674526.0,
+          "min": 651121,
+          "max": 726701
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 207258.0,
+          "min": 170875,
+          "max": 301599
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 2488114.5,
+          "min": 2401948,
+          "max": 2528247
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 789187.5,
+          "min": 762578,
+          "max": 830235
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 4308612.5,
+          "min": 4170156,
+          "max": 4362109
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 1,
+        "checkpoint_lock_scope": "global",
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 22.04908957009279,
+          "min": 21.63520331053876,
+          "max": 23.324253381283118
+        },
+        "download_seconds": {
+          "median": 1.4514474375,
+          "min": 1.371962458,
+          "max": 1.479070917
+        },
+        "shutdown_ms": {
+          "median": 1.2669579999999998,
+          "min": 0.00075,
+          "max": 1.4718330000000002
+        },
+        "process_seconds": {
+          "median": 1.6453043124929536,
+          "min": 1.5760417919955216,
+          "max": 1.6577912080101669
+        },
+        "cpu_user_seconds": {
+          "median": 0.36528,
+          "min": 0.335034,
+          "max": 0.368897
+        },
+        "cpu_system_seconds": {
+          "median": 0.3336395,
+          "min": 0.322494,
+          "max": 0.363128
+        },
+        "cpu_average_cores": {
+          "median": 0.4360365640766354,
+          "min": 0.3975354557523589,
+          "max": 0.4398804846330973
+        },
+        "peak_rss_bytes": {
+          "median": 87040000.0,
+          "min": 86556672,
+          "max": 87179264
+        },
+        "accepted_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "committed_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "payload_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "payload_io_us": {
+          "median": 599148.5,
+          "min": 547814,
+          "max": 615932
+        },
+        "checkpoint_wait_us": {
+          "median": 674972.0,
+          "min": 652525,
+          "max": 702726
+        },
+        "checkpoint_caller_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 672160.5,
+          "min": 649734,
+          "max": 699483
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_groups": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 669058.5,
+          "min": 646724,
+          "max": 696231
+        },
+        "checkpoint_storage_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 12321.5,
+          "min": 11926,
+          "max": 13712
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 58.5,
+          "min": 38,
+          "max": 108
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 1602.5,
+          "min": 1498,
+          "max": 1756
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 4793.0,
+          "min": 4627,
+          "max": 5507
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 641389.5,
+          "min": 622102,
+          "max": 670801
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 51110.5,
+          "min": 47869,
+          "max": 53559
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 19092.5,
+          "min": 18798,
+          "max": 25702
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 487366.5,
+          "min": 476216,
+          "max": 524799
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 76629.5,
+          "min": 73184,
+          "max": 85306
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 662138.5,
+          "min": 641197,
+          "max": 689533
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 1,
+        "checkpoint_lock_scope": "global",
+        "tasks": 4,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 27.69530468352569,
+          "min": 26.916268797425797,
+          "max": 27.84870747479062
+        },
+        "download_seconds": {
+          "median": 4.621827729,
+          "min": 4.596263583,
+          "max": 4.75548825
+        },
+        "shutdown_ms": {
+          "median": 3.6158335,
+          "min": 3.123375,
+          "max": 4.067042
+        },
+        "process_seconds": {
+          "median": 5.056763166503515,
+          "min": 5.033886832999997,
+          "max": 5.198234666953795
+        },
+        "cpu_user_seconds": {
+          "median": 1.276099,
+          "min": 1.238434,
+          "max": 1.324092
+        },
+        "cpu_system_seconds": {
+          "median": 1.7698619999999998,
+          "min": 1.721658,
+          "max": 1.8179619999999999
+        },
+        "cpu_average_cores": {
+          "median": 0.6039636718543292,
+          "min": 0.583629034250892,
+          "max": 0.6057668872716789
+        },
+        "peak_rss_bytes": {
+          "median": 93945856.0,
+          "min": 93814784,
+          "max": 94044160
+        },
+        "accepted_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "committed_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "payload_wait_us": {
+          "median": 11.0,
+          "min": 8,
+          "max": 17
+        },
+        "payload_io_us": {
+          "median": 4170372.0,
+          "min": 4025703,
+          "max": 4190736
+        },
+        "checkpoint_wait_us": {
+          "median": 13596208.5,
+          "min": 13459313,
+          "max": 14006892
+        },
+        "checkpoint_caller_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 13549862.0,
+          "min": 13408792,
+          "max": 13950044
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 9042008.0,
+          "min": 8925236,
+          "max": 9318045
+        },
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_groups": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 13480578.5,
+          "min": 13329122,
+          "max": 13891510
+        },
+        "checkpoint_storage_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 63579.5,
+          "min": 63312,
+          "max": 65630
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 433.5,
+          "min": 389,
+          "max": 526
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 7843.5,
+          "min": 7557,
+          "max": 8235
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 36896.5,
+          "min": 36131,
+          "max": 40396
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 4137321.5,
+          "min": 4098172,
+          "max": 4265582
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 685134.0,
+          "min": 638679,
+          "max": 719662
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 219325.5,
+          "min": 196894,
+          "max": 245586
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 2477688.5,
+          "min": 2430266,
+          "max": 2524691
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 778405.0,
+          "min": 718706,
+          "max": 834354
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 4249018.0,
+          "min": 4210053,
+          "max": 4383095
+        }
+      }
+    ],
+    "after": [
+      {
+        "kind": "v2",
+        "storage_layout": "isolated",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 2,
+        "checkpoint_lock_scope": "resource",
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 22.06626760772767,
+          "min": 21.395446096304745,
+          "max": 25.895982440393958
+        },
+        "download_seconds": {
+          "median": 1.4502802915,
+          "min": 1.235712917,
+          "max": 1.495645375
+        },
+        "shutdown_ms": {
+          "median": 1.93625,
+          "min": 0.000375,
+          "max": 8.897499999999999
+        },
+        "process_seconds": {
+          "median": 1.637622187990928,
+          "min": 1.411668584041763,
+          "max": 1.7003742089727893
+        },
+        "cpu_user_seconds": {
+          "median": 0.3775355,
+          "min": 0.22508999999999998,
+          "max": 0.383677
+        },
+        "cpu_system_seconds": {
+          "median": 0.35841749999999994,
+          "min": 0.194625,
+          "max": 0.372322
+        },
+        "cpu_average_cores": {
+          "median": 0.4442248445493475,
+          "min": 0.2973183683087354,
+          "max": 0.4553157242499665
+        },
+        "peak_rss_bytes": {
+          "median": 86654976.0,
+          "min": 86081536,
+          "max": 87064576
+        },
+        "accepted_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "committed_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "payload_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 20
+        },
+        "payload_io_us": {
+          "median": 601459.0,
+          "min": 560377,
+          "max": 610265
+        },
+        "checkpoint_wait_us": {
+          "median": 664613.5,
+          "min": 592724,
+          "max": 703257
+        },
+        "checkpoint_caller_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 661474.0,
+          "min": 591276,
+          "max": 699608
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 2.0,
+          "min": 0,
+          "max": 8
+        },
+        "checkpoint_batch_lock_resolve_us": {
+          "median": 17448.5,
+          "min": 9157,
+          "max": 18612
+        },
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_groups": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 658042.5,
+          "min": 589242,
+          "max": 695058
+        },
+        "checkpoint_storage_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 12025.5,
+          "min": 5921,
+          "max": 12195
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 15.0,
+          "min": 0,
+          "max": 53
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 1594.0,
+          "min": 790,
+          "max": 1786
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 617901.0,
+          "min": 562439,
+          "max": 655676
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 36491.5,
+          "min": 18131,
+          "max": 44359
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 29091.5,
+          "min": 17739,
+          "max": 33465
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 480048.0,
+          "min": 465882,
+          "max": 507088
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 78207.5,
+          "min": 38001,
+          "max": 79864
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 632125.5,
+          "min": 569453,
+          "max": 669907
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "isolated",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 2,
+        "checkpoint_lock_scope": "resource",
+        "tasks": 4,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 33.19351236029138,
+          "min": 32.05484952583268,
+          "max": 33.58925899470497
+        },
+        "download_seconds": {
+          "median": 3.856424917,
+          "min": 3.810742,
+          "max": 3.993155541
+        },
+        "shutdown_ms": {
+          "median": 2.4844999999999997,
+          "min": 1.295709,
+          "max": 3.5725420000000003
+        },
+        "process_seconds": {
+          "median": 4.308569437474944,
+          "min": 4.247059584013186,
+          "max": 4.42432195803849
+        },
+        "cpu_user_seconds": {
+          "median": 1.2706745000000002,
+          "min": 1.191798,
+          "max": 1.293004
+        },
+        "cpu_system_seconds": {
+          "median": 1.9075605,
+          "min": 1.8797979999999999,
+          "max": 1.926578
+        },
+        "cpu_average_cores": {
+          "median": 0.7309963531411725,
+          "min": 0.7161542559630412,
+          "max": 0.748480003351871
+        },
+        "peak_rss_bytes": {
+          "median": 95952896.0,
+          "min": 95764480,
+          "max": 97484800
+        },
+        "accepted_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "committed_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "payload_wait_us": {
+          "median": 21.0,
+          "min": 21,
+          "max": 35
+        },
+        "payload_io_us": {
+          "median": 5320257.0,
+          "min": 5234837,
+          "max": 5542719
+        },
+        "checkpoint_wait_us": {
+          "median": 9139321.5,
+          "min": 9030362,
+          "max": 9459653
+        },
+        "checkpoint_caller_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 8929212.0,
+          "min": 8870604,
+          "max": 9279022
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 33.0,
+          "min": 2,
+          "max": 39
+        },
+        "checkpoint_batch_lock_resolve_us": {
+          "median": 94703.5,
+          "min": 89781,
+          "max": 109516
+        },
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_groups": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 8657511.5,
+          "min": 8548425,
+          "max": 8970323
+        },
+        "checkpoint_storage_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 59337.0,
+          "min": 57589,
+          "max": 64795
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 168.0,
+          "min": 102,
+          "max": 561
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 7325.0,
+          "min": 6983,
+          "max": 8109
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 7936223.5,
+          "min": 7879759,
+          "max": 8271781
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 1150449.0,
+          "min": 1119224,
+          "max": 1215117
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 1139885.5,
+          "min": 1094157,
+          "max": 1234794
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 3802109.0,
+          "min": 3617157,
+          "max": 4011446
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 1859406.0,
+          "min": 1788902,
+          "max": 2030291
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 8005239.5,
+          "min": 7955707,
+          "max": 8338759
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 2,
+        "checkpoint_lock_scope": "resource",
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 21.435146893747714,
+          "min": 16.099337605985845,
+          "max": 23.262457261586526
+        },
+        "download_seconds": {
+          "median": 1.494010354,
+          "min": 1.3756070409999999,
+          "max": 1.9876594170000002
+        },
+        "shutdown_ms": {
+          "median": 1.6371665,
+          "min": 0.000458,
+          "max": 3.146208
+        },
+        "process_seconds": {
+          "median": 1.6961179164936766,
+          "min": 1.5759837090154178,
+          "max": 2.1990239590522833
+        },
+        "cpu_user_seconds": {
+          "median": 0.37527599999999994,
+          "min": 0.33725099999999997,
+          "max": 0.388577
+        },
+        "cpu_system_seconds": {
+          "median": 0.35930249999999997,
+          "min": 0.31507399999999997,
+          "max": 0.426818
+        },
+        "cpu_average_cores": {
+          "median": 0.4170824974471382,
+          "min": 0.3707985975520758,
+          "max": 0.4471740386455388
+        },
+        "peak_rss_bytes": {
+          "median": 86720512.0,
+          "min": 86343680,
+          "max": 86933504
+        },
+        "accepted_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "committed_bytes": {
+          "median": 33554432.0,
+          "min": 33554432,
+          "max": 33554432
+        },
+        "payload_wait_us": {
+          "median": 1.5,
+          "min": 0,
+          "max": 11
+        },
+        "payload_io_us": {
+          "median": 632529.0,
+          "min": 561582,
+          "max": 828397
+        },
+        "checkpoint_wait_us": {
+          "median": 692263.0,
+          "min": 641516,
+          "max": 972493
+        },
+        "checkpoint_caller_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 689214.0,
+          "min": 638851,
+          "max": 968951
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 0.5,
+          "min": 0,
+          "max": 11
+        },
+        "checkpoint_batch_lock_resolve_us": {
+          "median": 17563.0,
+          "min": 15056,
+          "max": 20786
+        },
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_groups": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 685777.0,
+          "min": 635856,
+          "max": 965162
+        },
+        "checkpoint_storage_events": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_requests": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 11977.0,
+          "min": 10051,
+          "max": 13373
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 34.0,
+          "min": 13,
+          "max": 66
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 1603.5,
+          "min": 1424,
+          "max": 1968
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 648053.5,
+          "min": 600231,
+          "max": 919200
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 41957.0,
+          "min": 39536,
+          "max": 62192
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 24622.5,
+          "min": 19376,
+          "max": 34930
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 497332.5,
+          "min": 462780,
+          "max": 741437
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 78459.0,
+          "min": 73059,
+          "max": 95655
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 128.0,
+          "min": 128,
+          "max": 128
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 661655.0,
+          "min": 613094,
+          "max": 935146
+        }
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "on",
+        "checkpoint_event_schema": 2,
+        "checkpoint_lock_scope": "resource",
+        "tasks": 4,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 32.47159169721685,
+          "min": 31.29424948047017,
+          "max": 33.393972961839296
+        },
+        "download_seconds": {
+          "median": 3.9420329995000003,
+          "min": 3.833027,
+          "max": 4.090208333
+        },
+        "shutdown_ms": {
+          "median": 3.5378955000000003,
+          "min": 3.09875,
+          "max": 5.613499999999999
+        },
+        "process_seconds": {
+          "median": 4.3837442494987044,
+          "min": 4.338403166970238,
+          "max": 4.531616084044799
+        },
+        "cpu_user_seconds": {
+          "median": 1.2530519999999998,
+          "min": 1.20937,
+          "max": 1.271606
+        },
+        "cpu_system_seconds": {
+          "median": 1.924672,
+          "min": 1.866779,
+          "max": 1.946
+        },
+        "cpu_average_cores": {
+          "median": 0.7162923641594106,
+          "min": 0.7061661757418116,
+          "max": 0.730276136493169
+        },
+        "peak_rss_bytes": {
+          "median": 96100352.0,
+          "min": 95764480,
+          "max": 96518144
+        },
+        "accepted_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "committed_bytes": {
+          "median": 134217728.0,
+          "min": 134217728,
+          "max": 134217728
+        },
+        "payload_wait_us": {
+          "median": 26.0,
+          "min": 19,
+          "max": 56
+        },
+        "payload_io_us": {
+          "median": 5420521.0,
+          "min": 5371704,
+          "max": 5568287
+        },
+        "checkpoint_wait_us": {
+          "median": 9387700.0,
+          "min": 9103307,
+          "max": 9772769
+        },
+        "checkpoint_caller_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_caller_elapsed_us": {
+          "median": 9194830.5,
+          "min": 8952016,
+          "max": 9573672
+        },
+        "checkpoint_caller_slot_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_caller_writer_wait_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_write_lock_wait_us": {
+          "median": 21.5,
+          "min": 12,
+          "max": 34
+        },
+        "checkpoint_batch_lock_resolve_us": {
+          "median": 135009.5,
+          "min": 124716,
+          "max": 143834
+        },
+        "checkpoint_batch_grouping_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_batch_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_groups": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_batch_elapsed_us": {
+          "median": 8872456.5,
+          "min": 8685867,
+          "max": 9193988
+        },
+        "checkpoint_storage_events": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_requests": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_read_decode_us": {
+          "median": 65072.5,
+          "min": 57219,
+          "max": 74496
+        },
+        "checkpoint_storage_merge_us": {
+          "median": 188.5,
+          "min": 158,
+          "max": 287
+        },
+        "checkpoint_storage_encode_prepare_us": {
+          "median": 7574.0,
+          "min": 7487,
+          "max": 8179
+        },
+        "checkpoint_storage_prepare_us": {
+          "median": 0.0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_storage_atomic_write_us": {
+          "median": 8124036.0,
+          "min": 7975496,
+          "max": 8378592
+        },
+        "checkpoint_storage_atomic_prepare_us": {
+          "median": 1196066.5,
+          "min": 1168893,
+          "max": 1319380
+        },
+        "checkpoint_storage_atomic_write_flush_us": {
+          "median": 1182385.5,
+          "min": 1058238,
+          "max": 1197871
+        },
+        "checkpoint_storage_atomic_sync_us": {
+          "median": 3715588.0,
+          "min": 3625978,
+          "max": 3967780
+        },
+        "checkpoint_storage_atomic_rename_us": {
+          "median": 2018482.5,
+          "min": 1959802,
+          "max": 2070031
+        },
+        "checkpoint_storage_state_write_attempts": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_state_writes": {
+          "median": 512.0,
+          "min": 512,
+          "max": 512
+        },
+        "checkpoint_storage_elapsed_us": {
+          "median": 8193499.0,
+          "min": 8060552,
+          "max": 8457078
+        }
+      }
+    ]
+  }
+}

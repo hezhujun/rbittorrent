@@ -18,7 +18,7 @@ METRICS = ('accepted_bytes', 'committed_bytes', 'payload_wait_us',
            'payload_io_us', 'checkpoint_wait_us')
 CHECKPOINT_FIELDS = {
     'caller': ('elapsed_us', 'slot_wait_us', 'writer_wait_us'),
-    'batch': ('global_lock_wait_us', 'grouping_us', 'requests', 'groups', 'elapsed_us'),
+    'batch': ('write_lock_wait_us', 'lock_resolve_us', 'grouping_us', 'requests', 'groups', 'elapsed_us'),
     'storage': ('requests', 'read_decode_us', 'merge_us', 'encode_prepare_us', 'prepare_us',
                 'atomic_write_us', 'atomic_prepare_us', 'atomic_write_flush_us', 'atomic_sync_us',
                 'atomic_rename_us', 'state_write_attempts', 'state_writes', 'elapsed_us'),
@@ -58,9 +58,12 @@ def session_metrics(log):
 
 def checkpoint_metrics(log, kind, task_ids, enabled=True):
     if not enabled:
-        return dict.fromkeys(CHECKPOINT_METRICS, None)
+        return {**dict.fromkeys(CHECKPOINT_METRICS, None),
+                'checkpoint_event_schema': None, 'checkpoint_lock_scope': None}
     totals = dict.fromkeys(CHECKPOINT_METRICS, 0)
     observed = {event: set() for event in CHECKPOINT_FIELDS}
+    schemas = set()
+    lock_scopes = set()
     for raw in log.splitlines():
         line = ANSI.sub('', raw)
         target = 'rbittorrent::checkpoint_timing: '
@@ -76,8 +79,19 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
             if len(values) != 1:
                 raise ValueError(f'checkpoint {event}: missing or duplicate {name}')
             return values[0].strip('"')
-        if field('schema') != '1':
+        schema = field('schema')
+        if schema not in ('1', '2'):
             raise ValueError('unsupported checkpoint timing schema')
+        schemas.add(int(schema))
+        if len(schemas) != 1:
+            raise ValueError('mixed checkpoint timing schemas in one fixture')
+        if event == 'batch':
+            scope = 'global' if schema == '1' else field('lock_scope')
+            if scope not in ('global', 'resource') or (kind != 'v2' and scope != 'global'):
+                raise ValueError('unsupported checkpoint write lock scope')
+            lock_scopes.add(scope)
+            if len(lock_scopes) != 1:
+                raise ValueError('mixed checkpoint write lock scopes in one fixture')
         if field('backend') != ('v2' if kind == 'v2' else 'v1'):
             raise ValueError('checkpoint backend differs from fixture kind')
         if field('completed') != 'true' or field('success') != 'true':
@@ -88,7 +102,15 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
         observed[event].add(task_id)
         totals[f'checkpoint_{event}_events'] += 1
         for name in CHECKPOINT_FIELDS[event]:
-            value = field(name)
+            if event == 'batch' and schema == '1' and name == 'lock_resolve_us':
+                # Historical logs did not measure path resolution. Missing is
+                # not zero; never include it in a before/after wait total.
+                totals['checkpoint_batch_lock_resolve_us'] = None
+                continue
+            source_name = ('global_lock_wait_us'
+                           if event == 'batch' and schema == '1' and name == 'write_lock_wait_us'
+                           else name)
+            value = field(source_name)
             if not re.fullmatch(r'[0-9]+', value):
                 raise ValueError(f'invalid checkpoint timing/count: {name}')
             totals[f'checkpoint_{event}_{name}'] += int(value)
@@ -105,6 +127,8 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
     if not (totals['checkpoint_storage_state_write_attempts']
             == totals['checkpoint_storage_state_writes'] == expected_writes):
         raise ValueError('checkpoint state write counts do not balance')
+    totals['checkpoint_event_schema'] = next(iter(schemas))
+    totals['checkpoint_lock_scope'] = next(iter(lock_scopes))
     return totals
 
 
@@ -206,14 +230,16 @@ def aggregate(records):
         if record['warmup']:
             continue
         key = (record['kind'], record['storage_layout'], record['checkpoint_timing'],
+               record['checkpoint_event_schema'], record['checkpoint_lock_scope'],
                record['tasks'], record['piece_kib'])
         groups.setdefault(key, []).append(record)
     output = []
     fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
               'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
               'cpu_average_cores', 'peak_rss_bytes', *METRICS, *CHECKPOINT_METRICS)
-    for (kind, layout, timing, tasks, piece_kib), rows in sorted(groups.items()):
+    for (kind, layout, timing, schema, lock_scope, tasks, piece_kib), rows in sorted(groups.items()):
         item = {'kind': kind, 'storage_layout': layout, 'checkpoint_timing': timing,
+                'checkpoint_event_schema': schema, 'checkpoint_lock_scope': lock_scope,
                 'tasks': tasks, 'piece_kib': piece_kib, 'samples': len(rows)}
         for field in fields:
             values = [row[field] for row in rows]
@@ -269,7 +295,7 @@ def main():
     for source in sorted([repo / 'examples/download_baseline.rs',
                           *(repo / 'examples/download_baseline').glob('*.rs')]):
         harness_hash.update(str(source.relative_to(repo)).encode() + b'\0' + source.read_bytes())
-    metadata = {'schema_version': 2, 'platform': platform.platform(), 'machine': platform.machine(),
+    metadata = {'schema_version': 3, 'platform': platform.platform(), 'machine': platform.machine(),
                 'logical_cpus': os.cpu_count(), 'python': sys.version.split()[0],
                 'git_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip(),
                 'binary_sha256': binary_hash,
@@ -281,7 +307,8 @@ def main():
                 'build_profile_required': 'release',
                 'rust_log': TIMING_FILTER if args.checkpoint_timing == 'on' else 'info',
                 'storage_layouts': layouts, 'checkpoint_timing': args.checkpoint_timing,
-                'checkpoint_event_schema': 1,
+                'checkpoint_event_schemas_supported': [1, 2],
+                'checkpoint_lock_normalization': 'schema 1 global_lock_wait_us -> write_lock_wait_us; scope=global; lock_resolve_us=null',
                 'checkpoint_timing_scope': 'whole fixture completed checkpoint API calls; excludes exact APIs',
                 'tokio_worker_threads_override': os.environ.get('TOKIO_WORKER_THREADS'),
                 'mib_per_task': args.mib, 'warmups': args.warmups, 'repetitions': args.repetitions,
