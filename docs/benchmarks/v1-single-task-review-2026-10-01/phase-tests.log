@@ -1,0 +1,12 @@
+test_compensating_write_counts_cannot_hide_invalid_storage_events (__main__.PhaseAnalysisTests.test_compensating_write_counts_cannot_hide_invalid_storage_events) ... ok
+test_event_parser_rejects_invalid_identity_outcome_numbers_and_duplicates (__main__.PhaseAnalysisTests.test_event_parser_rejects_invalid_identity_outcome_numbers_and_duplicates) ... ok
+test_full_analysis_matches_metrics_and_keeps_input_hashes (__main__.PhaseAnalysisTests.test_full_analysis_matches_metrics_and_keeps_input_hashes) ... ok
+test_full_analysis_rejects_mixed_scope_backend_and_missing_events (__main__.PhaseAnalysisTests.test_full_analysis_rejects_mixed_scope_backend_and_missing_events) ... ok
+test_quantiles_use_events_and_partial_blocks_keep_actual_denominator (__main__.PhaseAnalysisTests.test_quantiles_use_events_and_partial_blocks_keep_actual_denominator) ... ok
+test_schema_one_resolution_is_missing_not_zero (__main__.PhaseAnalysisTests.test_schema_one_resolution_is_missing_not_zero) ... ok
+test_valid_populations_preserve_two_write_group (__main__.PhaseAnalysisTests.test_valid_populations_preserve_two_write_group) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.007s
+
+OK

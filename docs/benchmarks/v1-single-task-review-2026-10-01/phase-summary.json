@@ -1,0 +1,931 @@
+{
+  "methods": "Per-run mean/P50/P95 are true event distribution statistics. Across-run medians below are medians of those per-run statistics, never pooled event quantiles. All durations ms; atomic/sync are two-write checkpoint-group totals.",
+  "samples": [
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "004-before-v1-shared-t1-p256",
+      "variant": "before",
+      "iteration": 0,
+      "groups": 256,
+      "download_seconds": 4.650817042,
+      "statistics_ms": {
+        "caller": {
+          "mean": 11.5286796875,
+          "p50": 11.7975,
+          "p95": 13.199
+        },
+        "checkpoint": {
+          "mean": 11.4270546875,
+          "p50": 11.692,
+          "p95": 13.086
+        },
+        "atomic": {
+          "mean": 10.29151953125,
+          "p50": 10.358,
+          "p95": 11.938
+        },
+        "sync": {
+          "mean": 7.41355078125,
+          "p50": 7.408,
+          "p95": 9.029
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "005-after-v1-shared-t1-p256",
+      "variant": "after",
+      "iteration": 0,
+      "groups": 256,
+      "download_seconds": 4.918374833,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.50019140625,
+          "p50": 12.638,
+          "p95": 14.2
+        },
+        "checkpoint": {
+          "mean": 11.87170703125,
+          "p50": 12.054,
+          "p95": 13.596
+        },
+        "atomic": {
+          "mean": 10.73317578125,
+          "p50": 10.7535,
+          "p95": 12.483
+        },
+        "sync": {
+          "mean": 7.74146875,
+          "p50": 7.7685,
+          "p95": 9.314
+        },
+        "resolve": {
+          "mean": 0.50525390625,
+          "p50": 0.49,
+          "p95": 0.648
+        },
+        "lock_wait": {
+          "mean": 0.0001015625,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "006-before-hybrid-shared-t1-p256",
+      "variant": "before",
+      "iteration": 0,
+      "groups": 256,
+      "download_seconds": 4.737868292,
+      "statistics_ms": {
+        "caller": {
+          "mean": 11.5479140625,
+          "p50": 11.7835,
+          "p95": 13.317
+        },
+        "checkpoint": {
+          "mean": 11.4418203125,
+          "p50": 11.681,
+          "p95": 13.243
+        },
+        "atomic": {
+          "mean": 10.31330859375,
+          "p50": 10.3865,
+          "p95": 12.169
+        },
+        "sync": {
+          "mean": 7.47977734375,
+          "p50": 7.466,
+          "p95": 9.451
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "007-after-hybrid-shared-t1-p256",
+      "variant": "after",
+      "iteration": 0,
+      "groups": 256,
+      "download_seconds": 4.960427167,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.21328125,
+          "p50": 12.0775,
+          "p95": 14.091
+        },
+        "checkpoint": {
+          "mean": 11.60694921875,
+          "p50": 11.4755,
+          "p95": 13.361
+        },
+        "atomic": {
+          "mean": 10.558265625,
+          "p50": 10.4415,
+          "p95": 12.249
+        },
+        "sync": {
+          "mean": 7.85465234375,
+          "p50": 7.7945,
+          "p95": 9.4
+        },
+        "resolve": {
+          "mean": 0.47604296875,
+          "p50": 0.458,
+          "p95": 0.62
+        },
+        "lock_wait": {
+          "mean": 3.90625e-05,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "008-after-hybrid-shared-t1-p256",
+      "variant": "after",
+      "iteration": 1,
+      "groups": 256,
+      "download_seconds": 4.865255208,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.084484375,
+          "p50": 12.02,
+          "p95": 14.027
+        },
+        "checkpoint": {
+          "mean": 11.48302734375,
+          "p50": 11.396,
+          "p95": 13.345
+        },
+        "atomic": {
+          "mean": 10.42941015625,
+          "p50": 10.3555,
+          "p95": 12.171
+        },
+        "sync": {
+          "mean": 7.666265625,
+          "p50": 7.5785,
+          "p95": 9.154
+        },
+        "resolve": {
+          "mean": 0.4696328125,
+          "p50": 0.466,
+          "p95": 0.618
+        },
+        "lock_wait": {
+          "mean": 7.8125e-05,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "009-before-hybrid-shared-t1-p256",
+      "variant": "before",
+      "iteration": 1,
+      "groups": 256,
+      "download_seconds": 4.844562292,
+      "statistics_ms": {
+        "caller": {
+          "mean": 11.87368359375,
+          "p50": 11.9825,
+          "p95": 14.042
+        },
+        "checkpoint": {
+          "mean": 11.76619140625,
+          "p50": 11.8565,
+          "p95": 13.913
+        },
+        "atomic": {
+          "mean": 10.63788671875,
+          "p50": 10.6935,
+          "p95": 12.592
+        },
+        "sync": {
+          "mean": 7.73929296875,
+          "p50": 7.797,
+          "p95": 9.193
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "010-after-v1-shared-t1-p256",
+      "variant": "after",
+      "iteration": 1,
+      "groups": 256,
+      "download_seconds": 4.942363542,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.64375,
+          "p50": 12.7505,
+          "p95": 14.986
+        },
+        "checkpoint": {
+          "mean": 12.0105,
+          "p50": 12.0765,
+          "p95": 14.354
+        },
+        "atomic": {
+          "mean": 10.84585546875,
+          "p50": 10.807,
+          "p95": 13.077
+        },
+        "sync": {
+          "mean": 7.8885546875,
+          "p50": 7.8185,
+          "p95": 9.691
+        },
+        "resolve": {
+          "mean": 0.50373828125,
+          "p50": 0.4925,
+          "p95": 0.648
+        },
+        "lock_wait": {
+          "mean": 0.00010546875,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "011-before-v1-shared-t1-p256",
+      "variant": "before",
+      "iteration": 1,
+      "groups": 256,
+      "download_seconds": 4.874563791,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.25838671875,
+          "p50": 12.1315,
+          "p95": 14.352
+        },
+        "checkpoint": {
+          "mean": 12.1401484375,
+          "p50": 12.0035,
+          "p95": 14.243
+        },
+        "atomic": {
+          "mean": 10.9495625,
+          "p50": 10.8175,
+          "p95": 12.976
+        },
+        "sync": {
+          "mean": 7.84661328125,
+          "p50": 7.806,
+          "p95": 9.5
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "012-before-v1-shared-t1-p256",
+      "variant": "before",
+      "iteration": 2,
+      "groups": 256,
+      "download_seconds": 4.909896833,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.46487109375,
+          "p50": 12.593,
+          "p95": 14.49
+        },
+        "checkpoint": {
+          "mean": 12.35598046875,
+          "p50": 12.4405,
+          "p95": 14.399
+        },
+        "atomic": {
+          "mean": 11.1908515625,
+          "p50": 11.272,
+          "p95": 13.215
+        },
+        "sync": {
+          "mean": 8.122546875,
+          "p50": 8.145,
+          "p95": 9.661
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "013-after-v1-shared-t1-p256",
+      "variant": "after",
+      "iteration": 2,
+      "groups": 256,
+      "download_seconds": 4.961834917,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.766796875,
+          "p50": 12.872,
+          "p95": 15.459
+        },
+        "checkpoint": {
+          "mean": 12.14141015625,
+          "p50": 12.219,
+          "p95": 14.682
+        },
+        "atomic": {
+          "mean": 11.0568125,
+          "p50": 11.0585,
+          "p95": 13.466
+        },
+        "sync": {
+          "mean": 7.98680078125,
+          "p50": 8.0025,
+          "p95": 9.67
+        },
+        "resolve": {
+          "mean": 0.49066015625,
+          "p50": 0.4765,
+          "p95": 0.666
+        },
+        "lock_wait": {
+          "mean": 6.640625e-05,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "014-before-hybrid-shared-t1-p256",
+      "variant": "before",
+      "iteration": 2,
+      "groups": 256,
+      "download_seconds": 5.029583334,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.63434375,
+          "p50": 12.7585,
+          "p95": 14.71
+        },
+        "checkpoint": {
+          "mean": 12.5179921875,
+          "p50": 12.6095,
+          "p95": 14.571
+        },
+        "atomic": {
+          "mean": 11.43704296875,
+          "p50": 11.5645,
+          "p95": 13.378
+        },
+        "sync": {
+          "mean": 8.30044140625,
+          "p50": 8.3675,
+          "p95": 9.84
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "015-after-hybrid-shared-t1-p256",
+      "variant": "after",
+      "iteration": 2,
+      "groups": 256,
+      "download_seconds": 5.103232959,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.9649296875,
+          "p50": 13.024,
+          "p95": 15.619
+        },
+        "checkpoint": {
+          "mean": 12.36449609375,
+          "p50": 12.414,
+          "p95": 14.973
+        },
+        "atomic": {
+          "mean": 11.30026171875,
+          "p50": 11.304,
+          "p95": 13.851
+        },
+        "sync": {
+          "mean": 8.20261328125,
+          "p50": 8.178,
+          "p95": 9.846
+        },
+        "resolve": {
+          "mean": 0.47867578125,
+          "p50": 0.476,
+          "p95": 0.638
+        },
+        "lock_wait": {
+          "mean": 6.25e-05,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "016-after-hybrid-shared-t1-p256",
+      "variant": "after",
+      "iteration": 3,
+      "groups": 256,
+      "download_seconds": 5.143274583,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.98324609375,
+          "p50": 12.9715,
+          "p95": 15.633
+        },
+        "checkpoint": {
+          "mean": 12.3758203125,
+          "p50": 12.2915,
+          "p95": 14.898
+        },
+        "atomic": {
+          "mean": 11.33119921875,
+          "p50": 11.104,
+          "p95": 13.973
+        },
+        "sync": {
+          "mean": 8.116359375,
+          "p50": 7.9175,
+          "p95": 10.189
+        },
+        "resolve": {
+          "mean": 0.473515625,
+          "p50": 0.4695,
+          "p95": 0.652
+        },
+        "lock_wait": {
+          "mean": 9.765625e-05,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "017-before-hybrid-shared-t1-p256",
+      "variant": "before",
+      "iteration": 3,
+      "groups": 256,
+      "download_seconds": 5.129454792,
+      "statistics_ms": {
+        "caller": {
+          "mean": 12.85171875,
+          "p50": 12.983,
+          "p95": 15.357
+        },
+        "checkpoint": {
+          "mean": 12.7250703125,
+          "p50": 12.871,
+          "p95": 15.217
+        },
+        "atomic": {
+          "mean": 11.5464375,
+          "p50": 11.663,
+          "p95": 13.955
+        },
+        "sync": {
+          "mean": 8.21528125,
+          "p50": 8.2675,
+          "p95": 9.904
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "018-after-v1-shared-t1-p256",
+      "variant": "after",
+      "iteration": 3,
+      "groups": 256,
+      "download_seconds": 5.183798167,
+      "statistics_ms": {
+        "caller": {
+          "mean": 13.339046875,
+          "p50": 13.168,
+          "p95": 16.251
+        },
+        "checkpoint": {
+          "mean": 12.66868359375,
+          "p50": 12.519,
+          "p95": 15.615
+        },
+        "atomic": {
+          "mean": 11.5215234375,
+          "p50": 11.3815,
+          "p95": 14.335
+        },
+        "sync": {
+          "mean": 8.11111328125,
+          "p50": 8.0425,
+          "p95": 10.007
+        },
+        "resolve": {
+          "mean": 0.5304375,
+          "p50": 0.515,
+          "p95": 0.68
+        },
+        "lock_wait": {
+          "mean": 0.0001171875,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "on"
+      },
+      "artifact_directory": "019-before-v1-shared-t1-p256",
+      "variant": "before",
+      "iteration": 3,
+      "groups": 256,
+      "download_seconds": 5.221475709,
+      "statistics_ms": {
+        "caller": {
+          "mean": 13.53166015625,
+          "p50": 13.57,
+          "p95": 16.264
+        },
+        "checkpoint": {
+          "mean": 13.40953515625,
+          "p50": 13.435,
+          "p95": 16.13
+        },
+        "atomic": {
+          "mean": 12.20890625,
+          "p50": 12.206,
+          "p95": 14.913
+        },
+        "sync": {
+          "mean": 8.46878125,
+          "p50": 8.536,
+          "p95": 10.181
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "kind": "v1",
+      "variant": "before",
+      "runs": 4,
+      "events_per_run": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "median_of_run_statistics_ms": {
+        "caller": {
+          "mean": 12.36162890625,
+          "p50": 12.36225,
+          "p95": 14.421
+        },
+        "checkpoint": {
+          "mean": 12.248064453125,
+          "p50": 12.222000000000001,
+          "p95": 14.321
+        },
+        "atomic": {
+          "mean": 11.07020703125,
+          "p50": 11.04475,
+          "p95": 13.095500000000001
+        },
+        "sync": {
+          "mean": 7.984580078124999,
+          "p50": 7.9755,
+          "p95": 9.5805
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "kind": "v1",
+      "variant": "after",
+      "runs": 4,
+      "events_per_run": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "median_of_run_statistics_ms": {
+        "caller": {
+          "mean": 12.7052734375,
+          "p50": 12.811250000000001,
+          "p95": 15.2225
+        },
+        "checkpoint": {
+          "mean": 12.075955078125,
+          "p50": 12.147749999999998,
+          "p95": 14.518
+        },
+        "atomic": {
+          "mean": 10.951333984375001,
+          "p50": 10.93275,
+          "p95": 13.2715
+        },
+        "sync": {
+          "mean": 7.937677734375001,
+          "p50": 7.9105,
+          "p95": 9.6805
+        },
+        "resolve": {
+          "mean": 0.50449609375,
+          "p50": 0.49124999999999996,
+          "p95": 0.657
+        },
+        "lock_wait": {
+          "mean": 0.000103515625,
+          "p50": 0.0,
+          "p95": 0.001
+        }
+      }
+    },
+    {
+      "kind": "hybrid",
+      "variant": "before",
+      "runs": 4,
+      "events_per_run": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "median_of_run_statistics_ms": {
+        "caller": {
+          "mean": 12.254013671875,
+          "p50": 12.3705,
+          "p95": 14.376000000000001
+        },
+        "checkpoint": {
+          "mean": 12.142091796875,
+          "p50": 12.233,
+          "p95": 14.242
+        },
+        "atomic": {
+          "mean": 11.03746484375,
+          "p50": 11.129000000000001,
+          "p95": 12.985
+        },
+        "sync": {
+          "mean": 7.977287109375,
+          "p50": 8.03225,
+          "p95": 9.6455
+        },
+        "resolve": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        },
+        "lock_wait": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p95": 0.0
+        }
+      }
+    },
+    {
+      "kind": "hybrid",
+      "variant": "after",
+      "runs": 4,
+      "events_per_run": [
+        256,
+        256,
+        256,
+        256
+      ],
+      "median_of_run_statistics_ms": {
+        "caller": {
+          "mean": 12.589105468749999,
+          "p50": 12.5245,
+          "p95": 14.855
+        },
+        "checkpoint": {
+          "mean": 11.985722656250001,
+          "p50": 11.8835,
+          "p95": 14.1295
+        },
+        "atomic": {
+          "mean": 10.929263671875,
+          "p50": 10.772749999999998,
+          "p95": 13.05
+        },
+        "sync": {
+          "mean": 7.9855058593749995,
+          "p50": 7.856,
+          "p95": 9.623000000000001
+        },
+        "resolve": {
+          "mean": 0.474779296875,
+          "p50": 0.46775,
+          "p95": 0.629
+        },
+        "lock_wait": {
+          "mean": 7.031250000000001e-05,
+          "p50": 0.0,
+          "p95": 0.0005
+        }
+      }
+    }
+  ]
+}

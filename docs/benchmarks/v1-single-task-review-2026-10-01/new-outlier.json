@@ -1,0 +1,195 @@
+{
+  "schema": 1,
+  "inputs": {
+    "main_results": {
+      "path": "/tmp/rb-v1-review-main-20261001/results.jsonl",
+      "sha256": "1c99b8b6851822b200d2e1804b5a7e7fec89a015102679b595039f977071aab1"
+    },
+    "main_pairs": {
+      "path": "/tmp/rb-v1-review-main-20261001/pairs.jsonl",
+      "sha256": "fadf810715cac30d42b5c16254b606bdef94b6317f1780fbd162221d25f66b41"
+    },
+    "long_results": {
+      "path": "/tmp/rb-v1-review-long-20261001/results.jsonl",
+      "sha256": "28a3603ecb5d7f873c91d17368fd18f465bfa64df67284d62a2fe9f99ea2f0fa"
+    },
+    "long_pairs": {
+      "path": "/tmp/rb-v1-review-long-20261001/pairs.jsonl",
+      "sha256": "3bbaca0af2af70795e64409f54b76b2238761370ba4167a6ff00bf403725924e"
+    }
+  },
+  "worst_formal_v1_pair": {
+    "after_artifact": "013-after-v1-shared-t1-p256",
+    "after_mib_per_second": 10.820616383921262,
+    "before_artifact": "012-before-v1-shared-t1-p256",
+    "before_mib_per_second": 14.33294087479301,
+    "case": {
+      "checkpoint_timing": "off",
+      "kind": "v1",
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "storage_layout": "shared",
+      "tasks": 1
+    },
+    "download_seconds_after_over_before": 1.3245956021591188,
+    "iteration": 2,
+    "order": [
+      "before",
+      "after"
+    ],
+    "pair_index": 6,
+    "throughput_after_over_before": 0.7549473955447074,
+    "throughput_change_percent": -24.505260445529263,
+    "warmup": false
+  },
+  "samples": {
+    "before": {
+      "artifact_directory": "012-before-v1-shared-t1-p256",
+      "iteration": 2,
+      "variant": "before",
+      "order": [
+        "before",
+        "after"
+      ],
+      "download_seconds": 4.465238541,
+      "verified_mib_per_second": 14.33294087479301,
+      "checkpoint_wait_us": 2837454,
+      "payload_io_us": 1295796,
+      "payload_wait_us": 123,
+      "shutdown_ms": 1.049958,
+      "cpu_user_seconds": 0.7208019999999999,
+      "cpu_system_seconds": 1.111401,
+      "cpu_average_cores": 0.38569091571684994,
+      "process_seconds": 4.750443750002887,
+      "sessions": 1,
+      "failed_sessions": 0,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "setup_seconds": 0.191756041,
+      "validation_seconds": 0.06050525,
+      "whole_process_cpu_seconds": 1.832203,
+      "session_summary": "peer=127.0.0.1:51995 transport=\"tcp\" lifetime_ms=4457 failed=false accepted_bytes=67108864 committed_bytes=67108864 payload_wait_us=123 payload_io_us=1295796 checkpoint_wait_us=2837454 stage=\"peer_read\"",
+      "session_ended": "peer=127.0.0.1:51995 received_messages=4098 downloaded_pieces=256 uploaded_blocks=0",
+      "warning_or_error_lines": [],
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-review-main-20261001/012-before-v1-shared-t1-p256/stdout.jsonl",
+          "sha256": "120d4f3f3981ae903b99371aaf60b84e54825de1a44460eeb23a6e8d0d5136e6"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-review-main-20261001/012-before-v1-shared-t1-p256/stderr.log",
+          "sha256": "d7a1148b50c18ed63e03961929d2e6f2a8feb668846c3926b258cc110affd95f"
+        }
+      }
+    },
+    "after": {
+      "artifact_directory": "013-after-v1-shared-t1-p256",
+      "iteration": 2,
+      "variant": "after",
+      "order": [
+        "before",
+        "after"
+      ],
+      "download_seconds": 5.914635334,
+      "verified_mib_per_second": 10.820616383921262,
+      "checkpoint_wait_us": 4016624,
+      "payload_io_us": 1507845,
+      "payload_wait_us": 90,
+      "shutdown_ms": 7.764458,
+      "cpu_user_seconds": 0.629524,
+      "cpu_system_seconds": 1.030561,
+      "cpu_average_cores": 0.2623138871337012,
+      "process_seconds": 6.328620333981235,
+      "sessions": 1,
+      "failed_sessions": 0,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "setup_seconds": 0.298427666,
+      "validation_seconds": 0.056226834,
+      "whole_process_cpu_seconds": 1.660085,
+      "session_summary": "peer=127.0.0.1:52013 transport=\"tcp\" lifetime_ms=5897 failed=false accepted_bytes=67108864 committed_bytes=67108864 payload_wait_us=90 payload_io_us=1507845 checkpoint_wait_us=4016624 stage=\"peer_read\"",
+      "session_ended": "peer=127.0.0.1:52013 received_messages=4098 downloaded_pieces=256 uploaded_blocks=0",
+      "warning_or_error_lines": [],
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-review-main-20261001/013-after-v1-shared-t1-p256/stdout.jsonl",
+          "sha256": "fb2eda81c2aaf0b169a6f54ef3db97ffbb190a2f6c700e5b3face1cbff30857f"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-review-main-20261001/013-after-v1-shared-t1-p256/stderr.log",
+          "sha256": "b7bebb950f56e103260ffb02187abdde098ddf7bdc0d3f5dbbb3295fd530aae4"
+        }
+      }
+    }
+  },
+  "after_minus_before": {
+    "download_ms": 1449.3967930000001,
+    "checkpoint_wait_ms": 1179.17,
+    "payload_io_ms": 212.049,
+    "remaining_wall_delta_ms": 58.17779300000004,
+    "shutdown_ms": 6.7145,
+    "whole_process_cpu_seconds": -0.172118,
+    "setup_seconds": 0.10667162499999999,
+    "validation_seconds": -0.004278415999999993
+  },
+  "long_summary_crosscheck": {
+    "v1": {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "v1",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "formal_pairs": 4,
+      "pair_changes_percent": [
+        -7.074931471335422,
+        -6.566773812259741,
+        -1.8956559137382145,
+        -2.740931486519116
+      ],
+      "before_throughput_median": 12.818188845721261,
+      "after_throughput_median": 12.308009416075432,
+      "ratio_of_medians_change_percent": -3.980121027910488,
+      "paired_ratio_median_change_percent": -4.653852649389423
+    },
+    "hybrid": {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "hybrid",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "formal_pairs": 4,
+      "pair_changes_percent": [
+        -3.3079741763613613,
+        3.405787201459365,
+        -4.3567005252932,
+        -0.9295934019712182
+      ],
+      "before_throughput_median": 12.494529386743679,
+      "after_throughput_median": 12.330693251372036,
+      "ratio_of_medians_change_percent": -1.311262955973902,
+      "paired_ratio_median_change_percent": -2.1187837891662897
+    }
+  },
+  "conclusions": [
+    "Raw stdout/stderr agree with results. Each member has one successful session, 64 MiB accepted and committed, 256 downloaded pieces, 4098 received messages, and no WARN/ERROR lines. No observed reconnect, failed session, or excess accepted data; this is not proof that every low-level retry was impossible.",
+    "The main outlier had detailed checkpoint tracing off. Most extra time is inside checkpoint-await, with a smaller payload-stage increase; neither can be attributed to sync_data, directory resolution, resource contention, or OS behavior from these records.",
+    "Shutdown is already included in download_seconds. Do not add its delta again to the checkpoint/payload decomposition. The remainder is arithmetic, not a separately measured subsystem.",
+    "CPU is whole fixture process, not download-only. Its decrease during the longer sample does not by itself distinguish storage latency, blocking-pool scheduling or descheduling.",
+    "Long-formal v1 had 4/4 negative pairs; hybrid 3/4. These observations strengthen the single-task regression concern and should not be dismissed as only the short-run outlier, but four local pairs cannot establish the OS-level cause or generalize to all environments."
+  ],
+  "next_measurement_boundary": [
+    "Capture low-overhead phase data in the same slow run, or sufficiently repeated balanced matched-capacity on samples; never infer the off outlier cause from a different run.",
+    "Separate resource identity resolution (directory lookup/open/metadata/registry) from lock waiting; preserve existing semantics.",
+    "For the two checkpoint files, distinguish manifest vs sidecar atomic stages; current group-level counters combine both.",
+    "Distinguish blocking-worker queue time, syscall execution, and async resumption using narrowly scoped instrumentation or OS tracing before calling awaited sync time device latency.",
+    "Payload phase needs its own hash/write/flush/sync breakdown before attributing its increase to payload sync. Do not remove durability operations as a diagnostic shortcut."
+  ]
+}

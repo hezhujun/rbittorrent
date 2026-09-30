@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 v1/hybrid单任务复核：生产实现与fixture不改，使用固定前后release对照76次（12预热、64正式）/8.5GiB，原始日志/指纹/统计独立审计及Python23+分析器7测试通过。64MiB单任务v1/hybrid吞吐中位−4.75%/−4.15%，256MiB仍−3.98%/−1.31%；新最差配对−24.51%，回退已复现，不能只称短时噪声。on诊断每组新增解析约0.48–0.50ms，具体off大慢样本根因仍未定；下一步优先实验减少解析调度次数，保留每次目录身份验证和可靠ACK，再单独定位大慢样本。未重跑Rust/Clippy、未改生产代码、未推送/部署，见docs/v1-single-task-review-2026-10-01.md。
+
 2026-09-30 v1/hybrid checkpoint 资源集合锁完成：Unix completed 批次按 manifest/sidecar 的实际父目录及 metadata 目录 dev/ino 排序共锁；缺失/不可读目录与非Unix回退全局，exact/Remove保持独占gate。Weak候选规划不跨等待保留取消请求，manifest+sidecar可靠完成才ACK。完整Rust1812 passed/9 ignored、8线程存储114、最终定向10、Python23、严格Clippy通过，fmt仅既有两处。44烟雾110MiB与104次固定测量15.5GiB全通过，子agent重解析审计通过。独立四任务v1/hybrid吞吐中位+29.60%/+26.52%，shared四任务约+1.79%/+1.53%；单任务无一致收益且保留最差−14.85%配对，不宣称无回退或公网提速。当前实现取代下方历史的v1/hybrid全局限制，详见docs/v1-hybrid-checkpoint-lock-isolation-2026-09-30.md，未推送、未部署。
 
 2026-09-30 纯 v2 单任务慢样本复核完成：新增显式双源码/二进制的平衡配对工具，子 agent 实现并独立核验，主 agent 统一测量。256 MiB/任务、INFO 主组单任务中位变化 +1.14% / −1.83%，最差配对 −5.80%；四任务64 MiB/任务对照约 +21% / +21%。46次（10预热、36正式）、11.5GiB内容校验及22 Python测试通过；另有1容量试跑和8烟雾。未复现旧约−28%降幅，不表示已消除；诊断目录解析约1.3%粗略上界，不引入身份缓存，OS/Tokio根因未确认。生产Rust与fixture不改，本轮不重跑Rust/Clippy；后续待复现再窄化排队/syscall诊断。详见docs/v2-single-task-latency-analysis-2026-09-30.md，未推送、未部署。

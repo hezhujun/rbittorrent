@@ -1,0 +1,52 @@
+{
+  "objective": "Recheck v1/hybrid single-task shared-storage latency after directory resource locking; quantify recurrence, duration and order effects without changing production code.",
+  "frozen_before_results": true,
+  "before_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+  "after_head": "0e1fa5ab1f935fd7164f6e2e59943cd401650f4d",
+  "binary_sha256": {
+    "before": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+    "after": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7"
+  },
+  "common": {
+    "kinds": [
+      "v1",
+      "hybrid"
+    ],
+    "storage_layouts": [
+      "shared"
+    ],
+    "tasks": [
+      1
+    ],
+    "piece_kib": 256,
+    "warmups_per_case_per_variant": 1
+  },
+  "groups": {
+    "main": {
+      "mib_per_task": 64,
+      "checkpoint_timing": "off",
+      "formal_pairs_per_case": 8,
+      "expected_runs": 36,
+      "expected_verified_gib": 2.25
+    },
+    "long": {
+      "mib_per_task": 256,
+      "checkpoint_timing": "off",
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 5
+    },
+    "diagnostic": {
+      "mib_per_task": 64,
+      "checkpoint_timing": "on",
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 1.25
+    }
+  },
+  "expected_total_runs": 76,
+  "expected_verified_gib": 8.5,
+  "schedule": "Sequential main, long, diagnostic. Adjacent alternating variant order with case rotation via compare.py. One full fixed schedule per group, no deletion or selective retry of slow samples.",
+  "interpretation": "Report ratio of medians, paired ratio median/range and every pair, slowdown counts at 5%/10%, order strata. Thresholds are descriptive, not significance or acceptance cutoffs. Do not pool capacities or on/off; on runs do not diagnose a specific off outlier or measure logging overhead. Finite non-recurrence cannot establish absence of regression.",
+  "source_binding": "Retained binaries from prior validated release builds. Current after production tree matches archived previous dirty diff (reverse apply check passes). Before source clean76d0718; after clean0e1fa5a. No production/fixture/tool edits or concurrent Cargo/benchmarks during run."
+}

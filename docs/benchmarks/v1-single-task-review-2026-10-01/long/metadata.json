@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "before": {
+      "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+      "binary": "/private/tmp/rb-v1-lock-before-binary",
+      "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+      "production_dirty": false,
+      "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+    },
+    "after": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-v1-lock-after-binary",
+      "git_head": "0e1fa5ab1f935fd7164f6e2e59943cd401650f4d",
+      "production_dirty": false,
+      "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    }
+  },
+  "executed_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca",
+  "compare_sha256": "2eba2e4243163356b8f86db0103fc1402e9076be8e1d6eb14f6632676eb766b7",
+  "source_binding": "caller-declared build source; fingerprints do not independently prove a binary was built from it",
+  "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "logical_cpus": 8,
+  "python": "3.14.7",
+  "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+  "build_profile_required": "release",
+  "checkpoint_timing": "off",
+  "rust_log": "info",
+  "no_color": "1",
+  "tokio_worker_threads_override": null,
+  "scratch_tmpdir": "/var/folders/8x/bmmb3pd51zn29g60dpx2p4040000gn/T/",
+  "working_directory": "/home/user/rbittorrent",
+  "warmups_per_case_per_variant": 1,
+  "formal_pairs_per_case": 4,
+  "timeout_per_sample_seconds": 300,
+  "cache_policy": "fresh payload per invocation; no OS cache eviction",
+  "cpu_rss_scope": "whole fixture process including seed, setup, validation and cleanup",
+  "wait_scope": "overlapping session sums; not wall-time percentages",
+  "schedule": [
+    {
+      "pair_index": 0,
+      "iteration": -1,
+      "warmup": true,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    },
+    {
+      "pair_index": 1,
+      "iteration": -1,
+      "warmup": true,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    },
+    {
+      "pair_index": 2,
+      "iteration": 0,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "before",
+        "after"
+      ]
+    },
+    {
+      "pair_index": 3,
+      "iteration": 0,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "before",
+        "after"
+      ]
+    },
+    {
+      "pair_index": 4,
+      "iteration": 1,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    },
+    {
+      "pair_index": 5,
+      "iteration": 1,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    },
+    {
+      "pair_index": 6,
+      "iteration": 2,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "before",
+        "after"
+      ]
+    },
+    {
+      "pair_index": 7,
+      "iteration": 2,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "before",
+        "after"
+      ]
+    },
+    {
+      "pair_index": 8,
+      "iteration": 3,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    },
+    {
+      "pair_index": 9,
+      "iteration": 3,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "piece_kib": 256,
+        "mib_per_task": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "after",
+        "before"
+      ]
+    }
+  ],
+  "command": [
+    "tools/download-baseline/compare.py",
+    "--before-binary",
+    "/tmp/rb-v1-lock-before-binary",
+    "--before-source-root",
+    "/tmp/rb-v1-lock-reference-20260930",
+    "--after-binary",
+    "/tmp/rb-v1-lock-after-binary",
+    "--after-source-root",
+    "/home/user/rbittorrent",
+    "--kinds",
+    "v1,hybrid",
+    "--storage-layouts",
+    "shared",
+    "--tasks",
+    "1",
+    "--piece-kib",
+    "256",
+    "--warmups",
+    "1",
+    "--output",
+    "/tmp/rb-v1-review-long-20261001",
+    "--mib",
+    "256",
+    "--checkpoint-timing",
+    "off",
+    "--repetitions",
+    "4"
+  ]
+}

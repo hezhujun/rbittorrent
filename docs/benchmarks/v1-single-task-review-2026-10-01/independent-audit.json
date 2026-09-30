@@ -1,0 +1,452 @@
+{
+  "status": "passed",
+  "design": {
+    "main": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "checkpoint_timing": "off",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 8,
+      "expected_runs": 36,
+      "expected_verified_gib": 2.25
+    },
+    "long": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 256,
+      "piece_kib": 256,
+      "checkpoint_timing": "off",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 5
+    },
+    "diagnostic": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "checkpoint_timing": "on",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 1.25
+    }
+  },
+  "groups": [
+    {
+      "name": "main",
+      "validated_samples": 36,
+      "warmup_samples": 4,
+      "verified_gib": 2.25,
+      "provenance": {
+        "before": {
+          "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+          "binary": "/private/tmp/rb-v1-lock-before-binary",
+          "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+        },
+        "after": {
+          "source_root": "/home/user/rbittorrent",
+          "binary": "/private/tmp/rb-v1-lock-after-binary",
+          "git_head": "0e1fa5ab1f935fd7164f6e2e59943cd401650f4d",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+        }
+      },
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.951931067678387,
+          "after_median_mib_s": 13.289453450390628,
+          "median_ratio_change_percent": -4.748286198334817,
+          "paired_ratio_median_change_percent": -2.0800382688343833,
+          "paired_changes_percent": [
+            6.815625387046431,
+            -1.271793529543952,
+            -24.505260445529263,
+            1.2560591769102736,
+            0.5248952447390431,
+            -2.8882830081248034,
+            -6.519291153604634,
+            -3.2403989998924243
+          ],
+          "worst_pair": {
+            "before": "012-before-v1-shared-t1-p256",
+            "after": "013-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 5,
+          "regressions_at_least_5_percent": 2,
+          "regressions_at_least_10_percent": 1,
+          "total_pairs": 8,
+          "by_execution_order": {
+            "before": {
+              "pairs": 4,
+              "paired_changes_percent": [
+                6.815625387046431,
+                -24.505260445529263,
+                0.5248952447390431,
+                -6.519291153604634
+              ],
+              "paired_change_median_percent": -2.9971979544327954
+            },
+            "after": {
+              "pairs": 4,
+              "paired_changes_percent": [
+                -1.271793529543952,
+                1.2560591769102736,
+                -2.8882830081248034,
+                -3.2403989998924243
+              ],
+              "paired_change_median_percent": -2.0800382688343833
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.758778863419929,
+          "after_median_mib_s": 13.187638683535228,
+          "median_ratio_change_percent": -4.151096442164459,
+          "paired_ratio_median_change_percent": -4.649036509632776,
+          "paired_changes_percent": [
+            -4.715939902823852,
+            13.06737240721365,
+            -2.202460527079886,
+            -6.064434429962528,
+            -4.582133116441689,
+            -6.129308795155208,
+            -6.723121152015543,
+            1.3275742743194874
+          ],
+          "worst_pair": {
+            "before": "030-before-hybrid-shared-t1-p256",
+            "after": "031-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 2,
+          "regressed_pairs": 6,
+          "regressions_at_least_5_percent": 3,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 8,
+          "by_execution_order": {
+            "before": {
+              "pairs": 4,
+              "paired_changes_percent": [
+                -4.715939902823852,
+                -2.202460527079886,
+                -4.582133116441689,
+                -6.723121152015543
+              ],
+              "paired_change_median_percent": -4.649036509632776
+            },
+            "after": {
+              "pairs": 4,
+              "paired_changes_percent": [
+                13.06737240721365,
+                -6.064434429962528,
+                -6.129308795155208,
+                1.3275742743194874
+              ],
+              "paired_change_median_percent": -2.368430077821526
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "long",
+      "validated_samples": 20,
+      "warmup_samples": 4,
+      "verified_gib": 5.0,
+      "provenance": {
+        "before": {
+          "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+          "binary": "/private/tmp/rb-v1-lock-before-binary",
+          "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+        },
+        "after": {
+          "source_root": "/home/user/rbittorrent",
+          "binary": "/private/tmp/rb-v1-lock-after-binary",
+          "git_head": "0e1fa5ab1f935fd7164f6e2e59943cd401650f4d",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+        }
+      },
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 256,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 12.818188845721261,
+          "after_median_mib_s": 12.308009416075432,
+          "median_ratio_change_percent": -3.980121027910488,
+          "paired_ratio_median_change_percent": -4.653852649389423,
+          "paired_changes_percent": [
+            -7.074931471335422,
+            -6.566773812259741,
+            -1.8956559137382145,
+            -2.740931486519116
+          ],
+          "worst_pair": {
+            "before": "004-before-v1-shared-t1-p256",
+            "after": "005-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 0,
+          "regressed_pairs": 4,
+          "regressions_at_least_5_percent": 2,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -7.074931471335422,
+                -1.8956559137382145
+              ],
+              "paired_change_median_percent": -4.485293692536818
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -6.566773812259741,
+                -2.740931486519116
+              ],
+              "paired_change_median_percent": -4.653852649389423
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 256,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 12.494529386743679,
+          "after_median_mib_s": 12.330693251372036,
+          "median_ratio_change_percent": -1.311262955973902,
+          "paired_ratio_median_change_percent": -2.1187837891662897,
+          "paired_changes_percent": [
+            -3.3079741763613613,
+            3.405787201459365,
+            -4.3567005252932,
+            -0.9295934019712182
+          ],
+          "worst_pair": {
+            "before": "014-before-hybrid-shared-t1-p256",
+            "after": "015-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 1,
+          "regressed_pairs": 3,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -3.3079741763613613,
+                -4.3567005252932
+              ],
+              "paired_change_median_percent": -3.832337350827286
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                3.405787201459365,
+                -0.9295934019712182
+              ],
+              "paired_change_median_percent": 1.2380968997440789
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "diagnostic",
+      "validated_samples": 20,
+      "warmup_samples": 4,
+      "verified_gib": 1.25,
+      "provenance": {
+        "before": {
+          "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+          "binary": "/private/tmp/rb-v1-lock-before-binary",
+          "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+        },
+        "after": {
+          "source_root": "/home/user/rbittorrent",
+          "binary": "/private/tmp/rb-v1-lock-after-binary",
+          "git_head": "0e1fa5ab1f935fd7164f6e2e59943cd401650f4d",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+        }
+      },
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "on"
+          },
+          "before_median_mib_s": 13.08213851552265,
+          "after_median_mib_s": 12.923862062899097,
+          "median_ratio_change_percent": -1.2098668152439318,
+          "paired_ratio_median_change_percent": -1.2092799028663337,
+          "paired_changes_percent": [
+            -5.439963404269466,
+            -1.371808253760387,
+            -1.0467515519722803,
+            0.7268327351140913
+          ],
+          "worst_pair": {
+            "before": "004-before-v1-shared-t1-p256",
+            "after": "005-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 1,
+          "regressed_pairs": 3,
+          "regressions_at_least_5_percent": 1,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -5.439963404269466,
+                -1.0467515519722803
+              ],
+              "paired_change_median_percent": -3.2433574781208785
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -1.371808253760387,
+                0.7268327351140913
+              ],
+              "paired_change_median_percent": -0.32248775932315343
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "on"
+          },
+          "before_median_mib_s": 12.967699962513725,
+          "after_median_mib_s": 12.72159214987994,
+          "median_ratio_change_percent": -1.8978524591501844,
+          "paired_ratio_median_change_percent": -0.9342578454724637,
+          "paired_changes_percent": [
+            -4.486687688524227,
+            -0.42532025793784456,
+            -1.4431954330070829,
+            -0.26869634854183033
+          ],
+          "worst_pair": {
+            "before": "006-before-hybrid-shared-t1-p256",
+            "after": "007-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 0,
+          "regressed_pairs": 4,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -4.486687688524227,
+                -1.4431954330070829
+              ],
+              "paired_change_median_percent": -2.964941560765655
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -0.42532025793784456,
+                -0.26869634854183033
+              ],
+              "paired_change_median_percent": -0.34700830323983745
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

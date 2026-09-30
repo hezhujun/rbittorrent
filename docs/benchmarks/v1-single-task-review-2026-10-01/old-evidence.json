@@ -1,0 +1,403 @@
+{
+  "schema": 1,
+  "source_root": "/tmp/rb-v1-lock-main-20260930",
+  "selection": {
+    "kind": "hybrid",
+    "storage_layout": "shared",
+    "tasks": 1,
+    "mib_per_task": 64,
+    "piece_kib": 256,
+    "checkpoint_timing": "off",
+    "warmup": false
+  },
+  "source_files": {
+    "results.jsonl": {
+      "path": "/tmp/rb-v1-lock-main-20260930/results.jsonl",
+      "sha256": "0d773b6d5f2fba62baebd320aba4243a9d01db1411e6940dcc187c1a6e93cd89"
+    },
+    "metadata.json": {
+      "path": "/tmp/rb-v1-lock-main-20260930/metadata.json",
+      "sha256": "5389b8ee00a4d742e8e2415c7e0398eed2ce83891abe8ca5dcb1a540aa759f2b"
+    }
+  },
+  "current_repo_head_checked": "0e1fa5a",
+  "harness_sha256_checked": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+  "samples": [
+    {
+      "artifact_directory": "028-before-hybrid-shared-t1-p256",
+      "iteration": 0,
+      "variant": "before",
+      "order": [
+        "before",
+        "after"
+      ],
+      "pair_index": 14,
+      "download_seconds": 4.928790417,
+      "verified_mib_per_second": 12.984930294308352,
+      "checkpoint_wait_us": 3186053,
+      "payload_io_us": 1289501,
+      "payload_wait_us": 125,
+      "cpu_user_seconds": 0.942411,
+      "cpu_system_seconds": 1.362552,
+      "cpu_average_cores": 0.43493686612831944,
+      "process_seconds": 5.299534666992258,
+      "shutdown_ms": 2.276541,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.304963,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/028-before-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "3714735aa0b6b4a7f41902338d1c1f8ffb5cf75b510282f6dbd4bf3d8f9cbd9e"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/028-before-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "c7f0c17a307d4d7b8fd8a52c39d30c5792791df8de85f8ba59e4b2095c0ba734"
+        }
+      }
+    },
+    {
+      "artifact_directory": "029-after-hybrid-shared-t1-p256",
+      "iteration": 0,
+      "variant": "after",
+      "order": [
+        "before",
+        "after"
+      ],
+      "pair_index": 14,
+      "download_seconds": 5.025069834,
+      "verified_mib_per_second": 12.736141409811102,
+      "checkpoint_wait_us": 3269848,
+      "payload_io_us": 1276398,
+      "payload_wait_us": 92,
+      "cpu_user_seconds": 1.022413,
+      "cpu_system_seconds": 1.442303,
+      "cpu_average_cores": 0.4608663059786622,
+      "process_seconds": 5.348006499989424,
+      "shutdown_ms": 2.207292,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.464716,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/029-after-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "3c382b84a5dfd835bb89187269c3f3b60ae43149f6b067a942f95c57cb45d27b"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/029-after-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "b769b8816e61bec4b9d037eef0dbd33082620151f00ce35da06e845220361243"
+        }
+      }
+    },
+    {
+      "artifact_directory": "042-after-hybrid-shared-t1-p256",
+      "iteration": 1,
+      "variant": "after",
+      "order": [
+        "after",
+        "before"
+      ],
+      "pair_index": 21,
+      "download_seconds": 4.7636826249999995,
+      "verified_mib_per_second": 13.434984031917955,
+      "checkpoint_wait_us": 3069158,
+      "payload_io_us": 1266565,
+      "payload_wait_us": 162,
+      "cpu_user_seconds": 0.9020429999999999,
+      "cpu_system_seconds": 1.2743579999999999,
+      "cpu_average_cores": 0.4256320541476813,
+      "process_seconds": 5.113339042000007,
+      "shutdown_ms": 2.628834,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.176401,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/042-after-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "66b9cf9f7ab1c1889880088528e89f9f4676819c00fc3831b74598cb47f95f33"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/042-after-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "7a2ac65817d81aba94da48bdf85070fea2317f9e53dda8ceb003f1eb53299732"
+        }
+      }
+    },
+    {
+      "artifact_directory": "043-before-hybrid-shared-t1-p256",
+      "iteration": 1,
+      "variant": "before",
+      "order": [
+        "after",
+        "before"
+      ],
+      "pair_index": 21,
+      "download_seconds": 4.87331075,
+      "verified_mib_per_second": 13.132755796457264,
+      "checkpoint_wait_us": 3109476,
+      "payload_io_us": 1303570,
+      "payload_wait_us": 140,
+      "cpu_user_seconds": 0.9541689999999999,
+      "cpu_system_seconds": 1.319624,
+      "cpu_average_cores": 0.43790544403218107,
+      "process_seconds": 5.192429167043883,
+      "shutdown_ms": 1.815583,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.273793,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/043-before-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "4e3c808199e5ba3de0198cb313342dad411153e301815f5d4960c33dfd484bbd"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/043-before-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "6c7934bb84044846aac9a4b6833cc88c728177a9a571a59a830518449cc35052"
+        }
+      }
+    },
+    {
+      "artifact_directory": "056-before-hybrid-shared-t1-p256",
+      "iteration": 2,
+      "variant": "before",
+      "order": [
+        "before",
+        "after"
+      ],
+      "pair_index": 28,
+      "download_seconds": 4.862955375,
+      "verified_mib_per_second": 13.160721220889261,
+      "checkpoint_wait_us": 3068221,
+      "payload_io_us": 1318315,
+      "payload_wait_us": 294,
+      "cpu_user_seconds": 0.9675509999999999,
+      "cpu_system_seconds": 1.343202,
+      "cpu_average_cores": 0.44279159286324393,
+      "process_seconds": 5.218601792003028,
+      "shutdown_ms": 1.944583,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.310753,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/056-before-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "73b11e69135883bde677c5cb57fe955273b65a4d7b0bb1d83db26bbba981f18b"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/056-before-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "5f909ad73f1e8a6beb0d9dc9ba32d73e52288651f7170d3df1328a8a2f47d134"
+        }
+      }
+    },
+    {
+      "artifact_directory": "057-after-hybrid-shared-t1-p256",
+      "iteration": 2,
+      "variant": "after",
+      "order": [
+        "before",
+        "after"
+      ],
+      "pair_index": 28,
+      "download_seconds": 4.898618625,
+      "verified_mib_per_second": 13.064907660575434,
+      "checkpoint_wait_us": 3100504,
+      "payload_io_us": 1313035,
+      "payload_wait_us": 110,
+      "cpu_user_seconds": 1.021286,
+      "cpu_system_seconds": 1.395893,
+      "cpu_average_cores": 0.4646734851081612,
+      "process_seconds": 5.201887083007023,
+      "shutdown_ms": 1.4343750000000002,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.417179,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/057-after-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "d544d1b661f43f79f861b8b28aac5ddfd78a13a11b8738a47869608d1231d114"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/057-after-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "77077be8dddd635de112342dc1ffee2cdd9035e2757f9b3b1f92303fd20cfeb0"
+        }
+      }
+    },
+    {
+      "artifact_directory": "070-after-hybrid-shared-t1-p256",
+      "iteration": 3,
+      "variant": "after",
+      "order": [
+        "after",
+        "before"
+      ],
+      "pair_index": 35,
+      "download_seconds": 5.588519542,
+      "verified_mib_per_second": 11.45204906577027,
+      "checkpoint_wait_us": 3639608,
+      "payload_io_us": 1459794,
+      "payload_wait_us": 256,
+      "cpu_user_seconds": 1.006237,
+      "cpu_system_seconds": 1.401186,
+      "cpu_average_cores": 0.40157745617286755,
+      "process_seconds": 5.994915708026383,
+      "shutdown_ms": 1.7849579999999998,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.407423,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/070-after-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "ca1aad429bdaf353db62c2dcc019bd264137b8998de2bbec1c815ef02fa282d0"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/070-after-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "cf5a1604a374173f0ce2f53619b959d5b35dce619664a370370909c891ad78f2"
+        }
+      }
+    },
+    {
+      "artifact_directory": "071-before-hybrid-shared-t1-p256",
+      "iteration": 3,
+      "variant": "before",
+      "order": [
+        "after",
+        "before"
+      ],
+      "pair_index": 35,
+      "download_seconds": 4.758378834,
+      "verified_mib_per_second": 13.44995895297394,
+      "checkpoint_wait_us": 3005950,
+      "payload_io_us": 1272964,
+      "payload_wait_us": 91,
+      "cpu_user_seconds": 0.973443,
+      "cpu_system_seconds": 1.314654,
+      "cpu_average_cores": 0.4522474614688662,
+      "process_seconds": 5.05939158302499,
+      "shutdown_ms": 2.8832910000000003,
+      "sessions": 1,
+      "accepted_bytes": 67108864,
+      "committed_bytes": 67108864,
+      "total_verified_bytes": 67108864,
+      "cpu_total_seconds": 2.288097,
+      "inputs": {
+        "stdout.jsonl": {
+          "path": "/tmp/rb-v1-lock-main-20260930/071-before-hybrid-shared-t1-p256/stdout.jsonl",
+          "sha256": "e61f545fc303b80210546c6316de3fc759ba80ad60dfe19f042b63edf745bf48"
+        },
+        "stderr.log": {
+          "path": "/tmp/rb-v1-lock-main-20260930/071-before-hybrid-shared-t1-p256/stderr.log",
+          "sha256": "d68c72366b0141d6c60d87b2966c891427a3b8a50fa69f6fa3e033d507119cb1"
+        }
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "iteration": 0,
+      "order": [
+        "before",
+        "after"
+      ],
+      "before_artifact": "028-before-hybrid-shared-t1-p256",
+      "after_artifact": "029-after-hybrid-shared-t1-p256",
+      "throughput_after_over_before": 0.9808401832849036,
+      "throughput_change_percent": -1.9159816715096367,
+      "download_delta_ms": 96.27941699999987,
+      "checkpoint_wait_delta_ms": 83.795,
+      "payload_io_delta_ms": -13.103,
+      "remainder_delta_ms": 25.587416999999867,
+      "shutdown_delta_ms": -0.06924900000000012,
+      "whole_process_cpu_delta_seconds": 0.15975300000000026
+    },
+    {
+      "iteration": 1,
+      "order": [
+        "after",
+        "before"
+      ],
+      "before_artifact": "043-before-hybrid-shared-t1-p256",
+      "after_artifact": "042-after-hybrid-shared-t1-p256",
+      "throughput_after_over_before": 1.0230133142003768,
+      "throughput_change_percent": 2.3013314200376778,
+      "download_delta_ms": -109.62812500000041,
+      "checkpoint_wait_delta_ms": -40.318,
+      "payload_io_delta_ms": -37.005,
+      "remainder_delta_ms": -32.30512500000041,
+      "shutdown_delta_ms": 0.813251,
+      "whole_process_cpu_delta_seconds": -0.09739199999999992
+    },
+    {
+      "iteration": 2,
+      "order": [
+        "before",
+        "after"
+      ],
+      "before_artifact": "056-before-hybrid-shared-t1-p256",
+      "after_artifact": "057-after-hybrid-shared-t1-p256",
+      "throughput_after_over_before": 0.9927197333105311,
+      "throughput_change_percent": -0.7280266689468906,
+      "download_delta_ms": 35.66324999999981,
+      "checkpoint_wait_delta_ms": 32.283,
+      "payload_io_delta_ms": -5.28,
+      "remainder_delta_ms": 8.660249999999813,
+      "shutdown_delta_ms": -0.5102079999999998,
+      "whole_process_cpu_delta_seconds": 0.10642600000000013
+    },
+    {
+      "iteration": 3,
+      "order": [
+        "after",
+        "before"
+      ],
+      "before_artifact": "071-before-hybrid-shared-t1-p256",
+      "after_artifact": "070-after-hybrid-shared-t1-p256",
+      "throughput_after_over_before": 0.8514560606326677,
+      "throughput_change_percent": -14.854393936733235,
+      "download_delta_ms": 830.140708,
+      "checkpoint_wait_delta_ms": 633.658,
+      "payload_io_delta_ms": 186.83,
+      "remainder_delta_ms": 9.65270799999999,
+      "shutdown_delta_ms": -1.0983330000000004,
+      "whole_process_cpu_delta_seconds": 0.11932600000000004
+    }
+  ],
+  "worst_pair": {
+    "iteration": 3,
+    "order": [
+      "after",
+      "before"
+    ],
+    "before_artifact": "071-before-hybrid-shared-t1-p256",
+    "after_artifact": "070-after-hybrid-shared-t1-p256",
+    "throughput_after_over_before": 0.8514560606326677,
+    "throughput_change_percent": -14.854393936733235,
+    "download_delta_ms": 830.140708,
+    "checkpoint_wait_delta_ms": 633.658,
+    "payload_io_delta_ms": 186.83,
+    "remainder_delta_ms": 9.65270799999999,
+    "shutdown_delta_ms": -1.0983330000000004,
+    "whole_process_cpu_delta_seconds": 0.11932600000000004
+  },
+  "evidence_notes": [
+    "Earlier read-only audit independently checked all eight original stdout download durations and stderr session metrics against results.jsonl; exactly one successful session and 64 MiB accepted/committed per sample. This persistence step only extracts existing results and hashes the small selected logs.",
+    "Current harness fingerprint equals both historical variants. For v1/hybrid tasks=1, shared vs isolated changes download-root name only; data, info identity, task count and network setup are equivalent. Fresh absolute temp paths and ephemeral tracker/seed ports vary by invocation. shared1 introduces no cross-task shared-storage contention.",
+    "download_seconds starts after all preparation, before spawning runners, and ends after persisted completion polling triggers shutdown and all runners have joined. It excludes subsequent seed cleanup and independent payload validation.",
+    "CPU totals and average cores cover the whole fixture process, including setup, seed, validation and cleanup. They have a different interval from download_seconds.",
+    "Checkpoint and payload phase differences are attributable to one observed session here; do not generalize cross-session accumulated durations into wall-time percentages. Payload phase includes hashing and file operations, not isolated sync.",
+    "Detailed checkpoint tracing was off, so the slow sample cannot be attributed to lock resolution, sync latency or an OS cause. Counterfactual causality and sustained regression remain unresolved.",
+    "Final remainder is wall delta minus the two recorded phase deltas; it is not a separately instrumented subsystem or proof that all work is disjoint."
+  ]
+}
