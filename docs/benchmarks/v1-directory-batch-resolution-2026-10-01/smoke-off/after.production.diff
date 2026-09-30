@@ -1,0 +1,287 @@
+diff --git a/src/file_manager/checkpoint_store/resource_lock.rs b/src/file_manager/checkpoint_store/resource_lock.rs
+index ac5f954..c5e9548 100644
+--- a/src/file_manager/checkpoint_store/resource_lock.rs
++++ b/src/file_manager/checkpoint_store/resource_lock.rs
+@@ -37,8 +37,13 @@ struct Key {
+ #[cfg(unix)]
+ struct Resource {
+     lock: Arc<tokio::sync::Mutex<()>>,
+-    _directory: tokio::fs::File,
++    _directory: DirectoryPin,
+ }
++#[cfg(all(unix, not(test)))]
++type DirectoryPin = std::fs::File;
++#[cfg(all(unix, test))]
++type DirectoryPin = blocking_test::Pin;
++
+ #[cfg(unix)]
+ static RESOURCES: LazyLock<Mutex<HashMap<Key, Weak<Resource>>>> =
+     LazyLock::new(|| Mutex::new(HashMap::new()));
+@@ -82,7 +87,7 @@ pub(super) async fn begin_completed() -> Admission {
+ }
+ 
+ #[cfg(unix)]
+-async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
++fn resolve_directories(paths: &[PathBuf]) -> Option<Vec<(Key, DirectoryPin)>> {
+     let mut directories = BTreeSet::new();
+     for path in paths {
+         let parent = path.parent()?;
+@@ -101,12 +106,12 @@ async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
+     for (path, metadata_directory) in directories {
+         // Do not create missing directories or alter permissions while resolving
+         // identity. Legacy/first saves use the gate and retain their I/O ordering.
+-        let before = tokio::fs::symlink_metadata(&path).await.ok()?;
++        let before = std::fs::symlink_metadata(&path).ok()?;
+         if metadata_directory && (before.file_type().is_symlink() || !before.is_dir()) {
+             return None;
+         }
+-        let directory = tokio::fs::File::open(&path).await.ok()?;
+-        let metadata = directory.metadata().await.ok()?;
++        let directory = std::fs::File::open(&path).ok()?;
++        let metadata = directory.metadata().ok()?;
+         if !metadata.is_dir() {
+             return None;
+         }
+@@ -114,6 +119,8 @@ async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
+         {
+             return None;
+         }
++        #[cfg(test)]
++        let directory = DirectoryPin::from(directory);
+         pinned.push((
+             Key {
+                 device: metadata.dev(),
+@@ -124,6 +131,31 @@ async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
+     }
+     pinned.sort_unstable_by_key(|(key, _)| *key);
+     pinned.dedup_by_key(|(key, _)| *key);
++    Some(pinned)
++}
++
++#[cfg(unix)]
++async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
++    let paths = paths.to_vec();
++    #[cfg(test)]
++    let hook = blocking_test::HOOK
++        .try_with(|hook| hook.borrow_mut().take())
++        .ok()
++        .flatten();
++    // Only copied paths and temporary directory pins enter the blocking job.
++    // If its caller is cancelled, an already-started read can finish, but owns
++    // no admission/request/resource/registry and cannot publish a checkpoint.
++    // Tokio drops an unreceived result, releasing any late directory pins.
++    let pinned = tokio::task::spawn_blocking(move || {
++        let pinned = resolve_directories(&paths);
++        #[cfg(test)]
++        let pinned = blocking_test::after_resolve(hook, pinned);
++        pinned
++    })
++    .await
++    .ok()??;
++    // Join failure and any incomplete identity set retain the conservative
++    // fallback. Registration only happens on the surviving async caller.
+     let mut registry = RESOURCES.lock().unwrap_or_else(|error| error.into_inner());
+     registry.retain(|_, entry| entry.strong_count() != 0);
+     Some(
+@@ -265,6 +297,79 @@ pub(in crate::file_manager) async fn test_admission() -> TestAdmission {
+     }
+ }
+ 
++#[cfg(all(test, unix))]
++mod blocking_test {
++    use super::{Arc, Key};
++    use std::cell::RefCell;
++    use tokio::sync::oneshot;
++
++    tokio::task_local! {
++        pub(super) static HOOK: RefCell<Option<Hook>>;
++    }
++
++    pub(super) enum Hook {
++        Pause {
++            ready: oneshot::Sender<Vec<Key>>,
++            release: std::sync::mpsc::Receiver<()>,
++            dropped: oneshot::Sender<()>,
++        },
++        Panic,
++    }
++
++    // The File field is dropped before its last marker. Thus the notification
++    // observes actual returned-pin destruction, not merely closure completion.
++    pub(super) struct Pin {
++        _file: std::fs::File,
++        marker: Option<Arc<DropSignal>>,
++    }
++    impl From<std::fs::File> for Pin {
++        fn from(file: std::fs::File) -> Self {
++            Self {
++                _file: file,
++                marker: None,
++            }
++        }
++    }
++    struct DropSignal(Option<oneshot::Sender<()>>);
++    impl Drop for DropSignal {
++        fn drop(&mut self) {
++            if let Some(sender) = self.0.take() {
++                let _ = sender.send(());
++            }
++        }
++    }
++
++    pub(super) fn after_resolve(
++        hook: Option<Hook>,
++        mut pinned: Option<Vec<(Key, Pin)>>,
++    ) -> Option<Vec<(Key, Pin)>> {
++        match hook {
++            Some(Hook::Pause {
++                ready,
++                release,
++                dropped,
++            }) => {
++                let marker = Arc::new(DropSignal(Some(dropped)));
++                let mut keys = Vec::new();
++                if let Some(pins) = &mut pinned {
++                    for (key, pin) in pins {
++                        pin.marker = Some(Arc::clone(&marker));
++                        keys.push(*key);
++                    }
++                }
++                drop(marker);
++                let _ = ready.send(keys);
++                // Dropping the sender on an assertion failure also releases the
++                // worker; no test failure can strand the blocking pool forever.
++                let _ = release.recv();
++            }
++            Some(Hook::Panic) => panic!("injected directory resolver panic"),
++            None => (),
++        }
++        pinned
++    }
++}
++
+ #[cfg(all(test, unix))]
+ mod tests {
+     use super::*;
+@@ -422,4 +527,121 @@ mod tests {
+                 .is_symlink()
+         );
+     }
++    #[tokio::test]
++    async fn v1_resource_cancelled_blocking_resolution_releases_gate_and_late_pins() {
++        let _serial = TEST_SERIAL.lock().await;
++        let temporary = tempfile::tempdir().unwrap();
++        let parent = temporary.path().join("state");
++        namespace(&parent).await;
++        let path = parent.join("files.json");
++        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
++        let hook = blocking_test::Hook::Pause {
++            ready: ready_tx,
++            release: release_rx,
++            dropped: dropped_tx,
++        };
++        let mut caller = Box::pin(blocking_test::HOOK.scope(
++            std::cell::RefCell::new(Some(hook)),
++            async {
++                begin_completed()
++                    .await
++                    .lock(std::slice::from_ref(&path))
++                    .await
++            },
++        ));
++        let keys = tokio::time::timeout(Duration::from_secs(2), async {
++            tokio::select! {
++                _ = &mut caller => panic!("resolver returned before its blocking pause was released"),
++                keys = ready_rx => keys.unwrap(),
++            }
++        }).await.unwrap();
++        assert_eq!(keys.len(), 2);
++        drop(caller);
++        // The blocking closure still holds pins, but must not hold the gate.
++        let writer = tokio::time::timeout(Duration::from_secs(2), GATE.write())
++            .await
++            .expect("cancelled resolution must not retain its admission");
++        assert!(!path.exists());
++        {
++            let registry = RESOURCES.lock().unwrap();
++            assert!(
++                keys.iter()
++                    .all(|key| registry.get(key).and_then(Weak::upgrade).is_none())
++            );
++        }
++        release_tx.send(()).unwrap();
++        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
++            .await
++            .expect("unreceived blocking results must close their pins")
++            .unwrap();
++        // A late completion cannot enter the registry or write behind removal's
++        // exclusive gate. Check while still holding that gate.
++        assert!(!path.exists());
++        {
++            let registry = RESOURCES.lock().unwrap();
++            assert!(
++                keys.iter()
++                    .all(|key| registry.get(key).and_then(Weak::upgrade).is_none())
++            );
++        }
++        drop(writer);
++        assert!(resolve(std::slice::from_ref(&path)).await.is_some());
++    }
++
++    #[tokio::test]
++    async fn v1_resource_blocking_join_failure_falls_back_and_next_resolution_recovers() {
++        let _serial = TEST_SERIAL.lock().await;
++        let temporary = tempfile::tempdir().unwrap();
++        namespace(temporary.path()).await;
++        let path = temporary.path().join("files.json");
++        let guard = blocking_test::HOOK
++            .scope(
++                std::cell::RefCell::new(Some(blocking_test::Hook::Panic)),
++                async {
++                    begin_completed()
++                        .await
++                        .lock(std::slice::from_ref(&path))
++                        .await
++                },
++            )
++            .await;
++        assert_eq!(guard.scope, "global");
++        assert!(!path.exists());
++        drop(guard);
++        let guard = begin_completed()
++            .await
++            .lock(std::slice::from_ref(&path))
++            .await;
++        assert_eq!(guard.scope, "resource");
++    }
++
++    #[tokio::test]
++    async fn v1_resource_blocking_resolution_rechecks_metadata_directory_each_time() {
++        let _serial = TEST_SERIAL.lock().await;
++        let temporary = tempfile::tempdir().unwrap();
++        namespace(temporary.path()).await;
++        let path = temporary.path().join("files.json");
++        let initial = resolve(std::slice::from_ref(&path)).await.unwrap();
++        let metadata = temporary.path().join(".checkpoint-meta");
++        let old_metadata = temporary.path().join("old-meta");
++        tokio::fs::rename(&metadata, &old_metadata).await.unwrap();
++        // This target aliases the old pinned directory but is now a forbidden
++        // metadata symlink. Fresh validation must reject it, not reuse its key.
++        std::os::unix::fs::symlink(&old_metadata, &metadata).unwrap();
++        assert!(resolve(std::slice::from_ref(&path)).await.is_none());
++        tokio::fs::remove_file(&metadata).await.unwrap();
++        namespace(temporary.path()).await;
++        let current = resolve(std::slice::from_ref(&path)).await.unwrap();
++        assert_eq!(current.len(), initial.len());
++        assert_eq!(
++            initial
++                .iter()
++                .filter(|a| current.iter().any(|b| Arc::ptr_eq(a, b)))
++                .count(),
++            1,
++            "only the unchanged state parent may share its old resource"
++        );
++    }
+ }

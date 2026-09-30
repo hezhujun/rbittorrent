@@ -1,0 +1,16 @@
+000-before-v1-shared-t1-p256: 9.52 MiB/s
+001-after-v1-shared-t1-p256: 14.17 MiB/s
+002-before-v1-shared-t4-p256: 14.00 MiB/s
+003-after-v1-shared-t4-p256: 13.22 MiB/s
+004-before-hybrid-shared-t1-p256: 13.46 MiB/s
+005-after-hybrid-shared-t1-p256: 13.42 MiB/s
+006-before-hybrid-shared-t4-p256: 14.14 MiB/s
+007-after-hybrid-shared-t4-p256: 13.71 MiB/s
+008-after-v1-shared-t4-p256: 13.57 MiB/s
+009-before-v1-shared-t4-p256: 13.41 MiB/s
+010-after-hybrid-shared-t1-p256: 13.05 MiB/s
+011-before-hybrid-shared-t1-p256: 13.23 MiB/s
+012-after-hybrid-shared-t4-p256: 13.51 MiB/s
+013-before-hybrid-shared-t4-p256: 12.84 MiB/s
+014-after-v1-shared-t1-p256: 12.41 MiB/s
+015-before-v1-shared-t1-p256: 12.75 MiB/s

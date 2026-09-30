@@ -1,0 +1,9 @@
+000-v1-isolated-t1-p256 sample 8.93 MiB/s RSS 19.9 MiB
+001-v1-isolated-t4-p256 sample 18.32 MiB/s RSS 25.4 MiB
+002-v1-shared-t1-p256 sample 10.53 MiB/s RSS 20.0 MiB
+003-v1-shared-t4-p256 sample 12.40 MiB/s RSS 25.8 MiB
+004-hybrid-isolated-t1-p256 sample 11.31 MiB/s RSS 19.8 MiB
+005-hybrid-isolated-t4-p256 sample 16.70 MiB/s RSS 26.1 MiB
+006-hybrid-shared-t1-p256 sample 10.32 MiB/s RSS 20.0 MiB
+007-hybrid-shared-t4-p256 sample 13.13 MiB/s RSS 25.1 MiB
+Results: /tmp/rb-v1-batch-smoke-on-20261001/summary.json

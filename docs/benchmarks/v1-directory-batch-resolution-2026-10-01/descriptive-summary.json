@@ -1,0 +1,2701 @@
+{
+  "audit_sha256": "8a70241c1c3363176742b408647a5665941e1ba246371308fcc3728553eea8d9",
+  "script_sha256": "58a8bc0efe12c1a88b5740036c4bfd88f3e80c3483e96b4cf5d9140c6e052f4d",
+  "methods": "Formal runs only; each group/case reported separately with all paired ratios. CPU/RSS cover the entire fixture including seed, setup, validation and cleanup. CPU resource observations cannot be reconstructed from stdout; this summary uses previously audited stored rows. Data-quality PASS is independent of performance direction. Min/median/max of per-process metrics are not event tail latency. No historical global-lock comparison.",
+  "groups": [
+    {
+      "name": "main",
+      "results_sha256": "6f57d82de30fee86bdb3eec4e23077ca2f1e035308ae31bb675cf3b742981271",
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "isolated",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.580747518269138,
+          "after_median_mib_s": 13.437882535994074,
+          "median_ratio_change_percent": -1.051967000217613,
+          "paired_ratio_median_change_percent": -1.2991344589430742,
+          "paired_changes_percent": [
+            -0.8238067373117053,
+            -1.7744621805744432,
+            1.6736924057165092,
+            -2.1018765405027784
+          ],
+          "worst_pair": {
+            "before": "075-before-v1-isolated-t1-p256",
+            "after": "074-after-v1-isolated-t1-p256"
+          },
+          "improved_pairs": 1,
+          "regressed_pairs": 3,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -0.8238067373117053,
+                1.6736924057165092
+              ],
+              "paired_change_median_percent": 0.424942834202402
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -1.7744621805744432,
+                -2.1018765405027784
+              ],
+              "paired_change_median_percent": -1.9381693605386108
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "016-before-v1-isolated-t1-p256",
+                "047-before-v1-isolated-t1-p256",
+                "060-before-v1-isolated-t1-p256",
+                "075-before-v1-isolated-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.24404730266615,
+                  "median": 13.580747518269138,
+                  "max": 13.924221325523206,
+                  "values_in_iteration_order": [
+                    13.463527515275391,
+                    13.924221325523206,
+                    13.24404730266615,
+                    13.697967521262884
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.5963072910000005,
+                  "median": 4.7129046665,
+                  "max": 4.832359666,
+                  "values_in_iteration_order": [
+                    4.753583333,
+                    4.5963072910000005,
+                    4.832359666,
+                    4.672226
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.799662,
+                  "median": 0.80928,
+                  "max": 0.813518,
+                  "values_in_iteration_order": [
+                    0.810724,
+                    0.813518,
+                    0.799662,
+                    0.807836
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.4264649999999999,
+                  "median": 1.4956905,
+                  "max": 1.534478,
+                  "values_in_iteration_order": [
+                    1.514216,
+                    1.534478,
+                    1.477165,
+                    1.4264649999999999
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.234301,
+                  "median": 2.3008835,
+                  "max": 2.347996,
+                  "values_in_iteration_order": [
+                    2.32494,
+                    2.347996,
+                    2.276827,
+                    2.234301
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.444532654075054,
+                  "median": 0.45677503904768396,
+                  "max": 0.4838873531849889,
+                  "values_in_iteration_order": [
+                    0.4609118263360831,
+                    0.4838873531849889,
+                    0.444532654075054,
+                    0.45263825175928485
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 147.265625,
+                  "median": 148.4765625,
+                  "max": 148.6875,
+                  "values_in_iteration_order": [
+                    148.5625,
+                    148.390625,
+                    147.265625,
+                    148.6875
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "017-after-v1-isolated-t1-p256",
+                "046-after-v1-isolated-t1-p256",
+                "061-after-v1-isolated-t1-p256",
+                "074-after-v1-isolated-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.352614068524737,
+                  "median": 13.437882535994074,
+                  "max": 13.677141284162316,
+                  "values_in_iteration_order": [
+                    13.352614068524737,
+                    13.677141284162316,
+                    13.465711916580377,
+                    13.41005315540777
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.679340417,
+                  "median": 4.762675542,
+                  "max": 4.793068958,
+                  "values_in_iteration_order": [
+                    4.793068958,
+                    4.679340417,
+                    4.752812209,
+                    4.772538875
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.72307,
+                  "median": 0.7846004999999999,
+                  "max": 0.808823,
+                  "values_in_iteration_order": [
+                    0.808823,
+                    0.7878959999999999,
+                    0.72307,
+                    0.7813049999999999
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.348712,
+                  "median": 1.4354855,
+                  "max": 1.567647,
+                  "values_in_iteration_order": [
+                    1.567647,
+                    1.466788,
+                    1.348712,
+                    1.404183
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.071782,
+                  "median": 2.2200860000000002,
+                  "max": 2.37647,
+                  "values_in_iteration_order": [
+                    2.37647,
+                    2.254684,
+                    2.071782,
+                    2.185488
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.40966567346929095,
+                  "median": 0.44269259490469015,
+                  "max": 0.4699541924783583,
+                  "values_in_iteration_order": [
+                    0.4699541924783583,
+                    0.4518830242547519,
+                    0.40966567346929095,
+                    0.4335021655546284
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 146.953125,
+                  "median": 148.296875,
+                  "max": 148.3125,
+                  "values_in_iteration_order": [
+                    148.296875,
+                    148.3125,
+                    146.953125,
+                    148.296875
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "isolated",
+            "tasks": 4,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 20.530411590508493,
+          "after_median_mib_s": 20.53980640692687,
+          "median_ratio_change_percent": 0.04576048744546757,
+          "paired_ratio_median_change_percent": 0.7054253809764433,
+          "paired_changes_percent": [
+            0.39987056693422396,
+            -1.980640473883566,
+            1.0109801950186403,
+            1.4224644822968813
+          ],
+          "worst_pair": {
+            "before": "033-before-v1-isolated-t4-p256",
+            "after": "032-after-v1-isolated-t4-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                0.39987056693422396,
+                1.0109801950186403
+              ],
+              "paired_change_median_percent": 0.7054253809764433
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -1.980640473883566,
+                1.4224644822968813
+              ],
+              "paired_change_median_percent": -0.27908799579334787
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "018-before-v1-isolated-t4-p256",
+                "033-before-v1-isolated-t4-p256",
+                "062-before-v1-isolated-t4-p256",
+                "077-before-v1-isolated-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 20.353939976538545,
+                  "median": 20.530411590508493,
+                  "max": 20.796412072491766,
+                  "values_in_iteration_order": [
+                    20.353939976538545,
+                    20.796412072491766,
+                    20.437662699916693,
+                    20.62316048110029
+                  ]
+                },
+                "download_seconds": {
+                  "min": 12.309815708,
+                  "median": 12.46956125,
+                  "max": 12.577417458,
+                  "values_in_iteration_order": [
+                    12.577417458,
+                    12.309815708,
+                    12.525894167,
+                    12.413228333
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 2.96251,
+                  "median": 3.015029,
+                  "max": 3.090464,
+                  "values_in_iteration_order": [
+                    2.96251,
+                    3.001883,
+                    3.028175,
+                    3.090464
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.947888,
+                  "median": 7.147371,
+                  "max": 7.439423,
+                  "values_in_iteration_order": [
+                    7.295349,
+                    7.439423,
+                    6.947888,
+                    6.9993929999999995
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 9.976063,
+                  "median": 10.173858,
+                  "max": 10.441305999999999,
+                  "values_in_iteration_order": [
+                    10.257859,
+                    10.441305999999999,
+                    9.976063,
+                    10.089856999999999
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.7545006700073762,
+                  "median": 0.7768730149749825,
+                  "max": 0.8113297271313483,
+                  "values_in_iteration_order": [
+                    0.7785956868315339,
+                    0.8113297271313483,
+                    0.7545006700073762,
+                    0.7751503431184311
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 156.84375,
+                  "median": 157.1484375,
+                  "max": 158.15625,
+                  "values_in_iteration_order": [
+                    157.21875,
+                    158.15625,
+                    157.078125,
+                    156.84375
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "019-after-v1-isolated-t4-p256",
+                "032-after-v1-isolated-t4-p256",
+                "063-after-v1-isolated-t4-p256",
+                "076-after-v1-isolated-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 20.384509917868385,
+                  "median": 20.53980640692687,
+                  "max": 20.91651761407103,
+                  "values_in_iteration_order": [
+                    20.43532939171618,
+                    20.384509917868385,
+                    20.644283422137562,
+                    20.91651761407103
+                  ]
+                },
+                "download_seconds": {
+                  "min": 12.239131041,
+                  "median": 12.4639258335,
+                  "max": 12.558555542,
+                  "values_in_iteration_order": [
+                    12.527324375,
+                    12.558555542,
+                    12.400527292,
+                    12.239131041
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 2.844541,
+                  "median": 2.8705995,
+                  "max": 2.949598,
+                  "values_in_iteration_order": [
+                    2.949598,
+                    2.881476,
+                    2.844541,
+                    2.859723
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.523705,
+                  "median": 6.860227,
+                  "max": 7.366907,
+                  "values_in_iteration_order": [
+                    7.366907,
+                    7.124886,
+                    6.595568,
+                    6.523705
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 9.383427999999999,
+                  "median": 9.7232355,
+                  "max": 10.316505,
+                  "values_in_iteration_order": [
+                    10.316505,
+                    10.006362,
+                    9.440109,
+                    9.383427999999999
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.7262537922662504,
+                  "median": 0.7461904468741863,
+                  "max": 0.7846756851800452,
+                  "values_in_iteration_order": [
+                    0.7846756851800452,
+                    0.760610350473506,
+                    0.7262537922662504,
+                    0.7317705432748667
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 155.453125,
+                  "median": 157.40625,
+                  "max": 158.171875,
+                  "values_in_iteration_order": [
+                    158.171875,
+                    157.859375,
+                    156.953125,
+                    155.453125
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.382664887714142,
+          "after_median_mib_s": 13.163120140872621,
+          "median_ratio_change_percent": -1.6405159113195178,
+          "paired_ratio_median_change_percent": -0.7099969917297111,
+          "paired_changes_percent": [
+            -0.27751484091161904,
+            -2.134602551857123,
+            0.8672618243266816,
+            -1.1424791425478031
+          ],
+          "worst_pair": {
+            "before": "035-before-v1-shared-t1-p256",
+            "after": "034-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 1,
+          "regressed_pairs": 3,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -0.27751484091161904,
+                0.8672618243266816
+              ],
+              "paired_change_median_percent": 0.29487349170753685
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -2.134602551857123,
+                -1.1424791425478031
+              ],
+              "paired_change_median_percent": -1.6385408472024632
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "020-before-v1-shared-t1-p256",
+                "035-before-v1-shared-t1-p256",
+                "048-before-v1-shared-t1-p256",
+                "079-before-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.068318607883182,
+                  "median": 13.382664887714142,
+                  "max": 13.655926502736692,
+                  "values_in_iteration_order": [
+                    13.068318607883182,
+                    13.435947817967193,
+                    13.655926502736692,
+                    13.329381957461091
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.686609875,
+                  "median": 4.782381917,
+                  "max": 4.897340042,
+                  "values_in_iteration_order": [
+                    4.897340042,
+                    4.763340917,
+                    4.686609875,
+                    4.801422917
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.781435,
+                  "median": 0.827476,
+                  "max": 0.8427779999999999,
+                  "values_in_iteration_order": [
+                    0.829951,
+                    0.8427779999999999,
+                    0.781435,
+                    0.825001
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.411625,
+                  "median": 1.5231805,
+                  "max": 1.625294,
+                  "values_in_iteration_order": [
+                    1.625294,
+                    1.579734,
+                    1.411625,
+                    1.466627
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.19306,
+                  "median": 2.3570699999999998,
+                  "max": 2.455245,
+                  "values_in_iteration_order": [
+                    2.455245,
+                    2.4225119999999998,
+                    2.19306,
+                    2.2916279999999998
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.44408453139435033,
+                  "median": 0.46286104243987525,
+                  "max": 0.48157553243257334,
+                  "values_in_iteration_order": [
+                    0.4733344161216189,
+                    0.48157553243257334,
+                    0.44408453139435033,
+                    0.4523876687581316
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.328125,
+                  "median": 148.40625,
+                  "max": 148.453125,
+                  "values_in_iteration_order": [
+                    148.40625,
+                    148.453125,
+                    148.328125,
+                    148.40625
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "021-after-v1-shared-t1-p256",
+                "034-after-v1-shared-t1-p256",
+                "049-after-v1-shared-t1-p256",
+                "078-after-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.032052084288692,
+                  "median": 13.163120140872621,
+                  "max": 13.774359140053036,
+                  "values_in_iteration_order": [
+                    13.032052084288692,
+                    13.149143732978674,
+                    13.774359140053036,
+                    13.177096548766569
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.646314166,
+                  "median": 4.8620746045,
+                  "max": 4.9109687090000005,
+                  "values_in_iteration_order": [
+                    4.9109687090000005,
+                    4.867237084,
+                    4.646314166,
+                    4.856912125
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.786075,
+                  "median": 0.8295934999999999,
+                  "max": 0.845046,
+                  "values_in_iteration_order": [
+                    0.8343389999999999,
+                    0.845046,
+                    0.786075,
+                    0.8248479999999999
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.444317,
+                  "median": 1.5616595,
+                  "max": 1.610007,
+                  "values_in_iteration_order": [
+                    1.610007,
+                    1.575326,
+                    1.444317,
+                    1.547993
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.230392,
+                  "median": 2.3966065,
+                  "max": 2.444346,
+                  "values_in_iteration_order": [
+                    2.444346,
+                    2.420372,
+                    2.230392,
+                    2.3728409999999998
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4534418574660636,
+                  "median": 0.46493319667244826,
+                  "max": 0.4744761134282766,
+                  "values_in_iteration_order": [
+                    0.4744761134282766,
+                    0.4697685614872849,
+                    0.4534418574660636,
+                    0.4600978318576116
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.28125,
+                  "median": 148.296875,
+                  "max": 148.375,
+                  "values_in_iteration_order": [
+                    148.296875,
+                    148.375,
+                    148.28125,
+                    148.296875
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 4,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 14.324707564581956,
+          "after_median_mib_s": 14.393808842401768,
+          "median_ratio_change_percent": 0.4823922408766279,
+          "paired_ratio_median_change_percent": -0.040143646518331355,
+          "paired_changes_percent": [
+            1.9262267172175385,
+            -0.5067938224495694,
+            0.36347072300324523,
+            -0.44375801603990794
+          ],
+          "worst_pair": {
+            "before": "037-before-v1-shared-t4-p256",
+            "after": "036-after-v1-shared-t4-p256"
+          },
+          "improved_pairs": 2,
+          "regressed_pairs": 2,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.9262267172175385,
+                0.36347072300324523
+              ],
+              "paired_change_median_percent": 1.144848720110403
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -0.5067938224495694,
+                -0.44375801603990794
+              ],
+              "paired_change_median_percent": -0.4752759192447442
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "022-before-v1-shared-t4-p256",
+                "037-before-v1-shared-t4-p256",
+                "050-before-v1-shared-t4-p256",
+                "065-before-v1-shared-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 14.141774348878762,
+                  "median": 14.324707564581956,
+                  "max": 14.526815135304266,
+                  "values_in_iteration_order": [
+                    14.141774348878762,
+                    14.526815135304266,
+                    14.321386652518054,
+                    14.328028476645859
+                  ]
+                },
+                "download_seconds": {
+                  "min": 17.622582625,
+                  "median": 17.871220938,
+                  "max": 18.102396042,
+                  "values_in_iteration_order": [
+                    18.102396042,
+                    17.622582625,
+                    17.875364042,
+                    17.867077834
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.595641,
+                  "median": 3.6784345,
+                  "max": 3.71033,
+                  "values_in_iteration_order": [
+                    3.71033,
+                    3.595641,
+                    3.662041,
+                    3.694828
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 7.702664,
+                  "median": 7.7735655,
+                  "max": 8.082201,
+                  "values_in_iteration_order": [
+                    8.082201,
+                    7.702664,
+                    7.83345,
+                    7.713681
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 11.298305000000001,
+                  "median": 11.452,
+                  "max": 11.792531,
+                  "values_in_iteration_order": [
+                    11.792531,
+                    11.298305000000001,
+                    11.495491,
+                    11.408509
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.6174752015078145,
+                  "median": 0.6208364548989108,
+                  "max": 0.6294823369677031,
+                  "values_in_iteration_order": [
+                    0.6294823369677031,
+                    0.6193261445600331,
+                    0.6223467652377885,
+                    0.6174752015078145
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 154.15625,
+                  "median": 154.359375,
+                  "max": 154.46875,
+                  "values_in_iteration_order": [
+                    154.296875,
+                    154.421875,
+                    154.46875,
+                    154.15625
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "023-after-v1-shared-t4-p256",
+                "036-after-v1-shared-t4-p256",
+                "051-after-v1-shared-t4-p256",
+                "064-after-v1-shared-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 14.264446701740262,
+                  "median": 14.393808842401768,
+                  "max": 14.453194133599876,
+                  "values_in_iteration_order": [
+                    14.414176984675482,
+                    14.453194133599876,
+                    14.373440700128052,
+                    14.264446701740262
+                  ]
+                },
+                "download_seconds": {
+                  "min": 17.712347709,
+                  "median": 17.7854600835,
+                  "max": 17.946717833,
+                  "values_in_iteration_order": [
+                    17.760292542,
+                    17.712347709,
+                    17.810627625,
+                    17.946717833
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.518848,
+                  "median": 3.590138,
+                  "max": 3.637015,
+                  "values_in_iteration_order": [
+                    3.518848,
+                    3.600673,
+                    3.579603,
+                    3.637015
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 7.562136,
+                  "median": 7.678882,
+                  "max": 7.738908,
+                  "values_in_iteration_order": [
+                    7.663148,
+                    7.738908,
+                    7.694616,
+                    7.562136
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 11.181996,
+                  "median": 11.236685000000001,
+                  "max": 11.339581,
+                  "values_in_iteration_order": [
+                    11.181996,
+                    11.339581,
+                    11.274219,
+                    11.199151
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.6039699541278907,
+                  "median": 0.6093507805995182,
+                  "max": 0.6212389560628018,
+                  "values_in_iteration_order": [
+                    0.6080652554499563,
+                    0.6212389560628018,
+                    0.61063630574908,
+                    0.6039699541278907
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 154.25,
+                  "median": 154.3046875,
+                  "max": 154.4375,
+                  "values_in_iteration_order": [
+                    154.4375,
+                    154.25,
+                    154.328125,
+                    154.28125
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "isolated",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.677695151877248,
+          "after_median_mib_s": 13.576520956225218,
+          "median_ratio_change_percent": -0.7397020808593169,
+          "paired_ratio_median_change_percent": 0.6602272558200895,
+          "paired_changes_percent": [
+            17.793545977607074,
+            -0.7843534980173872,
+            2.0156186128440057,
+            -0.695164101203849
+          ],
+          "worst_pair": {
+            "before": "039-before-hybrid-isolated-t1-p256",
+            "after": "038-after-hybrid-isolated-t1-p256"
+          },
+          "improved_pairs": 2,
+          "regressed_pairs": 2,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                17.793545977607074,
+                2.0156186128440057
+              ],
+              "paired_change_median_percent": 9.90458229522555
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -0.7843534980173872,
+                -0.695164101203849
+              ],
+              "paired_change_median_percent": -0.7397587996106125
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "024-before-hybrid-isolated-t1-p256",
+                "039-before-hybrid-isolated-t1-p256",
+                "052-before-hybrid-isolated-t1-p256",
+                "067-before-hybrid-isolated-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 11.455506613987813,
+                  "median": 13.677695151877248,
+                  "max": 13.899615494849693,
+                  "values_in_iteration_order": [
+                    11.455506613987813,
+                    13.660298873452803,
+                    13.899615494849693,
+                    13.695091430301694
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.604443916,
+                  "median": 4.6791585,
+                  "max": 5.586832792,
+                  "values_in_iteration_order": [
+                    5.586832792,
+                    4.685109791,
+                    4.604443916,
+                    4.673207209
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.9177639999999999,
+                  "median": 0.926858,
+                  "max": 0.9971169999999999,
+                  "values_in_iteration_order": [
+                    0.9971169999999999,
+                    0.9177639999999999,
+                    0.927322,
+                    0.9263939999999999
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.375646,
+                  "median": 1.4519605,
+                  "max": 1.675144,
+                  "values_in_iteration_order": [
+                    1.675144,
+                    1.426019,
+                    1.477902,
+                    1.375646
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.30204,
+                  "median": 2.3745035,
+                  "max": 2.6722609999999998,
+                  "values_in_iteration_order": [
+                    2.6722609999999998,
+                    2.3437829999999997,
+                    2.405224,
+                    2.30204
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4454063971833675,
+                  "median": 0.4642676710298984,
+                  "max": 0.482165545596112,
+                  "values_in_iteration_order": [
+                    0.4454063971833675,
+                    0.46751756158526314,
+                    0.482165545596112,
+                    0.4610177804745337
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.546875,
+                  "median": 148.5859375,
+                  "max": 148.65625,
+                  "values_in_iteration_order": [
+                    148.65625,
+                    148.546875,
+                    148.5625,
+                    148.609375
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "025-after-hybrid-isolated-t1-p256",
+                "038-after-hybrid-isolated-t1-p256",
+                "053-after-hybrid-isolated-t1-p256",
+                "066-after-hybrid-isolated-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.493847450315554,
+                  "median": 13.576520956225218,
+                  "max": 14.179778731877631,
+                  "values_in_iteration_order": [
+                    13.493847450315554,
+                    13.553153841399245,
+                    14.179778731877631,
+                    13.599888071051192
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.513469583,
+                  "median": 4.714034604,
+                  "max": 4.742902292,
+                  "values_in_iteration_order": [
+                    4.742902292,
+                    4.722148125,
+                    4.513469583,
+                    4.705921083
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.89998,
+                  "median": 0.9194335,
+                  "max": 0.932141,
+                  "values_in_iteration_order": [
+                    0.932141,
+                    0.926754,
+                    0.89998,
+                    0.912113
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.388429,
+                  "median": 1.4666535,
+                  "max": 1.527428,
+                  "values_in_iteration_order": [
+                    1.527428,
+                    1.483173,
+                    1.388429,
+                    1.450134
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.2884089999999997,
+                  "median": 2.386087,
+                  "max": 2.459569,
+                  "values_in_iteration_order": [
+                    2.459569,
+                    2.409927,
+                    2.2884089999999997,
+                    2.362247
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.46762901770226856,
+                  "median": 0.47358329028011825,
+                  "max": 0.4873626894617207,
+                  "values_in_iteration_order": [
+                    0.4873626894617207,
+                    0.4734574682721323,
+                    0.47370911228810425,
+                    0.46762901770226856
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.375,
+                  "median": 148.421875,
+                  "max": 148.46875,
+                  "values_in_iteration_order": [
+                    148.46875,
+                    148.375,
+                    148.421875,
+                    148.421875
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "isolated",
+            "tasks": 4,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 20.530507818260062,
+          "after_median_mib_s": 20.63076053030665,
+          "median_ratio_change_percent": 0.48831092213617033,
+          "paired_ratio_median_change_percent": 0.488543925509477,
+          "paired_changes_percent": [
+            -2.2357967502935283,
+            0.6426686926357617,
+            0.33441915838319236,
+            1.840779992954178
+          ],
+          "worst_pair": {
+            "before": "026-before-hybrid-isolated-t4-p256",
+            "after": "027-after-hybrid-isolated-t4-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                -2.2357967502935283,
+                0.33441915838319236
+              ],
+              "paired_change_median_percent": -0.950688795955168
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                0.6426686926357617,
+                1.840779992954178
+              ],
+              "paired_change_median_percent": 1.2417243427949698
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "026-before-hybrid-isolated-t4-p256",
+                "041-before-hybrid-isolated-t4-p256",
+                "054-before-hybrid-isolated-t4-p256",
+                "069-before-hybrid-isolated-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 20.37777617694426,
+                  "median": 20.530507818260062,
+                  "max": 20.889433097607437,
+                  "values_in_iteration_order": [
+                    20.889433097607437,
+                    20.49947012284976,
+                    20.561545513670367,
+                    20.37777617694426
+                  ]
+                },
+                "download_seconds": {
+                  "min": 12.254999875,
+                  "median": 12.4692768125,
+                  "max": 12.562705458,
+                  "values_in_iteration_order": [
+                    12.254999875,
+                    12.488127667,
+                    12.450425958,
+                    12.562705458
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.477208,
+                  "median": 3.4950875000000003,
+                  "max": 3.512522,
+                  "values_in_iteration_order": [
+                    3.482355,
+                    3.512522,
+                    3.477208,
+                    3.50782
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.66515,
+                  "median": 6.933199999999999,
+                  "max": 7.104553,
+                  "values_in_iteration_order": [
+                    7.104553,
+                    7.026672,
+                    6.839728,
+                    6.66515
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 10.17297,
+                  "median": 10.428065,
+                  "max": 10.586908000000001,
+                  "values_in_iteration_order": [
+                    10.586908000000001,
+                    10.539194,
+                    10.316936,
+                    10.17297
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.7595153199822439,
+                  "median": 0.7834554503851916,
+                  "max": 0.8117146305664523,
+                  "values_in_iteration_order": [
+                    0.8117146305664523,
+                    0.7898000883991052,
+                    0.7771108123712779,
+                    0.7595153199822439
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 157.359375,
+                  "median": 157.96875,
+                  "max": 159.21875,
+                  "values_in_iteration_order": [
+                    157.359375,
+                    158.359375,
+                    157.578125,
+                    159.21875
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "027-after-hybrid-isolated-t4-p256",
+                "040-after-hybrid-isolated-t4-p256",
+                "055-after-hybrid-isolated-t4-p256",
+                "068-after-hybrid-isolated-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 20.42238783125639,
+                  "median": 20.63076053030665,
+                  "max": 20.75288620381843,
+                  "values_in_iteration_order": [
+                    20.42238783125639,
+                    20.631213799485536,
+                    20.63030726112776,
+                    20.75288620381843
+                  ]
+                },
+                "download_seconds": {
+                  "min": 12.335633583,
+                  "median": 12.408655499999998,
+                  "max": 12.535262875,
+                  "values_in_iteration_order": [
+                    12.535262875,
+                    12.408382875,
+                    12.408928125,
+                    12.335633583
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.322363,
+                  "median": 3.4111890000000002,
+                  "max": 3.450674,
+                  "values_in_iteration_order": [
+                    3.385655,
+                    3.450674,
+                    3.322363,
+                    3.436723
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.531943,
+                  "median": 6.7161065,
+                  "max": 7.002172,
+                  "values_in_iteration_order": [
+                    7.002172,
+                    6.812691,
+                    6.619522,
+                    6.531943
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 9.941885,
+                  "median": 10.1160155,
+                  "max": 10.387827,
+                  "values_in_iteration_order": [
+                    10.387827,
+                    10.263365,
+                    9.941885,
+                    9.968666
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.7485665438063848,
+                  "median": 0.76660976397524,
+                  "max": 0.7774711678387605,
+                  "values_in_iteration_order": [
+                    0.7774711678387605,
+                    0.7758822423924153,
+                    0.7485665438063848,
+                    0.7573372855580648
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 158.15625,
+                  "median": 158.1875,
+                  "max": 158.875,
+                  "values_in_iteration_order": [
+                    158.203125,
+                    158.15625,
+                    158.171875,
+                    158.875
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 13.479576952761345,
+          "after_median_mib_s": 13.61242388601691,
+          "median_ratio_change_percent": 0.9855423038951594,
+          "paired_ratio_median_change_percent": 1.0219011454116078,
+          "paired_changes_percent": [
+            2.1321533869391063,
+            1.5208295933013982,
+            -1.4569515408431988,
+            0.5229726975218396
+          ],
+          "worst_pair": {
+            "before": "056-before-hybrid-shared-t1-p256",
+            "after": "057-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                2.1321533869391063,
+                -1.4569515408431988
+              ],
+              "paired_change_median_percent": 0.33760092304795375
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.5208295933013982,
+                0.5229726975218396
+              ],
+              "paired_change_median_percent": 1.0219011454116078
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "028-before-hybrid-shared-t1-p256",
+                "043-before-hybrid-shared-t1-p256",
+                "056-before-hybrid-shared-t1-p256",
+                "071-before-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.317093415352758,
+                  "median": 13.479576952761345,
+                  "max": 13.825240553655537,
+                  "values_in_iteration_order": [
+                    13.317093415352758,
+                    13.500510318551733,
+                    13.825240553655537,
+                    13.458643586970956
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.6292142080000005,
+                  "median": 4.747934937,
+                  "max": 4.8058535,
+                  "values_in_iteration_order": [
+                    4.8058535,
+                    4.740561541,
+                    4.6292142080000005,
+                    4.755308333
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.9331109999999999,
+                  "median": 0.939611,
+                  "max": 0.943739,
+                  "values_in_iteration_order": [
+                    0.943739,
+                    0.9331109999999999,
+                    0.9370339999999999,
+                    0.9421879999999999
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.469745,
+                  "median": 1.4838965000000002,
+                  "max": 1.570999,
+                  "values_in_iteration_order": [
+                    1.570999,
+                    1.469753,
+                    1.49804,
+                    1.469745
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.402864,
+                  "median": 2.4235035,
+                  "max": 2.514738,
+                  "values_in_iteration_order": [
+                    2.514738,
+                    2.402864,
+                    2.435074,
+                    2.411933
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.47349566932254805,
+                  "median": 0.48164590502457527,
+                  "max": 0.4881521990976569,
+                  "values_in_iteration_order": [
+                    0.4881521990976569,
+                    0.47349566932254805,
+                    0.4881460785360435,
+                    0.47514573151310696
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.484375,
+                  "median": 148.5703125,
+                  "max": 148.640625,
+                  "values_in_iteration_order": [
+                    148.578125,
+                    148.5625,
+                    148.640625,
+                    148.484375
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "029-after-hybrid-shared-t1-p256",
+                "042-after-hybrid-shared-t1-p256",
+                "057-after-hybrid-shared-t1-p256",
+                "070-after-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.529028618387589,
+                  "median": 13.61242388601691,
+                  "max": 13.705830074722977,
+                  "values_in_iteration_order": [
+                    13.601034273650047,
+                    13.705830074722977,
+                    13.623813498383774,
+                    13.529028618387589
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.669545708,
+                  "median": 4.7015906455,
+                  "max": 4.73056875,
+                  "values_in_iteration_order": [
+                    4.7055245,
+                    4.669545708,
+                    4.697656791,
+                    4.73056875
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.8632099999999999,
+                  "median": 0.9270069999999999,
+                  "max": 0.9462649999999999,
+                  "values_in_iteration_order": [
+                    0.9421499999999999,
+                    0.8632099999999999,
+                    0.9462649999999999,
+                    0.911864
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.338388,
+                  "median": 1.46596,
+                  "max": 1.548354,
+                  "values_in_iteration_order": [
+                    1.548354,
+                    1.338388,
+                    1.497409,
+                    1.4345109999999999
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.2015979999999997,
+                  "median": 2.3950245,
+                  "max": 2.490504,
+                  "values_in_iteration_order": [
+                    2.490504,
+                    2.2015979999999997,
+                    2.4436739999999997,
+                    2.346375
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4387555461635868,
+                  "median": 0.4746262171148869,
+                  "max": 0.4943863804008361,
+                  "values_in_iteration_order": [
+                    0.4943863804008361,
+                    0.4387555461635868,
+                    0.4865179242513152,
+                    0.4627345099784586
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.359375,
+                  "median": 148.4296875,
+                  "max": 148.5625,
+                  "values_in_iteration_order": [
+                    148.453125,
+                    148.5625,
+                    148.359375,
+                    148.40625
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 4,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 14.222869000667107,
+          "after_median_mib_s": 14.224224290265148,
+          "median_ratio_change_percent": 0.009528946642056724,
+          "paired_ratio_median_change_percent": 0.01967764774342129,
+          "paired_changes_percent": [
+            1.1062099877018117,
+            2.253770612725603,
+            -1.6211516877275067,
+            -1.066854692214958
+          ],
+          "worst_pair": {
+            "before": "058-before-hybrid-shared-t4-p256",
+            "after": "059-after-hybrid-shared-t4-p256"
+          },
+          "improved_pairs": 2,
+          "regressed_pairs": 2,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.1062099877018117,
+                -1.6211516877275067
+              ],
+              "paired_change_median_percent": -0.257470850012842
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                2.253770612725603,
+                -1.066854692214958
+              ],
+              "paired_change_median_percent": 0.5934579602553169
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "030-before-hybrid-shared-t4-p256",
+                "045-before-hybrid-shared-t4-p256",
+                "058-before-hybrid-shared-t4-p256",
+                "073-before-hybrid-shared-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.942552340923564,
+                  "median": 14.222869000667107,
+                  "max": 14.358128489181212,
+                  "values_in_iteration_order": [
+                    14.090021002514305,
+                    13.942552340923564,
+                    14.358128489181212,
+                    14.355716998819908
+                  ]
+                },
+                "download_seconds": {
+                  "min": 17.82962175,
+                  "median": 18.000751916,
+                  "max": 18.361057125,
+                  "values_in_iteration_order": [
+                    18.168887041,
+                    18.361057125,
+                    17.82962175,
+                    17.832616791
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.950633,
+                  "median": 4.266957,
+                  "max": 4.291127,
+                  "values_in_iteration_order": [
+                    4.251875,
+                    4.291127,
+                    3.950633,
+                    4.282039
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 7.191024,
+                  "median": 7.8486315,
+                  "max": 8.199457,
+                  "values_in_iteration_order": [
+                    8.199457,
+                    7.988408,
+                    7.191024,
+                    7.708855
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 11.141656999999999,
+                  "median": 12.1352145,
+                  "max": 12.451332,
+                  "values_in_iteration_order": [
+                    12.451332,
+                    12.279535,
+                    11.141656999999999,
+                    11.990894
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.5956078953523488,
+                  "median": 0.6386342211890442,
+                  "max": 0.6536027495338955,
+                  "values_in_iteration_order": [
+                    0.6536027495338955,
+                    0.6372990774931061,
+                    0.5956078953523488,
+                    0.6399693648849824
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 152.203125,
+                  "median": 154.4375,
+                  "max": 154.796875,
+                  "values_in_iteration_order": [
+                    154.40625,
+                    154.796875,
+                    152.203125,
+                    154.46875
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "031-after-hybrid-shared-t4-p256",
+                "044-after-hybrid-shared-t4-p256",
+                "059-after-hybrid-shared-t4-p256",
+                "072-after-hybrid-shared-t4-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 14.125361446852766,
+                  "median": 14.224224290265148,
+                  "max": 14.256785488247186,
+                  "values_in_iteration_order": [
+                    14.2458862221134,
+                    14.256785488247186,
+                    14.125361446852766,
+                    14.202562358416897
+                  ]
+                },
+                "download_seconds": {
+                  "min": 17.956361917,
+                  "median": 17.997508228999997,
+                  "max": 18.123430042,
+                  "values_in_iteration_order": [
+                    17.9701,
+                    17.956361917,
+                    18.123430042,
+                    18.024916458
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.6779129999999998,
+                  "median": 4.1308085000000005,
+                  "max": 4.187267,
+                  "values_in_iteration_order": [
+                    4.11294,
+                    4.148677,
+                    3.6779129999999998,
+                    4.187267
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.300629,
+                  "median": 7.709903000000001,
+                  "max": 7.741751,
+                  "values_in_iteration_order": [
+                    7.741751,
+                    7.70099,
+                    6.300629,
+                    7.718816
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 9.978542,
+                  "median": 11.852179,
+                  "max": 11.906083,
+                  "values_in_iteration_order": [
+                    11.854690999999999,
+                    11.849667,
+                    9.978542,
+                    11.906083
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.5240434925378321,
+                  "median": 0.6292844923476235,
+                  "max": 0.6309365339163048,
+                  "values_in_iteration_order": [
+                    0.6288062692261255,
+                    0.6297627154691214,
+                    0.5240434925378321,
+                    0.6309365339163048
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 152.046875,
+                  "median": 154.390625,
+                  "max": 154.578125,
+                  "values_in_iteration_order": [
+                    154.359375,
+                    154.578125,
+                    152.046875,
+                    154.421875
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "long",
+      "results_sha256": "26907f3f33140f43a14c10fbf10b14622246e5b1715ccf82f7d1aa4cbab06c6e",
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 256,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 12.116271083332652,
+          "after_median_mib_s": 12.341881794844515,
+          "median_ratio_change_percent": 1.8620474068314241,
+          "paired_ratio_median_change_percent": 2.539169074033798,
+          "paired_changes_percent": [
+            1.416117532960981,
+            3.662220615106615,
+            3.7298547745475474,
+            -3.5435639117475604
+          ],
+          "worst_pair": {
+            "before": "019-before-v1-shared-t1-p256",
+            "after": "018-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.416117532960981,
+                3.7298547745475474
+              ],
+              "paired_change_median_percent": 2.5729861537542753
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                3.662220615106615,
+                -3.5435639117475604
+              ],
+              "paired_change_median_percent": 0.059328351679521774
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "004-before-v1-shared-t1-p256",
+                "011-before-v1-shared-t1-p256",
+                "012-before-v1-shared-t1-p256",
+                "019-before-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 11.837157176436165,
+                  "median": 12.116271083332652,
+                  "max": 12.304940161703978,
+                  "values_in_iteration_order": [
+                    12.239774017044674,
+                    11.837157176436165,
+                    11.992768149620629,
+                    12.304940161703978
+                  ]
+                },
+                "download_seconds": {
+                  "min": 20.804652167,
+                  "median": 21.1308082715,
+                  "max": 21.626814292,
+                  "values_in_iteration_order": [
+                    20.915418834,
+                    21.626814292,
+                    21.346197709,
+                    20.804652167
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.879607,
+                  "median": 3.939443,
+                  "max": 4.055392,
+                  "values_in_iteration_order": [
+                    3.953188,
+                    4.055392,
+                    3.879607,
+                    3.925698
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.112993,
+                  "median": 6.2158955,
+                  "max": 6.566312,
+                  "values_in_iteration_order": [
+                    6.112993,
+                    6.566312,
+                    6.128436,
+                    6.303355
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 10.008043,
+                  "median": 10.147617,
+                  "max": 10.621704000000001,
+                  "values_in_iteration_order": [
+                    10.066181,
+                    10.621704000000001,
+                    10.008043,
+                    10.229053
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.44822251291046894,
+                  "median": 0.4649523850367798,
+                  "max": 0.47066281770623664,
+                  "values_in_iteration_order": [
+                    0.45982646907523034,
+                    0.47007830099832937,
+                    0.44822251291046894,
+                    0.47066281770623664
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 532.21875,
+                  "median": 532.234375,
+                  "max": 532.25,
+                  "values_in_iteration_order": [
+                    532.25,
+                    532.21875,
+                    532.21875,
+                    532.25
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "005-after-v1-shared-t1-p256",
+                "010-after-v1-shared-t1-p256",
+                "013-after-v1-shared-t1-p256",
+                "018-after-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 11.868906742771705,
+                  "median": 12.341881794844515,
+                  "max": 12.44008098504967,
+                  "values_in_iteration_order": [
+                    12.413103602894845,
+                    12.270659986794183,
+                    12.44008098504967,
+                    11.868906742771705
+                  ]
+                },
+                "download_seconds": {
+                  "min": 20.578644167,
+                  "median": 20.743070604,
+                  "max": 21.568962125,
+                  "values_in_iteration_order": [
+                    20.623367708,
+                    20.8627735,
+                    20.578644167,
+                    21.568962125
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 3.794562,
+                  "median": 3.8874345000000003,
+                  "max": 3.912046,
+                  "values_in_iteration_order": [
+                    3.912046,
+                    3.900685,
+                    3.874184,
+                    3.794562
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.061381,
+                  "median": 6.208251,
+                  "max": 6.272567,
+                  "values_in_iteration_order": [
+                    6.238529,
+                    6.272567,
+                    6.177973,
+                    6.061381
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 9.855943,
+                  "median": 10.101365999999999,
+                  "max": 10.173252,
+                  "values_in_iteration_order": [
+                    10.150575,
+                    10.173252,
+                    10.052157,
+                    9.855943
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4377631783849089,
+                  "median": 0.4651396642399077,
+                  "max": 0.4696754435478295,
+                  "values_in_iteration_order": [
+                    0.4696754435478295,
+                    0.4658303930386099,
+                    0.4644489354412055,
+                    0.4377631783849089
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 527.265625,
+                  "median": 529.6875,
+                  "max": 532.125,
+                  "values_in_iteration_order": [
+                    532.125,
+                    527.265625,
+                    527.375,
+                    532.0
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 256,
+            "checkpoint_timing": "off"
+          },
+          "before_median_mib_s": 12.200459497051304,
+          "after_median_mib_s": 12.368831158455652,
+          "median_ratio_change_percent": 1.3800436077431533,
+          "paired_ratio_median_change_percent": 1.317736428649896,
+          "paired_changes_percent": [
+            1.5165905963484771,
+            2.6727354993813623,
+            1.118882260951315,
+            0.3672980073067933
+          ],
+          "worst_pair": {
+            "before": "017-before-hybrid-shared-t1-p256",
+            "after": "016-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 4,
+          "regressed_pairs": 0,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.5165905963484771,
+                1.118882260951315
+              ],
+              "paired_change_median_percent": 1.317736428649896
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                2.6727354993813623,
+                0.3672980073067933
+              ],
+              "paired_change_median_percent": 1.5200167533440778
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "006-before-hybrid-shared-t1-p256",
+                "009-before-hybrid-shared-t1-p256",
+                "014-before-hybrid-shared-t1-p256",
+                "017-before-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 12.081101068372531,
+                  "median": 12.200459497051304,
+                  "max": 12.22787071705614,
+                  "values_in_iteration_order": [
+                    12.22787071705614,
+                    12.081101068372531,
+                    12.197193141177632,
+                    12.203725852924975
+                  ]
+                },
+                "download_seconds": {
+                  "min": 20.935779084,
+                  "median": 20.982817771,
+                  "max": 21.190121542,
+                  "values_in_iteration_order": [
+                    20.935779084,
+                    21.190121542,
+                    20.988435375,
+                    20.977200167
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 4.326622,
+                  "median": 4.4120905,
+                  "max": 4.430381,
+                  "values_in_iteration_order": [
+                    4.420657,
+                    4.326622,
+                    4.430381,
+                    4.403524
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 6.029547,
+                  "median": 6.1114385,
+                  "max": 6.13103,
+                  "values_in_iteration_order": [
+                    6.104463,
+                    6.029547,
+                    6.13103,
+                    6.118414
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 10.356169000000001,
+                  "median": 10.523529,
+                  "max": 10.561411,
+                  "values_in_iteration_order": [
+                    10.525120000000001,
+                    10.356169000000001,
+                    10.561411,
+                    10.521937999999999
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4598847260939327,
+                  "median": 0.47233688232347515,
+                  "max": 0.4731541333533144,
+                  "values_in_iteration_order": [
+                    0.4728427881257149,
+                    0.4598847260939327,
+                    0.4731541333533144,
+                    0.4718309765212354
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 490.03125,
+                  "median": 526.375,
+                  "max": 532.328125,
+                  "values_in_iteration_order": [
+                    527.4375,
+                    532.328125,
+                    490.03125,
+                    525.3125
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "007-after-hybrid-shared-t1-p256",
+                "008-after-hybrid-shared-t1-p256",
+                "015-after-hybrid-shared-t1-p256",
+                "016-after-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 12.248549894799952,
+                  "median": 12.368831158455652,
+                  "max": 12.413317454484663,
+                  "values_in_iteration_order": [
+                    12.413317454484663,
+                    12.403996945343065,
+                    12.33366537156824,
+                    12.248549894799952
+                  ]
+                },
+                "download_seconds": {
+                  "min": 20.623012416999998,
+                  "median": 20.6973533745,
+                  "max": 20.900433292,
+                  "values_in_iteration_order": [
+                    20.623012416999998,
+                    20.638508791,
+                    20.756197958,
+                    20.900433292
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 4.329598,
+                  "median": 4.3830469999999995,
+                  "max": 4.400814,
+                  "values_in_iteration_order": [
+                    4.400814,
+                    4.373436,
+                    4.392658,
+                    4.329598
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 5.91242,
+                  "median": 6.02505,
+                  "max": 6.133459,
+                  "values_in_iteration_order": [
+                    6.133459,
+                    5.998777,
+                    6.051323,
+                    5.91242
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 10.242018,
+                  "median": 10.408097,
+                  "max": 10.534272999999999,
+                  "values_in_iteration_order": [
+                    10.534272999999999,
+                    10.372212999999999,
+                    10.443981,
+                    10.242018
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.46269260470913454,
+                  "median": 0.47495835991657276,
+                  "max": 0.480915130285078,
+                  "values_in_iteration_order": [
+                    0.480915130285078,
+                    0.4746309786464394,
+                    0.47528574118670613,
+                    0.46269260470913454
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 524.375,
+                  "median": 529.8046875,
+                  "max": 532.265625,
+                  "values_in_iteration_order": [
+                    527.53125,
+                    532.265625,
+                    524.375,
+                    532.078125
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "diagnostic",
+      "results_sha256": "736bb0a371775365d084ebb72e3ab989fee59af998c8a8f0b6724d4f8c55203e",
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "on"
+          },
+          "before_median_mib_s": 13.472194308099898,
+          "after_median_mib_s": 13.489903674272677,
+          "median_ratio_change_percent": 0.13145123777000833,
+          "paired_ratio_median_change_percent": 0.34615489938314425,
+          "paired_changes_percent": [
+            3.1762117314728666,
+            0.28031714035055,
+            -0.16806462588020432,
+            0.4119926584157163
+          ],
+          "worst_pair": {
+            "before": "012-before-v1-shared-t1-p256",
+            "after": "013-after-v1-shared-t1-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 0,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                3.1762117314728666,
+                -0.16806462588020432
+              ],
+              "paired_change_median_percent": 1.5040735527963367
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                0.28031714035055,
+                0.4119926584157163
+              ],
+              "paired_change_median_percent": 0.34615489938314425
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "004-before-v1-shared-t1-p256",
+                "011-before-v1-shared-t1-p256",
+                "012-before-v1-shared-t1-p256",
+                "019-before-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.423992828231832,
+                  "median": 13.472194308099898,
+                  "max": 13.523236432111478,
+                  "values_in_iteration_order": [
+                    13.503550630354521,
+                    13.440837985845274,
+                    13.523236432111478,
+                    13.423992828231832
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.732594917,
+                  "median": 4.7505510415,
+                  "max": 4.767583,
+                  "values_in_iteration_order": [
+                    4.739494208,
+                    4.761607875,
+                    4.732594917,
+                    4.767583
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.819862,
+                  "median": 0.8330715,
+                  "max": 0.837617,
+                  "values_in_iteration_order": [
+                    0.8292229999999999,
+                    0.819862,
+                    0.83692,
+                    0.837617
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.506622,
+                  "median": 1.5276915,
+                  "max": 1.602101,
+                  "values_in_iteration_order": [
+                    1.529986,
+                    1.506622,
+                    1.525397,
+                    1.602101
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.3264839999999998,
+                  "median": 2.360763,
+                  "max": 2.439718,
+                  "values_in_iteration_order": [
+                    2.359209,
+                    2.3264839999999998,
+                    2.362317,
+                    2.439718
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4628221708476972,
+                  "median": 0.4738161559045234,
+                  "max": 0.48472990943471084,
+                  "values_in_iteration_order": [
+                    0.47334697237493517,
+                    0.4628221708476972,
+                    0.4742853394341116,
+                    0.48472990943471084
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.421875,
+                  "median": 148.4921875,
+                  "max": 148.53125,
+                  "values_in_iteration_order": [
+                    148.46875,
+                    148.53125,
+                    148.421875,
+                    148.515625
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "005-after-v1-shared-t1-p256",
+                "010-after-v1-shared-t1-p256",
+                "013-after-v1-shared-t1-p256",
+                "018-after-v1-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.478514958526347,
+                  "median": 13.489903674272677,
+                  "max": 13.932451989641221,
+                  "values_in_iteration_order": [
+                    13.932451989641221,
+                    13.478514958526347,
+                    13.500508655394954,
+                    13.4792986931504
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.593592,
+                  "median": 4.7442918125,
+                  "max": 4.748297583,
+                  "values_in_iteration_order": [
+                    4.593592,
+                    4.748297583,
+                    4.740562125,
+                    4.7480215
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.779658,
+                  "median": 0.8187625,
+                  "max": 0.8243499999999999,
+                  "values_in_iteration_order": [
+                    0.779658,
+                    0.8243499999999999,
+                    0.818915,
+                    0.81861
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.480545,
+                  "median": 1.553993,
+                  "max": 1.57286,
+                  "values_in_iteration_order": [
+                    1.480545,
+                    1.57286,
+                    1.554829,
+                    1.553157
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.2602029999999997,
+                  "median": 2.3727555,
+                  "max": 2.39721,
+                  "values_in_iteration_order": [
+                    2.2602029999999997,
+                    2.39721,
+                    2.373744,
+                    2.3717669999999997
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.462725151220538,
+                  "median": 0.4732267030106234,
+                  "max": 0.4780935450937418,
+                  "values_in_iteration_order": [
+                    0.462725151220538,
+                    0.4780935450937418,
+                    0.4744759327843211,
+                    0.47197747323692574
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.1875,
+                  "median": 148.2421875,
+                  "max": 148.34375,
+                  "values_in_iteration_order": [
+                    148.34375,
+                    148.234375,
+                    148.25,
+                    148.1875
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "storage_layout": "shared",
+            "tasks": 1,
+            "piece_kib": 256,
+            "mib_per_task": 64,
+            "checkpoint_timing": "on"
+          },
+          "before_median_mib_s": 13.34890449935104,
+          "after_median_mib_s": 13.401671198511284,
+          "median_ratio_change_percent": 0.39528861085798006,
+          "paired_ratio_median_change_percent": 1.2870384230743603,
+          "paired_changes_percent": [
+            2.952414989622132,
+            1.7880110778174085,
+            -8.389901305004944,
+            0.7860657683312899
+          ],
+          "worst_pair": {
+            "before": "014-before-hybrid-shared-t1-p256",
+            "after": "015-after-hybrid-shared-t1-p256"
+          },
+          "improved_pairs": 3,
+          "regressed_pairs": 1,
+          "regressions_at_least_5_percent": 1,
+          "regressions_at_least_10_percent": 0,
+          "total_pairs": 4,
+          "by_execution_order": {
+            "before": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                2.952414989622132,
+                -8.389901305004944
+              ],
+              "paired_change_median_percent": -2.7187431576914056
+            },
+            "after": {
+              "pairs": 2,
+              "paired_changes_percent": [
+                1.7880110778174085,
+                0.7860657683312899
+              ],
+              "paired_change_median_percent": 1.2870384230743603
+            }
+          },
+          "variants": {
+            "before": {
+              "artifacts": [
+                "006-before-hybrid-shared-t1-p256",
+                "009-before-hybrid-shared-t1-p256",
+                "014-before-hybrid-shared-t1-p256",
+                "017-before-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 13.147928706897359,
+                  "median": 13.34890449935104,
+                  "max": 13.617528674406193,
+                  "values_in_iteration_order": [
+                    13.383802584965323,
+                    13.314006413736754,
+                    13.617528674406193,
+                    13.147928706897359
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.699824875,
+                  "median": 4.794433687,
+                  "max": 4.867686875,
+                  "values_in_iteration_order": [
+                    4.7818995829999995,
+                    4.806967791,
+                    4.699824875,
+                    4.867686875
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.9037189999999999,
+                  "median": 0.9468159999999999,
+                  "max": 0.9594199999999999,
+                  "values_in_iteration_order": [
+                    0.9423159999999999,
+                    0.9594199999999999,
+                    0.9037189999999999,
+                    0.9513159999999999
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.413538,
+                  "median": 1.518853,
+                  "max": 1.551955,
+                  "values_in_iteration_order": [
+                    1.4937639999999999,
+                    1.543942,
+                    1.413538,
+                    1.551955
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.3172569999999997,
+                  "median": 2.4696754999999997,
+                  "max": 2.503362,
+                  "values_in_iteration_order": [
+                    2.4360799999999996,
+                    2.503362,
+                    2.3172569999999997,
+                    2.503271
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.4590016581780734,
+                  "median": 0.4796585606785697,
+                  "max": 0.48849379376272506,
+                  "values_in_iteration_order": [
+                    0.47766718225205235,
+                    0.48849379376272506,
+                    0.4590016581780734,
+                    0.48164993910508713
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.546875,
+                  "median": 148.59375,
+                  "max": 148.609375,
+                  "values_in_iteration_order": [
+                    148.59375,
+                    148.546875,
+                    148.59375,
+                    148.609375
+                  ]
+                }
+              }
+            },
+            "after": {
+              "artifacts": [
+                "007-after-hybrid-shared-t1-p256",
+                "008-after-hybrid-shared-t1-p256",
+                "015-after-hybrid-shared-t1-p256",
+                "016-after-hybrid-shared-t1-p256"
+              ],
+              "metrics": {
+                "verified_mib_per_second": {
+                  "min": 12.475031458442766,
+                  "median": 13.401671198511284,
+                  "max": 13.778947978665276,
+                  "values_in_iteration_order": [
+                    13.778947978665276,
+                    13.552062323315688,
+                    12.475031458442766,
+                    13.251280073706882
+                  ]
+                },
+                "download_seconds": {
+                  "min": 4.644766792,
+                  "median": 4.776125271,
+                  "max": 5.130247584,
+                  "values_in_iteration_order": [
+                    4.644766792,
+                    4.722528459,
+                    5.130247584,
+                    4.829722083
+                  ]
+                },
+                "cpu_user_seconds": {
+                  "min": 0.886018,
+                  "median": 0.9164599999999999,
+                  "max": 0.9269649999999999,
+                  "values_in_iteration_order": [
+                    0.9251999999999999,
+                    0.9269649999999999,
+                    0.90772,
+                    0.886018
+                  ]
+                },
+                "cpu_system_seconds": {
+                  "min": 1.350116,
+                  "median": 1.4425365,
+                  "max": 1.495233,
+                  "values_in_iteration_order": [
+                    1.476072,
+                    1.495233,
+                    1.409001,
+                    1.350116
+                  ]
+                },
+                "cpu_total_seconds": {
+                  "min": 2.236134,
+                  "median": 2.3589965,
+                  "max": 2.422198,
+                  "values_in_iteration_order": [
+                    2.401272,
+                    2.422198,
+                    2.316721,
+                    2.236134
+                  ]
+                },
+                "cpu_average_cores": {
+                  "min": 0.41703302646546847,
+                  "median": 0.45641086094811245,
+                  "max": 0.48341909099608305,
+                  "values_in_iteration_order": [
+                    0.48341909099608305,
+                    0.4797769120708744,
+                    0.41703302646546847,
+                    0.43304480982535043
+                  ]
+                },
+                "peak_rss_mib": {
+                  "min": 148.265625,
+                  "median": 148.328125,
+                  "max": 148.4375,
+                  "values_in_iteration_order": [
+                    148.28125,
+                    148.4375,
+                    148.375,
+                    148.265625
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

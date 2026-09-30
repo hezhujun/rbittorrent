@@ -1,0 +1,27 @@
+{
+  "provenance": {
+    "before": {
+      "source_root": "/private/tmp/rb-v1-batch-reference-20261001",
+      "binary": "/private/tmp/rb-v1-batch-before-binary",
+      "git_head": "dd5bb2b3fbf0fce15c87dd08f828061c2daed2b4",
+      "production_dirty": false,
+      "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    },
+    "after": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-v1-batch-after-binary",
+      "git_head": "dd5bb2b3fbf0fce15c87dd08f828061c2daed2b4",
+      "production_dirty": true,
+      "production_diff_sha256": "4701d9eb2755cf1b61d9c4b0dad5a034fd5b13a56d7e0c0f4282b10f578091db",
+      "binary_sha256": "1c2977c0ad95690ab62530f7858055c777e28a93f1f96e89f7e9eb532e286cc7",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    }
+  },
+  "plan_sha256": "81de8893f8c29900902149ecba562018a95c4b59e589885eb873c4803d8a8a70",
+  "executed_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca",
+  "compare_sha256": "2eba2e4243163356b8f86db0103fc1402e9076be8e1d6eb14f6632676eb766b7"
+}

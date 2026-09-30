@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 v1/hybrid 目录身份批解析完成：每批只读目录检查合并为一次 spawn_blocking，临时句柄不持 gate/请求/注册表，存活 async 调用者才登记资源；身份逐次重查、取消/全局回退和双文件可靠 ACK 保持。完整 Rust1815 passed/9 ignored、8线程存储117/资源13、严格Clippy、Python23+分析器7及24烟雾通过，fmt仅既有两处。固定120次（24预热、96正式）/18.75GiB与独立原始数据审计通过；解析均值中位约降48.4%/51.0%，64MiB单任务吞吐无一致改善，256MiB shared中位+1.86%/+1.38%，四任务约持平。保留窄优化，不称已修复上轮单任务回退；两个版本都是资源锁，不与历史global直接比较。后续先取慢样本同次写入/排队分段；见docs/v1-directory-batch-resolution-2026-10-01.md，未推送、未部署。
+
 2026-10-01 v1/hybrid单任务复核：生产实现与fixture不改，使用固定前后release对照76次（12预热、64正式）/8.5GiB，原始日志/指纹/统计独立审计及Python23+分析器7测试通过。64MiB单任务v1/hybrid吞吐中位−4.75%/−4.15%，256MiB仍−3.98%/−1.31%；新最差配对−24.51%，回退已复现，不能只称短时噪声。on诊断每组新增解析约0.48–0.50ms，具体off大慢样本根因仍未定；下一步优先实验减少解析调度次数，保留每次目录身份验证和可靠ACK，再单独定位大慢样本。未重跑Rust/Clippy、未改生产代码、未推送/部署，见docs/v1-single-task-review-2026-10-01.md。
 
 2026-09-30 v1/hybrid checkpoint 资源集合锁完成：Unix completed 批次按 manifest/sidecar 的实际父目录及 metadata 目录 dev/ino 排序共锁；缺失/不可读目录与非Unix回退全局，exact/Remove保持独占gate。Weak候选规划不跨等待保留取消请求，manifest+sidecar可靠完成才ACK。完整Rust1812 passed/9 ignored、8线程存储114、最终定向10、Python23、严格Clippy通过，fmt仅既有两处。44烟雾110MiB与104次固定测量15.5GiB全通过，子agent重解析审计通过。独立四任务v1/hybrid吞吐中位+29.60%/+26.52%，shared四任务约+1.79%/+1.53%；单任务无一致收益且保留最差−14.85%配对，不宣称无回退或公网提速。当前实现取代下方历史的v1/hybrid全局限制，详见docs/v1-hybrid-checkpoint-lock-isolation-2026-09-30.md，未推送、未部署。
@@ -345,7 +347,7 @@ Outbound peer 握手完成后，必须在交付 session 前等待 record_success
 
 2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。
 
-v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等待的快照，但不得引入定时延迟或脱离任务生命周期的后台保存。最多持有 64 个排队快照，容量在复制前获取，取消请求以弱引用失效；资源规划阶段只保留 Weak 候选，取得完整目录资源集合锁（gate 读准入）或全局回退写锁后才能升级保留批次，避免与精确恢复和 Remove 交错；资源规划后的新请求留到下一批。Unix 锁集合覆盖 manifest/sidecar 的实际父目录及各自现存 metadata 目录，排序去重后获取；任一身份无法确认即释放读准入后回退全局，不提前创建目录或更改权限。相同 torrent 继续按完成位并集、累计计数最大值合并，identity/selection 必须一致；manifest 与 sidecar 都可靠保存后才可向相关调用者返回成功。失败或取消不得让 follower 永久等待，也不得复用未确认的内存快照冒充磁盘持久化。
+v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等待的快照，但不得引入定时延迟或脱离任务生命周期的后台保存。最多持有 64 个排队快照，容量在复制前获取，取消请求以弱引用失效；资源规划阶段只保留 Weak 候选，取得完整目录资源集合锁（gate 读准入）或全局回退写锁后才能升级保留批次，避免与精确恢复和 Remove 交错；资源规划后的新请求留到下一批。Unix 锁集合覆盖 manifest/sidecar 的实际父目录及各自现存 metadata 目录，排序去重后获取；任一身份无法确认即释放读准入后回退全局，不提前创建目录或更改权限。目录查询每批合并为一次只读 spawn_blocking，闭包不得持 gate、请求或资源注册表；只有存活的异步调用者可以登记 Weak 资源。取消后的晚返回只释放目录句柄，身份每次重新验证，不缓存或后台写状态。相同 torrent 继续按完成位并集、累计计数最大值合并，identity/selection 必须一致；manifest 与 sidecar 都可靠保存后才可向相关调用者返回成功。失败或取消不得让 follower 永久等待，也不得复用未确认的内存快照冒充磁盘持久化。
 
 采集数据库跨主机完整覆盖使用 `tools/sync-discovery.py`，默认只读预演、`--apply` 才执行；SQLite 在线快照包含 WAL，经 SHA-256 校验后在目标停服务、备份旧库、同目录原子替换并恢复原 active 的 API/Web，失败尝试回滚。完整数据库覆盖包含采集设置，不合并目标独有记录；不能同步覆盖下载 payload、任务 JSON、认证或 `.checkpoint-meta`。备份不自动删除。运维与验证见 `docs/sync-discovery.md`。
 

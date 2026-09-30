@@ -1,0 +1,6 @@
+{
+  "head": "dd5bb2b3fbf0fce15c87dd08f828061c2daed2b4",
+  "binary": "/tmp/rb-v1-batch-before-binary",
+  "sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+  "binding": "Retained validated 0e1fa5a implementation binary. Production and fixture diff from 0e1fa5a to dd5bb2b is empty. Baseline snapshot is a source copy, not a development worktree."
+}

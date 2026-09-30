@@ -1,0 +1,75 @@
+Diff in /home/user/rbittorrent/src/discovery/store.rs:342:
+     /// Delete one bounded batch; recent observations do not extend unresolved lifetime.
+     pub async fn prune_failed(&self, now: u64) -> StoreResult<Vec<String>> {
+         self.call(move |db| {
+-            let Some(cutoff) = now.checked_sub(UNRESOLVED_RETENTION_SECONDS) else { return Ok(vec![]); };
+-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
++            let Some(cutoff) = now.checked_sub(UNRESOLVED_RETENTION_SECONDS) else {
++                return Ok(vec![]);
++            };
++            let tx = db
++                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
++                .map_err(|e| e.to_string())?;
+             let ids = {
+-                let mut select = tx.prepare(PRUNE_QUERY).map_err(|e|e.to_string())?;
+-                select.query_map(params![sql_int(cutoff)?, PRUNE_BATCH_SIZE as i64], |r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
++                let mut select = tx.prepare(PRUNE_QUERY).map_err(|e| e.to_string())?;
++                select
++                    .query_map(params![sql_int(cutoff)?, PRUNE_BATCH_SIZE as i64], |r| {
++                        r.get::<_, String>(0)
++                    })
++                    .map_err(|e| e.to_string())?
++                    .collect::<Result<Vec<_>, _>>()
++                    .map_err(|e| e.to_string())?
+             };
+             {
+-                let mut aliases=tx.prepare("DELETE FROM discovery_aliases WHERE canonical=?1 OR alias=?1").map_err(|e|e.to_string())?;
+-                let mut records=tx.prepare("DELETE FROM torrents WHERE id=?1").map_err(|e|e.to_string())?;
++                let mut aliases = tx
++                    .prepare("DELETE FROM discovery_aliases WHERE canonical=?1 OR alias=?1")
++                    .map_err(|e| e.to_string())?;
++                let mut records = tx
++                    .prepare("DELETE FROM torrents WHERE id=?1")
++                    .map_err(|e| e.to_string())?;
+                 for id in &ids {
+-                    aliases.execute([id]).map_err(|e|e.to_string())?;
+-                    records.execute([id]).map_err(|e|e.to_string())?;
++                    aliases.execute([id]).map_err(|e| e.to_string())?;
++                    records.execute([id]).map_err(|e| e.to_string())?;
+                 }
+             }
+-            tx.commit().map_err(|e|e.to_string())?;
++            tx.commit().map_err(|e| e.to_string())?;
+             Ok(ids)
+-        }).await
++        })
++        .await
+     }
+ }
+ 
+Diff in /home/user/rbittorrent/src/discovery/store.rs:485:
+         let page = store.list("  LINUX  ".into(), 1, 1).await.unwrap();
+         assert_eq!(page.total, 2);
+         assert_eq!(page.items[0].id, "aa");
+-        assert_eq!(store.list("bb".into(),0,50).await.unwrap().items[0].id,"bb");
+-        assert_eq!(store.list("absent".into(),0,50).await.unwrap().total,0);
+-        store.call(|db| { db.execute_batch("DROP INDEX discovery_ready_search").map_err(|e|e.to_string()) }).await.unwrap();
++        assert_eq!(
++            store.list("bb".into(), 0, 50).await.unwrap().items[0].id,
++            "bb"
++        );
++        assert_eq!(store.list("absent".into(), 0, 50).await.unwrap().total, 0);
++        store
++            .call(|db| {
++                db.execute_batch("DROP INDEX discovery_ready_search")
++                    .map_err(|e| e.to_string())
++            })
++            .await
++            .unwrap();
+         drop(store);
+         let reopened = DiscoveryStore::open(root.path()).await.unwrap();
+-        assert_eq!(reopened.list("".into(),0,50).await.unwrap().total,2);
++        assert_eq!(reopened.list("".into(), 0, 50).await.unwrap().total, 2);
+     }
+ 
+     #[tokio::test]

@@ -1,0 +1,78 @@
+{
+  "objective": "Reduce v1/hybrid directory resource resolution scheduling through one blocking read-only job per batch, while preserving fresh identity checks, lock/fallback/cancellation and durability semantics.",
+  "design_frozen_before_results": true,
+  "baseline_head": "dd5bb2b3fbf0fce15c87dd08f828061c2daed2b4",
+  "before_binary": "/tmp/rb-v1-batch-before-binary",
+  "before_source_root": "/tmp/rb-v1-batch-reference-20261001",
+  "before_binary_sha256": "af5a401b2bd5d8359a31be88c18de61d289b48cec39e568e9eeddcea715dd5e7",
+  "after_binary": "/tmp/rb-v1-batch-after-binary",
+  "after_source_root": "/home/user/rbittorrent",
+  "after_binding": "Current baseline plus implementation diff; final binary/source fingerprints will be recorded before measurements.",
+  "groups": {
+    "main": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "isolated",
+        "shared"
+      ],
+      "tasks": [
+        1,
+        4
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "checkpoint_timing": "off",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 4,
+      "expected_runs": 80,
+      "expected_verified_gib": 12.5
+    },
+    "long": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 256,
+      "piece_kib": 256,
+      "checkpoint_timing": "off",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 5
+    },
+    "diagnostic": {
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "checkpoint_timing": "on",
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 4,
+      "expected_runs": 20,
+      "expected_verified_gib": 1.25
+    }
+  },
+  "expected_total_runs": 120,
+  "expected_verified_gib": 18.75,
+  "expected_warmup_runs": 24,
+  "expected_formal_runs": 96,
+  "schedule": "Run main, long, diagnostic sequentially. Adjacent alternating before/after with rotating cases. No selective retries, deletion of slow samples, concurrent Cargo/benchmark or source/tool mutation during measurements.",
+  "interpretation": "Both sides already use resource locking; do not present this as global-lock-to-resource-lock comparison. Report per-case median ratios, paired medians/ranges and negatives/order effects. Single-task cost and four-task isolated/shared behavior are all acceptance controls. Separate capacities/on/off; limited samples do not prove absence of regression. Detailed timings include scheduling and are overlapping. No public-network inference."
+}

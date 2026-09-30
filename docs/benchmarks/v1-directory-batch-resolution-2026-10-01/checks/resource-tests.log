@@ -1,0 +1,26 @@
+   Compiling rbittorrent v0.1.0 (/home/user/rbittorrent)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `rbittorrent` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 40s
+     Running unittests src/lib.rs (target/debug/deps/rbittorrent-4f838a22f84ed341)
+
+running 13 tests
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_cancelled_blocking_resolution_releases_gate_and_late_pins ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_cancelled_queue_does_not_resurrect_removed_task ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_cold_split_falls_back_then_warm_completed_uses_resources ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_unknown_namespaces_fall_back_without_creating_or_changing_paths ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_blocking_join_failure_falls_back_and_next_resolution_recovers ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_sets_sort_deduplicate_and_cover_nested_metadata_targets ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_blocking_resolution_rechecks_metadata_directory_each_time ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_identity_handles_directory_aliases_and_atomic_leaf_replacement ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_legacy_write_search_only_directories_remain_supported ... ok
+test file_manager::checkpoint_store::resource_lock::tests::v1_resource_waiter_cancellation_and_independent_progress_share_one_test_admission ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_different_manifests_sharing_sidecar_serialize ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_nested_metadata_manifest_is_in_the_resource_set ... ok
+test file_manager::checkpoint_store_tests::v1_resource_store_same_manifest_preserves_tasks_union_and_exact_clear ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 1613 filtered out; finished in 0.58s
+
