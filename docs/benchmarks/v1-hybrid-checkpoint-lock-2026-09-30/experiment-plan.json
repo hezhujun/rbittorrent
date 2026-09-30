@@ -1,0 +1,11 @@
+{
+  "objective": "Compare v1/hybrid completed checkpoint directory-resource locking with prior global lock; preserve shared-resource serial order and durability acknowledgements.",
+  "baseline_commit": "76d07185c4cab568ee5e578a0d50290572aafa83",
+  "before_binary": "/tmp/rb-v1-lock-before-binary",
+  "before_source_root": "/tmp/rb-v1-lock-reference-20260930",
+  "design_frozen_before_results": true,
+  "main": {"kinds": ["v1", "hybrid"], "storage_layouts": ["isolated", "shared"], "tasks": [1, 4], "mib_per_task": 64, "piece_kib": 256, "checkpoint_timing": "off", "warmups_per_case_per_variant": 1, "formal_pairs_per_case": 4, "expected_runs": 80, "expected_verified_gib": 12.5},
+  "diagnostic": {"kinds": ["v1", "hybrid"], "storage_layouts": ["isolated", "shared"], "tasks": [4], "mib_per_task": 32, "piece_kib": 256, "checkpoint_timing": "on", "warmups_per_case_per_variant": 1, "formal_pairs_per_case": 2, "expected_runs": 24, "expected_verified_gib": 3},
+  "stop_rule": "Fixed schedule with adjacent alternating before/after pairs and case rotation. No selective retry of slow samples. Failures retain artifacts; correct verified faults before restarting a separately named full group. No Cargo or concurrent benchmarks during measurements.",
+  "interpretation": "Compare each kind/layout/task case separately; log-on is a separate phase diagnostic, not a direct estimate of logging overhead. Focus benefit on isolated manifests; shared manifest must remain serialized. Single-task overhead and shared performance are acceptance controls. Do not infer public-network speedup."
+}

@@ -1,0 +1,7 @@
+{
+  "source_root": "/tmp/rb-v1-lock-reference-20260930",
+  "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+  "binary": "/tmp/rb-v1-lock-before-binary",
+  "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+  "binding": "Retained binary from validated 3cd6f8f experiment; current HEAD76d0718 changes only comparison tools/docs; production and fixture diff from 3cd6f8f is empty."
+}

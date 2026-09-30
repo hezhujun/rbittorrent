@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-09-30 v1/hybrid checkpoint 资源集合锁完成：Unix completed 批次按 manifest/sidecar 的实际父目录及 metadata 目录 dev/ino 排序共锁；缺失/不可读目录与非Unix回退全局，exact/Remove保持独占gate。Weak候选规划不跨等待保留取消请求，manifest+sidecar可靠完成才ACK。完整Rust1812 passed/9 ignored、8线程存储114、最终定向10、Python23、严格Clippy通过，fmt仅既有两处。44烟雾110MiB与104次固定测量15.5GiB全通过，子agent重解析审计通过。独立四任务v1/hybrid吞吐中位+29.60%/+26.52%，shared四任务约+1.79%/+1.53%；单任务无一致收益且保留最差−14.85%配对，不宣称无回退或公网提速。当前实现取代下方历史的v1/hybrid全局限制，详见docs/v1-hybrid-checkpoint-lock-isolation-2026-09-30.md，未推送、未部署。
+
 2026-09-30 纯 v2 单任务慢样本复核完成：新增显式双源码/二进制的平衡配对工具，子 agent 实现并独立核验，主 agent 统一测量。256 MiB/任务、INFO 主组单任务中位变化 +1.14% / −1.83%，最差配对 −5.80%；四任务64 MiB/任务对照约 +21% / +21%。46次（10预热、36正式）、11.5GiB内容校验及22 Python测试通过；另有1容量试跑和8烟雾。未复现旧约−28%降幅，不表示已消除；诊断目录解析约1.3%粗略上界，不引入身份缓存，OS/Tokio根因未确认。生产Rust与fixture不改，本轮不重跑Rust/Clippy；后续待复现再窄化排队/syscall诊断。详见docs/v2-single-task-latency-analysis-2026-09-30.md，未推送、未部署。
 
 2026-09-30 纯 v2 checkpoint 资源锁隔离完成：Unix 规范文件名使用父目录 dev/ino+basename 共锁，exact/completed 保持语义；异常文件名、非Unix、目录不可读时全局 gate 回退，Weak 注册表与目录句柄按操作释放。修复0300权限兼容及测试并行持锁/日志capture边界。最终Rust 1801 passed/9 ignored、v2并行130、Python13、严格Clippy与9烟雾通过，fmt仅既有两处。三轮112次、8.75GiB内容校验；最终平衡组四任务吞吐中位数约+21%/+17%，单任务无稳定收益且保留慢样本，不外推公网。下一项长时低日志配对定位单任务慢样本与sync延迟；v1/hybrid锁不变。详见docs/v2-checkpoint-lock-isolation-2026-09-30.md，未推送、未部署。
@@ -341,7 +343,7 @@ Outbound peer 握手完成后，必须在交付 session 前等待 record_success
 
 2026-09-13 新 Ubuntu torrent 同步公网对照已完成（详见 `docs/simultaneous-download-analysis-2026-09-13.md`）：相同 34 Tracker、20 连接上限、空目录，180 秒 qBittorrent 5710 片、rbittorrent 659 片；收尾后独立 SHA-1 分别 5765/672 片通过。发现空 PEX 与零端口候选会使 rbittorrent 直接结束 session，包含 qBittorrent 实际下载约 457 MiB 的相同 seed；此为待修复问题，不能标记已完成。256 KiB piece 受每 session 单 active_download 限制，128 请求窗口实际只能填入 16 个 block，跨 piece 预取是后续独立步骤。实验服务已恢复，未修改二进制。
 
-v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等待的快照，但不得引入定时延迟或脱离任务生命周期的后台保存。最多持有 64 个排队快照，容量在复制前获取，取消请求以弱引用失效；取得全局状态写锁后才能保留批次，避免与精确恢复和 Remove 交错。相同 torrent 继续按完成位并集、累计计数最大值合并，identity/selection 必须一致；manifest 与 sidecar 都可靠保存后才可向相关调用者返回成功。失败或取消不得让 follower 永久等待，也不得复用未确认的内存快照冒充磁盘持久化。
+v1/hybrid 的并发 checkpoint 可合并同一 RuntimeDataManager 中已经等待的快照，但不得引入定时延迟或脱离任务生命周期的后台保存。最多持有 64 个排队快照，容量在复制前获取，取消请求以弱引用失效；资源规划阶段只保留 Weak 候选，取得完整目录资源集合锁（gate 读准入）或全局回退写锁后才能升级保留批次，避免与精确恢复和 Remove 交错；资源规划后的新请求留到下一批。Unix 锁集合覆盖 manifest/sidecar 的实际父目录及各自现存 metadata 目录，排序去重后获取；任一身份无法确认即释放读准入后回退全局，不提前创建目录或更改权限。相同 torrent 继续按完成位并集、累计计数最大值合并，identity/selection 必须一致；manifest 与 sidecar 都可靠保存后才可向相关调用者返回成功。失败或取消不得让 follower 永久等待，也不得复用未确认的内存快照冒充磁盘持久化。
 
 采集数据库跨主机完整覆盖使用 `tools/sync-discovery.py`，默认只读预演、`--apply` 才执行；SQLite 在线快照包含 WAL，经 SHA-256 校验后在目标停服务、备份旧库、同目录原子替换并恢复原 active 的 API/Web，失败尝试回滚。完整数据库覆盖包含采集设置，不合并目标独有记录；不能同步覆盖下载 payload、任务 JSON、认证或 `.checkpoint-meta`。备份不自动删除。运维与验证见 `docs/sync-discovery.md`。
 

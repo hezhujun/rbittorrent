@@ -1,0 +1,1047 @@
+diff --git a/src/file_manager.rs b/src/file_manager.rs
+index 01a2e58..6cff36b 100644
+--- a/src/file_manager.rs
++++ b/src/file_manager.rs
+@@ -6,6 +6,8 @@ use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure
+ mod payload_policy;
+ use payload_policy::PayloadPolicy;
+ mod checkpoint_store;
++#[cfg(test)]
++mod checkpoint_store_tests;
+ use cache_store::CacheStore;
+ #[cfg(test)]
+ use cache_store::peer_cache_write_lock;
+@@ -153,7 +155,8 @@ async fn prepare_sensitive_file_for_read(
+ }
+ 
+ #[cfg(test)]
+-pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {
++pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::RwLockWriteGuard<'static, ()>
++{
+     TASK_STATE_WRITE_LOCK.lock().await
+ }
+ 
+diff --git a/src/file_manager/checkpoint_store.rs b/src/file_manager/checkpoint_store.rs
+index fc0f0cb..4ea8e75 100644
+--- a/src/file_manager/checkpoint_store.rs
++++ b/src/file_manager/checkpoint_store.rs
+@@ -1,9 +1,15 @@
+ use super::{Clock, Timing, TimingKind, measure, write_checkpoint_atomic};
+ use super::{FileItem, checkpoint_codec, prepare_sensitive_file_for_read, write_owner_only_atomic};
+ use std::collections::HashMap;
+-use std::path::Path;
++use std::path::{Path, PathBuf};
++
++mod resource_lock;
++#[cfg(test)]
++pub(super) use resource_lock::{TestAdmission, test_admission};
++
++pub(super) static TASK_STATE_WRITE_LOCK: resource_lock::GlobalWriteLock =
++    resource_lock::GlobalWriteLock;
+ 
+-pub(super) static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+ // Weak queue entries disappear with cancelled callers. No detached writer may
+ // outlive the download lifecycle or acknowledge an uncommitted checkpoint.
+ pub(super) const MAX_PENDING_CHECKPOINTS: usize = 64;
+@@ -175,22 +181,47 @@ impl CheckpointAccess<'_> {
+             timing.finish(result.is_ok());
+             return result.map_err(Into::into);
+         }
+-        // Serialize with exact recovery saves and task removal before retaining
+-        // other callers. Cancelled requests then cannot resurrect removed tasks.
+         let mut batch_timing = Timing::new(TimingKind::Batch, "v1", &file.id);
+-        let _write_guard = measure(
+-            &mut batch_timing.write_lock_wait_us,
+-            TASK_STATE_WRITE_LOCK.lock(),
+-        )
+-        .await;
+-        let grouping_clock = Clock::start();
+-        let mut batch_success = true;
+-        let mut batch: Vec<_> = self
++        // The reader fences exact saves/removal, but does not retain cancelled
++        // followers. Keep only weak candidates throughout resource resolution
++        // and lock waiting, including a possible reader-to-writer fallback gap.
++        let admission = resource_lock::begin_completed().await;
++        let mut candidates: Vec<_> = self
+             .store
+             .checkpoint_pending
+             .lock()
+             .expect("checkpoint queue poisoned")
+             .drain(..)
++            .collect();
++        let own_request = std::sync::Arc::downgrade(&request);
++        if !candidates.iter().any(|entry| entry.ptr_eq(&own_request)) {
++            candidates.push(own_request);
++        }
++        let mut paths = vec![PathBuf::from(self.data_path)];
++        for candidate in &candidates {
++            if let Some(entry) = candidate.upgrade() {
++                let Some(directory) = entry.file.dir_path.as_deref() else {
++                    // Preserve per-request validation/errors in the old writer
++                    // instead of rejecting the entire batch during planning.
++                    paths.clear();
++                    break;
++                };
++                paths.push(
++                    Path::new(directory)
++                        .join(format!("{}.rbittorrent", entry.file.metainfo.info.name)),
++                );
++            }
++        }
++        // New queue arrivals are left for the next batch: their sidecar paths
++        // were not part of this complete resource set.
++        let _write_guard = admission.lock(&paths).await;
++        batch_timing.write_lock_wait_us = _write_guard.wait_us;
++        batch_timing.lock_resolve_us = _write_guard.resolve_us;
++        batch_timing.lock_scope = _write_guard.scope;
++        let grouping_clock = Clock::start();
++        let mut batch_success = true;
++        let mut batch: Vec<_> = candidates
++            .into_iter()
+             .filter_map(|entry| entry.upgrade())
+             .collect();
+         // A cancelled leader may have drained this request without committing it.
+@@ -248,6 +279,21 @@ impl CheckpointAccess<'_> {
+         result.map_err(Into::into)
+     }
+ 
++    #[cfg(test)]
++    pub(super) async fn write_completed_with_test_admission(
++        &self,
++        file: &FileItem,
++        admission: &TestAdmission,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        let directory = file.dir_path.as_deref().ok_or("dir path is none")?;
++        let paths = [
++            PathBuf::from(self.data_path),
++            Path::new(directory).join(format!("{}.rbittorrent", file.metainfo.info.name)),
++        ];
++        let _guard = admission.lock(&paths).await?;
++        self.write_completed_file_state(file, 1).await
++    }
++
+     async fn write_completed_file_state(
+         &self,
+         file: &FileItem,
+diff --git a/src/task_manager.rs b/src/task_manager.rs
+index 8574f97..ad9a30c 100644
+--- a/src/task_manager.rs
++++ b/src/task_manager.rs
+@@ -6129,6 +6129,127 @@ mod tests {
+         assert!(!tokio::fs::try_exists(&state_path).await.unwrap());
+     }
+ 
++    #[tokio::test]
++    async fn cancelled_v1_stop_cannot_remove_before_checkpoint_finishes() {
++        let manager = TorrentTaskManager::new();
++        let directory = tempdir().unwrap();
++        let id = "checkpoint";
++        let data_path = directory.path().join("state/files.json");
++        let sidecar_path = directory.path().join("checkpoint.bin.rbittorrent");
++        let runtime = Arc::new(crate::file_manager::RuntimeDataManager::new(
++            data_path.to_string_lossy().into_owned(),
++        ));
++        let mut file = file_manager(id);
++        file.file_mut().dir_path = Some(directory.path().to_string_lossy().into_owned());
++        runtime.save_file_state(file.file()).await.unwrap();
++        let checkpoint_guard = crate::file_manager::lock_task_state_writes_for_test().await;
++        let (updated, state_updated) = tokio::sync::oneshot::channel();
++        let (cancelled, cancellation_observed) = tokio::sync::oneshot::channel();
++        manager
++            .start(id.to_owned(), file, {
++                let runtime = Arc::clone(&runtime);
++                move |shared, shutdown| async move {
++                    {
++                        let mut state = shared.lock().await;
++                        let (stats, _) =
++                            watch::channel(crate::tracker::request_param::TrackerTransferStats {
++                                downloaded: 0,
++                                uploaded: 0,
++                                left: 1,
++                            });
++                        state.configure_service(None, Some(runtime), stats);
++                        let file = state.file_manager.file_mut();
++                        file.downloaded = 1;
++                        file.uploaded = 3;
++                        file.left = 0;
++                        file.finished_pieces = vec![true];
++                        file.verified_pieces = vec![true];
++                    }
++                    updated.send(()).unwrap();
++                    let mut shutdown = shutdown.subscribe();
++                    shutdown
++                        .wait_for(|stop| *stop)
++                        .await
++                        .map_err(|error| error.to_string())?;
++                    cancelled.send(()).unwrap();
++                    Ok(())
++                }
++            })
++            .await
++            .unwrap();
++        state_updated.await.unwrap();
++        let mut caller = Box::pin(manager.stop(id));
++        assert!(futures_util::poll!(&mut caller).is_pending());
++        drop(caller);
++        tokio::time::timeout(std::time::Duration::from_secs(1), cancellation_observed)
++            .await
++            .expect("accepted Stop must notify the runner after its caller is cancelled")
++            .unwrap();
++        // Exercise the owned Stop lifecycle while the real checkpoint write gate
++        // is unavailable. Lock-layer tests separately prove resource isolation.
++        tokio::task::yield_now().await;
++        let checkpoint = {
++            let entries = manager.tasks.lock().await;
++            assert_eq!(entries[id].status, TorrentTaskStatus::Stopping);
++            entries[id].stop_checkpoint.clone().unwrap()
++        };
++        assert!(checkpoint.borrow().is_none());
++        let shared = manager.shared_state(id).await.unwrap();
++        assert!(shared.try_lock().is_ok());
++        let mut terminal = Box::pin(manager.wait_for_terminal(id));
++        assert!(futures_util::poll!(&mut terminal).is_pending());
++        assert_eq!(
++            tokio::time::timeout(std::time::Duration::from_secs(1), manager.remove(id))
++                .await
++                .expect("Remove must reject the stopping task without waiting for disk")
++                .unwrap_err(),
++            TorrentTaskRemoveError::Active
++        );
++        let old_manifest: serde_json::Value =
++            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
++        let old_sidecar: serde_json::Value =
++            serde_json::from_slice(&tokio::fs::read(&sidecar_path).await.unwrap()).unwrap();
++        for old in [&old_manifest[id], &old_sidecar] {
++            assert_eq!(old["downloaded"], 0);
++            assert_eq!(old["verified_pieces"], serde_json::json!([false]));
++        }
++
++        drop(checkpoint_guard);
++        TorrentTaskManager::wait_for_stop_checkpoint(checkpoint)
++            .await
++            .unwrap();
++        tokio::time::timeout(std::time::Duration::from_secs(1), &mut terminal)
++            .await
++            .expect("terminal state must follow both checkpoint writes");
++        drop(terminal);
++        let saved_manifest: serde_json::Value =
++            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
++        let saved_sidecar: serde_json::Value =
++            serde_json::from_slice(&tokio::fs::read(&sidecar_path).await.unwrap()).unwrap();
++        for saved in [&saved_manifest[id], &saved_sidecar] {
++            assert_eq!(saved["downloaded"], 1);
++            assert_eq!(saved["uploaded"], 3);
++            assert_eq!(saved["verified_pieces"], serde_json::json!([true]));
++            assert_eq!(saved["finished_pieces"], serde_json::json!([true]));
++        }
++        assert_eq!(saved_manifest[id], saved_sidecar);
++        manager.remove(id).await.unwrap();
++        assert!(manager.get(id).await.is_none());
++        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
++        manager.wait_for_all_terminal().await;
++        // Manager Remove does not own checkpoint artifact deletion. Follow its
++        // drained lifecycle with the storage owner's explicit cleanup.
++        tokio::fs::remove_file(&sidecar_path).await.unwrap();
++        let mut storage =
++            crate::file_manager::RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
++        storage.remove_file(id).await.unwrap();
++        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
++        manager.wait_for_all_terminal().await;
++        storage.load_data().await.unwrap();
++        assert!(!storage.files.contains_key(id));
++        assert!(!tokio::fs::try_exists(&sidecar_path).await.unwrap());
++    }
++
+     #[tokio::test]
+     async fn manager_rejects_a_mismatched_v2_start_id() {
+         let manager = TorrentTaskManager::new();
+diff --git a/src/file_manager/checkpoint_store/resource_lock.rs b/src/file_manager/checkpoint_store/resource_lock.rs
+new file mode 100644
+index 0000000..ac5f954
+--- /dev/null
++++ b/src/file_manager/checkpoint_store/resource_lock.rs
+@@ -0,0 +1,425 @@
++//! v1 checkpoint coordination. Completed batches lock the directories containing
++//! every state file and its metadata blobs. Exact saves and removal retain an
++//! exclusive gate. Directory identity is pinned only for this operation; external
++//! directory replacement remains outside the in-process coordination contract.
++use super::super::Clock;
++#[cfg(unix)]
++use std::path::Path;
++use std::path::PathBuf;
++use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
++
++static GATE: RwLock<()> = RwLock::const_new(());
++
++// Keep the old call sites explicit: their complete transactions still exclude
++// every completed batch, including batches waiting for resource locks.
++pub(in crate::file_manager) struct GlobalWriteLock;
++impl GlobalWriteLock {
++    pub(in crate::file_manager) async fn lock(&self) -> RwLockWriteGuard<'static, ()> {
++        GATE.write().await
++    }
++}
++
++#[cfg(unix)]
++use std::{
++    collections::{BTreeSet, HashMap},
++    os::unix::fs::MetadataExt,
++    sync::{Arc, LazyLock, Mutex, Weak},
++};
++#[cfg(unix)]
++use tokio::sync::OwnedMutexGuard;
++
++#[cfg(unix)]
++#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
++struct Key {
++    device: u64,
++    directory: u64,
++}
++#[cfg(unix)]
++struct Resource {
++    lock: Arc<tokio::sync::Mutex<()>>,
++    _directory: tokio::fs::File,
++}
++#[cfg(unix)]
++static RESOURCES: LazyLock<Mutex<HashMap<Key, Weak<Resource>>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++
++pub(super) struct Admission {
++    gate: RwLockReadGuard<'static, ()>,
++    wait_us: u64,
++}
++
++#[cfg(unix)]
++struct ResourceLocks {
++    _locks: Vec<OwnedMutexGuard<()>>,
++    _resources: Vec<Arc<Resource>>,
++}
++
++enum Held {
++    #[cfg(unix)]
++    Resources {
++        // Locks and their pinned identities must outlive all checkpoint I/O.
++        _locks: ResourceLocks,
++        _gate: RwLockReadGuard<'static, ()>,
++    },
++    Global {
++        _gate: RwLockWriteGuard<'static, ()>,
++    },
++}
++pub(super) struct Guard {
++    pub(super) wait_us: u64,
++    pub(super) resolve_us: u64,
++    pub(super) scope: &'static str,
++    _held: Held,
++}
++
++pub(super) async fn begin_completed() -> Admission {
++    let wait = Clock::start();
++    let gate = GATE.read().await;
++    Admission {
++        gate,
++        wait_us: wait.elapsed_us(),
++    }
++}
++
++#[cfg(unix)]
++async fn resolve(paths: &[PathBuf]) -> Option<Vec<Arc<Resource>>> {
++    let mut directories = BTreeSet::new();
++    for path in paths {
++        let parent = path.parent()?;
++        let parent = if parent.as_os_str().is_empty() {
++            Path::new(".")
++        } else {
++            parent
++        };
++        directories.insert((parent.to_path_buf(), false));
++        directories.insert((parent.join(".checkpoint-meta"), true));
++    }
++    if directories.is_empty() {
++        return None;
++    }
++    let mut pinned = Vec::new();
++    for (path, metadata_directory) in directories {
++        // Do not create missing directories or alter permissions while resolving
++        // identity. Legacy/first saves use the gate and retain their I/O ordering.
++        let before = tokio::fs::symlink_metadata(&path).await.ok()?;
++        if metadata_directory && (before.file_type().is_symlink() || !before.is_dir()) {
++            return None;
++        }
++        let directory = tokio::fs::File::open(&path).await.ok()?;
++        let metadata = directory.metadata().await.ok()?;
++        if !metadata.is_dir() {
++            return None;
++        }
++        if metadata_directory && (before.dev() != metadata.dev() || before.ino() != metadata.ino())
++        {
++            return None;
++        }
++        pinned.push((
++            Key {
++                device: metadata.dev(),
++                directory: metadata.ino(),
++            },
++            directory,
++        ));
++    }
++    pinned.sort_unstable_by_key(|(key, _)| *key);
++    pinned.dedup_by_key(|(key, _)| *key);
++    let mut registry = RESOURCES.lock().unwrap_or_else(|error| error.into_inner());
++    registry.retain(|_, entry| entry.strong_count() != 0);
++    Some(
++        pinned
++            .into_iter()
++            .map(
++                |(key, directory)| match registry.get(&key).and_then(Weak::upgrade) {
++                    Some(resource) => resource,
++                    None => {
++                        let resource = Arc::new(Resource {
++                            lock: Arc::new(tokio::sync::Mutex::new(())),
++                            _directory: directory,
++                        });
++                        registry.insert(key, Arc::downgrade(&resource));
++                        resource
++                    }
++                },
++            )
++            .collect(),
++    )
++}
++
++impl Admission {
++    pub(super) async fn lock(self, paths: &[PathBuf]) -> Guard {
++        let resolve_clock = Clock::start();
++        #[cfg(unix)]
++        if let Some(resources) = resolve(paths).await {
++            let resolve_us = resolve_clock.elapsed_us();
++            let wait = Clock::start();
++            let mut locks = Vec::with_capacity(resources.len());
++            // All operations use the same total order, including overlapping
++            // multi-directory batches. Never upgrade the gate while holding any.
++            for resource in &resources {
++                locks.push(Arc::clone(&resource.lock).lock_owned().await);
++            }
++            return Guard {
++                wait_us: self.wait_us.saturating_add(wait.elapsed_us()),
++                resolve_us,
++                scope: "resource",
++                _held: Held::Resources {
++                    _locks: ResourceLocks {
++                        _locks: locks,
++                        _resources: resources,
++                    },
++                    _gate: self.gate,
++                },
++            };
++        }
++        #[cfg(not(unix))]
++        let _ = paths;
++        let resolve_us = resolve_clock.elapsed_us();
++        // Resolution has dropped every temporary pin before this fallback.
++        // Drop the reader before waiting for the fair writer gate; callers must
++        // likewise hold no strong references to other pending requests yet.
++        drop(self.gate);
++        let wait = Clock::start();
++        let gate = GATE.write().await;
++        Guard {
++            wait_us: self.wait_us.saturating_add(wait.elapsed_us()),
++            resolve_us,
++            scope: "global",
++            _held: Held::Global { _gate: gate },
++        }
++    }
++}
++
++// A test admission owns one real read gate for multiple resource operations.
++// It is separate from the resource guards so a held resource can be released
++// while another operation still borrows the same admission. This avoids a test
++// deadlock with fair gate writers from other concurrently executing tests.
++#[cfg(test)]
++static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
++
++#[cfg(test)]
++pub(in crate::file_manager) struct TestAdmission {
++    _gate: RwLockReadGuard<'static, ()>,
++    _serial: tokio::sync::MutexGuard<'static, ()>,
++}
++#[cfg(test)]
++pub(in crate::file_manager) struct ResourceTestGuard<'a> {
++    #[cfg(unix)]
++    locks: ResourceLocks,
++    _admission: &'a TestAdmission,
++}
++#[cfg(test)]
++impl ResourceTestGuard<'_> {
++    pub(in crate::file_manager) fn scope(&self) -> &'static str {
++        "resource"
++    }
++    pub(in crate::file_manager) fn other_resource_owners(&self) -> usize {
++        #[cfg(unix)]
++        return self
++            .locks
++            ._resources
++            .iter()
++            .map(|resource| Arc::strong_count(resource).saturating_sub(1))
++            .max()
++            .unwrap_or(0);
++        #[cfg(not(unix))]
++        0
++    }
++}
++#[cfg(test)]
++impl TestAdmission {
++    pub(in crate::file_manager) async fn lock(
++        &self,
++        paths: &[PathBuf],
++    ) -> Result<ResourceTestGuard<'_>, &'static str> {
++        #[cfg(unix)]
++        {
++            let resources = resolve(paths)
++                .await
++                .ok_or("test resource identity is unavailable")?;
++            let mut locks = Vec::with_capacity(resources.len());
++            for resource in &resources {
++                locks.push(Arc::clone(&resource.lock).lock_owned().await);
++            }
++            Ok(ResourceTestGuard {
++                locks: ResourceLocks {
++                    _locks: locks,
++                    _resources: resources,
++                },
++                _admission: self,
++            })
++        }
++        #[cfg(not(unix))]
++        {
++            let _ = paths;
++            Err("test resource locks require Unix identities")
++        }
++    }
++}
++#[cfg(test)]
++pub(in crate::file_manager) async fn test_admission() -> TestAdmission {
++    let serial = TEST_SERIAL.lock().await;
++    TestAdmission {
++        _gate: GATE.read().await,
++        _serial: serial,
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use futures_util::poll;
++    use std::time::Duration;
++
++    async fn namespace(path: &Path) {
++        tokio::fs::create_dir_all(path.join(".checkpoint-meta"))
++            .await
++            .unwrap();
++    }
++
++    #[tokio::test]
++    async fn v1_resource_identity_handles_directory_aliases_and_atomic_leaf_replacement() {
++        let _serial = TEST_SERIAL.lock().await;
++        let cwd = std::env::current_dir().unwrap();
++        let temporary = tempfile::tempdir_in(&cwd).unwrap();
++        let parent = temporary.path().join("MiXeD-目录");
++        namespace(&parent).await;
++        let path = parent.join("files.json");
++        let resources = resolve(std::slice::from_ref(&path)).await.unwrap();
++        assert_eq!(resources.len(), 2);
++        let alias = temporary.path().join("alias");
++        std::os::unix::fs::symlink(&parent, &alias).unwrap();
++        let mut aliases = vec![
++            alias.join("files.json"),
++            path.strip_prefix(&cwd).unwrap().to_path_buf(),
++            parent.join("other-manifest.json"),
++        ];
++        let case_alias = temporary.path().join("mixed-目录");
++        if case_alias.exists() {
++            aliases.push(case_alias.join("files.json"));
++        }
++        tokio::fs::write(&path, b"old").await.unwrap();
++        let replacement = parent.join("replacement");
++        tokio::fs::write(&replacement, b"new").await.unwrap();
++        tokio::fs::rename(&replacement, &path).await.unwrap();
++        aliases.push(path);
++        for alias in aliases {
++            let other = resolve(&[alias]).await.unwrap();
++            assert_eq!(resources.len(), other.len());
++            assert!(resources.iter().zip(&other).all(|(a, b)| Arc::ptr_eq(a, b)));
++        }
++        let weak = Arc::downgrade(&resources[0]);
++        drop(resources);
++        assert!(
++            weak.upgrade().is_none(),
++            "the registry must not retain pins"
++        );
++    }
++
++    #[tokio::test]
++    async fn v1_resource_sets_sort_deduplicate_and_cover_nested_metadata_targets() {
++        let _serial = TEST_SERIAL.lock().await;
++        let temporary = tempfile::tempdir().unwrap();
++        let first = temporary.path().join("first");
++        let second = temporary.path().join("second");
++        namespace(&first).await;
++        namespace(&second).await;
++        namespace(&first.join(".checkpoint-meta")).await;
++        let a = first.join("files.json");
++        let b = second.join("payload.rbittorrent");
++        let forward = resolve(&[a.clone(), b.clone(), a.clone()]).await.unwrap();
++        let reverse = resolve(&[b, a.clone()]).await.unwrap();
++        assert_eq!(forward.len(), 4);
++        assert!(forward.iter().zip(&reverse).all(|(a, b)| Arc::ptr_eq(a, b)));
++        let manifest = resolve(&[a]).await.unwrap();
++        let nested = resolve(&[first.join(".checkpoint-meta").join("custom.json")])
++            .await
++            .unwrap();
++        assert!(
++            manifest
++                .iter()
++                .any(|a| nested.iter().any(|b| Arc::ptr_eq(a, b))),
++            "a custom manifest inside another metadata directory must conflict"
++        );
++    }
++
++    #[tokio::test]
++    async fn v1_resource_waiter_cancellation_and_independent_progress_share_one_test_admission() {
++        let temporary = tempfile::tempdir().unwrap();
++        let first = temporary.path().join("first");
++        let second = temporary.path().join("second");
++        namespace(&first).await;
++        namespace(&second).await;
++        let a = [first.join("files.json")];
++        let b = [second.join("files.json")];
++        let admission = test_admission().await;
++        let held = admission.lock(&a).await.unwrap();
++        let mut waiting = Box::pin(admission.lock(&a));
++        tokio::time::timeout(Duration::from_secs(2), async {
++            tokio::select! {
++                result = &mut waiting => panic!("shared resource escaped its guard: {}", result.is_ok()),
++                () = async {
++                    while held.other_resource_owners() == 0 {
++                        tokio::task::yield_now().await;
++                    }
++                } => (),
++            }
++        }).await.expect("the waiter must resolve the same pinned resource");
++        let mut writer = Box::pin(GATE.write());
++        assert!(poll!(&mut writer).is_pending());
++        // This uses the already admitted reader; a fair pending writer cannot
++        // turn an artificial test hold into a reader/writer dependency cycle.
++        let other = tokio::time::timeout(Duration::from_secs(2), admission.lock(&b))
++            .await
++            .unwrap()
++            .unwrap();
++        drop(waiting);
++        assert_eq!(held.other_resource_owners(), 0);
++        drop(held);
++        drop(other);
++        drop(admission);
++        drop(
++            tokio::time::timeout(Duration::from_secs(2), writer)
++                .await
++                .unwrap(),
++        );
++    }
++
++    #[tokio::test]
++    async fn v1_resource_unknown_namespaces_fall_back_without_creating_or_changing_paths() {
++        let _serial = TEST_SERIAL.lock().await;
++        let temporary = tempfile::tempdir().unwrap();
++        let missing = temporary.path().join("missing").join("files.json");
++        let guard = begin_completed()
++            .await
++            .lock(std::slice::from_ref(&missing))
++            .await;
++        assert_eq!(guard.scope, "global");
++        assert!(!missing.parent().unwrap().exists());
++        drop(guard);
++        let inline = temporary.path().join("inline");
++        tokio::fs::create_dir(&inline).await.unwrap();
++        let guard = begin_completed()
++            .await
++            .lock(&[inline.join("files.json")])
++            .await;
++        assert_eq!(guard.scope, "global");
++        assert!(!inline.join(".checkpoint-meta").exists());
++        drop(guard);
++        let external = temporary.path().join("external");
++        tokio::fs::create_dir(&external).await.unwrap();
++        std::os::unix::fs::symlink(&external, inline.join(".checkpoint-meta")).unwrap();
++        let guard = begin_completed()
++            .await
++            .lock(&[inline.join("files.json")])
++            .await;
++        assert_eq!(guard.scope, "global");
++        assert!(
++            tokio::fs::symlink_metadata(inline.join(".checkpoint-meta"))
++                .await
++                .unwrap()
++                .file_type()
++                .is_symlink()
++        );
++    }
++}
+diff --git a/src/file_manager/checkpoint_store_tests.rs b/src/file_manager/checkpoint_store_tests.rs
+new file mode 100644
+index 0000000..b048a1e
+--- /dev/null
++++ b/src/file_manager/checkpoint_store_tests.rs
+@@ -0,0 +1,353 @@
++//! Real checkpoint regressions for the v1/hybrid resource-set lock boundary.
++use super::*;
++use crate::metainfo::{MetainfoContent, MetainfoFileInfo};
++use futures_util::poll;
++use sha1::{Digest, Sha1};
++use tracing::instrument::WithSubscriber;
++
++fn file(root: &Path, id: &str, name: &str) -> FileItem {
++    FileItem {
++        id: id.to_owned(),
++        metainfo: Metainfo {
++            announce: "http://tracker.example/announce".to_owned(),
++            announce_list: None,
++            nodes: None,
++            private: false,
++            info: MetainfoContent {
++                name: name.to_owned(),
++                piece_length: 5,
++                pieces: vec![Sha1::digest(b"hello").into(), Sha1::digest(b"world").into()],
++                file_info: MetainfoFile::File(MetainfoFileInfo::new(10)),
++            },
++        },
++        metainfo_file_path: None,
++        dir_path: Some(root.to_string_lossy().into_owned()),
++        status: FileDownloadStatus::Init,
++        total_size: 10,
++        downloaded: 0,
++        uploaded: 0,
++        left: 10,
++        selected_pieces: vec![true; 2],
++        finished_pieces: vec![false; 2],
++        verified_pieces: vec![false; 2],
++        download_speed: 0,
++        upload_speed: 0,
++        piece_to_files_map: OnceCell::new(),
++    }
++}
++
++fn new_manager(path: &Path) -> RuntimeDataManager {
++    RuntimeDataManager::new(path.to_string_lossy().into_owned()).with_split_checkpoints()
++}
++
++fn sidecar(file: &FileItem) -> PathBuf {
++    Path::new(file.dir_path.as_ref().unwrap())
++        .join(format!("{}.rbittorrent", file.metainfo.info.name))
++}
++
++fn complete(file: &mut FileItem, index: usize) {
++    file.finished_pieces[index] = true;
++    file.verified_pieces[index] = true;
++    file.downloaded = file.verified_pieces.iter().filter(|done| **done).count() as u64 * 5;
++    file.refresh_selection_progress();
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn v1_resource_store_cold_split_falls_back_then_warm_completed_uses_resources() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("new-state/files.json");
++    let manager = new_manager(&path);
++    let mut file = file(root.path(), "cold", "cold.bin");
++    let (subscriber, events) = checkpoint_timing::capture::subscriber();
++    async {
++        manager.save_file_state(&file).await.unwrap();
++        complete(&mut file, 0);
++        manager.save_file_state(&file).await.unwrap();
++    }
++    .with_subscriber(subscriber)
++    .await;
++    {
++        let rows = events.lock().unwrap();
++        let scopes: Vec<_> = rows
++            .iter()
++            .filter(|event| event["message"] == "checkpoint batch timing")
++            .map(|event| event["lock_scope"].as_str())
++            .collect();
++        assert_eq!(scopes, ["global", "resource"]);
++        let physical: Vec<_> = rows
++            .iter()
++            .filter(|event| event["message"] == "checkpoint storage timing")
++            .collect();
++        assert_eq!(physical.len(), 2);
++        assert!(
++            physical
++                .iter()
++                .all(|event| event["state_writes"] == "2" && event["success"] == "true")
++        );
++    }
++    let saved = manager.read_file_state(&sidecar(&file)).await.unwrap();
++    assert_eq!(saved.verified_pieces, vec![true, false]);
++    let mut loaded = new_manager(&path);
++    loaded.load_data().await.unwrap();
++    assert_eq!(loaded.files["cold"].verified_pieces, saved.verified_pieces);
++}
++
++#[tokio::test]
++async fn v1_resource_store_same_manifest_preserves_tasks_union_and_exact_clear() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("state/files.json");
++    let first = new_manager(&path);
++    let second = new_manager(&path);
++    let base = file(root.path(), "first", "first.bin");
++    let other = file(root.path(), "other", "other.bin");
++    first.save_file_state_exact(&base).await.unwrap();
++    second.save_file_state_exact(&other).await.unwrap();
++    let mut older = base.clone();
++    let mut newer = base.clone();
++    complete(&mut older, 0);
++    complete(&mut newer, 1);
++    let (one, two) = tokio::join!(
++        first.save_file_state(&older),
++        second.save_file_state(&newer)
++    );
++    one.unwrap();
++    two.unwrap();
++    let mut loaded = new_manager(&path);
++    loaded.load_data().await.unwrap();
++    assert_eq!(loaded.files.len(), 2);
++    assert_eq!(loaded.files["first"].verified_pieces, vec![true, true]);
++    assert_eq!(loaded.files["other"].verified_pieces, vec![false, false]);
++    let saved = first.read_file_state(&sidecar(&base)).await.unwrap();
++    assert_eq!(saved.verified_pieces, vec![true, true]);
++    first.save_file_state_exact(&base).await.unwrap();
++    loaded.load_data().await.unwrap();
++    assert_eq!(loaded.files["first"].verified_pieces, vec![false, false]);
++    assert_eq!(loaded.files.len(), 2);
++    assert_eq!(
++        first
++            .read_file_state(&sidecar(&base))
++            .await
++            .unwrap()
++            .verified_pieces,
++        vec![false, false]
++    );
++}
++
++#[tokio::test]
++async fn v1_resource_store_cancelled_queue_does_not_resurrect_removed_task() {
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("state/files.json");
++    let writer = new_manager(&path);
++    let mut remover = new_manager(&path);
++    let mut removed = file(root.path(), "removed", "removed.bin");
++    let mut survivor = file(root.path(), "survivor", "survivor.bin");
++    writer.save_file_state_exact(&removed).await.unwrap();
++    writer.save_file_state_exact(&survivor).await.unwrap();
++    complete(&mut removed, 0);
++    complete(&mut survivor, 1);
++    let held = writer.checkpoints.checkpoint_writer.lock().await;
++    let disk = TASK_STATE_WRITE_LOCK.lock().await;
++    let mut surviving = Box::pin(writer.save_file_state(&survivor));
++    let mut cancelled = Box::pin(writer.save_file_state(&removed));
++    assert!(poll!(&mut surviving).is_pending());
++    assert!(poll!(&mut cancelled).is_pending());
++    drop(held);
++    // Queue removal before the leader's disk admission. A cancelled follower
++    // must not be kept alive while that leader is waiting behind Remove.
++    let mut removal = Box::pin(remover.remove_file("removed"));
++    assert!(poll!(&mut removal).is_pending());
++    assert!(poll!(&mut surviving).is_pending());
++    drop(cancelled);
++    drop(disk);
++    tokio::time::timeout(std::time::Duration::from_secs(5), removal)
++        .await
++        .unwrap()
++        .unwrap();
++    tokio::time::timeout(std::time::Duration::from_secs(5), surviving)
++        .await
++        .unwrap()
++        .unwrap();
++    remover.load_data().await.unwrap();
++    assert!(!remover.files.contains_key("removed"));
++    assert_eq!(remover.files["survivor"].verified_pieces, vec![false, true]);
++    assert_eq!(
++        writer.checkpoints.checkpoint_slots.available_permits(),
++        MAX_PENDING_CHECKPOINTS
++    );
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn v1_resource_store_legacy_write_search_only_directories_remain_supported() {
++    use std::os::unix::fs::PermissionsExt;
++    let root = tempfile::tempdir().unwrap();
++    let payload = root.path().join("payload");
++    let state = root.path().join("state");
++    std::fs::create_dir(&payload).unwrap();
++    let path = state.join("files.json");
++    let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
++    let mut file = file(&payload, "legacy", "legacy.bin");
++    manager.save_file_state_exact(&file).await.unwrap();
++    struct RestorePermissions(Vec<PathBuf>);
++    impl Drop for RestorePermissions {
++        fn drop(&mut self) {
++            for path in &self.0 {
++                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
++            }
++        }
++    }
++    let _restore = RestorePermissions(vec![state.clone(), payload.clone()]);
++    for parent in [&state, &payload] {
++        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o300)).unwrap();
++    }
++    complete(&mut file, 0);
++    let (subscriber, events) = checkpoint_timing::capture::subscriber();
++    manager
++        .save_file_state(&file)
++        .with_subscriber(subscriber)
++        .await
++        .unwrap();
++    {
++        let rows = events.lock().unwrap();
++        let batches: Vec<_> = rows
++            .iter()
++            .filter(|event| event["message"] == "checkpoint batch timing")
++            .collect();
++        assert_eq!(batches.len(), 1);
++        assert_eq!(batches[0]["lock_scope"], "global");
++    }
++    let manifest: HashMap<String, FileItem> =
++        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
++    assert_eq!(manifest["legacy"].verified_pieces, vec![true, false]);
++    let saved: FileItem =
++        serde_json::from_slice(&tokio::fs::read(sidecar(&file)).await.unwrap()).unwrap();
++    assert_eq!(saved.verified_pieces, vec![true, false]);
++    assert!(!state.join(".checkpoint-meta").exists());
++    file.finished_pieces.fill(false);
++    file.verified_pieces.fill(false);
++    manager.save_file_state_exact(&file).await.unwrap();
++    let manifest: HashMap<String, FileItem> =
++        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
++    assert_eq!(manifest["legacy"].verified_pieces, vec![false, false]);
++}
++
++#[cfg(unix)]
++async fn assert_shared_checkpoint_resource_blocks_but_independent_storage_commits(
++    nested_metadata: bool,
++) {
++    let root = tempfile::tempdir().unwrap();
++    let first_payload = root.path().join("first-payload");
++    let second_payload = root.path().join("second-payload");
++    let third_payload = root.path().join("independent-payload");
++    for directory in [&first_payload, &second_payload, &third_payload] {
++        tokio::fs::create_dir(directory).await.unwrap();
++    }
++    let first_path = root.path().join("first-state/files.json");
++    let second_path = if nested_metadata {
++        first_path
++            .parent()
++            .unwrap()
++            .join(".checkpoint-meta/other-manifest.json")
++    } else {
++        root.path().join("second-state/files.json")
++    };
++    let third_path = root.path().join("independent-state/files.json");
++    let first = new_manager(&first_path);
++    let second = new_manager(&second_path);
++    let independent = new_manager(&third_path);
++    let first_file = file(&first_payload, "first", "same.bin");
++    let mut second_file = if nested_metadata {
++        file(&second_payload, "second", "second.bin")
++    } else {
++        first_file.clone()
++    };
++    let mut independent_file = file(&third_payload, "independent", "independent.bin");
++    // Populate split blobs before the resource-only test admission. Production
++    // intentionally uses its global fallback for absent metadata directories.
++    first.save_file_state_exact(&first_file).await.unwrap();
++    second.save_file_state_exact(&second_file).await.unwrap();
++    independent
++        .save_file_state_exact(&independent_file)
++        .await
++        .unwrap();
++    complete(&mut second_file, 0);
++    complete(&mut independent_file, 1);
++
++    let admission = checkpoint_store::test_admission().await;
++    let held = admission
++        .lock(&[first_path.clone(), sidecar(&first_file)])
++        .await
++        .unwrap();
++    assert_eq!(held.scope(), "resource");
++    let baseline_owners = held.other_resource_owners();
++    let second_access = second.checkpoints.at(&second.data_path);
++    let independent_access = independent.checkpoints.at(&independent.data_path);
++    let mut blocked =
++        Box::pin(second_access.write_completed_with_test_admission(&second_file, &admission));
++    tokio::time::timeout(std::time::Duration::from_secs(5), async {
++        tokio::select! {
++            result = &mut blocked => panic!("shared resource escaped held lock: {result:?}"),
++            () = async {
++                while held.other_resource_owners() <= baseline_owners {
++                    tokio::task::yield_now().await;
++                }
++            } => (),
++        }
++    })
++    .await
++    .expect("the second manifest must reach a shared resource");
++    // Both writes borrow one already-granted gate admission. Unrelated tests
++    // waiting for the fair global writer cannot create an artificial read cycle.
++    tokio::time::timeout(std::time::Duration::from_secs(5), async {
++        tokio::select! {
++            result = &mut blocked => panic!("shared checkpoint committed before release: {result:?}"),
++            result = independent_access.write_completed_with_test_admission(&independent_file, &admission) => result.unwrap(),
++        }
++    }).await.expect("a disjoint resource set must commit while the first set is held");
++    let independent_state: serde_json::Value =
++        serde_json::from_slice(&tokio::fs::read(sidecar(&independent_file)).await.unwrap())
++            .unwrap();
++    assert_eq!(
++        independent_state["verified_pieces"],
++        serde_json::json!([false, true])
++    );
++    let blocked_state: serde_json::Value =
++        serde_json::from_slice(&tokio::fs::read(sidecar(&second_file)).await.unwrap()).unwrap();
++    assert_eq!(
++        blocked_state["verified_pieces"],
++        serde_json::json!([false, false])
++    );
++    drop(held);
++    tokio::time::timeout(std::time::Duration::from_secs(5), blocked)
++        .await
++        .unwrap()
++        .unwrap();
++    drop(admission);
++    let mut loaded = new_manager(&second_path);
++    loaded.load_data().await.unwrap();
++    assert_eq!(
++        loaded.files[&second_file.id].verified_pieces,
++        vec![true, false]
++    );
++    assert_eq!(
++        loaded
++            .read_file_state(&sidecar(&second_file))
++            .await
++            .unwrap()
++            .verified_pieces,
++        vec![true, false]
++    );
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn v1_resource_store_different_manifests_sharing_sidecar_serialize() {
++    assert_shared_checkpoint_resource_blocks_but_independent_storage_commits(false).await;
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn v1_resource_store_nested_metadata_manifest_is_in_the_resource_set() {
++    assert_shared_checkpoint_resource_blocks_but_independent_storage_commits(true).await;
++}

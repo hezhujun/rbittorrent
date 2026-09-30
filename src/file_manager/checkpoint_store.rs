@@ -1,9 +1,15 @@
 use super::{Clock, Timing, TimingKind, measure, write_checkpoint_atomic};
 use super::{FileItem, checkpoint_codec, prepare_sensitive_file_for_read, write_owner_only_atomic};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub(super) static TASK_STATE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+mod resource_lock;
+#[cfg(test)]
+pub(super) use resource_lock::{TestAdmission, test_admission};
+
+pub(super) static TASK_STATE_WRITE_LOCK: resource_lock::GlobalWriteLock =
+    resource_lock::GlobalWriteLock;
+
 // Weak queue entries disappear with cancelled callers. No detached writer may
 // outlive the download lifecycle or acknowledge an uncommitted checkpoint.
 pub(super) const MAX_PENDING_CHECKPOINTS: usize = 64;
@@ -175,22 +181,47 @@ impl CheckpointAccess<'_> {
             timing.finish(result.is_ok());
             return result.map_err(Into::into);
         }
-        // Serialize with exact recovery saves and task removal before retaining
-        // other callers. Cancelled requests then cannot resurrect removed tasks.
         let mut batch_timing = Timing::new(TimingKind::Batch, "v1", &file.id);
-        let _write_guard = measure(
-            &mut batch_timing.write_lock_wait_us,
-            TASK_STATE_WRITE_LOCK.lock(),
-        )
-        .await;
-        let grouping_clock = Clock::start();
-        let mut batch_success = true;
-        let mut batch: Vec<_> = self
+        // The reader fences exact saves/removal, but does not retain cancelled
+        // followers. Keep only weak candidates throughout resource resolution
+        // and lock waiting, including a possible reader-to-writer fallback gap.
+        let admission = resource_lock::begin_completed().await;
+        let mut candidates: Vec<_> = self
             .store
             .checkpoint_pending
             .lock()
             .expect("checkpoint queue poisoned")
             .drain(..)
+            .collect();
+        let own_request = std::sync::Arc::downgrade(&request);
+        if !candidates.iter().any(|entry| entry.ptr_eq(&own_request)) {
+            candidates.push(own_request);
+        }
+        let mut paths = vec![PathBuf::from(self.data_path)];
+        for candidate in &candidates {
+            if let Some(entry) = candidate.upgrade() {
+                let Some(directory) = entry.file.dir_path.as_deref() else {
+                    // Preserve per-request validation/errors in the old writer
+                    // instead of rejecting the entire batch during planning.
+                    paths.clear();
+                    break;
+                };
+                paths.push(
+                    Path::new(directory)
+                        .join(format!("{}.rbittorrent", entry.file.metainfo.info.name)),
+                );
+            }
+        }
+        // New queue arrivals are left for the next batch: their sidecar paths
+        // were not part of this complete resource set.
+        let _write_guard = admission.lock(&paths).await;
+        batch_timing.write_lock_wait_us = _write_guard.wait_us;
+        batch_timing.lock_resolve_us = _write_guard.resolve_us;
+        batch_timing.lock_scope = _write_guard.scope;
+        let grouping_clock = Clock::start();
+        let mut batch_success = true;
+        let mut batch: Vec<_> = candidates
+            .into_iter()
             .filter_map(|entry| entry.upgrade())
             .collect();
         // A cancelled leader may have drained this request without committing it.
@@ -246,6 +277,21 @@ impl CheckpointAccess<'_> {
             .expect("checkpoint batch omitted its caller");
         timing.finish(result.is_ok());
         result.map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn write_completed_with_test_admission(
+        &self,
+        file: &FileItem,
+        admission: &TestAdmission,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = file.dir_path.as_deref().ok_or("dir path is none")?;
+        let paths = [
+            PathBuf::from(self.data_path),
+            Path::new(directory).join(format!("{}.rbittorrent", file.metainfo.info.name)),
+        ];
+        let _guard = admission.lock(&paths).await?;
+        self.write_completed_file_state(file, 1).await
     }
 
     async fn write_completed_file_state(

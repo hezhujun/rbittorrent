@@ -6,6 +6,8 @@ use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure
 mod payload_policy;
 use payload_policy::PayloadPolicy;
 mod checkpoint_store;
+#[cfg(test)]
+mod checkpoint_store_tests;
 use cache_store::CacheStore;
 #[cfg(test)]
 use cache_store::peer_cache_write_lock;
@@ -153,7 +155,8 @@ async fn prepare_sensitive_file_for_read(
 }
 
 #[cfg(test)]
-pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn lock_task_state_writes_for_test() -> tokio::sync::RwLockWriteGuard<'static, ()>
+{
     TASK_STATE_WRITE_LOCK.lock().await
 }
 

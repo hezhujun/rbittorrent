@@ -163,8 +163,33 @@ class Measurements(unittest.TestCase):
         for log in invalid:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 runner.checkpoint_metrics(log, 'v2', {'a'})
-        with self.assertRaises(ValueError):
-            runner.checkpoint_metrics(self.checkpoint_log(schema=2, scope='resource'), 'v1', {'a'})
+
+    def test_v1_hybrid_resource_scope_preserves_backend_counts_and_grouping(self):
+        resource = self.checkpoint_log(schema=2, scope='resource')
+        global_log = self.checkpoint_log(schema=2, scope='global')
+        fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
+                  'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
+                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
+        for kind in ('v1', 'hybrid'):
+            with self.subTest(kind=kind):
+                actual = runner.checkpoint_metrics(resource, kind, {'a'})
+                self.assertEqual(actual['checkpoint_event_schema'], 2)
+                self.assertEqual(actual['checkpoint_lock_scope'], 'resource')
+                self.assertEqual(actual['checkpoint_batch_lock_resolve_us'], 2)
+                self.assertEqual(actual['checkpoint_storage_state_writes'], 2)
+                common = {'kind': kind, 'storage_layout': 'shared', 'checkpoint_timing': 'on',
+                          'tasks': 1, 'piece_kib': 256, 'warmup': False, **dict.fromkeys(fields, 1)}
+                fallback = runner.checkpoint_metrics(global_log, kind, {'a'})
+                groups = runner.aggregate([{**common, **actual}, {**common, **fallback}])
+                self.assertEqual({row['checkpoint_lock_scope'] for row in groups}, {'resource', 'global'})
+                self.assertTrue(all(row['samples'] == 1 for row in groups))
+                invalid = [(resource.replace('lock_scope="resource"', 'lock_scope="unknown"'), 'scope'),
+                           (resource + '\n' + global_log, 'mixed checkpoint write lock scopes'),
+                           (resource.replace('backend="v1"', 'backend="v2"'), 'backend'),
+                           (resource.replace('state_writes=2', 'state_writes=1'), 'counts do not balance')]
+                for log, message in invalid:
+                    with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                        runner.checkpoint_metrics(log, kind, {'a'})
 
     def test_checkpoint_validation_rejects_missing_failed_or_malformed_events(self):
         valid = self.checkpoint_log()

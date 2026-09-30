@@ -121,7 +121,7 @@ fixture 的 v1/hybrid 准备流程沿用 loopback LSD/uTP socket，但 private t
 
 schema 1 的 batch 输入字段 `global_lock_wait_us` 在 runner 中归一化为 `checkpoint_batch_write_lock_wait_us`，并明确标记 `checkpoint_event_schema=1`、`checkpoint_lock_scope="global"`。旧日志没有路径锁解析计时，`checkpoint_batch_lock_resolve_us` 输出 `null`，不是零。
 
-schema 2 使用 `write_lock_wait_us`，并从 batch 的 `lock_scope` 记录真实作用域：`global` 表示进程级协调，`resource` 表示规范化后同一状态文件的资源锁。当前 v1/hybrid 仍为 global；Unix 上满足标准 v2 ID 的路径使用 resource，非 Unix 或兼容 ID 路径可能退回 global。`lock_resolve_us` 是 mkdir/open/metadata 等锁定位准备，独立于等待锁的时间，不能合并后仍称作 global wait。每个结果保留实际 schema/scope；同一 fixture 中混用版本或作用域会明确拒绝。off 模式二者与细分数值一同为 `null`。
+schema 2 使用 `write_lock_wait_us`，并从 batch 的 `lock_scope` 记录真实作用域：`global` 表示进程级协调，`resource` 表示按实际资源身份协调。v1/hybrid completed-write 在 Unix 上使用 manifest、各 sidecar 父目录及其 `.checkpoint-meta` 目录的身份集合，任一父目录或其 `.checkpoint-meta` 缺失、不可读时回退 global；未建立 metadata 目录的 legacy 保存仍为 global，split 首次保存也通过 global 建立目录，后续满足完整身份集合的 completed-write 才使用 resource。exact/load/save/remove 仍通过全局 gate 协调。v2 的 resource 为父目录身份与规范文件名，非 Unix、兼容 ID 或不可读父目录可能回退 global。`lock_resolve_us` 是 mkdir/open/metadata 等锁定位准备，独立于等待锁的时间，不能合并后仍称作 global wait。每个结果保留实际 schema/scope；同一 fixture 中混用版本或作用域会明确拒绝。off 模式二者与细分数值一同为 `null`。
 
 结果字段统一加 `checkpoint_caller_`、`checkpoint_batch_`、`checkpoint_storage_` 前缀，另记各类 `events` 次数。计时覆盖整个 fixture 中进入这些 completed-write API 的调用，包括经过该路径的 setup/shutdown；exact restore、save_data、remove 等未插桩 API 不在分母内，不能把它们解释为只有下载期间的计数或全部磁盘操作。
 

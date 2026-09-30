@@ -87,7 +87,7 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
             raise ValueError('mixed checkpoint timing schemas in one fixture')
         if event == 'batch':
             scope = 'global' if schema == '1' else field('lock_scope')
-            if scope not in ('global', 'resource') or (kind != 'v2' and scope != 'global'):
+            if scope not in ('global', 'resource'):
                 raise ValueError('unsupported checkpoint write lock scope')
             lock_scopes.add(scope)
             if len(lock_scopes) != 1:

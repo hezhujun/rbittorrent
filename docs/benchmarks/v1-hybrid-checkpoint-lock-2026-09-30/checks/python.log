@@ -1,0 +1,28 @@
+test_cli_rejects_unbalanced_and_invalid_design (test_compare.ComparisonTests.test_cli_rejects_unbalanced_and_invalid_design) ... ok
+test_complete_orchestration_reuses_validation_and_excludes_warmup (test_compare.ComparisonTests.test_complete_orchestration_reuses_validation_and_excludes_warmup) ... ok
+test_different_fixture_sources_fail_before_any_sample (test_compare.ComparisonTests.test_different_fixture_sources_fail_before_any_sample) ... ok
+test_failed_second_variant_and_interrupt_preserve_first_sample (test_compare.ComparisonTests.test_failed_second_variant_and_interrupt_preserve_first_sample) ... ok
+test_measure_rejects_failed_sessions_and_incorrect_verified_counts (test_compare.ComparisonTests.test_measure_rejects_failed_sessions_and_incorrect_verified_counts) ... ok
+test_pair_ratios_are_adjacent_and_distinct_from_ratio_of_medians (test_compare.ComparisonTests.test_pair_ratios_are_adjacent_and_distinct_from_ratio_of_medians) ... ok
+test_schedule_balances_every_case_despite_rotation (test_compare.ComparisonTests.test_schedule_balances_every_case_despite_rotation) ... ok
+test_source_drift_after_execution_rejects_sample (test_compare.ComparisonTests.test_source_drift_after_execution_rejects_sample) ... ok
+test_source_fingerprints_use_explicit_roots_not_current_runner_root (test_compare.ComparisonTests.test_source_fingerprints_use_explicit_roots_not_current_runner_root) ... ok
+test_aggregation_excludes_warmup_and_keeps_distinct_cases (test_run.Measurements.test_aggregation_excludes_warmup_and_keeps_distinct_cases) ... ok
+test_checkpoint_conservation_rejects_partial_logs_with_task_coverage (test_run.Measurements.test_checkpoint_conservation_rejects_partial_logs_with_task_coverage) ... ok
+test_checkpoint_layers_are_independent_and_ignore_other_logs (test_run.Measurements.test_checkpoint_layers_are_independent_and_ignore_other_logs) ... ok
+test_checkpoint_schema_compatibility_keeps_scope_and_unknown_resolution (test_run.Measurements.test_checkpoint_schema_compatibility_keeps_scope_and_unknown_resolution) ... ok
+test_checkpoint_schema_two_rejects_missing_scope_and_mixed_semantics (test_run.Measurements.test_checkpoint_schema_two_rejects_missing_scope_and_mixed_semantics) ... ok
+test_checkpoint_validation_rejects_missing_failed_or_malformed_events (test_run.Measurements.test_checkpoint_validation_rejects_missing_failed_or_malformed_events) ... ok
+test_child_accounting_and_failure_cleanup (test_run.Measurements.test_child_accounting_and_failure_cleanup) ... ok
+test_disabled_checkpoint_values_are_missing_not_zero (test_run.Measurements.test_disabled_checkpoint_values_are_missing_not_zero) ... ok
+test_fixture_validation_rejects_partial_or_wrong_case (test_run.Measurements.test_fixture_validation_rejects_partial_or_wrong_case) ... ok
+test_parent_sigterm_reaps_fixture (test_run.Measurements.test_parent_sigterm_reaps_fixture) ... ok
+test_production_diff_includes_untracked_rust_but_excludes_harness (test_run.Measurements.test_production_diff_includes_untracked_rust_but_excludes_harness) ... ok
+test_resource_units (test_run.Measurements.test_resource_units) ... ok
+test_session_totals_ignore_piece_logs_and_preserve_failures (test_run.Measurements.test_session_totals_ignore_piece_logs_and_preserve_failures) ... ok
+test_v1_hybrid_resource_scope_preserves_backend_counts_and_grouping (test_run.Measurements.test_v1_hybrid_resource_scope_preserves_backend_counts_and_grouping) ... ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 0.376s
+
+OK

@@ -1,0 +1,231 @@
+   Compiling rbittorrent v0.1.0 (/home/user/rbittorrent)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `rbittorrent` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 37.53s
+     Running unittests src/lib.rs (target/debug/deps/rbittorrent-4f838a22f84ed341)
+
+running 31 tests
+test file_manager::checkpoint_timing::capture::checkpoint_timing_capture_registers_callsites_without_a_thread_subscriber ... ok
+test file_manager::tests::cancelled_checkpoint_leader_does_not_strand_a_waiting_follower ... ok
+test file_manager::tests::checkpoint_batch_failure_is_reported_and_retry_can_succeed ... ok
+test file_manager::tests::checkpoint_queue_is_bounded_and_cancelled_snapshots_are_not_written ... ok
+test file_manager::tests::checkpoint_timing_counts_coalesced_callers_once_per_physical_group ... ok
+test file_manager::tests::checkpoint_timing_does_not_acknowledge_failed_or_cancelled_saves ... ok
+test file_manager::tests::checkpoint_timing_v2_records_one_real_resume_write ... ok
+test file_manager::tests::compact_checkpoint_preserves_legacy_state_and_reduces_written_bytes ... ok
+test file_manager::tests::completed_file_checkpoint_does_not_regress_when_an_older_snapshot_writes_last ... ok
+test file_manager::tests::completed_v2_checkpoint_does_not_regress_when_an_older_snapshot_writes_last ... ok
+test file_manager::tests::concurrent_checkpoints_merge_before_acknowledging_all_callers ... ok
+test file_manager::tests::split_checkpoint_migrates_legacy_state_and_rejects_corrupt_metadata ... ok
+test file_manager::tests::split_checkpoint_rejects_symlink_metadata_directory ... ok
+test file_manager::tests::v2_resource_lock_preserves_write_only_directory_checkpoint_access ... ok
+test file_manager::v2_checkpoint_lock::tests::v2_resource_lock_fallback_conflicts_with_generated_names_and_cancels_cleanly ... ok
+test file_manager::v2_checkpoint_lock::tests::v2_resource_lock_reclaims_expired_registry_entries ... ok
+test file_manager::v2_checkpoint_lock::tests::v2_resource_lock_separates_files_and_pins_replaced_parent_identity ... ok
+test file_manager::v2_checkpoint_lock::tests::v2_resource_lock_serializes_aliases_across_atomic_leaf_replacement ... ok
+test http_seed::tests::checkpoint_is_saved_before_the_next_http_seed_piece_can_block ... ok
+test peer::session::tests::payload_receipt_does_not_acknowledge_v2_checkpoint_persistence ... ok
+test peer::session::tests::payload_v2_public_commit_still_requires_checkpoint_success ... ok
+test peer::session::tests::shared_v1_state_is_unlocked_while_completed_piece_checkpoint_waits ... ok
+test peer::session::tests::shared_v2_state_is_unlocked_while_completed_piece_checkpoint_waits ... ok
+test task_manager::tests::cancelled_v2_stop_cannot_remove_before_resource_checkpoint_finishes ... ok
+test task_manager::tests::manager_checkpoints_latest_file_state_before_shutdown ... ok
+test task_manager::tests::manager_checkpoints_v2_state_before_stop_completes ... ok
+test task_manager::tests::stop_all_notifies_other_tasks_while_first_checkpoint_is_blocked ... ok
+test task_manager::tests::stop_checkpoint_wait_does_not_apply_a_replaced_checkpoints_result ... ok
+test task_manager::tests::stop_checkpoint_wait_preserves_final_result_when_sender_closes ... ok
+test task_manager::tests::stopped_runner_remains_active_until_checkpoint_finishes ... ok
+test web_seed::tests::checkpoint_is_saved_before_the_next_web_seed_piece_can_block ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 1581 filtered out; finished in 0.46s
+
+     Running unittests src/bin/rbittorrent/main.rs (target/debug/deps/rbittorrent-155f84a94e9b5149)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rbittorrent-service/main.rs (target/debug/deps/rbittorrent_service-fd50f3d09e38cba8)
+
+running 7 tests
+test state::tests::checkpoint_magnet_preserves_identity_and_tracker_encoding ... ok
+test state::tests::rejects_a_corrupt_pure_v2_resume_checkpoint ... ok
+test state::tests::removed_magnet_checkpoint_does_not_reappear_on_restart ... ok
+test state::tests::restore_inventory_keeps_checkpoint_authority_over_duplicate_pending ... ok
+test state::tests::restores_a_managed_pure_v2_checkpoint_as_stopped_without_networking ... ok
+test state::tests::restores_magnet_checkpoints_missing_from_managed_registry ... ok
+test state::tests::skips_a_managed_pure_v2_source_without_a_resume_checkpoint ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.13s
+
+     Running tests/bep03_end_to_end_test.rs (target/debug/deps/bep03_end_to_end_test-6dcb7b2305344cd2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep05_end_to_end_test.rs (target/debug/deps/bep05_end_to_end_test-fa7ca440ae80662e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep05_runner_dht_test.rs (target/debug/deps/bep05_runner_dht_test-a6c270aa80cadde7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep14_end_to_end_test.rs (target/debug/deps/bep14_end_to_end_test-ba7b32a0004c0495)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep17_end_to_end_test.rs (target/debug/deps/bep17_end_to_end_test-20c1b166841a5081)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep19_end_to_end_test.rs (target/debug/deps/bep19_end_to_end_test-cbe48cf8cfd33f9f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/bep27_end_to_end_test.rs (target/debug/deps/bep27_end_to_end_test-f2534827cf920726)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep29_codec_robustness_test.rs (target/debug/deps/bep29_codec_robustness_test-778f34c6a1adc56a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests/bep29_peer_session_keepalive_test.rs (target/debug/deps/bep29_peer_session_keepalive_test-f3c84bf97c333f53)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep29_real_peer_test.rs (target/debug/deps/bep29_real_peer_test-c6d8d6801c6a6881)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/bep29_stream_soak_test.rs (target/debug/deps/bep29_stream_soak_test-497d7b076b7feb79)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests/bep29_webtorrent_test.rs (target/debug/deps/bep29_webtorrent_test-540e880055aa2dda)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep47_end_to_end_test.rs (target/debug/deps/bep47_end_to_end_test-c5ade947089ad3ea)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/bep52_real_magnet_test.rs (target/debug/deps/bep52_real_magnet_test-67ee20f6a783fac7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/dht_bootstrap_public_test.rs (target/debug/deps/dht_bootstrap_public_test-ca54931aae1294a3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/magnet_cli_test.rs (target/debug/deps/magnet_cli_test-8ad31b8405d27c83)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+     Running tests/multi_file_test.rs (target/debug/deps/multi_file_test-865f852f0f8a1299)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/multi_torrent_download_test.rs (target/debug/deps/multi_torrent_download_test-5b8faed3d3e00a74)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/peer_download_mock_test.rs (target/debug/deps/peer_download_mock_test-2023b95b515d6081)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/peer_port_binding_test.rs (target/debug/deps/peer_port_binding_test-d8665c94c52a20d6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests/peer_transport_test.rs (target/debug/deps/peer_transport_test-682db2863efbe52b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running tests/service_restart_recovery_test.rs (target/debug/deps/service_restart_recovery_test-f6db7a153e6ceaaa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+     Running tests/task_manager_tools_test.rs (target/debug/deps/task_manager_tools_test-5858de8707bcbc9a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/task_source_type_compat_test.rs (target/debug/deps/task_source_type_compat_test-bfbeeea92089e52b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/torrent_reading_test.rs (target/debug/deps/torrent_reading_test-3c9fcb136b8e1c23)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/tracker_mock_test.rs (target/debug/deps/tracker_mock_test-0d62685c9d1e1715)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests/tracker_redaction_compat_test.rs (target/debug/deps/tracker_redaction_compat_test-2f4eb7f667688872)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/udp_port_sharing_test.rs (target/debug/deps/udp_port_sharing_test-1ac6c3f87aa27285)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+

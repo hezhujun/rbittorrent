@@ -1,0 +1,31 @@
+    Checking rbittorrent v0.1.0 (/home/user/rbittorrent)
+error: unnecessary use of `clone` to create a slice from a reference
+   --> src/file_manager/checkpoint_store/resource_lock.rs:393:50
+    |
+393 |         let guard = begin_completed().await.lock(&[missing.clone()]).await;
+    |                                                  ^^^^^^^^^^^^^^^^^^ help: try: `std::slice::from_ref(&missing)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#cloned_ref_to_slice_refs
+    = note: `-D clippy::cloned-ref-to-slice-refs` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::cloned_ref_to_slice_refs)]`
+
+error: this `MutexGuard` is held across an await point
+  --> src/file_manager/checkpoint_store_tests.rs:70:9
+   |
+70 |     let rows = events.lock().unwrap();
+   |         ^^^^
+   |
+   = help: consider using an async-aware `Mutex` type or ensuring the `MutexGuard` is dropped before calling `await`
+note: these are all the await points this lock is held through
+  --> src/file_manager/checkpoint_store_tests.rs:88:58
+   |
+88 |     let saved = manager.read_file_state(&sidecar(&file)).await.unwrap();
+   |                                                          ^^^^^
+...
+91 |     loaded.load_data().await.unwrap();
+   |                        ^^^^^
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#await_holding_lock
+   = note: `-D clippy::await-holding-lock` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(clippy::await_holding_lock)]`
+
+error: could not compile `rbittorrent` (lib test) due to 2 previous errors

@@ -6130,6 +6130,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_v1_stop_cannot_remove_before_checkpoint_finishes() {
+        let manager = TorrentTaskManager::new();
+        let directory = tempdir().unwrap();
+        let id = "checkpoint";
+        let data_path = directory.path().join("state/files.json");
+        let sidecar_path = directory.path().join("checkpoint.bin.rbittorrent");
+        let runtime = Arc::new(crate::file_manager::RuntimeDataManager::new(
+            data_path.to_string_lossy().into_owned(),
+        ));
+        let mut file = file_manager(id);
+        file.file_mut().dir_path = Some(directory.path().to_string_lossy().into_owned());
+        runtime.save_file_state(file.file()).await.unwrap();
+        let checkpoint_guard = crate::file_manager::lock_task_state_writes_for_test().await;
+        let (updated, state_updated) = tokio::sync::oneshot::channel();
+        let (cancelled, cancellation_observed) = tokio::sync::oneshot::channel();
+        manager
+            .start(id.to_owned(), file, {
+                let runtime = Arc::clone(&runtime);
+                move |shared, shutdown| async move {
+                    {
+                        let mut state = shared.lock().await;
+                        let (stats, _) =
+                            watch::channel(crate::tracker::request_param::TrackerTransferStats {
+                                downloaded: 0,
+                                uploaded: 0,
+                                left: 1,
+                            });
+                        state.configure_service(None, Some(runtime), stats);
+                        let file = state.file_manager.file_mut();
+                        file.downloaded = 1;
+                        file.uploaded = 3;
+                        file.left = 0;
+                        file.finished_pieces = vec![true];
+                        file.verified_pieces = vec![true];
+                    }
+                    updated.send(()).unwrap();
+                    let mut shutdown = shutdown.subscribe();
+                    shutdown
+                        .wait_for(|stop| *stop)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    cancelled.send(()).unwrap();
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        state_updated.await.unwrap();
+        let mut caller = Box::pin(manager.stop(id));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        drop(caller);
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancellation_observed)
+            .await
+            .expect("accepted Stop must notify the runner after its caller is cancelled")
+            .unwrap();
+        // Exercise the owned Stop lifecycle while the real checkpoint write gate
+        // is unavailable. Lock-layer tests separately prove resource isolation.
+        tokio::task::yield_now().await;
+        let checkpoint = {
+            let entries = manager.tasks.lock().await;
+            assert_eq!(entries[id].status, TorrentTaskStatus::Stopping);
+            entries[id].stop_checkpoint.clone().unwrap()
+        };
+        assert!(checkpoint.borrow().is_none());
+        let shared = manager.shared_state(id).await.unwrap();
+        assert!(shared.try_lock().is_ok());
+        let mut terminal = Box::pin(manager.wait_for_terminal(id));
+        assert!(futures_util::poll!(&mut terminal).is_pending());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.remove(id))
+                .await
+                .expect("Remove must reject the stopping task without waiting for disk")
+                .unwrap_err(),
+            TorrentTaskRemoveError::Active
+        );
+        let old_manifest: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
+        let old_sidecar: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&sidecar_path).await.unwrap()).unwrap();
+        for old in [&old_manifest[id], &old_sidecar] {
+            assert_eq!(old["downloaded"], 0);
+            assert_eq!(old["verified_pieces"], serde_json::json!([false]));
+        }
+
+        drop(checkpoint_guard);
+        TorrentTaskManager::wait_for_stop_checkpoint(checkpoint)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut terminal)
+            .await
+            .expect("terminal state must follow both checkpoint writes");
+        drop(terminal);
+        let saved_manifest: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&data_path).await.unwrap()).unwrap();
+        let saved_sidecar: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&sidecar_path).await.unwrap()).unwrap();
+        for saved in [&saved_manifest[id], &saved_sidecar] {
+            assert_eq!(saved["downloaded"], 1);
+            assert_eq!(saved["uploaded"], 3);
+            assert_eq!(saved["verified_pieces"], serde_json::json!([true]));
+            assert_eq!(saved["finished_pieces"], serde_json::json!([true]));
+        }
+        assert_eq!(saved_manifest[id], saved_sidecar);
+        manager.remove(id).await.unwrap();
+        assert!(manager.get(id).await.is_none());
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        manager.wait_for_all_terminal().await;
+        // Manager Remove does not own checkpoint artifact deletion. Follow its
+        // drained lifecycle with the storage owner's explicit cleanup.
+        tokio::fs::remove_file(&sidecar_path).await.unwrap();
+        let mut storage =
+            crate::file_manager::RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
+        storage.remove_file(id).await.unwrap();
+        assert!(manager.stop_all_for_service_shutdown().await.is_empty());
+        manager.wait_for_all_terminal().await;
+        storage.load_data().await.unwrap();
+        assert!(!storage.files.contains_key(id));
+        assert!(!tokio::fs::try_exists(&sidecar_path).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn manager_rejects_a_mismatched_v2_start_id() {
         let manager = TorrentTaskManager::new();
         let directory = tempdir().unwrap();
