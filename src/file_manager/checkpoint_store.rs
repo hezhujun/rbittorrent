@@ -1,3 +1,4 @@
+use super::{Clock, Timing, TimingKind, measure, write_checkpoint_atomic};
 use super::{FileItem, checkpoint_codec, prepare_sensitive_file_for_read, write_owner_only_atomic};
 use std::collections::HashMap;
 use std::path::Path;
@@ -141,7 +142,12 @@ impl CheckpointAccess<'_> {
         &self,
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let _slot = self.store.checkpoint_slots.acquire().await?;
+        let mut timing = Timing::new(TimingKind::Caller, "v1", &file.id);
+        let _slot = measure(
+            &mut timing.slot_wait_us,
+            self.store.checkpoint_slots.acquire(),
+        )
+        .await?;
         let request = std::sync::Arc::new(CheckpointRequest {
             file: file.clone(),
             result: std::sync::Mutex::new(None),
@@ -155,18 +161,30 @@ impl CheckpointAccess<'_> {
             pending.retain(|entry| entry.strong_count() != 0);
             pending.push(std::sync::Arc::downgrade(&request));
         }
-        let _writer = self.store.checkpoint_writer.lock().await;
+        let _writer = measure(
+            &mut timing.writer_wait_us,
+            self.store.checkpoint_writer.lock(),
+        )
+        .await;
         if let Some(result) = request
             .result
             .lock()
             .expect("checkpoint result poisoned")
             .take()
         {
+            timing.finish(result.is_ok());
             return result.map_err(Into::into);
         }
         // Serialize with exact recovery saves and task removal before retaining
         // other callers. Cancelled requests then cannot resurrect removed tasks.
-        let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+        let mut batch_timing = Timing::new(TimingKind::Batch, "v1", &file.id);
+        let _write_guard = measure(
+            &mut batch_timing.global_lock_wait_us,
+            TASK_STATE_WRITE_LOCK.lock(),
+        )
+        .await;
+        let grouping_clock = Clock::start();
+        let mut batch_success = true;
         let mut batch: Vec<_> = self
             .store
             .checkpoint_pending
@@ -183,17 +201,20 @@ impl CheckpointAccess<'_> {
         {
             batch.push(request.clone());
         }
+        batch_timing.requests = batch.len();
         let mut groups: HashMap<String, (FileItem, Vec<std::sync::Arc<CheckpointRequest>>)> =
             HashMap::new();
         for entry in batch {
             let validation = Self::validate_completed_file_state(&entry.file);
             if let Err(error) = validation {
+                batch_success = false;
                 *entry.result.lock().expect("checkpoint result poisoned") =
                     Some(Err(error.to_string()));
                 continue;
             }
             if let Some((merged, callers)) = groups.get_mut(&entry.file.id) {
                 if let Err(error) = Self::merge_completed_file_state(merged, &entry.file) {
+                    batch_success = false;
                     *entry.result.lock().expect("checkpoint result poisoned") =
                         Some(Err(error.to_string()));
                     continue;
@@ -203,78 +224,99 @@ impl CheckpointAccess<'_> {
                 groups.insert(entry.file.id.clone(), (entry.file.clone(), vec![entry]));
             }
         }
+        batch_timing.grouping_us = grouping_clock.elapsed_us();
+        batch_timing.groups = groups.len();
         for (snapshot, callers) in groups.into_values() {
-            let started = tokio::time::Instant::now();
             let count = callers.len();
             let result = self
-                .write_completed_file_state(&snapshot)
+                .write_completed_file_state(&snapshot, count)
                 .await
                 .map_err(|error| error.to_string());
-            tracing::debug!(
-                requests = count,
-                elapsed_us = started.elapsed().as_micros() as u64,
-                success = result.is_ok(),
-                "checkpoint batch timing"
-            );
+            batch_success &= result.is_ok();
             for caller in callers {
                 *caller.result.lock().expect("checkpoint result poisoned") = Some(result.clone());
             }
         }
-        request
+        batch_timing.finish(batch_success);
+        let result = request
             .result
             .lock()
             .expect("checkpoint result poisoned")
             .take()
-            .expect("checkpoint batch omitted its caller")
-            .map_err(Into::into)
+            .expect("checkpoint batch omitted its caller");
+        timing.finish(result.is_ok());
+        result.map_err(Into::into)
     }
 
     async fn write_completed_file_state(
         &self,
         file: &FileItem,
+        requests: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let manifest_path = Path::new(self.data_path);
-        prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
+        let mut timing = Timing::new(TimingKind::Storage, "v1", &file.id);
+        timing.requests = requests;
+        let result = async {
+            let manifest_path = Path::new(self.data_path);
+            let mut files: HashMap<String, FileItem> = measure(&mut timing.read_decode_us, async {
+                prepare_sensitive_file_for_read(
+                    manifest_path,
+                    &manifest_path.with_extension("json.tmp"),
+                )
+                .await?;
+                let files = match tokio::fs::read(self.data_path).await {
+                    Ok(data) => {
+                        self.store
+                            .checkpoint_codec
+                            .decode_manifest(manifest_path, &data)
+                            .await?
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                Ok::<_, Box<dyn std::error::Error>>(files)
+            })
             .await?;
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(self.data_path).await {
-            Ok(data) => {
+            let merge_clock = Clock::start();
+            let mut merged = file.clone();
+            if let Some(persisted) = files.get(&file.id) {
+                Self::merge_completed_file_state(&mut merged, persisted)?;
+            } else {
+                Self::validate_completed_file_state(&merged)?;
+            }
+            files.insert(merged.id.clone(), merged.clone());
+            timing.merge_us = merge_clock.elapsed_us();
+
+            let state_directory = manifest_path
+                .parent()
+                .ok_or("file manager data path has no parent directory")?;
+            measure(
+                &mut timing.prepare_us,
+                tokio::fs::create_dir_all(state_directory),
+            )
+            .await?;
+            let encoded = measure(
+                &mut timing.encode_prepare_us,
                 self.store
                     .checkpoint_codec
-                    .decode_manifest(manifest_path, &data)
-                    .await?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let mut merged = file.clone();
-        if let Some(persisted) = files.get(&file.id) {
-            Self::merge_completed_file_state(&mut merged, persisted)?;
-        } else {
-            Self::validate_completed_file_state(&merged)?;
+                    .encode_manifest(manifest_path, &files),
+            )
+            .await?;
+            write_checkpoint_atomic(manifest_path, &encoded, &mut timing.atomic).await?;
+
+            let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
+            let task_path = Path::new(download_directory)
+                .join(format!("{}.rbittorrent", merged.metainfo.info.name));
+            let encoded = measure(
+                &mut timing.encode_prepare_us,
+                self.store.checkpoint_codec.encode_file(&task_path, &merged),
+            )
+            .await?;
+            write_checkpoint_atomic(&task_path, &encoded, &mut timing.atomic).await?;
+            Ok(())
         }
-        files.insert(merged.id.clone(), merged.clone());
-
-        let state_directory = manifest_path
-            .parent()
-            .ok_or("file manager data path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        let encoded = self
-            .store
-            .checkpoint_codec
-            .encode_manifest(manifest_path, &files)
-            .await?;
-        write_owner_only_atomic(manifest_path, &encoded).await?;
-
-        let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
-        let task_path = Path::new(download_directory)
-            .join(format!("{}.rbittorrent", merged.metainfo.info.name));
-        let encoded = self
-            .store
-            .checkpoint_codec
-            .encode_file(&task_path, &merged)
-            .await?;
-        write_owner_only_atomic(&task_path, &encoded).await?;
-        Ok(())
+        .await;
+        timing.finish(result.is_ok());
+        result
     }
 
     fn merge_completed_file_state(

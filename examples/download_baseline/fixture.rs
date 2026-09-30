@@ -22,6 +22,7 @@ pub fn payload(length: usize) -> Vec<u8> {
 pub fn metainfo(
     kind: &str,
     name: &str,
+    payload_name: &str,
     tracker: &str,
     data: &[u8],
     piece_length: usize,
@@ -47,7 +48,7 @@ pub fn metainfo(
                 (b"length".to_vec(), BencodeValue::Integer(data.len() as i64)),
                 (
                     b"path".to_vec(),
-                    BencodeValue::List(vec![string(b"payload.bin")]),
+                    BencodeValue::List(vec![string(payload_name.as_bytes())]),
                 ),
             ]))]),
         );
@@ -59,7 +60,7 @@ pub fn metainfo(
         info.insert(
             b"file tree".to_vec(),
             BencodeValue::Dict(BTreeMap::from([(
-                b"payload.bin".to_vec(),
+                payload_name.as_bytes().to_vec(),
                 BencodeValue::Dict(BTreeMap::from([(
                     Vec::new(),
                     BencodeValue::Dict(BTreeMap::from([

@@ -7,6 +7,7 @@ mod fixture;
 mod seed;
 
 use std::{
+    collections::{HashMap, HashSet},
     error::Error,
     path::{Path, PathBuf},
     sync::Arc,
@@ -40,6 +41,8 @@ struct Options {
     tasks: usize,
     mib: usize,
     piece_kib: usize,
+    storage_layout: String,
+    checkpoint_timing: String,
 }
 impl Options {
     fn parse() -> AnyResult<Self> {
@@ -48,12 +51,14 @@ impl Options {
             tasks: 1,
             mib: 32,
             piece_kib: 256,
+            storage_layout: "isolated".into(),
+            checkpoint_timing: "on".into(),
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 eprintln!(
-                    "download_baseline --kind v1|hybrid|v2 --tasks 1|4 --mib N --piece-kib N\nPrivate loopback fixtures; stdout is one JSON result, tracing goes to stderr."
+                    "download_baseline --kind v1|hybrid|v2 --tasks 1|4 --mib N --piece-kib N --storage-layout isolated|shared --checkpoint-timing on|off\nPrivate loopback fixtures; stdout is one JSON result, tracing goes to stderr."
                 );
                 std::process::exit(0);
             }
@@ -65,11 +70,19 @@ impl Options {
                 "--tasks" => opts.tasks = value.parse()?,
                 "--mib" => opts.mib = value.parse()?,
                 "--piece-kib" => opts.piece_kib = value.parse()?,
+                "--storage-layout" => opts.storage_layout = value,
+                "--checkpoint-timing" => opts.checkpoint_timing = value,
                 _ => return Err(format!("unknown option {arg}").into()),
             }
         }
         if !matches!(opts.kind.as_str(), "v1" | "hybrid" | "v2") || !matches!(opts.tasks, 1 | 4) {
             return Err("kind must be v1/hybrid/v2; tasks must be 1 or 4".into());
+        }
+        if !matches!(opts.storage_layout.as_str(), "isolated" | "shared") {
+            return Err("storage-layout must be isolated or shared".into());
+        }
+        if !matches!(opts.checkpoint_timing.as_str(), "on" | "off") {
+            return Err("checkpoint-timing must be on or off".into());
         }
         if opts.mib == 0
             || opts.mib > 4096
@@ -114,6 +127,7 @@ impl Checkpoint {
 #[derive(Serialize)]
 struct TaskResult {
     task: usize,
+    task_id: String,
     verified_bytes: u64,
     verified: bool,
     checkpoint_complete: bool,
@@ -122,7 +136,10 @@ struct TaskResult {
 }
 #[derive(Serialize)]
 struct Summary {
+    schema_version: u32,
     kind: String,
+    storage_layout: String,
+    checkpoint_timing: String,
     tasks: usize,
     mib_per_task: usize,
     piece_kib: usize,
@@ -144,10 +161,13 @@ async fn main() -> AnyResult<()> {
     if cfg!(debug_assertions) {
         return Err("performance baseline requires a release build".into());
     }
+    let filter = if opts.checkpoint_timing == "on" {
+        "info,rbittorrent::checkpoint_timing=debug"
+    } else {
+        "info"
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
@@ -192,10 +212,28 @@ async fn run(opts: Options) -> AnyResult<Summary> {
         // one torrent, even when its network listener is shared.
         let tracker = Arc::new(TrackerManager::new());
         let name = format!("baseline-{index}");
-        let download = directory.path().join(format!("download-{index}"));
+        let download = if opts.storage_layout == "shared" {
+            directory.path().join("download-shared")
+        } else {
+            directory.path().join(format!("download-{index}"))
+        };
+        // Pure v2 paths are relative to the download root, without the v1
+        // torrent-name directory. Keep isolated fixtures byte-for-byte stable.
+        let payload_name = if opts.kind == "v2" && opts.storage_layout == "shared" {
+            format!("baseline-{index}.bin")
+        } else {
+            "payload.bin".to_string()
+        };
         let torrent = directory.path().join(format!("{name}.torrent"));
         let (seed_listener, tracker_url) = servers.bind().await?;
-        let encoded = fixture::metainfo(&opts.kind, &name, &tracker_url, &data, piece_length)?;
+        let encoded = fixture::metainfo(
+            &opts.kind,
+            &name,
+            &payload_name,
+            &tracker_url,
+            &data,
+            piece_length,
+        )?;
         let document = MetainfoDocument::parse(&encoded)?;
         let identity = document.identity();
         let id = identity.persistent_id();
@@ -379,6 +417,34 @@ async fn run(opts: Options) -> AnyResult<Summary> {
     server_result?;
     let validation_started = Instant::now();
     let mut task_results = Vec::new();
+    let mut expected_manifests: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for (_, _, download, _, id) in &validation {
+        if !expected_manifests
+            .entry(download.clone())
+            .or_default()
+            .insert(id.clone())
+        {
+            return Err("fixture task identities overlap".into());
+        }
+    }
+    let mut restored_manifests = HashMap::new();
+    if opts.kind != "v2" {
+        for (download, expected_ids) in &expected_manifests {
+            let mut restored = RuntimeDataManager::new(
+                download
+                    .join(".rbittorrent/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .with_split_checkpoints();
+            restored.load_data().await?;
+            if restored.files.keys().cloned().collect::<HashSet<_>>() != *expected_ids {
+                return Err("restored manifest does not contain exactly its fixture tasks".into());
+            }
+            restored_manifests.insert(download.clone(), restored);
+        }
+    }
+    let mut verified_payload_paths = HashSet::new();
     for (index, torrent, download, checkpoint, id) in validation {
         if !read_checkpoint(&checkpoint)
             .await?
@@ -400,14 +466,9 @@ async fn run(opts: Options) -> AnyResult<Summary> {
                 .iter()
                 .fold(download, |path, part| path.join(part))
         } else {
-            let mut restored = RuntimeDataManager::new(
-                download
-                    .join(".rbittorrent/files.json")
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-            .with_split_checkpoints();
-            restored.load_data().await?;
+            let restored = restored_manifests
+                .get(&download)
+                .ok_or("restored manifest absent")?;
             let file = restored.files.get(&id).ok_or("restored task absent")?;
             if file.left != 0
                 || file.verified_pieces.len() != piece_count
@@ -418,11 +479,15 @@ async fn run(opts: Options) -> AnyResult<Summary> {
             file.get_file_absolute_path(0)
                 .ok_or("restored payload path missing")?
         };
+        if !verified_payload_paths.insert(tokio::fs::canonicalize(&payload_path).await?) {
+            return Err("fixture tasks restored to overlapping payload paths".into());
+        }
         if tokio::fs::read(&payload_path).await? != *data {
             return Err(format!("task {index}: payload bytes differ").into());
         }
         task_results.push(TaskResult {
             task: index,
+            task_id: id,
             verified_bytes: data.len() as u64,
             verified: true,
             checkpoint_complete: true,
@@ -435,7 +500,10 @@ async fn run(opts: Options) -> AnyResult<Summary> {
     let persisted_complete_observed_seconds =
         observed.into_iter().flatten().fold(0.0_f64, f64::max);
     Ok(Summary {
+        schema_version: 2,
         kind: opts.kind,
+        storage_layout: opts.storage_layout,
+        checkpoint_timing: opts.checkpoint_timing,
         tasks: opts.tasks,
         mib_per_task: opts.mib,
         piece_kib: opts.piece_kib,

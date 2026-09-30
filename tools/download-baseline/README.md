@@ -12,24 +12,48 @@ python3 tools/download-baseline/test_run.py
 python3 tools/download-baseline/run.py \
   --binary target/release/examples/download_baseline \
   --output /tmp/rb-download-smoke \
-  --mib 1 --tasks 1,4 --piece-kib 256 --warmups 0 --repetitions 1
+  --mib 1 --tasks 1,4 --piece-kib 256 --storage-layouts isolated,shared \
+  --checkpoint-timing on --warmups 0 --repetitions 1
 python3 tools/download-baseline/run.py \
   --binary target/release/examples/download_baseline \
   --output /tmp/rb-download-baseline \
-  --mib 32 --tasks 1,4 --piece-kib 256,1024 --warmups 1 --repetitions 3
+  --mib 32 --tasks 1,4 --piece-kib 256 --storage-layouts isolated,shared \
+  --checkpoint-timing on --warmups 1 --repetitions 3
 ```
 
 输出目录必须不存在，避免覆盖前次结果。指定 `--kinds v1,hybrid,v2` 可筛选版本；每次子进程最多运行 120 秒，可用 `--timeout` 调整。取消运行会回收本工具创建的 fixture 进程组。强制终止可能留下临时目录，正常执行则由 fixture 回收 payload；保留结果目录便于排查。
 
-默认正式矩阵为 12 个组合，各预热一次、测量三次，运行顺序按轮次轮换。只生成当前组合的 payload，不将所有下载保留在磁盘。请保证 scratch 与输出目录有充足空间，并保持机器其它负载可比。
+上面的本轮正式矩阵为 12 个组合（三格式 × 两布局 × 两任务数，256 KiB/片），各预热一次、测量三次，运行顺序按轮次轮换。`--storage-layouts` 默认 `isolated`，原有 `--piece-kib 256,1024` 参数仍支持。只生成当前组合的 payload，不将所有下载保留在磁盘。请保证 scratch 与输出目录有充足空间，并保持机器其它负载可比。
+
+## 存储布局与计时对照
+
+例程参数 `--storage-layout isolated|shared` 默认 `isolated`；Python 的 `--storage-layouts` 可选择一个布局或两个布局构成矩阵。每任务始终独立创建生产 RuntimeDataManager/TrackerManager，不人为共享队列或修改 checkpoint 合批策略。
+
+- `isolated`：每个 torrent 独立下载根、manifest/resume，保留原基线的文件布局与 metainfo。
+- `shared`：v1/hybrid 共用下载根及 `.rbittorrent/files.json`，payload 位于不同 torrent 名称子目录；恢复时核对 manifest 的任务 ID 集合与全部预期任务严格一致。
+- `shared` 的纯 v2 共用下载根，payload 使用各自的 `baseline-N.bin`，仍然每任务独立 `<id>.v2.json` resume 文件。它不具有 v1/hybrid 的共享 manifest。
+
+两种布局都逐任务校验 payload 字节、checkpoint 完成位，并对恢复得到的实际文件路径去重，防止同样的数据掩盖路径碰撞。
+
+`--checkpoint-timing on|off` 在例程和 Python runner 均默认为 `on`。`on` 固定 `RUST_LOG=info,rbittorrent::checkpoint_timing=debug`；`off` 固定 `info`，仍保留会话指标和完整结果校验，细分 checkpoint 字段为 JSON `null`，不会伪装成零成本。评估日志开销时，在同一个 release binary 上使用相同 case 分别运行 on/off；这不构成下载优化后的提速结论。例如：
+
+```sh
+python3 tools/download-baseline/run.py \
+  --binary target/release/examples/download_baseline \
+  --output /tmp/rb-checkpoint-off-control \
+  --kinds v1 --tasks 4 --mib 32 --piece-kib 256 --storage-layouts shared \
+  --checkpoint-timing off --warmups 1 --repetitions 3
+```
 
 ## 结果文件
 
-- `metadata.json`：机器/解释器、工具链、源码基点、binary/harness/runner SHA-256、线程覆盖与命令参数。
-- `production.diff`：相对源码基点的生产代码差异（本次必要的 hybrid 解析及停止竞态修复），对应哈希也写入 metadata。
+- `metadata.json`：schema 版本 2、机器/解释器、工具链、源码基点、binary/harness/runner SHA-256、布局、计时开关、精确日志级别、线程覆盖与命令参数。
+- `production.diff`：相对源码基点的全部 `src`、`Cargo.toml`、`Cargo.lock` 跟踪差异，以及 `src` 下未跟踪文件的新增 diff；对应哈希也写入 metadata，避免漏掉未提交的新计时模块。
 - `results.jsonl`：每次完整原始测量，包括预热标志。
 - `summary.json`：排除预热后的每组合中位数、最小值和最大值。三次测量不报告看似精确的 p95。
 - 每组合子目录的 `stdout.jsonl` 与 `stderr.log`：fixture 原始结果与生产日志。任一验证失败退出非零并写 `failure.txt`，不生成完整成功汇总。
+
+JSON 例程结果也使用 `schema_version=2`，必须包含布局、计时模式和每任务 persistent ID；旧 binary 缺少这些字段时明确拒绝，不会默认解释为 isolated。汇总按格式、布局、计时模式、任务数和片长分组。
 
 ## 测量口径
 
@@ -45,10 +69,26 @@ CPU 的 user/system 时间和峰值 RSS 由 `os.wait4` 获取，Darwin 的 RSS �
 - `payload_io_us`：成功 payload persist 的等待，含 hash/write/sync，不是纯磁盘服务时间。
 - `checkpoint_wait_us`：成功 checkpoint 调用的累计等待，含排队。
 
-时间跨会话相加时会重叠，不能除以墙钟当成“磁盘忙碌百分比”；逐片 DEBUG 日志与会话摘要重复，不作二次相加。运行器固定 `RUST_LOG=info`，不继承外部 DEBUG/TRACE 等级。缺少摘要、缺失失败标志、失败会话、无效 timing 或未完成下载均拒绝计入干净样本。
+时间跨会话相加时会重叠，不能除以墙钟当成“磁盘忙碌百分比”；逐片 DEBUG 日志与会话摘要重复，不作二次相加。运行器按明确的 on/off 模式固定日志过滤器，不继承外部 DEBUG/TRACE 等级。缺少摘要、缺失失败标志、失败会话、无效 timing 或未完成下载均拒绝计入干净样本。
 
 每次使用新目录不等于冷缓存：本工具不清空 OS page cache，不控制 APFS/SSD 缓存、温度与系统负载。TCP 本地环回、一个 seed/任务和 private torrent 只用于可重复定位数据通路，不能推导公网 peer 发现、uTP、上传、多 peer 竞争或真实 swarm 速度。本报告不构成优化前后的提速结论；后续修改应使用同一矩阵比较。
 
 fixture 的 v1/hybrid 准备流程沿用 loopback LSD/uTP socket，但 private torrent 不注册 LSD route，实际 connector 为 TCP-only；三版本都没有 DHT runtime。Tracker source IP 明确指定 loopback，使本地 Tracker 请求不受宿主代理环境重定向。整个 fixture 结束前等待 runner、seed 与 Tracker 收尾。
 
-每个任务使用独立 TrackerManager 和独立下载目录/manifest；该模型覆盖进程级 checkpoint 写锁竞争，但不覆盖服务中多个 torrent 共用大 manifest 的增长开销。
+## Checkpoint 细分事件
+
+启用细分时只解析 `rbittorrent::checkpoint_timing` target、schema 1 的以下 DEBUG 事件，未知事件/版本、缺字段、非法数值、`completed=false` 或 `success=false` 都拒绝作为干净样本。caller 和 storage 必须覆盖所有本次任务；每个事件都有 backend、task ID、完成与成功标志。
+
+| 事件 | 记录粒度 | 汇总字段 |
+| --- | --- | --- |
+| `checkpoint caller timing` | 每次 completed-write API 调用 | `elapsed_us`、`slot_wait_us`、`writer_wait_us`；v2 后两个值为 0 |
+| `checkpoint batch timing` | 每个实际 leader/全局锁持有周期 | `global_lock_wait_us`、`grouping_us`、`requests`、`groups`、`elapsed_us` |
+| `checkpoint storage timing` | 每个真实存储组 | `read_decode_us`、`merge_us`、`encode_prepare_us`、`prepare_us`、`atomic_write_us`、原子写子阶段、`requests`、状态写次数及 `elapsed_us` |
+
+结果字段统一加 `checkpoint_caller_`、`checkpoint_batch_`、`checkpoint_storage_` 前缀，另记各类 `events` 次数。计时覆盖整个 fixture 中进入这些 completed-write API 的调用，包括经过该路径的 setup/shutdown；exact restore、save_data、remove 等未插桩 API 不在分母内，不能把它们解释为只有下载期间的计数或全部磁盘操作。
+
+`encode_prepare_us` 包含 codec 内 metadata blob 检查/I/O/目录 sync，并非纯序列化 CPU。`atomic_write_us` 是整体写入区间；`atomic_prepare_us`、`atomic_write_flush_us`、`atomic_sync_us`、`atomic_rename_us` 是其细分，不能与整体重复相加。`state_write_attempts`/`state_writes` 仅计主要状态文件，v1/hybrid 正常每组 manifest+sidecar 为 2 次，v2 resume 为 1 次，不计 codec 内 metadata blob 写入。
+
+为发现只漏部分日志而任务覆盖仍齐全的情况，干净样本还必须满足：caller 次数 = batch requests 总数 = storage requests 总数；storage 事件数 = batch groups 总数；state write attempts = state writes = storage 事件数 × 每组文件数（v1/hybrid 为 2，v2 为 1）。这些守恒不假设一次调用恰好对应一片，额外成功的 setup/stop 保存仍纳入计数。
+
+caller elapsed 与会话 `checkpoint_wait_us` 描述重叠等待，batch/storage 及其阶段也相互包含；它们应分层比较，不相加成“总耗时”，也不能算墙钟占比。

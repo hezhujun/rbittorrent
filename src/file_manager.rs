@@ -1,5 +1,7 @@
 mod cache_store;
 mod checkpoint_codec;
+mod checkpoint_timing;
+use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
 mod payload_policy;
 use payload_policy::PayloadPolicy;
 mod checkpoint_store;
@@ -33,6 +35,30 @@ pub(crate) async fn write_owner_only_atomic(
     path: &Path,
     contents: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_owner_only_atomic_inner(path, contents, None).await
+}
+
+async fn write_checkpoint_atomic(
+    path: &Path,
+    contents: &[u8],
+    timing: &mut AtomicTiming,
+) -> Result<(), Box<dyn std::error::Error>> {
+    timing.attempts += 1;
+    let clock = Clock::start();
+    let result = write_owner_only_atomic_inner(path, contents, Some(timing)).await;
+    timing.elapsed_us = timing.elapsed_us.saturating_add(clock.elapsed_us());
+    if result.is_ok() {
+        timing.writes += 1;
+    }
+    result
+}
+
+async fn write_owner_only_atomic_inner(
+    path: &Path,
+    contents: &[u8],
+    mut timing: Option<&mut AtomicTiming>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut phase = timing.as_ref().map(|_| Clock::start());
     let directory = path.parent().ok_or("atomic state path has no parent")?;
     let file_name = path
         .file_name()
@@ -59,11 +85,26 @@ pub(crate) async fn write_owner_only_atomic(
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .await?;
             }
+            if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
+                timing.prepare_us = timing.prepare_us.saturating_add(clock.elapsed_us());
+                phase = Some(Clock::start());
+            }
             file.write_all(contents).await?;
             file.flush().await?;
+            if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
+                timing.write_flush_us = timing.write_flush_us.saturating_add(clock.elapsed_us());
+                phase = Some(Clock::start());
+            }
             file.sync_data().await?;
+            if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
+                timing.sync_us = timing.sync_us.saturating_add(clock.elapsed_us());
+                phase = Some(Clock::start());
+            }
             drop(file);
             tokio::fs::rename(&temporary, path).await?;
+            if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
+                timing.rename_us = timing.rename_us.saturating_add(clock.elapsed_us());
+            }
             Ok(())
         }
         .await;
@@ -364,30 +405,61 @@ impl V2FileManager {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
-        let _write_guard = V2_TASK_STATE_WRITE_LOCK.lock().await;
-        let directory = path
-            .parent()
-            .ok_or("v2 resume state path has no parent directory")?;
-        tokio::fs::create_dir_all(directory).await?;
-        let mut state = V2ResumeState {
-            info_hash: self.file.info_hash,
-            total_size: self.file.total_size,
-            downloaded: self.file.downloaded,
-            uploaded: self.file.uploaded,
-            selected_pieces: self.file.selected_pieces.clone(),
-            finished_pieces: self.file.finished_pieces.clone(),
-            verified_pieces: self.file.verified_pieces.clone(),
-        };
-        match tokio::fs::read(path).await {
-            Ok(data) => {
-                let persisted: V2ResumeState = serde_json::from_slice(&data)?;
+        let mut caller = Timing::new(TimingKind::Caller, "v2", &self.file.id);
+        let mut batch = Timing::new(TimingKind::Batch, "v2", &self.file.id);
+        batch.requests = 1;
+        let _write_guard = measure(
+            &mut batch.global_lock_wait_us,
+            V2_TASK_STATE_WRITE_LOCK.lock(),
+        )
+        .await;
+        batch.groups = 1;
+        let mut timing = Timing::new(TimingKind::Storage, "v2", &self.file.id);
+        timing.requests = 1;
+        let result = async {
+            let directory = path
+                .parent()
+                .ok_or("v2 resume state path has no parent directory")?;
+            measure(&mut timing.prepare_us, tokio::fs::create_dir_all(directory)).await?;
+            let merge_clock = Clock::start();
+            let mut state = V2ResumeState {
+                info_hash: self.file.info_hash,
+                total_size: self.file.total_size,
+                downloaded: self.file.downloaded,
+                uploaded: self.file.uploaded,
+                selected_pieces: self.file.selected_pieces.clone(),
+                finished_pieces: self.file.finished_pieces.clone(),
+                verified_pieces: self.file.verified_pieces.clone(),
+            };
+            timing.merge_us = merge_clock.elapsed_us();
+            let persisted = measure(&mut timing.read_decode_us, async {
+                match tokio::fs::read(path).await {
+                    Ok(data) => {
+                        let persisted: V2ResumeState = serde_json::from_slice(&data)?;
+                        Ok(Some(persisted))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
+                }
+            })
+            .await?;
+            let merge_clock = Clock::start();
+            if let Some(persisted) = persisted {
                 Self::merge_completed_resume_state(&mut state, &persisted)?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            timing.merge_us = timing.merge_us.saturating_add(merge_clock.elapsed_us());
+            let encoded = measure(&mut timing.encode_prepare_us, async {
+                serde_json::to_vec_pretty(&state)
+            })
+            .await?;
+            write_checkpoint_atomic(path, &encoded, &mut timing.atomic).await?;
+            Ok(())
         }
-        write_owner_only_atomic(path, &serde_json::to_vec_pretty(&state)?).await?;
-        Ok(())
+        .await;
+        timing.finish(result.is_ok());
+        batch.finish(result.is_ok());
+        caller.finish(result.is_ok());
+        result
     }
 
     fn merge_completed_resume_state(
@@ -3607,6 +3679,174 @@ mod tests {
         let mut reloaded = RuntimeDataManager::new(data_path.to_string_lossy().into_owned());
         reloaded.load_data().await.unwrap();
         assert_eq!(reloaded.files[&file.id], file);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_timing_counts_coalesced_callers_once_per_physical_group() {
+        use tracing::instrument::WithSubscriber;
+        let (subscriber, events) = checkpoint_timing::capture::subscriber();
+        async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("files.json");
+            let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+            let mut first = single_file_item(
+                directory.path(),
+                "pieces.bin",
+                5,
+                vec![sha1(b"hello"), sha1(b"world")],
+                10,
+            );
+            first.finished_pieces[0] = true;
+            first.verified_pieces[0] = true;
+            first.downloaded = 5;
+            let mut second = first.clone();
+            second.finished_pieces = vec![false, true];
+            second.verified_pieces = vec![false, true];
+            let writer = manager.checkpoints.checkpoint_writer.lock().await;
+            let saves = async {
+                let (a, b, c) = tokio::join!(
+                    manager.save_file_state(&first),
+                    manager.save_file_state(&second),
+                    manager.save_file_state(&first)
+                );
+                a.unwrap();
+                b.unwrap();
+                c.unwrap();
+            };
+            let release = async {
+                while manager.checkpoints.checkpoint_pending.lock().unwrap().len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+                drop(writer);
+            };
+            tokio::join!(saves, release);
+            let restored = manager
+                .read_file_state(&directory.path().join("pieces.bin.rbittorrent"))
+                .await
+                .unwrap();
+            assert_eq!(restored.verified_pieces, vec![true, true]);
+            let rows = events.lock().unwrap();
+            let named = |name: &str| {
+                rows.iter()
+                    .filter(|row| row["message"] == name)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named("checkpoint caller timing").len(), 3);
+            let batches = named("checkpoint batch timing");
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0]["requests"], "3");
+            assert_eq!(batches[0]["groups"], "1");
+            let writes = named("checkpoint storage timing");
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["requests"], "3");
+            assert_eq!(writes[0]["state_write_attempts"], "2");
+            assert_eq!(writes[0]["state_writes"], "2");
+            for row in rows.iter() {
+                assert_eq!(row["completed"], "true");
+                assert_eq!(row["success"], "true");
+                assert_eq!(row["backend"], "v1");
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_timing_does_not_acknowledge_failed_or_cancelled_saves() {
+        use tracing::instrument::WithSubscriber;
+        let (subscriber, events) = checkpoint_timing::capture::subscriber();
+        async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("files.json");
+            let manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+            let file = single_file_item(directory.path(), "data.bin", 5, vec![sha1(b"hello")], 5);
+            let sidecar = directory.path().join("data.bin.rbittorrent");
+            tokio::fs::create_dir(&sidecar).await.unwrap();
+            assert!(manager.save_file_state(&file).await.is_err());
+            {
+                let rows = events.lock().unwrap();
+                assert_eq!(rows.len(), 3);
+                assert!(
+                    rows.iter()
+                        .all(|row| row["completed"] == "true" && row["success"] == "false")
+                );
+                let physical = rows
+                    .iter()
+                    .find(|row| row["message"] == "checkpoint storage timing")
+                    .unwrap();
+                assert_eq!(physical["state_write_attempts"], "2");
+                assert_eq!(physical["state_writes"], "1");
+            }
+            // A queued caller is owned by its future: cancelling it emits no write/ACK.
+            events.lock().unwrap().clear();
+            let writer = manager.checkpoints.checkpoint_writer.lock().await;
+            let mut pending = Box::pin(manager.save_file_state(&file));
+            tokio::select! {
+                result = &mut pending => panic!("save escaped held writer: {result:?}"),
+                () = async {
+                    while manager.checkpoints.checkpoint_pending.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } => (),
+            }
+            drop(pending);
+            drop(writer);
+            let rows = events.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["message"], "checkpoint caller timing");
+            assert_eq!(rows[0]["completed"], "false");
+            assert_eq!(rows[0]["success"], "false");
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_timing_v2_records_one_real_resume_write() {
+        use tracing::instrument::WithSubscriber;
+        let (subscriber, events) = checkpoint_timing::capture::subscriber();
+        async {
+            let directory = tempfile::tempdir().unwrap();
+            let file = V2FileItem::new(
+                single_v2_metainfo(&["data.bin"], b"hello"),
+                [0x72; 32],
+                directory.path().to_path_buf(),
+            )
+            .unwrap();
+            let mut manager = V2FileManager::new(file);
+            manager
+                .enable_persistence(directory.path().join(".rbittorrent"))
+                .await
+                .unwrap();
+            manager.verify_and_write_piece(0, b"hello").await.unwrap();
+            assert_eq!(
+                tokio::fs::read(directory.path().join("data.bin"))
+                    .await
+                    .unwrap(),
+                b"hello"
+            );
+            let state: V2ResumeState = serde_json::from_slice(
+                &tokio::fs::read(manager.state_path.as_ref().unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(state.verified_pieces, vec![true]);
+            let rows = events.lock().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row["backend"] == "v2"
+                && row["success"] == "true"
+                && row["completed"] == "true"));
+            let physical = rows
+                .iter()
+                .find(|row| row["message"] == "checkpoint storage timing")
+                .unwrap();
+            assert_eq!(physical["requests"], "1");
+            assert_eq!(physical["state_write_attempts"], "1");
+            assert_eq!(physical["state_writes"], "1");
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 
     #[tokio::test]

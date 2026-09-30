@@ -42,21 +42,26 @@ class Measurements(unittest.TestCase):
     def test_aggregation_excludes_warmup_and_keeps_distinct_cases(self):
         fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
                   'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
-                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
-        def row(value, warmup=False, tasks=1):
-            return {'kind': 'v1', 'tasks': tasks, 'piece_kib': 256, 'warmup': warmup,
+                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS, *runner.CHECKPOINT_METRICS)
+        def row(value, warmup=False, tasks=1, layout='isolated', timing='on'):
+            return {'kind': 'v1', 'storage_layout': layout, 'checkpoint_timing': timing, 'tasks': tasks, 'piece_kib': 256, 'warmup': warmup,
                     **dict.fromkeys(fields, value)}
         summary = runner.aggregate([row(999, True), row(2), row(8), row(6), row(50, tasks=4)])
         self.assertEqual(summary[0]['samples'], 3)
         self.assertEqual(summary[0]['verified_mib_per_second'], {'median': 6, 'min': 2, 'max': 8})
         self.assertEqual(summary[1]['samples'], 1)
+        modes = runner.aggregate([row(2), row(8, layout='shared'), row(4, timing='off')])
+        self.assertEqual(len(modes), 3)
+        self.assertEqual({(case['storage_layout'], case['checkpoint_timing']) for case in modes},
+                         {('isolated', 'on'), ('isolated', 'off'), ('shared', 'on')})
 
     def test_fixture_validation_rejects_partial_or_wrong_case(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'out.jsonl'
-            result = {'kind': 'v2', 'tasks': 4, 'mib_per_task': 1, 'piece_kib': 256,
+            result = {'schema_version': 2, 'storage_layout': 'isolated', 'checkpoint_timing': 'on',
+                      'kind': 'v2', 'tasks': 4, 'mib_per_task': 1, 'piece_kib': 256,
                       'total_verified_bytes': 4 * 1048576, 'download_seconds': 2, 'shutdown_ms': 0}
-            result['task_results'] = [{'task': i, 'verified': True, 'checkpoint_complete': True,
+            result['task_results'] = [{'task': i, 'task_id': f'{i:064x}', 'verified': True, 'checkpoint_complete': True,
                                        'verified_bytes': 1048576} for i in range(4)]
             path.write_text(json.dumps(result) + '\n')
             self.assertEqual(runner.load_fixture(path, 'v2', 4, 1, 256)['verified_mib_per_second'], 2)
@@ -68,10 +73,117 @@ class Measurements(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.load_fixture(path, 'v2', 4, 1, 256)
             result['download_seconds'] = 2
+            path.write_text(json.dumps(result) + '\n')
+            with self.assertRaises(ValueError):
+                runner.load_fixture(path, 'v2', 4, 1, 256, 'shared')
+            with self.assertRaises(ValueError):
+                runner.load_fixture(path, 'v2', 4, 1, 256, checkpoint_timing='off')
+            for field in ('schema_version', 'storage_layout', 'checkpoint_timing'):
+                old = result.pop(field)
+                path.write_text(json.dumps(result) + '\n')
+                with self.assertRaises(ValueError):
+                    runner.load_fixture(path, 'v2', 4, 1, 256)
+                result[field] = old
             result['total_verified_bytes'] -= 1
             path.write_text(json.dumps(result) + '\n')
             with self.assertRaises(ValueError):
                 runner.load_fixture(path, 'v2', 4, 1, 256)
+
+    def checkpoint_log(self, task_ids=('a',), backend='v1'):
+        lines = []
+        for task_id in task_ids:
+            for event, fields in runner.CHECKPOINT_FIELDS.items():
+                # task_id in the enclosing peer span must not be parsed twice.
+                values = dict.fromkeys(fields, 2)
+                for count in ('requests', 'groups'):
+                    if count in values:
+                        values[count] = 1
+                for count in ('state_write_attempts', 'state_writes'):
+                    if count in values:
+                        values[count] = 1 if backend == 'v2' else 2
+                lines.append(f'DEBUG peer_session{{task_id={task_id}}}: '
+                    f'rbittorrent::checkpoint_timing: checkpoint {event} timing '
+                    f'schema=1 backend="{backend}" task_id={task_id} completed=true success=true '
+                    + ' '.join(f'{field}={value}' for field, value in values.items()))
+        return '\n'.join(lines)
+
+    def test_checkpoint_layers_are_independent_and_ignore_other_logs(self):
+        log = self.checkpoint_log(('a', 'b'))
+        log += ('\npeer session summary checkpoint_wait_us=900'
+                '\nDEBUG checkpoint storage timing atomic_sync_us=999')
+        metrics = runner.checkpoint_metrics(log, 'hybrid', {'a', 'b'})
+        self.assertEqual(metrics['checkpoint_caller_events'], 2)
+        self.assertEqual(metrics['checkpoint_storage_atomic_sync_us'], 4)
+        self.assertEqual(metrics['checkpoint_storage_atomic_write_us'], 4)
+        self.assertEqual(metrics['checkpoint_storage_state_writes'], 4)
+        self.assertEqual(metrics['checkpoint_batch_requests'], 2)
+        self.assertEqual(runner.checkpoint_metrics(self.checkpoint_log(backend='v2'), 'v2', {'a'})
+                         ['checkpoint_storage_events'], 1)
+
+    def test_checkpoint_validation_rejects_missing_failed_or_malformed_events(self):
+        valid = self.checkpoint_log()
+        invalid = ['', valid.replace('schema=1', 'schema=2'),
+                   valid.replace('completed=true', 'completed=false'),
+                   valid.replace('success=true', 'success=false'),
+                   valid.replace('atomic_sync_us=2', 'atomic_sync_us=-1'),
+                   valid.replace('atomic_sync_us=2', 'atomic_sync_us=2.5'),
+                   valid.replace('atomic_sync_us=2', 'atomic_sync_us=2 atomic_sync_us=2'),
+                   valid.replace('atomic_sync_us=2', ''),
+                   valid.replace('backend="v1"', 'backend="v2"'),
+                   valid.replace('task_id=a completed', 'task_id=unexpected completed'),
+                   '\n'.join(valid.splitlines()[:2])]
+        for log in invalid:
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                runner.checkpoint_metrics(log, 'v1', {'a'})
+        with self.assertRaises(ValueError):
+            runner.checkpoint_metrics(valid, 'v1', {'a', 'b'})
+
+    def test_checkpoint_conservation_rejects_partial_logs_with_task_coverage(self):
+        log = self.checkpoint_log(('a', 'a'))
+        # Task coverage and all three event types remain present after removing
+        # only the first repeated batch; count conservation catches the loss.
+        lines = log.splitlines()
+        del lines[1]
+        with self.assertRaisesRegex(ValueError, 'counts do not balance'):
+            runner.checkpoint_metrics('\n'.join(lines), 'v1', {'a'})
+        for field in ('requests=1', 'groups=1', 'state_write_attempts=2', 'state_writes=2'):
+            malformed = self.checkpoint_log().replace(field, field.split('=')[0] + '=99', 1)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'counts do not balance'):
+                runner.checkpoint_metrics(malformed, 'v1', {'a'})
+
+    def test_disabled_checkpoint_values_are_missing_not_zero(self):
+        metrics = runner.checkpoint_metrics('', 'v2', {'a'}, enabled=False)
+        self.assertTrue(all(value is None for value in metrics.values()))
+        fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
+                  'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
+                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
+        row = {'kind': 'v2', 'storage_layout': 'shared', 'checkpoint_timing': 'off',
+               'tasks': 4, 'piece_kib': 256, 'warmup': False,
+               **dict.fromkeys(fields, 1), **metrics}
+        summary = runner.aggregate([row])[0]
+        self.assertIsNone(summary['checkpoint_storage_atomic_sync_us'])
+
+    def test_production_diff_includes_untracked_rust_but_excludes_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            (repo / 'src').mkdir()
+            tracked = repo / 'src/lib.rs'
+            tracked.write_text('pub fn before() {}\n')
+            subprocess.run(['git', 'add', 'src'], cwd=repo, check=True)
+            subprocess.run(['git', '-c', 'user.name=Baseline Test', '-c',
+                            'user.email=baseline@example.invalid', '-c', 'commit.gpgsign=false',
+                            '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture'],
+                           cwd=repo, check=True)
+            tracked.write_text('pub fn after() {}\n')
+            (repo / 'src/timing.rs').write_text('pub fn timing() {}\n')
+            (repo / 'examples').mkdir()
+            (repo / 'examples/harness.rs').write_text('fn main() {}\n')
+            diff = runner.production_source_diff(repo).decode()
+            self.assertIn('+pub fn after() {}', diff)
+            self.assertIn('+pub fn timing() {}', diff)
+            self.assertIn('new file mode', diff)
+            self.assertNotIn('harness.rs', diff)
 
     @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'process groups require POSIX')
     def test_parent_sigterm_reaps_fixture(self):
