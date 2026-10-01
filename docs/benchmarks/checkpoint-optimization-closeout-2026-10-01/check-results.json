@@ -1,0 +1,35 @@
+{
+  "default_rust": {
+    "passed": 1827,
+    "failed": 0,
+    "ignored": 9,
+    "groups": 32
+  },
+  "default_clippy": "passed",
+  "diagnostic_clippy": "passed",
+  "python_tests": 43,
+  "diagnostic_tests": 8,
+  "fmt": "matches existing discovery/store.rs two-difference baseline byte-for-byte",
+  "feature_smoke": {
+    "runs": 18,
+    "verified_bytes": 47185920
+  },
+  "default_smokes": {
+    "global": {
+      "status": "success",
+      "samples": 24,
+      "verified_bytes": 125829120
+    },
+    "ab": {
+      "status": "success",
+      "samples": 24,
+      "verified_bytes": 125829120
+    },
+    "c": {
+      "status": "success",
+      "samples": 24,
+      "verified_bytes": 125829120
+    }
+  },
+  "default_final_binary_matches_ab": true
+}

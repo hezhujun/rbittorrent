@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-10-01 优化收尾进行中：A权限重设优化已通过123项存储回归及独立复核；每次用新metadata检查完整07777权限，正确0600/0700不重复chmod，atomic temp fchmod、symlink/type检查与冷恢复保持。6项新增回归已先验证3红3绿，再全部通过。B借用编码已完成，5项精确字节兼容旧/新版均通过，新版128项存储回归及独立复核通过；旧字段顺序和metadata准备顺序保持。C快路径实验及最终固定矩阵尚未完成，当前计划见docs/checkpoint-optimization-closeout-2026-10-01.md。
+2026-10-01 优化收尾验收完成：A跳过已为0600/0700的重复chmod（每次新metadata完整07777校验、atomic temp fchmod保持），B借用进度编码（精确字节和metadata准备顺序保持）已保留；C固定80次未达至少3/4单任务≥+2%的预设门槛，生产快路径完整撤回，保留双文件失败重试回归。四矩阵430次（86预热/344正式）、70GiB内容校验及1993输入SHA独立审计通过。最终历史global对照主矩阵单任务中位比−3.025%～+4.291%、四任务+6.776%～+31.356%；long v1/hybrid/v2为+0.600%/+3.838%/+1.663%，全部满足预设底线，最差配对−20.192%/−9.078%原样保留，不称消除波动或证明公网提速。最终Rust1827 passed/9 ignored、Python43、诊断8、双构建严格Clippy、90烟雾405MiB通过；fmt仍仅既有两处。系统栈确认Apple F_FULLFSYNC路径，未证明内核/设备根因。九阶段迁移及本轮列明优化已闭环；详细口径与全部证据见docs/checkpoint-optimization-closeout-2026-10-01.md，未推送、未部署。
 
 2026-10-01 checkpoint blocking诊断完成：默认关闭feature，只观测原Tokio sync_data/rename，不改I/O/锁/权限/可靠ACK；按文件角色保存原始时间点，第一对enter/exit与销毁回调区分，取消/错误/缺cfg/溢出拒收。完整默认Rust1815 passed/9 ignored、feature存储117、诊断8、Python39、双构建严格Clippy及18烟雾45MiB、3拒绝检查通过；首次测试worker缺default Dispatch导致closed断言失败，修正测试环境后通过，fmt仍仅既有两处。固定42次2.625GiB、173输入SHA独立审计通过；正式12288phase中10项≥10ms，9sync的poll区间占99.21–99.86%，1rename主要在poll后恢复，不能归为统一磁盘/排队原因。开启采集吞吐配对中位v1/hybrid −2.211%/−0.269%，整进程CPU中位+21.28%/+12.31%含导出；本项非提速对照，旧回退未解决。见docs/checkpoint-blocking-diagnostics-2026-10-01.md，未推送、未部署。
 

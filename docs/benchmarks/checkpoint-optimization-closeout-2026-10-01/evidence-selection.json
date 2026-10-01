@@ -1,0 +1,346 @@
+{
+  "raw_directories": [
+    {
+      "source": "/private/tmp/rb-final-ab-compare",
+      "prefix": "runs/ab"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-compare",
+      "prefix": "runs/c"
+    },
+    {
+      "source": "/private/tmp/rb-final-main-compare",
+      "prefix": "runs/main"
+    },
+    {
+      "source": "/private/tmp/rb-final-long-compare",
+      "prefix": "runs/long"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-smoke",
+      "prefix": "smoke/global"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-smoke",
+      "prefix": "smoke/ab"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-smoke",
+      "prefix": "smoke/c"
+    },
+    {
+      "source": "/private/tmp/rb-final-feature-smoke",
+      "prefix": "smoke/feature"
+    },
+    {
+      "source": "/private/tmp/rb-final-system-sample",
+      "prefix": "system-sample"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-smoke-initial-permission-failure",
+      "prefix": "failures/initial-smoke"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-compare-initial-permission-failure",
+      "prefix": "failures/initial-compare"
+    }
+  ],
+  "files": [
+    {
+      "source": "/private/tmp/rb-final-ab-build.log",
+      "member": "checks-and-provenance/ab-build.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-compare-initial-permission-failure.log",
+      "member": "checks-and-provenance/ab-compare-initial-permission-failure.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-compare.log",
+      "member": "checks-and-provenance/ab-compare.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-copy-fix.json",
+      "member": "checks-and-provenance/ab-copy-fix.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-metrics.md",
+      "member": "checks-and-provenance/ab-metrics.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-smoke-initial-permission-failure.log",
+      "member": "checks-and-provenance/ab-smoke-initial-permission-failure.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-smoke.log",
+      "member": "checks-and-provenance/ab-smoke.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-ab-source.log",
+      "member": "checks-and-provenance/ab-source.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-before-build-binding.json",
+      "member": "checks-and-provenance/before-build-binding.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-before-frozen.production.diff",
+      "member": "checks-and-provenance/before-frozen.production.diff"
+    },
+    {
+      "source": "/private/tmp/rb-final-before-source.log",
+      "member": "checks-and-provenance/before-source.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-build-manifest.json",
+      "member": "checks-and-provenance/build-manifest.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-build.log",
+      "member": "checks-and-provenance/c-build.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-compare.log",
+      "member": "checks-and-provenance/c-compare.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-independent-review.md",
+      "member": "checks-and-provenance/c-independent-review.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-metrics.md",
+      "member": "checks-and-provenance/c-metrics.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-smoke.log",
+      "member": "checks-and-provenance/c-smoke.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-source.log",
+      "member": "checks-and-provenance/c-source.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-c-source.patch",
+      "member": "checks-and-provenance/c-source.patch"
+    },
+    {
+      "source": "/private/tmp/rb-final-check-results.json",
+      "member": "checks-and-provenance/check-results.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-checks.sh",
+      "member": "checks-and-provenance/checks.sh"
+    },
+    {
+      "source": "/private/tmp/rb-final-codec-before.log",
+      "member": "checks-and-provenance/codec-before.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-codec-green.log",
+      "member": "checks-and-provenance/codec-green.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-default-build.log",
+      "member": "checks-and-provenance/default-build.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-default-clippy.log",
+      "member": "checks-and-provenance/default-clippy.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-default-tests.log",
+      "member": "checks-and-provenance/default-tests.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-diagnostic-build.log",
+      "member": "checks-and-provenance/diagnostic-build.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-diagnostic-clippy.log",
+      "member": "checks-and-provenance/diagnostic-clippy.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-diagnostic-tests.log",
+      "member": "checks-and-provenance/diagnostic-tests.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-fast-green.log",
+      "member": "checks-and-provenance/fast-green.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-fast-red.log",
+      "member": "checks-and-provenance/fast-red.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-feature-smoke.log",
+      "member": "checks-and-provenance/feature-smoke.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-feature-smoke.py",
+      "member": "checks-and-provenance/feature-smoke.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-final-source.log",
+      "member": "checks-and-provenance/final-source.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-fmt-baseline-check.log",
+      "member": "checks-and-provenance/fmt-baseline-check.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-fmt.log",
+      "member": "checks-and-provenance/fmt.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-frozen-plan.md",
+      "member": "checks-and-provenance/frozen-plan.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-fs-usage-capability.log",
+      "member": "checks-and-provenance/fs-usage-capability.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-build.log",
+      "member": "checks-and-provenance/global-build.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-frozen.production.diff",
+      "member": "checks-and-provenance/global-frozen.production.diff"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-harness.diff",
+      "member": "checks-and-provenance/global-harness.diff"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-smoke.log",
+      "member": "checks-and-provenance/global-smoke.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-source.log",
+      "member": "checks-and-provenance/global-source.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-global-transplants.json",
+      "member": "checks-and-provenance/global-transplants.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-independent-audit.py",
+      "member": "checks-and-provenance/independent-audit.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-independent-audit-self-tests.log",
+      "member": "checks-and-provenance/independent-audit-self-tests.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-review-final.md",
+      "member": "checks-and-provenance/review-final.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-independent-audit.json",
+      "member": "checks-and-provenance/independent-audit.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-independent-audit.log",
+      "member": "checks-and-provenance/independent-audit.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-main-compare.log",
+      "member": "checks-and-provenance/main-compare.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-main-metrics.md",
+      "member": "checks-and-provenance/main-metrics.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-long-compare.log",
+      "member": "checks-and-provenance/long-compare.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-long-metrics.md",
+      "member": "checks-and-provenance/long-metrics.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-pack-evidence-README.md",
+      "member": "checks-and-provenance/pack-evidence-README.md"
+    },
+    {
+      "source": "/private/tmp/rb-final-pack-evidence-test.py",
+      "member": "checks-and-provenance/pack-evidence-test.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-pack-evidence.py",
+      "member": "checks-and-provenance/pack-evidence.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-pack-evidence-tests.log",
+      "member": "checks-and-provenance/pack-evidence-tests.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-permissions-green.log",
+      "member": "checks-and-provenance/permissions-green.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-permissions-red.log",
+      "member": "checks-and-provenance/permissions-red.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-plan-binding.json",
+      "member": "checks-and-provenance/plan-binding.json"
+    },
+    {
+      "source": "/private/tmp/rb-final-python-final.log",
+      "member": "checks-and-provenance/python-final.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-python.log",
+      "member": "checks-and-provenance/python.log"
+    },
+    {
+      "source": "/private/tmp/rb-final-report-metrics.py",
+      "member": "checks-and-provenance/report-metrics.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-smoke.py",
+      "member": "checks-and-provenance/smoke.py"
+    },
+    {
+      "source": "/private/tmp/rb-final-make-selection.py",
+      "member": "checks-and-provenance/make-selection.py"
+    },
+    {
+      "source": "/private/tmp/rb-checkpoint-fast-gate/README.md",
+      "member": "candidate-c/README.md"
+    },
+    {
+      "source": "/private/tmp/rb-checkpoint-fast-gate/file-hashes.json",
+      "member": "candidate-c/file-hashes.json"
+    },
+    {
+      "source": "/private/tmp/rb-checkpoint-fast-gate/base-to-red.patch",
+      "member": "candidate-c/base-to-red.patch"
+    },
+    {
+      "source": "/private/tmp/rb-checkpoint-fast-gate/red-to-green.patch",
+      "member": "candidate-c/red-to-green.patch"
+    },
+    {
+      "source": "/private/tmp/rb-checkpoint-fast-gate/base-to-green.patch",
+      "member": "candidate-c/base-to-green.patch"
+    },
+    {
+      "source": "/home/user/rbittorrent/docs/benchmarks/checkpoint-blocking-diagnostics-2026-10-01/build-manifest.json",
+      "member": "prior-build/build-manifest.json"
+    },
+    {
+      "source": "/home/user/rbittorrent/docs/benchmarks/checkpoint-blocking-diagnostics-2026-10-01/checks/normal-build.log",
+      "member": "prior-build/normal-build.log"
+    },
+    {
+      "source": "/home/user/rbittorrent/tools/download-baseline/run.py",
+      "member": "measurement-tools/run.py"
+    },
+    {
+      "source": "/home/user/rbittorrent/tools/download-baseline/compare.py",
+      "member": "measurement-tools/compare.py"
+    }
+  ]
+}

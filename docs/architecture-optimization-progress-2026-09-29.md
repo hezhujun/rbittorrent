@@ -4,6 +4,8 @@
 
 工作目录 `/home/user/rbittorrent`，分支 `codex/extract-transfer-rate`，实施起点 HEAD `8698e08`。原第四至六切片与后续优化、测试及文档由本次提交一起收录。提交前已核对代码仍处于验收范围；没有创建新 worktree、推送或部署。
 
+本文保留2026-09-29九阶段架构验收快照。随后本地下载性能基线、checkpoint资源锁、目录解析及原子写相关窄优化的当前进度见[Checkpoint收尾记录](checkpoint-optimization-closeout-2026-10-01.md)；后续测试总数和测量结果不替换本文历史验收数字。
+
 | 阶段 | 完成内容 | 实施记录 |
 |---|---|---|
 | 1 速度采样器 | 独立共享算法，保持五秒权重和采样时机；已有提交 0eacd28 | [记录](transfer-rate-extraction-2026-09-28.md) |

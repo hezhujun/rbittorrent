@@ -1,0 +1,790 @@
+{
+  "status": "success",
+  "samples": 30,
+  "warmup_samples": 6,
+  "paired_cases": [
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "hybrid",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 3,
+      "regressed_pairs": 1,
+      "before_throughput_median": 13.711731335940069,
+      "after_throughput_median": 14.237999945820494,
+      "ratio_of_throughput_medians": 1.0383809015059253,
+      "paired_ratio_median": 1.0383837803191411,
+      "paired_ratio_min": 0.9809305618713419,
+      "paired_ratio_max": 1.0742017206571568
+    },
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "v1",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 2,
+      "regressed_pairs": 2,
+      "before_throughput_median": 13.882575665761458,
+      "after_throughput_median": 13.965815639465035,
+      "ratio_of_throughput_medians": 1.0059960036024778,
+      "paired_ratio_median": 1.0044502071942096,
+      "paired_ratio_min": 0.9092210958932219,
+      "paired_ratio_max": 1.028026095785682
+    },
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "v2",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 3,
+      "regressed_pairs": 1,
+      "before_throughput_median": 21.158286372378804,
+      "after_throughput_median": 21.510052329945786,
+      "ratio_of_throughput_medians": 1.0166254464740678,
+      "paired_ratio_median": 1.0167974016281238,
+      "paired_ratio_min": 0.9846586184324179,
+      "paired_ratio_max": 1.0410787404918058
+    }
+  ],
+  "variants": {
+    "before": [
+      {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 13.711731335940069,
+          "min": 13.561918617656879,
+          "max": 13.863370825451264
+        },
+        "download_seconds": {
+          "median": 18.670144604,
+          "min": 18.465927459,
+          "max": 18.876385209
+        },
+        "shutdown_ms": {
+          "median": 2.5500624999999997,
+          "min": 2.316583,
+          "max": 2.879375
+        },
+        "process_seconds": {
+          "median": 19.891109041520394,
+          "min": 19.636711874976754,
+          "max": 20.042937790974975
+        },
+        "cpu_user_seconds": {
+          "median": 4.2916865,
+          "min": 4.09983,
+          "max": 4.535813
+        },
+        "cpu_system_seconds": {
+          "median": 4.7984395,
+          "min": 4.5925329999999995,
+          "max": 4.954121
+        },
+        "cpu_average_cores": {
+          "median": 0.45858272357087776,
+          "min": 0.44904659655495494,
+          "max": 0.464283311985798
+        },
+        "peak_rss_bytes": {
+          "median": 556613632.0,
+          "min": 552894464,
+          "max": 558055424
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 751.0,
+          "min": 597,
+          "max": 796
+        },
+        "payload_io_us": {
+          "median": 4956447.5,
+          "min": 4914995,
+          "max": 5085792
+        },
+        "checkpoint_wait_us": {
+          "median": 11848256.0,
+          "min": 11760679,
+          "max": 11950630
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      },
+      {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 13.882575665761458,
+          "min": 13.563046064887054,
+          "max": 13.990476074241254
+        },
+        "download_seconds": {
+          "median": 18.440398271,
+          "min": 18.298162167,
+          "max": 18.874816083
+        },
+        "shutdown_ms": {
+          "median": 2.6061249999999996,
+          "min": 1.615,
+          "max": 4.0145420000000005
+        },
+        "process_seconds": {
+          "median": 19.39125016645994,
+          "min": 19.2874871250242,
+          "max": 19.890479124966078
+        },
+        "cpu_user_seconds": {
+          "median": 3.767242,
+          "min": 3.587238,
+          "max": 3.891665
+        },
+        "cpu_system_seconds": {
+          "median": 4.728889,
+          "min": 4.607592,
+          "max": 5.062086
+        },
+        "cpu_average_cores": {
+          "median": 0.43785474655449574,
+          "min": 0.42526950050887447,
+          "max": 0.4509026470698986
+        },
+        "peak_rss_bytes": {
+          "median": 554115072.0,
+          "min": 529711104,
+          "max": 557481984
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 562.5,
+          "min": 477,
+          "max": 784
+        },
+        "payload_io_us": {
+          "median": 5081634.5,
+          "min": 5009929,
+          "max": 5088205
+        },
+        "checkpoint_wait_us": {
+          "median": 11825321.5,
+          "min": 11693875,
+          "max": 12345355
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 21.158286372378804,
+          "min": 20.84328257437663,
+          "max": 21.75584883838623
+        },
+        "download_seconds": {
+          "median": 12.099346,
+          "min": 11.766950667,
+          "max": 12.2821345
+        },
+        "shutdown_ms": {
+          "median": 4.1177085,
+          "min": 1.861875,
+          "max": 5.911625
+        },
+        "process_seconds": {
+          "median": 13.288514041982125,
+          "min": 12.955911249970086,
+          "max": 13.4185072920518
+        },
+        "cpu_user_seconds": {
+          "median": 3.0278365000000003,
+          "min": 2.958204,
+          "max": 3.173641
+        },
+        "cpu_system_seconds": {
+          "median": 2.853673,
+          "min": 2.711623,
+          "max": 3.186163
+        },
+        "cpu_average_cores": {
+          "median": 0.44839065585926696,
+          "min": 0.43150863235920706,
+          "max": 0.4690317039361637
+        },
+        "peak_rss_bytes": {
+          "median": 556728320.0,
+          "min": 556187648,
+          "max": 557400064
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 13.0,
+          "min": 2,
+          "max": 27
+        },
+        "payload_io_us": {
+          "median": 5058060.5,
+          "min": 4716604,
+          "max": 5110164
+        },
+        "checkpoint_wait_us": {
+          "median": 5675720.0,
+          "min": 5651390,
+          "max": 5699953
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      }
+    ],
+    "after": [
+      {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 14.237999945820494,
+          "min": 13.599004133240678,
+          "max": 14.568236314499348
+        },
+        "download_seconds": {
+          "median": 17.985148375,
+          "min": 17.572477167,
+          "max": 18.824907875
+        },
+        "shutdown_ms": {
+          "median": 2.5119999999999996,
+          "min": 1.48175,
+          "max": 4.182875
+        },
+        "process_seconds": {
+          "median": 19.185886812454555,
+          "min": 18.7335116249742,
+          "max": 19.98275874997489
+        },
+        "cpu_user_seconds": {
+          "median": 3.996952,
+          "min": 3.884592,
+          "max": 4.130649
+        },
+        "cpu_system_seconds": {
+          "median": 4.3431535,
+          "min": 3.889507,
+          "max": 5.17119
+        },
+        "cpu_average_cores": {
+          "median": 0.4341534141678671,
+          "min": 0.4154794674803915,
+          "max": 0.4654932342618453
+        },
+        "peak_rss_bytes": {
+          "median": 555991040.0,
+          "min": 540459008,
+          "max": 558219264
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 725.5,
+          "min": 538,
+          "max": 1061
+        },
+        "payload_io_us": {
+          "median": 4926904.5,
+          "min": 4822384,
+          "max": 5067122
+        },
+        "checkpoint_wait_us": {
+          "median": 11316267.0,
+          "min": 11008516,
+          "max": 11980713
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      },
+      {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 13.965815639465035,
+          "min": 12.610515549112781,
+          "max": 14.021243215237412
+        },
+        "download_seconds": {
+          "median": 18.3305207505,
+          "min": 18.258010083,
+          "max": 20.300518167
+        },
+        "shutdown_ms": {
+          "median": 4.128,
+          "min": 2.6745829999999997,
+          "max": 7.158125
+        },
+        "process_seconds": {
+          "median": 19.265459041460417,
+          "min": 19.23705912497826,
+          "max": 21.311670124996454
+        },
+        "cpu_user_seconds": {
+          "median": 3.6336674999999996,
+          "min": 3.480495,
+          "max": 3.768853
+        },
+        "cpu_system_seconds": {
+          "median": 4.6890730000000005,
+          "min": 4.58045,
+          "max": 4.850023
+        },
+        "cpu_average_cores": {
+          "median": 0.4343335732805621,
+          "min": 0.3782408864589791,
+          "max": 0.4433669503835582
+        },
+        "peak_rss_bytes": {
+          "median": 557907968.0,
+          "min": 556400640,
+          "max": 558055424
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 535.0,
+          "min": 485,
+          "max": 689
+        },
+        "payload_io_us": {
+          "median": 5057513.0,
+          "min": 5018955,
+          "max": 5985617
+        },
+        "checkpoint_wait_us": {
+          "median": 11783572.5,
+          "min": 11637792,
+          "max": 12812229
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      },
+      {
+        "kind": "v2",
+        "storage_layout": "shared",
+        "checkpoint_timing": "off",
+        "checkpoint_event_schema": null,
+        "checkpoint_lock_scope": null,
+        "tasks": 1,
+        "piece_kib": 256,
+        "samples": 4,
+        "verified_mib_per_second": {
+          "median": 21.510052329945786,
+          "min": 21.16044616996814,
+          "max": 21.975425272496615
+        },
+        "download_seconds": {
+          "median": 11.901611292,
+          "min": 11.649376375,
+          "max": 12.098043583
+        },
+        "shutdown_ms": {
+          "median": 3.8540415,
+          "min": 1.8951669999999998,
+          "max": 8.207374999999999
+        },
+        "process_seconds": {
+          "median": 13.092375124979299,
+          "min": 12.856324541964568,
+          "max": 13.274217542028055
+        },
+        "cpu_user_seconds": {
+          "median": 2.927291,
+          "min": 2.797052,
+          "max": 2.994445
+        },
+        "cpu_system_seconds": {
+          "median": 2.772258,
+          "min": 2.700308,
+          "max": 3.045117
+        },
+        "cpu_average_cores": {
+          "median": 0.4404028582523281,
+          "min": 0.41801074531641824,
+          "max": 0.45513904423955953
+        },
+        "peak_rss_bytes": {
+          "median": 555892736.0,
+          "min": 555646976,
+          "max": 555958272
+        },
+        "accepted_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "committed_bytes": {
+          "median": 268435456.0,
+          "min": 268435456,
+          "max": 268435456
+        },
+        "payload_wait_us": {
+          "median": 27.5,
+          "min": 14,
+          "max": 73
+        },
+        "payload_io_us": {
+          "median": 4977493.5,
+          "min": 4835312,
+          "max": 5011073
+        },
+        "checkpoint_wait_us": {
+          "median": 5622500.0,
+          "min": 5368515,
+          "max": 5869664
+        },
+        "checkpoint_caller_events": null,
+        "checkpoint_caller_elapsed_us": null,
+        "checkpoint_caller_slot_wait_us": null,
+        "checkpoint_caller_writer_wait_us": null,
+        "checkpoint_batch_events": null,
+        "checkpoint_batch_write_lock_wait_us": null,
+        "checkpoint_batch_lock_resolve_us": null,
+        "checkpoint_batch_grouping_us": null,
+        "checkpoint_batch_requests": null,
+        "checkpoint_batch_groups": null,
+        "checkpoint_batch_elapsed_us": null,
+        "checkpoint_storage_events": null,
+        "checkpoint_storage_requests": null,
+        "checkpoint_storage_read_decode_us": null,
+        "checkpoint_storage_merge_us": null,
+        "checkpoint_storage_encode_prepare_us": null,
+        "checkpoint_storage_prepare_us": null,
+        "checkpoint_storage_atomic_write_us": null,
+        "checkpoint_storage_atomic_prepare_us": null,
+        "checkpoint_storage_atomic_write_flush_us": null,
+        "checkpoint_storage_atomic_sync_us": null,
+        "checkpoint_storage_atomic_rename_us": null,
+        "checkpoint_storage_state_write_attempts": null,
+        "checkpoint_storage_state_writes": null,
+        "checkpoint_storage_elapsed_us": null,
+        "checkpoint_batch_global_events": null,
+        "checkpoint_batch_global_requests": null,
+        "checkpoint_batch_global_groups": null,
+        "checkpoint_batch_global_write_lock_wait_us": null,
+        "checkpoint_batch_global_lock_resolve_us": null,
+        "checkpoint_batch_resource_events": null,
+        "checkpoint_batch_resource_requests": null,
+        "checkpoint_batch_resource_groups": null,
+        "checkpoint_batch_resource_write_lock_wait_us": null,
+        "checkpoint_batch_resource_lock_resolve_us": null
+      }
+    ]
+  }
+}

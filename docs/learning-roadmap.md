@@ -1,65 +1,67 @@
 # rbittorrent 学习路线与当前状态
 
-## Checkpoint 优化收尾（2026-10-01，进行中）
+## Checkpoint 优化收尾（2026-10-01，已完成）
 
 - [x] A：当次权限匹配时跳过重复chmod，123项存储回归及独立复核通过；保留临时文件fchmod及全部完整性检查。
 - [x] B：借用进度直接序列化，避免位图克隆及Value树；5项旧/新精确字节兼容与128项存储回归通过。
-- [ ] C空闲门实验、最终默认构建对照与完整验收；固定范围和保留判据见[收尾计划](checkpoint-optimization-closeout-2026-10-01.md)。
+- [x] A+B固定80次对照与独立审计通过；C另80次对照未达预设收益门槛，已撤回快路径生产实现，保留独立双文件失败回归。
+- [x] 四个固定性能矩阵430次（86预热/344正式）、70GiB与1993输入SHA独立审计通过。最终主矩阵单任务中位比−3.025%～+4.291%、四任务+6.776%～+31.356%；long三格式+0.600%～+3.838%。按预设门槛通过，仍保留主矩阵−20.192%、long−9.078%最差配对，不外推公网。
+- [x] 最终完整Rust1827 passed/9 ignored、Python43、诊断8、双构建严格Clippy和90烟雾405MiB通过；fmt仅既有两处。代码分项提交，固定范围、取舍及原始证据见[收尾验收](checkpoint-optimization-closeout-2026-10-01.md)。九阶段架构迁移及本轮列明优化已闭环；未推送、未部署。
 
 ## Checkpoint 真实blocking分段诊断（2026-10-01）
 
 - [x] 子agent实现、独立复核、主agent统一验收：可选feature和独占trace输出，只观测原sync/rename，区分首次poll与销毁、记录显式await完成，保持锁/I/O/可靠ACK。
 - [x] 默认完整Rust1815 passed / 9 ignored、feature存储117、诊断8、Python39、两种构建严格Clippy、18烟雾45MiB与3拒绝检查通过。首次worker订阅器测试配置错误已修正，未放松关闭判定；fmt仅既有两处。
 - [x] 同源码三模式固定42次2.625GiB与173输入SHA独立审计通过。正式12288phase有10项≥10ms：9sync主要在blocking poll，1rename主要在poll后恢复；阈值下也有排队慢记录。开启采集CPU中位增加21.28%/12.31%（含导出），保持默认关闭，见[完整报告及证据](checkpoint-blocking-diagnostics-2026-10-01.md)。未推送、未部署。
-- [ ] 继续细分sync执行区间的文件系统/内核成本；诊断不是纯syscall计时，也不证明此前具体单任务回退已定位或修复。不据此放松sync/ACK或统一改调度。
+- 可选后续研究边界：sync执行区间的文件系统/内核成本尚未拆分；本轮系统采样确认Apple平台F_FULLFSYNC调用路径，见[收尾记录](checkpoint-optimization-closeout-2026-10-01.md)。诊断不是纯syscall计时，不证明此前具体回退均已定位或修复，不据此放松sync/ACK或统一改调度。
 
 ## Checkpoint 同次慢样本写入与等待定位（2026-10-01）
 
 - [x] 子 agent 实现严格后处理分析并独立核验，生产 Rust/fixture/运行器未改；新增10项Python回归与既有23+7通过，本轮未重跑Rust/Clippy。
 - [x] 原global→当前批解析固定56次（8预热、48正式）3.5GiB全部成功，193输入SHA审计通过。off中位比v1/hybrid +0.35%/−1.13%；on三对慢标签，最慢−12.797%。[完整定位与证据](checkpoint-write-latency-2026-10-01.md)。未推送、未部署。
 - [x] 最慢对sync等待增501.057ms集中在前48组，gate/资源锁等待不到1ms；其它慢对包含rename/write/准备增量，不能全部归因sync。旧−8.39%对同次早段sync现象独立复核通过。
-- [ ] blocking排队、系统调用与恢复仍无法分离，下一步先评估独立诊断的真实内部时间点与文件角色；回退/偶发慢样本未解决，不据此放松sync或ACK。
+- [x] 后续已完成真实blocking分段诊断，观测首次poll前、poll内与await恢复区间及文件角色，见[诊断报告](checkpoint-blocking-diagnostics-2026-10-01.md)。这些区间含观测/调度开销，不是纯系统调用计时；历史回退和偶发慢样本不据此宣称全部解决，不放松sync或ACK。
 
 ## v1/hybrid 目录身份批量解析（2026-10-01）
 
 - [x] 子 agent 实现与独立审查，主 agent 统一验收：完整只读目录解析合并为一次 blocking 调度；保持逐次身份验证、目录句柄、资源锁、取消/全局回退和可靠 ACK。
 - [x] 完整 Rust1815 passed / 9 ignored、存储8线程117项、资源13项、严格Clippy、Python23+阶段分析器7项及24烟雾通过；fmt仅既有两处。
 - [x] 固定120次（24预热、96正式）18.75GiB校验与独立审计通过。解析均值中位下降约48.4%/51.0%，保留此窄优化；短单任务吞吐无一致改善，long shared单任务中位+1.86%/+1.38%，四任务约持平，见[完整验收与全部配对](v1-directory-batch-resolution-2026-10-01.md)。未推送、未部署。
-- [ ] 上轮单任务回退与偶发慢样本尚未解决；下一步取同次慢运行的写入/排队分段，再决定原子写路径优化。此次两个版本都是资源锁，不作历史global性能对照。
+- [x] 此处预定的同次慢运行写入/等待分析与blocking分段诊断已完成，见[写入定位](checkpoint-write-latency-2026-10-01.md)及[诊断报告](checkpoint-blocking-diagnostics-2026-10-01.md)；后续窄优化见[收尾记录](checkpoint-optimization-closeout-2026-10-01.md)。本节两个版本都是资源锁，历史数值不作global性能对照，也不代表所有慢样本已解决。
 
 ## v1/hybrid 单任务慢样本复核（2026-10-01）
 
 - [x] 固定76次（12预热、64正式）共8.5GiB内容校验、原始日志/来源/配对独立审计通过；运行器23项与新增分析器7项测试通过。生产Rust/fixture未改，不重复Rust/Clippy。
 - [x] 回退复现：64MiB单任务v1/hybrid吞吐中位−4.75%/−4.15%，256MiB仍−3.98%/−1.31%，新最差−24.51%。原先独立四任务并行收益与本项单任务成本应同时保留，见[完整复核](v1-single-task-review-2026-10-01.md)。
 - [x] 诊断确认目录解析约0.48–0.50ms/组固定成本；最差off样本检查点API等待增加1.18秒，但没有同次细分，具体根因未确认。未推送、未部署。
-- 后续先实验减少每次解析的异步调度次数，保持身份重查、资源锁、取消和ACK；大慢样本另需同次运行细分，不直接缓存目录身份。
+- [x] 后续减少解析异步调度的实验已由[目录身份批量解析](v1-directory-batch-resolution-2026-10-01.md)完成，保持逐次身份检查、取消和ACK；同次慢运行细分见[写入定位](checkpoint-write-latency-2026-10-01.md)。不缓存未经重验的目录身份，不据此替旧off慢样本断言具体根因。
 
 ## v1/hybrid checkpoint 资源集合锁（2026-09-30）
 
 - [x] 子agent实现并审计，主agent统一验收：completed按完整目录资源集合加锁，exact/Remove保留全局独占，取消与双文件可靠ACK边界保持；覆盖共享sidecar、嵌套metadata及路径别名。
 - [x] 完整Rust1812 passed / 9 ignored、存储并行114项、最终定向10项、Python23项、严格Clippy及44次烟雾通过，fmt仅既有两处。
 - [x] 固定104次（24预热、80正式）共15.5GiB校验及独立原始日志/指纹/统计审计通过。独立四任务v1/hybrid吞吐中位+29.60%/+26.52%，八对均改善；shared四任务约+1.79%/+1.53%。单任务无一致收益，保留最差−14.85%配对，见[报告与证据](v1-hybrid-checkpoint-lock-isolation-2026-09-30.md)。未推送、未部署。
-- 后续先定位并发原子写/调度成本与单任务慢样本；不由本机loopback外推公网，不直接缓存目录身份或放松持久化。本项已替代以下历史记录中“v1/hybrid暂留全局锁”的状态。
+- 后续同次写入/等待定位与blocking诊断已完成，见[写入定位](checkpoint-write-latency-2026-10-01.md)及[诊断报告](checkpoint-blocking-diagnostics-2026-10-01.md)；不由本机loopback外推公网，不直接缓存目录身份或放松持久化。本项已替代以下历史记录中“v1/hybrid暂留全局锁”的状态。
 
 ## 纯 v2 单任务慢样本复核（2026-09-30）
 
 - [x] 子 agent 实现显式双源码/二进制的平衡配对工具；保留失败与慢样本，主 agent 统一运行，子 agent 独立重解析验收。
 - [x] 256 MiB 单任务低日志主组、64 MiB/任务四任务对照及独立 on 诊断，共 46 次（10 预热、36 正式）、11.5 GiB 校验通过；22 Python tests、1 容量试跑和 8 真实烟雾通过。生产 Rust 与 fixture 未修改，本轮不重跑 Rust/Clippy。
 - [x] 单任务中位变化 +1.14% / −1.83%，最差配对 −5.80%；四任务约 +21% / +21%。未复现旧约 −28% 下降，不能宣称消除。目录解析约 1.3% 仅为粗略时间上界，本轮不引入身份缓存，见[报告与证据](v2-single-task-latency-analysis-2026-09-30.md)。未推送、未部署。
-- 后续以复现为前提，先利用现有事件分段确认慢阶段，再评估是否拆分 Tokio 排队与 syscall；不提前修改同步/ACK 语义或扩大 v1/hybrid 锁改动。
+- 本节当时提出的阶段细分已由后续[blocking诊断](checkpoint-blocking-diagnostics-2026-10-01.md)及[收尾对照](checkpoint-optimization-closeout-2026-10-01.md)承接；这些结果不替历史v2慢样本确认具体根因。v1/hybrid资源锁迁移见后续独立验收，同步/ACK语义保持。
 
 ## 纯 v2 checkpoint 资源锁隔离（2026-09-30）
 
 - [x] 子 agent 实现、主 agent 验收：按实际目录身份与文件名隔离独立 resume，exact/completed 同锁，保留全局 fallback 和 Stop/Remove 排空；修复0300权限兼容与测试并行边界。
 - [x] 最终 Rust 1801 passed / 9 ignored、v2 并行 130、Python 13、严格全目标 Clippy 与 9 烟雾组合通过；fmt 仅既有两处。
 - [x] 三轮 112 次运行、8.75 GiB 内容校验，全部样本及首次失败/修复证据保留。最终平衡组四任务吞吐中位数约 +21% / +17%；单任务无稳定收益且仍有慢样本，见[完整验收](v2-checkpoint-lock-isolation-2026-09-30.md)。未推送、未部署。
-- [x] 后续较长、关闭细分日志的配对与独立阶段诊断已完成，见上方复核；未确认慢样本根因，目录缓存收益证据不足，v1/hybrid 暂留全局锁。
+- [x] 后续较长、关闭细分日志的配对与独立阶段诊断已完成，见上方复核；未确认慢样本根因，目录缓存收益证据不足。本节当时的“v1/hybrid暂留全局锁”状态已由[资源集合锁](v1-hybrid-checkpoint-lock-isolation-2026-09-30.md)替代。
 
 ## Checkpoint 成本定位（2026-09-30）
 
 - [x] 拆分容量/writer/全局锁等待、读取/合并/codec和原子写子阶段，保持合批、取消与ACK；新增合批守恒、真实失败及v2落盘测试。
 - [x] 增加共享目录基线及on/off控制：24烟雾、48主矩阵、4关闭计时对照通过，主矩阵与关闭对照合计4.25GiB独立内容校验；完整Rust复跑1792 passed / 9 ignored、运行器11测试、严格Clippy通过，首次DHT断言失败和复跑边界见[报告](checkpoint-cost-analysis-2026-09-30.md)。
-- [x] 纯 v2 资源锁隔离已完成，见上方最新记录；同资源 exact/completed 与生命周期保护保持，v1/hybrid 暂留全局锁。
+- [x] 纯 v2 资源锁隔离已完成，同资源 exact/completed 与生命周期保护保持；本节当时的“v1/hybrid暂留全局锁”状态已由[资源集合锁](v1-hybrid-checkpoint-lock-isolation-2026-09-30.md)替代。
 
 
 ## 下载性能基线（2026-09-30）
@@ -82,11 +84,11 @@
 
 - [x] 第三个独立切片：在源码目录的 `codex/extract-transfer-rate` 提取 Tracker 脱敏策略，registry 不再依赖 Manager，旧公开路径和脱敏算法保持；前后各 10 项定向测试、严格全目标 Clippy 及定向格式/diff 通过。第三步已提交为 `8698e08`，未部署，见 [实施与验证](tracker-redaction-extraction-2026-09-29.md)。
 
-- [x] 第四个独立切片：提取上传登记应用用例，HTTP 与用例分离，保留同一任务锁、来源替换/条件回滚及错误契约；迁移前 15、后 16 项定向测试、前后各 2 项进程重启测试和严格 Clippy 通过。旧 dca0 worktree 已删除，使用源码目录 target；本步未提交、未部署，见 [实施与验证](upload-registration-extraction-2026-09-29.md)。
+- [x] 第四个独立切片：提取上传登记应用用例，HTTP 与用例分离，保留同一任务锁、来源替换/条件回滚及错误契约；迁移前 15、后 16 项定向测试、前后各 2 项进程重启测试和严格 Clippy 通过。旧 dca0 worktree 已删除，使用源码目录 target；本步未提交、未部署，见 [实施与验证](upload-registration-extraction-2026-09-29.md)。（历史切片状态；本步已随九阶段架构迁移收录，见[集中结果](architecture-optimization-progress-2026-09-29.md)，这里的“未提交”仅指本节当时。）
 
-- [x] 第五个独立切片：终态 pending magnet 手动 peer 保存移出全局任务锁，使用每任务完成通知协调取消、重启/删除、停机与 metadata 交接代际；活跃解析/重试路径尚未迁移。97 项任务/存储、16 项上传、6 项串行进程回归与严格 Clippy 通过；首次并行进程超时及复跑边界见 [验证](terminal-pending-peer-control-2026-09-29.md)。本步与第四步均未提交、未部署。
+- [x] 第五个独立切片：终态 pending magnet 手动 peer 保存移出全局任务锁，使用每任务完成通知协调取消、重启/删除、停机与 metadata 交接代际；活跃解析/重试路径尚未迁移。97 项任务/存储、16 项上传、6 项串行进程回归与严格 Clippy 通过；首次并行进程超时及复跑边界见 [验证](terminal-pending-peer-control-2026-09-29.md)。本步与第四步均未提交、未部署。（历史切片状态；活跃解析/重试及每任务控制的后续迁移已完成，第四、第五步已随[集中结果](architecture-optimization-progress-2026-09-29.md)收录。）
 
-- [x] 第六个独立切片：活跃解析/等待重试的 pending magnet 手动 peer 保存接入锁外 worker，重试、暂停和交接先等待同任务保存，重新核验取消与代际。104 项任务/存储、6 项串行服务进程、16 项上传/来源管理测试及严格全目标 Clippy 通过；重试状态和暂停状态本身的锁内 I/O 仍待迁移，见 [实施与验证](active-pending-peer-control-2026-09-29.md)。本步及第四、第五步尚未提交、未部署。
+- [x] 第六个独立切片：活跃解析/等待重试的 pending magnet 手动 peer 保存接入锁外 worker，重试、暂停和交接先等待同任务保存，重新核验取消与代际。104 项任务/存储、6 项串行服务进程、16 项上传/来源管理测试及严格全目标 Clippy 通过；重试状态和暂停状态本身的锁内 I/O 仍待迁移，见 [实施与验证](active-pending-peer-control-2026-09-29.md)。本步及第四、第五步尚未提交、未部署。（历史切片状态；重试/暂停等慢I/O后续已移出全局tasks锁，第四至六步已随[集中结果](architecture-optimization-progress-2026-09-29.md)收录。）
 
 ## Peer 库存同步（2026-09-28）
 

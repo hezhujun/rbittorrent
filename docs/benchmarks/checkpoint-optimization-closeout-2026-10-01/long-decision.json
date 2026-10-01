@@ -1,0 +1,126 @@
+{
+  "label": "final-long",
+  "samples": 30,
+  "warmup_samples": 6,
+  "verified_bytes": 8053063680,
+  "cases": [
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "hybrid",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 3,
+      "regressed_pairs": 1,
+      "before_throughput_median": 13.711731335940069,
+      "after_throughput_median": 14.237999945820494,
+      "ratio_of_throughput_medians": 1.0383809015059253,
+      "paired_ratio_median": 1.0383837803191411,
+      "paired_ratio_min": 0.9809305618713419,
+      "paired_ratio_max": 1.0742017206571568
+    },
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "v1",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 2,
+      "regressed_pairs": 2,
+      "before_throughput_median": 13.882575665761458,
+      "after_throughput_median": 13.965815639465035,
+      "ratio_of_throughput_medians": 1.0059960036024778,
+      "paired_ratio_median": 1.0044502071942096,
+      "paired_ratio_min": 0.9092210958932219,
+      "paired_ratio_max": 1.028026095785682
+    },
+    {
+      "case": {
+        "checkpoint_timing": "off",
+        "kind": "v2",
+        "mib_per_task": 256,
+        "piece_kib": 256,
+        "storage_layout": "shared",
+        "tasks": 1
+      },
+      "pairs": 4,
+      "orders": [
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ],
+        [
+          "before",
+          "after"
+        ],
+        [
+          "after",
+          "before"
+        ]
+      ],
+      "before_first_pairs": 2,
+      "after_first_pairs": 2,
+      "improved_pairs": 3,
+      "regressed_pairs": 1,
+      "before_throughput_median": 21.158286372378804,
+      "after_throughput_median": 21.510052329945786,
+      "ratio_of_throughput_medians": 1.0166254464740678,
+      "paired_ratio_median": 1.0167974016281238,
+      "paired_ratio_min": 0.9846586184324179,
+      "paired_ratio_max": 1.0410787404918058
+    }
+  ],
+  "acceptance_passed": true
+}

@@ -1,0 +1,196 @@
+{
+  "builds": {
+    "before": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-before-source",
+        "binary": "/private/tmp/rb-final-before-binary",
+        "git_head": "69ce79b91fdf63c22e03aeaba76737a2622f68e4",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "binary_sha256": "4e1b499b278b01cf7b23aa482f26046fd865f8a766cf36f2a843b6373824e152",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+      },
+      "features": [],
+      "rustflags": null,
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/home/user/rbittorrent/docs/benchmarks/checkpoint-blocking-diagnostics-2026-10-01/checks/normal-build.log",
+      "build_log_sha256": "f76503aa498bac94800ab10077a894f7c5e041bb6c4efbeca9f553a65d724108",
+      "source_binding_path": "/tmp/rb-final-before-build-binding.json",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--example",
+        "download_baseline"
+      ]
+    },
+    "global": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-global-source",
+        "binary": "/private/tmp/rb-final-global-binary",
+        "git_head": "9e3d4a3ff781748752dc8d9cd0fcaf854683e7ab",
+        "production_dirty": true,
+        "production_diff_sha256": "8b399e886ec3e0daa0854ae04dff3052b79c52673e70118106ef631a3b41c7c4",
+        "binary_sha256": "23f86c0885d8a6b87af91259ec9e5875b59cab818fe298827e8ed087b4821e22",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "b2a1480f759391700a9077ad67b18642a3a1a473891f4b5aee387a8e017c87dd"
+      },
+      "features": [],
+      "rustflags": null,
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/tmp/rb-final-global-build.log",
+      "build_log_sha256": "29c10f38bdfa622083ebd38d81bd5d964c7b90225366bc65dac570bf193d77ab",
+      "source_binding_path": "/tmp/rb-final-global-transplants.json",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--manifest-path",
+        "/tmp/rb-final-global-source/Cargo.toml",
+        "--example",
+        "download_baseline"
+      ]
+    },
+    "ab": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-ab-source",
+        "binary": "/private/tmp/rb-final-ab-binary",
+        "git_head": "49f540ddfcb4ff4ae2517ac4b128521a25389337",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "binary_sha256": "932d85b80f48bc4519c07891611f1847d1db6e85280d6a1cfebbd8d450305b58",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "53cb5cc1a1f6a6022b0dca4ef27af64d32ae20e15c33956e9970b1be8616264d"
+      },
+      "build_source_root": "/home/user/rbittorrent",
+      "build_source_head": "49f540ddfcb4ff4ae2517ac4b128521a25389337",
+      "measurement_source_matches_committed_build_tree": true,
+      "features": [],
+      "rustflags": null,
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/tmp/rb-final-ab-build.log",
+      "build_log_sha256": "90b82049b72546e3027a83acf095d8c5ba63d0d322a455859a43322dbd9c663e",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--example",
+        "download_baseline"
+      ]
+    },
+    "c": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-c-source",
+        "binary": "/private/tmp/rb-final-c-binary",
+        "git_head": "49f540ddfcb4ff4ae2517ac4b128521a25389337",
+        "production_dirty": true,
+        "production_diff_sha256": "06fd5c9d6f9ef149400d2058529e75ebcb18d6eb3048fe810a26648d3e08653b",
+        "binary_sha256": "97e15a1931fca8b6e6c2828aa4ac1da8d66022bcf372d221d17a1a06c812181a",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "53cb5cc1a1f6a6022b0dca4ef27af64d32ae20e15c33956e9970b1be8616264d"
+      },
+      "build_source_root": "/home/user/rbittorrent",
+      "build_source_head": "49f540ddfcb4ff4ae2517ac4b128521a25389337",
+      "measurement_source_matches_build_patch": true,
+      "features": [],
+      "rustflags": null,
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/tmp/rb-final-c-build.log",
+      "build_log_sha256": "32c31332e42e15f10061eba4fe41db3a62abcfc0471a7cf6380f722c21e3979f",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--example",
+        "download_baseline"
+      ]
+    },
+    "final": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-final-source",
+        "binary": "/private/tmp/rb-final-default-binary",
+        "git_head": "e5c1b8110f9c393353c97f9c0bfc5f1bc01220be",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "binary_sha256": "932d85b80f48bc4519c07891611f1847d1db6e85280d6a1cfebbd8d450305b58",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "53cb5cc1a1f6a6022b0dca4ef27af64d32ae20e15c33956e9970b1be8616264d"
+      },
+      "build_source_root": "/home/user/rbittorrent",
+      "build_source_head": "e5c1b8110f9c393353c97f9c0bfc5f1bc01220be",
+      "measurement_source_matches_committed_build_tree": true,
+      "features": [],
+      "rustflags": null,
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/tmp/rb-final-default-build.log",
+      "build_log_sha256": "8c52ad3d15ec3e55476f2d1d1172fc54c86389f368f50e6ae987743874216ca1",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--example",
+        "download_baseline"
+      ]
+    },
+    "diagnostic": {
+      "fingerprint": {
+        "source_root": "/private/tmp/rb-final-final-source",
+        "binary": "/private/tmp/rb-final-diagnostic-binary",
+        "git_head": "e5c1b8110f9c393353c97f9c0bfc5f1bc01220be",
+        "production_dirty": false,
+        "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "binary_sha256": "4aebcb4f49d9db42e1b2a8e1815d9a5899e0aee15f0871af8cce1afe6a65730b",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "53cb5cc1a1f6a6022b0dca4ef27af64d32ae20e15c33956e9970b1be8616264d"
+      },
+      "build_source_root": "/home/user/rbittorrent",
+      "build_source_head": "e5c1b8110f9c393353c97f9c0bfc5f1bc01220be",
+      "measurement_source_matches_committed_build_tree": true,
+      "features": [
+        "checkpoint-blocking-diagnostics"
+      ],
+      "rustflags": "--cfg tokio_unstable",
+      "cargo_incremental": "0",
+      "profile": "release",
+      "build_log_path": "/tmp/rb-final-diagnostic-build.log",
+      "build_log_sha256": "4f2a6208573de79433a488bce60892db69c0b4d856b9d9fe97be2e4a36ba0e4c",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--example",
+        "download_baseline"
+      ]
+    }
+  },
+  "rustc_verbose": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)\nbinary: rustc\ncommit-hash: d3cd04068e406dd961c2fd666c049c3e38930e0a\ncommit-date: 2026-05-16\nhost: aarch64-apple-darwin\nrelease: 1.97.0-nightly\nLLVM version: 22.1.4\n",
+  "ambient_environment_verified_after_ab_build": {
+    "RUSTFLAGS": null,
+    "CARGO_ENCODED_RUSTFLAGS": null,
+    "CARGO_PROFILE_RELEASE_OPT_LEVEL": null,
+    "CARGO_BUILD_TARGET": null,
+    "CARGO_TARGET_DIR": null,
+    "TOKIO_WORKER_THREADS": null
+  },
+  "final_source_head": "e5c1b8110f9c393353c97f9c0bfc5f1bc01220be"
+}
