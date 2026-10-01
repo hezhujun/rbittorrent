@@ -1,0 +1,494 @@
+{
+  "status": "passed",
+  "issues": [],
+  "inputs": {
+    "/tmp/rb-framework-followup/validated-source-files.json": {
+      "sha256": "2f76a5d4d45a7ac6b81a9f3c65339349b9accd90360268b08324ffc241c503a4",
+      "bytes": 2577
+    },
+    "/tmp/rb-framework-followup/full-suite-source-files.json": {
+      "sha256": "d48c0b9298dbd93679d3143765bcfba401130cbdb80ca9333bf6c2eff6312f97",
+      "bytes": 2408
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/app.rs": {
+      "sha256": "1788ce126883efc9720fe9cd9e1e9843106846860f6e36c79b39f2ce9c3e12ce",
+      "bytes": 69444
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/application/mod.rs": {
+      "sha256": "6c99ba3661aebb9db938e72ee68019826fe9ab1a345bf0f9f783290c07b4a065",
+      "bytes": 95
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/application/remove.rs": {
+      "sha256": "94a1d5bff283a3d86c14c2088279cb894391c0fd621c92b07479fe6ae16561d4",
+      "bytes": 4220
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/application/settings.rs": {
+      "sha256": "8371700bec6af96b56623c5dcab6dba7a698d4b4afec20c85b8485d07f8f8d0f",
+      "bytes": 10391
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/application/settings_tests.rs": {
+      "sha256": "4be716ef9ada89a060f45ae6e5dd0d4781ca63461b0ca26f3db6dde4ae31c296",
+      "bytes": 19574
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/application/upload.rs": {
+      "sha256": "f2d9d5bd0a2d49b8d5983fec4ffd0bcc29c290df9e1fe7abf8225d90ec2e4aaf",
+      "bytes": 4271
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/auth.rs": {
+      "sha256": "8b0bab2b720d47315f3a7803891b4524dccb052ab0a0a0e1a8dc72bb9af864ec",
+      "bytes": 13986
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/contract_tests.rs": {
+      "sha256": "a9130c782d7b88c491557f7721dc7c4094af7aa4e279a95fe8fce50f7ecdcdeb",
+      "bytes": 13636
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/discovery.rs": {
+      "sha256": "cf7229aa4ebc5f44920e89da8fe01467061844cf2c9e74bc022ef1f9e42a5b9f",
+      "bytes": 37315
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/main.rs": {
+      "sha256": "a1abfac43fdf52dd557314c2f2c9a1f591e68a68a70fc221192937be7ad4d8c7",
+      "bytes": 10996
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/recovery_tests.rs": {
+      "sha256": "1de36e62fe60a0be096a85ac4b3c3e6e13a496785ce254a75cf451b203c60eb4",
+      "bytes": 12404
+    },
+    "/home/user/rbittorrent/src/bin/rbittorrent-service/state.rs": {
+      "sha256": "7592b09ddfea6d2cb0392d509a2e2c9abec912819ad826c39b47d45b80653ec3",
+      "bytes": 24531
+    },
+    "/home/user/rbittorrent/src/task_manager.rs": {
+      "sha256": "8a32bbc68bcdf1686ef337da574fcb753a9142e381110f2ffcc473648d9a9f74",
+      "bytes": 327203
+    },
+    "/home/user/rbittorrent/src/torrent_runner.rs": {
+      "sha256": "2d14b9a0ebacb46b5398c56b9b0ba65344e587d5bc9f3d64440563168d8a264b",
+      "bytes": 278142
+    },
+    "/home/user/rbittorrent/src/torrent_runner/v2_runtime.rs": {
+      "sha256": "21b755e20deb27936e5cd390aee6fb3f7574ff6ee2be9910898e88dbe9df7280",
+      "bytes": 65583
+    },
+    "/home/user/rbittorrent/tests/resources/api-contracts-v1.json": {
+      "sha256": "cabc1bfd1076eed14d8344db0220084043f1e715ae0132f21f4fc90807d99fc2",
+      "bytes": 451932
+    },
+    "/home/user/rbittorrent/tools/check-api-contracts.md": {
+      "sha256": "cc8af92c6c18f8f952bedb1f48742c0b63489c6e4a4335594a80793c5e07643c",
+      "bytes": 3766
+    },
+    "/home/user/rbittorrent/tools/check-api-contracts.py": {
+      "sha256": "9047d7b3106c2e60a2d84b624ea75b376ce33f0e72bdb303956863e33a7097c9",
+      "bytes": 2717
+    },
+    "/home/user/rbittorrent/tools/test_check_api_contracts.py": {
+      "sha256": "23f13f96c25ba3444190e70665804a8f335d3aa2e2323b41a2eac5b15fb1d191",
+      "bytes": 2623
+    },
+    "/home/user/rbittorrent/web/app/lib/contracts/shared-fixture.test.ts": {
+      "sha256": "f09f5da289afea404fa1108a95caea45de7e6766b89eaa9f062bed7088e64b0e",
+      "bytes": 10823
+    },
+    "/tmp/rb-framework-followup/rust-full.log": {
+      "sha256": "5c2246b28bba6a560c468aed9684039b2dee598a569fc49b8ff9cc0ddfe8659b",
+      "bytes": 267447
+    },
+    "/tmp/rb-framework-followup/service-final.log": {
+      "sha256": "57ce3df74f0bad0a1184e04623d948d49c0fad057c277cd231029504d3d1488d",
+      "bytes": 9959
+    },
+    "/tmp/rb-framework-followup/settings-final-green.log": {
+      "sha256": "ad9a4f74079a6f323e447859d5af8043cecfa10169d50dbd692655bb1a0e7ada",
+      "bytes": 2045
+    },
+    "/tmp/rb-framework-followup/contracts-check.log": {
+      "sha256": "248a4765d6f17057ddc2627b875adfb903c7ab9119ae8e57de58b6b4dee6b14b",
+      "bytes": 750
+    },
+    "/tmp/rb-framework-followup/diagnostics-tests.log": {
+      "sha256": "0cfeb8c78226f27932d3f4599651b59bd978045f013a991c7afa6c4daaf3e35e",
+      "bytes": 1254
+    },
+    "/tmp/rb-framework-followup/web-test.log": {
+      "sha256": "e469b31885c0c00bcc47e8121828f657e70402d3abb17fd7c0dc8181b1ebe2cf",
+      "bytes": 487
+    },
+    "/tmp/rb-framework-followup/web-production.log": {
+      "sha256": "6f464db226148f56dd63b395038c46d061813fe2842c88ea6203e86b7544487d",
+      "bytes": 297
+    },
+    "/tmp/rb-framework-followup/final-checks.json": {
+      "sha256": "2799d9b24aee01786f898690379ab2a94adbaafb5e5ca951314fcce3cf166627",
+      "bytes": 2737
+    },
+    "/tmp/rb-framework-followup/clippy-default-final.log": {
+      "sha256": "54036ef74885cf2546eb0ad01d4bec4349ff7aaee46fca6a4efefc02317250ba",
+      "bytes": 153
+    },
+    "/tmp/rb-framework-followup/clippy-diagnostics.log": {
+      "sha256": "f94c38bda5fa359b48c02c987286ef7d6e28fac5b23b4808d81035360643ead7",
+      "bytes": 144
+    },
+    "/tmp/rb-framework-followup/release-build.log": {
+      "sha256": "31a023751eb24e9a2a70a31b1a6fb64776c71e7c1dc456741bc095964af655d2",
+      "bytes": 144
+    },
+    "/tmp/rb-framework-followup/loopback-smoke.log": {
+      "sha256": "d4e3133f7c552443c0790f0aeb5636b593e79b2445c6eea4641c16e4df94a46e",
+      "bytes": 740
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/metadata.json": {
+      "sha256": "0caa0cd66a83aacbcf1044a6e0e9f51e54934260cecdea43190981a19e145d36",
+      "bytes": 1880
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/results.jsonl": {
+      "sha256": "2ed2ba970b58e9a0272db2271e956494bf62d2f8411512a24a416cf00472edf0",
+      "bytes": 37004
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/summary.json": {
+      "sha256": "26f2a7b70e099f5e6ad51d9c21035bd0025c7058dca5855002e035cb37191bbc",
+      "bytes": 71549
+    },
+    "/home/user/rbittorrent/target/release/examples/download_baseline": {
+      "sha256": "a0084b76f7ca4fde4fbb2dd174245e95e0591bc4c328b811d84c53450c0e51ed",
+      "bytes": 29050128
+    },
+    "/home/user/rbittorrent/tools/download-baseline/run.py": {
+      "sha256": "53cb5cc1a1f6a6022b0dca4ef27af64d32ae20e15c33956e9970b1be8616264d",
+      "bytes": 20886
+    },
+    "/home/user/rbittorrent/examples/download_baseline/checkpoint_trace.rs": {
+      "sha256": "b144eb085bdb24c086af42b8b34209bc93f95b31bbe0299950d2a8d76d00747a",
+      "bytes": 30525
+    },
+    "/home/user/rbittorrent/examples/download_baseline/fixture.rs": {
+      "sha256": "45345b264caf1c92321eb929b516d5790c66529c01a659a529f33b0e813f733b",
+      "bytes": 3355
+    },
+    "/home/user/rbittorrent/examples/download_baseline/seed.rs": {
+      "sha256": "d0c7832bd3ab8b653880e2c784d032520084e7d24aa4fc9a6764734499a39b4c",
+      "bytes": 7580
+    },
+    "/home/user/rbittorrent/examples/download_baseline.rs": {
+      "sha256": "1c4b747de0e00a3718acafc4777397e35f096c757ceb34714b7b582af09259e8",
+      "bytes": 21534
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/production.diff": {
+      "sha256": "1ef3a1e03a21e06034aa73f3248853f6f694848177c74fef7a41ede2049e26ba",
+      "bytes": 224362
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/000-v1-isolated-t1-p256/stdout.jsonl": {
+      "sha256": "7b76a11761af0e3cfc126a9d49f829881d8063e924b017454459116767bf2c5a",
+      "bytes": 661
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/000-v1-isolated-t1-p256/stderr.log": {
+      "sha256": "47eff5aa3dd77eb7a07aa6960a8831d001f76fc4f560d26210ca910d58e46bd5",
+      "bytes": 13924
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/001-v1-isolated-t4-p256/stdout.jsonl": {
+      "sha256": "d6cfa876d821930312a2d7386081ca9cb6a98c41a5915b3dcb760642a5218f22",
+      "bytes": 1297
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/001-v1-isolated-t4-p256/stderr.log": {
+      "sha256": "1c5d671a3cf5b00161aa81b5de76dd9b25d38ffac6ff1d07ebdf5163ad53abbf",
+      "bytes": 55895
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/002-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "6be6a50bcb552aeee4769905fbf1087f9b67cb86caf75f0a4d1b4910878efb81",
+      "bytes": 667
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/002-v1-shared-t1-p256/stderr.log": {
+      "sha256": "989085313b141b909f72fd0fdb9a8f4bfe17c6099e23b6d7ea12c5d83a2a54c6",
+      "bytes": 13946
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/003-v1-shared-t4-p256/stdout.jsonl": {
+      "sha256": "c7a8322e57b10a7b7307bedb9a77419816fcc0a93553822ad85e8d2869b6dd3a",
+      "bytes": 1293
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/003-v1-shared-t4-p256/stderr.log": {
+      "sha256": "418d34c8038fea20195749d216fd2ff93ddcd42cb5c862aa4a6aa470482d9346",
+      "bytes": 55974
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/004-hybrid-isolated-t1-p256/stdout.jsonl": {
+      "sha256": "2117e65a8238ba9207d62faeb5e2242493d8aaf6a3d27a42b5db3c249ad53d6d",
+      "bytes": 730
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/004-hybrid-isolated-t1-p256/stderr.log": {
+      "sha256": "26d9cbd8b37e1c82bb77d27ca57618bd035b8c15dd21277b3e1755387de95979",
+      "bytes": 17173
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/005-hybrid-isolated-t4-p256/stdout.jsonl": {
+      "sha256": "236e6eb6913f7f4121e59cec6975fa25757b42740f7607711428096dd1318c03",
+      "bytes": 1572
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/005-hybrid-isolated-t4-p256/stderr.log": {
+      "sha256": "4ead1b583c2b3ef04ad8e0a4a287041910b48ce72083c1e96d8e1ad43c45dd5a",
+      "bytes": 68890
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/006-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "dd74265e63c52acc0ce42d82a128be021d7deb03ae33df9c453b4989e56ade46",
+      "bytes": 733
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/006-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "495f257525cc41f8c3ffe92680a2d14a197ed6238b7f9bfd72448ed7c91951c8",
+      "bytes": 17173
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/007-hybrid-shared-t4-p256/stdout.jsonl": {
+      "sha256": "e85ffff5ef79c0331543d970acd06ee845f969cd1ff604e8152028bc458572db",
+      "bytes": 1554
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/007-hybrid-shared-t4-p256/stderr.log": {
+      "sha256": "7da31328e2d8ad144f41722aac90e6ffa66780e437d1c9ab5d68a6b1446ba3e4",
+      "bytes": 68967
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/008-v2-isolated-t1-p256/stdout.jsonl": {
+      "sha256": "63c8f00601a36de99dba7a22c6f276aa7153e188970a9cf818a1e1590d4ac81e",
+      "bytes": 683
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/008-v2-isolated-t1-p256/stderr.log": {
+      "sha256": "eaf0d0716ea4d1785ca6802fb53da9940cf3806617f89fd937459e92f3d94ae3",
+      "bytes": 14395
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/009-v2-isolated-t4-p256/stdout.jsonl": {
+      "sha256": "9226ec778936b6a745290ecbf6d0c65aff43a364075b9b554a4d2af328f77c33",
+      "bytes": 1389
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/009-v2-isolated-t4-p256/stderr.log": {
+      "sha256": "d24d923d54f926102519fb4172be44a12e395dfe452bde41a54ed93330cc03ab",
+      "bytes": 57750
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/010-v2-shared-t1-p256/stdout.jsonl": {
+      "sha256": "9f759a22e7a2ff1b75701257ce42f223ca042e609f4910b457cc38aede857283",
+      "bytes": 695
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/010-v2-shared-t1-p256/stderr.log": {
+      "sha256": "06f43f0533de114ea48ebae5552c0b7097cb20d3339626b0da758d594922c09b",
+      "bytes": 14393
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/011-v2-shared-t4-p256/stdout.jsonl": {
+      "sha256": "36da902f4e1c470053b4a61c19449219ef1b69eda96662abdea4a9f76ef06ec2",
+      "bytes": 1392
+    },
+    "/tmp/rb-framework-followup/loopback-smoke/011-v2-shared-t4-p256/stderr.log": {
+      "sha256": "b2badf7b617d5e5c527ff3c201b38beee7c0feebbedbd606ca24c1ab0b21d688",
+      "bytes": 57733
+    }
+  },
+  "checks": {
+    "source_binding": {
+      "matched_files": 20,
+      "tested_base_commit": "b198e4a4c660303a8a8b477c993a00ec65162935",
+      "audit_current_head": "4b9c64e8dd940c782b3cd9a5dd5fec8f6c7d725e",
+      "branch": "codex/extract-transfer-rate",
+      "post_full_changes": [
+        "src/bin/rbittorrent-service/app.rs",
+        "src/bin/rbittorrent-service/auth.rs",
+        "src/bin/rbittorrent-service/discovery.rs"
+      ],
+      "helper_relocation_reconstructed_original_hashes": true
+    },
+    "full_rust": {
+      "blocks": 32,
+      "passed": 1845,
+      "failed": 0,
+      "ignored": 10,
+      "ignored_cases": [
+        [
+          "nat::tests::real_gateway_nat_pmp_maps_tcp_udp_and_deletes_both",
+          ", requires a NAT-PMP gateway on the local network"
+        ],
+        [
+          "nat::tests::real_gateway_pcp_maps_tcp_udp_and_deletes_both",
+          ", requires a PCP gateway on the local network"
+        ],
+        [
+          "nat::tests::real_router_discovers_maps_tcp_udp_and_deletes_both",
+          ", requires a UPnP IGD router on the local network"
+        ],
+        [
+          "peer::session::tests::live_peer_full_advertisement_downloads_verified_piece",
+          ", requires an explicitly authorized live peer and piece fixture environment"
+        ],
+        [
+          "contract_tests::api_contract_export_candidate",
+          ", explicit fixture export tool; normal checks never rewrite expected responses"
+        ],
+        [
+          "downloads_complete_torrent_from_real_peer_over_utp",
+          ", requires BEP29_REAL_TORRENT and BEP29_REAL_OUTPUT; optional BEP29_REAL_PEER"
+        ],
+        [
+          "webtorrent_seeds_complete_file_to_rbittorrent_over_utp",
+          ", requires local Node WebTorrent with utp-native"
+        ],
+        [
+          "downloads_and_verifies_a_public_v2_or_hybrid_magnet",
+          ", requires BEP52_REAL_MAGNET, BEP52_REAL_FILE and BEP52_REAL_SHA256; BEP52_REAL_NO_DHT is optional"
+        ],
+        [
+          "default_public_bootstrap_returns_verified_nodes",
+          ", contacts public Mainline DHT bootstrap services"
+        ],
+        [
+          "mse_interoperates_with_webtorrent_bittorrent_protocol",
+          ", requires the local WebTorrent bittorrent-protocol dependency"
+        ]
+      ]
+    },
+    "final_service": {
+      "blocks": 1,
+      "passed": 116,
+      "failed": 0,
+      "ignored": 1,
+      "ignored_cases": [
+        [
+          "contract_tests::api_contract_export_candidate",
+          ", explicit fixture export tool; normal checks never rewrite expected responses"
+        ]
+      ]
+    },
+    "settings": {
+      "blocks": 1,
+      "passed": 18,
+      "failed": 0,
+      "ignored": 0,
+      "ignored_cases": []
+    },
+    "rust_contracts": {
+      "blocks": 1,
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "ignored_cases": []
+    },
+    "diagnostics": {
+      "blocks": 1,
+      "passed": 8,
+      "failed": 0,
+      "ignored": 0,
+      "ignored_cases": []
+    },
+    "contracts-check.log": {
+      "passed": 109
+    },
+    "web-test.log": {
+      "passed": 277
+    },
+    "web_production": {
+      "passed": 1,
+      "failed": 0
+    },
+    "clippy": {
+      "default_strict_all_targets": true,
+      "diagnostic_strict_all_targets": true,
+      "initial_default_failed_then_helper_relocation_and_recheck": true
+    },
+    "loopback_smoke": {
+      "runs": 12,
+      "tasks": 30,
+      "verified_bytes": 62914560,
+      "failed_sessions": 0,
+      "input_binding_verified": true,
+      "sample_checks": [
+        {
+          "artifact_directory": "000-v1-isolated-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 16
+        },
+        {
+          "artifact_directory": "001-v1-isolated-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 64
+        },
+        {
+          "artifact_directory": "002-v1-shared-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 16
+        },
+        {
+          "artifact_directory": "003-v1-shared-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 64
+        },
+        {
+          "artifact_directory": "004-hybrid-isolated-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 16
+        },
+        {
+          "artifact_directory": "005-hybrid-isolated-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 64
+        },
+        {
+          "artifact_directory": "006-hybrid-shared-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 16
+        },
+        {
+          "artifact_directory": "007-hybrid-shared-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 64
+        },
+        {
+          "artifact_directory": "008-v2-isolated-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 8
+        },
+        {
+          "artifact_directory": "009-v2-isolated-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 32
+        },
+        {
+          "artifact_directory": "010-v2-shared-t1-p256",
+          "tasks": 1,
+          "verified_bytes": 2097152,
+          "sessions": 1,
+          "checkpoint_callers": 8,
+          "state_writes": 8
+        },
+        {
+          "artifact_directory": "011-v2-shared-t4-p256",
+          "tasks": 4,
+          "verified_bytes": 8388608,
+          "sessions": 4,
+          "checkpoint_callers": 32,
+          "state_writes": 32
+        }
+      ],
+      "scope": "Functional smoke only; no before/after performance claim. Payload/checkpoint validation is asserted by actual harness task_results, not re-reading already-cleaned temp payload."
+    }
+  }
+}

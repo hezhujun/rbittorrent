@@ -1,0 +1,27 @@
+{
+  "status": "passed",
+  "raw_files": 64,
+  "archive_sha256": "d13401fb31f137b7128711393ce47ae1fca66b142eaa351c6bdfaf2d812ff4f0",
+  "rust": {
+    "groups": 32,
+    "passed": 1845,
+    "failed": 0,
+    "ignored": 10
+  },
+  "service_final": {
+    "passed": 116,
+    "ignored": 1
+  },
+  "web_passed": 277,
+  "smoke": {
+    "runs": 12,
+    "tasks": 30,
+    "verified_mib": 60
+  },
+  "code_commits": [
+    "7642b9c",
+    "e3ec8b9",
+    "10a11bc",
+    "4b9c64e"
+  ]
+}
