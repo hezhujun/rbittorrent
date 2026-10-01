@@ -3,7 +3,8 @@
 ## Checkpoint 优化收尾（2026-10-01，进行中）
 
 - [x] A：当次权限匹配时跳过重复chmod，123项存储回归及独立复核通过；保留临时文件fchmod及全部完整性检查。
-- [ ] B借用编码、C空闲门实验、最终默认构建对照与完整验收；固定范围和保留判据见[收尾计划](checkpoint-optimization-closeout-2026-10-01.md)。
+- [x] B：借用进度直接序列化，避免位图克隆及Value树；5项旧/新精确字节兼容与128项存储回归通过。
+- [ ] C空闲门实验、最终默认构建对照与完整验收；固定范围和保留判据见[收尾计划](checkpoint-optimization-closeout-2026-10-01.md)。
 
 ## Checkpoint 真实blocking分段诊断（2026-10-01）
 

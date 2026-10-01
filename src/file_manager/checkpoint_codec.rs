@@ -1,6 +1,9 @@
 use super::*;
+#[cfg(test)]
+#[path = "checkpoint_codec_tests.rs"]
+mod tests;
 use sha2::{Digest as _, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -41,7 +44,29 @@ struct SplitState {
     progress: Progress,
 }
 
+// Preserve the lexical field ordering of the former serde_json::Value map.
+// Borrow progress directly rather than cloning bitmaps and building a JSON tree.
+#[derive(Serialize)]
+struct SplitStateRef<'a> {
+    checkpoint_version: u8,
+    dir_path: &'a Option<String>,
+    download_speed: u64,
+    downloaded: u64,
+    finished_pieces: &'a [bool],
+    id: &'a str,
+    left: u64,
+    metainfo_blob: String,
+    metainfo_file_path: &'a Option<String>,
+    selected_pieces: &'a [bool],
+    status: &'a FileDownloadStatus,
+    total_size: u64,
+    upload_speed: u64,
+    uploaded: u64,
+    verified_pieces: &'a [bool],
+}
+
 impl Progress {
+    #[cfg(test)]
     fn from_file(file: &FileItem) -> Self {
         Self {
             id: file.id.clone(),
@@ -127,10 +152,13 @@ impl CheckpointCodec {
         }
         cache.push_back((path, hash, metainfo));
     }
-    async fn encode(&self, path: &Path, file: &FileItem) -> StateResult<serde_json::Value> {
-        if !self.split.load(Ordering::Relaxed) {
-            return Ok(serde_json::to_value(file)?);
-        }
+    async fn prepare_split<'a>(
+        &self,
+        path: &Path,
+        file: &'a FileItem,
+    ) -> StateResult<SplitStateRef<'a>> {
+        #[cfg(test)]
+        tests::record_preparation(file);
         let directory = Self::metadata_directory(path)?;
         Self::check_directory(&directory, true).await?;
         let cached = self
@@ -175,11 +203,23 @@ impl CheckpointCodec {
                 hash
             }
         };
-        Ok(serde_json::to_value(SplitState {
+        Ok(SplitStateRef {
             checkpoint_version: 2,
+            dir_path: &file.dir_path,
+            download_speed: file.download_speed,
+            downloaded: file.downloaded,
+            finished_pieces: &file.finished_pieces,
+            id: &file.id,
+            left: file.left,
             metainfo_blob: hash,
-            progress: Progress::from_file(file),
-        })?)
+            metainfo_file_path: &file.metainfo_file_path,
+            selected_pieces: &file.selected_pieces,
+            status: &file.status,
+            total_size: file.total_size,
+            upload_speed: file.upload_speed,
+            uploaded: file.uploaded,
+            verified_pieces: &file.verified_pieces,
+        })
     }
     async fn decode(&self, path: &Path, value: serde_json::Value) -> StateResult<FileItem> {
         if value.get("checkpoint_version").is_none() {
@@ -222,7 +262,7 @@ impl CheckpointCodec {
         if !self.split.load(Ordering::Relaxed) {
             return Ok(serde_json::to_vec(file)?);
         }
-        Ok(serde_json::to_vec(&self.encode(path, file).await?)?)
+        Ok(serde_json::to_vec(&self.prepare_split(path, file).await?)?)
     }
     pub(super) async fn decode_file(&self, path: &Path, bytes: &[u8]) -> StateResult<FileItem> {
         self.decode(path, serde_json::from_slice(bytes)?).await
@@ -235,9 +275,11 @@ impl CheckpointCodec {
         if !self.split.load(Ordering::Relaxed) {
             return Ok(serde_json::to_vec(files)?);
         }
-        let mut values = serde_json::Map::new();
+        let mut values = BTreeMap::new();
+        // Prepare metadata in the original HashMap iteration order. Only the
+        // final output is sorted, matching the old JSON Value map exactly.
         for (id, file) in files {
-            values.insert(id.clone(), self.encode(path, file).await?);
+            values.insert(id, self.prepare_split(path, file).await?);
         }
         Ok(serde_json::to_vec(&values)?)
     }
