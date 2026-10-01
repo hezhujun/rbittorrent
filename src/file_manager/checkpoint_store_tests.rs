@@ -351,3 +351,77 @@ async fn v1_resource_store_different_manifests_sharing_sidecar_serialize() {
 async fn v1_resource_store_nested_metadata_manifest_is_in_the_resource_set() {
     assert_shared_checkpoint_resource_blocks_but_independent_storage_commits(true).await;
 }
+
+#[tokio::test]
+async fn v1_checkpoint_completed_sidecar_failure_never_acks_and_retry_releases_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/files.json");
+    let manager = new_manager(&path);
+    let mut file = file(root.path(), "retry", "retry.bin");
+    manager.save_file_state_exact(&file).await.unwrap();
+    complete(&mut file, 0);
+    let sidecar = sidecar(&file);
+    tokio::fs::remove_file(&sidecar).await.unwrap();
+    tokio::fs::create_dir(&sidecar).await.unwrap();
+    let (subscriber, events) = checkpoint_timing::capture::subscriber();
+    async {
+        assert!(manager.save_file_state(&file).await.is_err());
+        // Manifest success cannot turn a sidecar failure into reliable ACK.
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        assert_eq!(
+            manifest[&file.id]["verified_pieces"],
+            serde_json::json!([true, false])
+        );
+        tokio::fs::remove_dir(&sidecar).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.save_file_state(&file),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    .with_subscriber(subscriber)
+    .await;
+    {
+        let rows = events.lock().unwrap();
+        let callers: Vec<_> = rows
+            .iter()
+            .filter(|event| event["message"] == "checkpoint caller timing")
+            .collect();
+        assert_eq!(callers.len(), 2);
+        assert_eq!(callers[0]["success"], "false");
+        assert_eq!(callers[1]["success"], "true");
+        assert!(callers.iter().all(|event| event["completed"] == "true"));
+        let writes: Vec<_> = rows
+            .iter()
+            .filter(|event| event["message"] == "checkpoint storage timing")
+            .collect();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0]["state_writes"], "1");
+        assert_eq!(writes[1]["state_writes"], "2");
+    }
+    assert_eq!(
+        manager
+            .read_file_state(&sidecar)
+            .await
+            .unwrap()
+            .verified_pieces,
+        file.verified_pieces
+    );
+    file.finished_pieces.fill(false);
+    file.verified_pieces.fill(false);
+    file.downloaded = 0;
+    file.refresh_selection_progress();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        manager.save_file_state_exact(&file),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut restored = new_manager(&path);
+    restored.load_data().await.unwrap();
+    assert_eq!(restored.files[&file.id].verified_pieces, vec![false, false]);
+}
