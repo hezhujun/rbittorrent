@@ -58,6 +58,8 @@ impl<'a> RemoveTorrent<'a> {
             Err(TorrentTaskRemoveError::NotFound) => false,
             Err(error) => return Err(RemoveTorrentError::Task(error)),
         };
+        #[cfg(all(test, unix))]
+        crate::recovery_tests::crash_point("remove_manager", self.download_directory).await;
         let artifacts_removed = self
             .cleanup_artifacts(id)
             .await
@@ -90,7 +92,11 @@ impl<'a> RemoveTorrent<'a> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+            #[cfg(all(test, unix))]
+            crate::recovery_tests::crash_point("remove_sidecar", self.download_directory).await;
             runtime_data.remove_file(id).await?;
+            #[cfg(all(test, unix))]
+            crate::recovery_tests::crash_point("remove_manifest", self.download_directory).await;
         }
         let v2_checkpoint = self
             .download_directory
@@ -102,6 +108,8 @@ impl<'a> RemoveTorrent<'a> {
             Err(error) => return Err(error.into()),
         }
         cleaned |= self.managed_sources.remove_and_cleanup_source(id).await?;
+        #[cfg(all(test, unix))]
+        crate::recovery_tests::crash_point("remove_source", self.download_directory).await;
         Ok(cleaned)
     }
 }

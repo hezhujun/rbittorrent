@@ -72,12 +72,16 @@ impl<'a> UploadTorrent<'a> {
         tokio::fs::write(&path, body)
             .await
             .map_err(|error| UploadTorrentError::StartFailed(error.to_string()))?;
+        #[cfg(all(test, unix))]
+        crate::recovery_tests::crash_point("upload_file", self.download_directory).await;
         let relative_path = format!("uploads/{file_name}");
         let previous_source = self
             .managed_sources
             .replace(persistent_id.clone(), relative_path.clone())
             .await
             .map_err(|error| UploadTorrentError::SourceFailed(error.to_string()))?;
+        #[cfg(all(test, unix))]
+        crate::recovery_tests::crash_point("upload_registry", self.download_directory).await;
         let source = path.to_string_lossy().into_owned();
         let start = self
             .torrent_manager
@@ -102,6 +106,8 @@ impl<'a> UploadTorrent<'a> {
                 return Err(UploadTorrentError::StartFailed(error));
             }
         };
+        #[cfg(all(test, unix))]
+        crate::recovery_tests::crash_point("upload_accepted", self.download_directory).await;
         Ok(id)
     }
 }

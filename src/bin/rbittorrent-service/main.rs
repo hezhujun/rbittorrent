@@ -11,6 +11,9 @@ mod public_trackers;
 mod state;
 mod torrents;
 
+#[cfg(all(test, unix))]
+mod recovery_tests;
+
 #[cfg(test)]
 mod contract_tests;
 
