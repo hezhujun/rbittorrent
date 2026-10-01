@@ -1,0 +1,210 @@
+{
+  "deployment": {
+    "debian": {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": false,
+      "backup": "/home/user/.local/opt/rbittorrent/rb-pipeline-45c4d85-w63hv9ks",
+      "expected_old_sha256": "e1c5714c4d8ed49433907b11a67da84c8043759e21264f5f282ff430420f072e",
+      "finished_at": "2026-10-01T14:44:48.216320+00:00",
+      "inventory_log_sha256": "fbe494b5c71a55857b7aa016a143b69d486b318d324829829bfb30000e576b98",
+      "manual_stops_preserved": true,
+      "mode": "debian",
+      "new_pid": 4163442,
+      "new_sha256": "36a39e67259e555a745fbd3916f16595679e684edb02095b18fded0a6213c313",
+      "old_pid": 2143383,
+      "pending_count": 0,
+      "progress_preserved": true,
+      "restored_inventory_count": 1,
+      "restored_inventory_sha256": "581feaf0a4047489361e57f7fb62e87256973f5bfcdaa59f37ae49a053e01a79",
+      "schema": 1,
+      "started_at": "2026-10-01T14:44:38.133428+00:00",
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 1.727,
+      "task_count": 1,
+      "v1_count": 1,
+      "v2_count": 0,
+      "web_was_active": true
+    },
+    "oracle": {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": true,
+      "authenticated_inventory_preserved": true,
+      "backup": "/var/backups/rb-pipeline-45c4d85-zf9qfzx7",
+      "expected_old_sha256": "5fd57112704f0fe6a68ca5b85701a6a3cd138a59e4e148d23725c96cfe361ed0",
+      "finished_at": "2026-10-01T14:57:42.170157+00:00",
+      "inventory_log_sha256": "707243d8500352716271388956c6b9692178a3d0d7ddbea152f62e93eccea083",
+      "manual_stops_preserved": true,
+      "mode": "oracle",
+      "new_pid": 741542,
+      "new_sha256": "8916911dd660ef647721a5639992b41aebf72c48663e43b033f108756de88089",
+      "old_pid": 707420,
+      "pending_count": 3,
+      "progress_preserved": true,
+      "ready_after": 15985,
+      "ready_before": 15976,
+      "ready_preserved": true,
+      "restored_inventory_count": 8,
+      "restored_inventory_sha256": "1ca5d7c02b60f3b35bae2b9eb6c91deb006a57d2d2afde400583ba842a50d227",
+      "schema": 1,
+      "started_at": "2026-10-01T14:45:50.165557+00:00",
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 6.09,
+      "task_count": 8,
+      "v1_count": 5,
+      "v2_count": 0
+    }
+  },
+  "final_checks": {
+    "debian": {
+      "anonymous_torrents_401": true,
+      "auth_enabled": true,
+      "binary_sha256": "36a39e67259e555a745fbd3916f16595679e684edb02095b18fded0a6213c313",
+      "health_checks": 2,
+      "mode": "debian",
+      "ok": true,
+      "samples_seconds_apart": 10,
+      "service": {
+        "ActiveState": "active",
+        "MainPID": "4163442",
+        "NRestarts": "0",
+        "Result": "success"
+      },
+      "targeted_critical_log_counts": {
+        "failed to restore interrupted torrent task": 0,
+        "fatal runtime error": 0,
+        "panicked at": 0,
+        "stack overflow": 0
+      },
+      "web": {
+        "ActiveState": "active",
+        "MainPID": "4163536",
+        "NRestarts": "0",
+        "Result": "success"
+      }
+    },
+    "oracle": {
+      "anonymous_torrents_401": true,
+      "auth_enabled": true,
+      "binary_sha256": "8916911dd660ef647721a5639992b41aebf72c48663e43b033f108756de88089",
+      "health_checks": 2,
+      "mode": "oracle",
+      "ok": true,
+      "samples_seconds_apart": 10,
+      "service": {
+        "ActiveState": "active",
+        "MainPID": "741542",
+        "NRestarts": "0",
+        "Result": "success"
+      },
+      "targeted_critical_log_counts": {
+        "failed to restore interrupted torrent task": 0,
+        "fatal runtime error": 0,
+        "panicked at": 0,
+        "stack overflow": 0
+      }
+    }
+  },
+  "initial_startup_probes": {
+    "note": "Retained failures; final probes are separate, unchanged scripts.",
+    "oracle_local_health": {
+      "error": "socket.timeout",
+      "passed": false,
+      "timeout_seconds": 5
+    },
+    "phase": "Oracle startup before guarded deployment completed",
+    "web_backend_health": {
+      "error": "TimeoutError",
+      "passed": false,
+      "timeout_seconds": 20
+    }
+  },
+  "limits": [
+    "Debian live authenticated task inventory unavailable; disk and startup inventory used.",
+    "Initial recovery test timeout retained; repeat passes do not establish cause.",
+    "Oracle cold startup local and proxied health timeouts retained; final checks passed after restore.",
+    "No post-deployment public-network throughput comparison or authenticated browser click verification.",
+    "No pure-v2 persisted production tasks on either host during this deployment."
+  ],
+  "source": {
+    "branch": "codex/extract-transfer-rate",
+    "commit": "45c4d855ceed1bed6b76a9108a830b3cc29873fe",
+    "hosts": {
+      "debian": {
+        "api": "user systemd",
+        "architecture": "x86_64",
+        "glibc": "2.41",
+        "old_pid": 2143383,
+        "old_sha256": "e1c5714c4d8ed49433907b11a67da84c8043759e21264f5f282ff430420f072e",
+        "web": "user systemd; nvm Node v26.3.1"
+      },
+      "oracle": {
+        "api": "system systemd",
+        "architecture": "x86_64",
+        "glibc": "2.31",
+        "old_pid": 707420,
+        "old_sha256": "5fd57112704f0fe6a68ca5b85701a6a3cd138a59e4e148d23725c96cfe361ed0",
+        "web": "shared Debian Web"
+      }
+    },
+    "source_archive_sha256": "e78ed7701b242aa23181ebd97d1459c78bfae204fe4509296becf71108516615",
+    "source_clean": true
+  },
+  "tests": {
+    "debian_release_lib": {
+      "ignored": 4,
+      "passed": 1674
+    },
+    "debian_release_service": {
+      "ignored": 1,
+      "passed": 116
+    },
+    "isolated_candidate_checks": {
+      "debian": 39,
+      "oracle": 39
+    },
+    "public_tracker_pipeline": {
+      "passed": 1
+    },
+    "recovery_first_run": {
+      "failed": 1,
+      "failure": "five-second exact task status timeout; original call site/status unknown",
+      "passed": 5
+    },
+    "recovery_unchanged_retests": {
+      "complete_suite_passed": [
+        6,
+        6,
+        6
+      ],
+      "isolated_passed": 1
+    },
+    "web": {
+      "build": true,
+      "lint": true,
+      "passed": 277,
+      "production_passed": 1,
+      "typecheck": true
+    }
+  },
+  "web": {
+    "backend_checks": [
+      {
+        "anonymous_torrents": 401,
+        "auth_enabled": true,
+        "backend": "debian",
+        "health": 200
+      },
+      {
+        "anonymous_torrents": 401,
+        "auth_enabled": true,
+        "backend": "oracle",
+        "health": 200
+      }
+    ],
+    "configured_backends": 2,
+    "ok": true,
+    "pages": 3
+  }
+}

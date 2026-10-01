@@ -1,5 +1,13 @@
 # rbittorrent 学习路线与当前状态
 
+## Debian / Oracle 部署（2026-10-01，已完成）
+
+- [x] 将45c4d85部署到Debian API/Web及Oracle API，完整备份、任务/进度/手动暂停/认证配置保持。
+- [x] Oracle原15976条ready哈希全部保留；最终两后台health/匿名401和Web三页面通过。
+- [x] Linux原生及Web验证、双平台隔离认证/重启验收通过；保留首次恢复测试超时和Oracle冷启动HTTP超时，不用重试结果抹掉边界。
+
+Debian正式登录清单不可用，改以磁盘和启动清单核对；Oracle正式登录清单通过。部署记录覆盖下方各实现阶段的历史“未部署”，详见[部署结果与备份](pipeline-deployment-2026-10-01.md)。
+
 ## 下载流水线后续五项（2026-10-01，已闭环）
 
 - [x] metadata Tracker/peer 并发补位、持久游标可恢复、总预算/private/供应者保存顺序回归。

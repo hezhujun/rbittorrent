@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 用户授权部署完成：源码45c4d85已部署Debian API/Web及Oracle API；分别保留1个手动暂停v1、8个任务（5v1+3pending），Oracle原15976条ready原始元数据哈希全部保持。API/Web健康、匿名401、进程指纹及零自动重启通过，Oracle正式登录清单通过；Debian旧环境密码不可用，使用磁盘/启动清单验收且认证文件保持，不称已登录UI验证。Linux库1674/4忽略、service116/1忽略、流水线1通过；恢复首轮5/1超时保留，原样单项及三轮6/0复验通过但根因未定。Web277及生产回归、双平台各39隔离检查通过。Oracle冷恢复HTTP曾超时，等待完成后验收成功；不称公网提速。完整备份/原始证据见docs/pipeline-deployment-2026-10-01.md。此部署记录覆盖下方历史“未部署”；未推送。
+
 2026-10-01 下载流水线后续五项收尾：metadata单owner并发Tracker与最多8个peer、公开未完成纯v2 Tracker/DHT/TEX持续有界投递、DEBUG阶段诊断及进程公平准入预算已完成；配额及UDP客户端锁等待不再误冷却Tracker，真实网络失败保持。请求窗口候选固定模型read-pause耗时+33.523%未达门槛，淘汰候选，生产窗口不变。最终Rust1886 passed/10 ignored、严格Clippy、Python61、example5、13对真实流水线阶段与持久ACK通过；fmt仅既有两处。最终120次/300任务/9.375GiB固定release对照单任务中位-1.466%～+0.260%，四任务-0.454%～+1.456%，保留最差-6.688%配对；修健康前另一完整120次也保留。本文覆盖下方历史metadata/v2未优化状态，取消时v2只保留已进入队列的批次，不称公网提速。见docs/pipeline-optimization-2026-10-01.md及独立审计证据，未推送、未部署。
 
 2026-10-01 公共 Tracker 候选流式投递完成：v1/hybrid 首次公共发现与运行期公共补充发现每响应即时投递，最多128 peer/批，经既有有界队列及持久候选进入连接/下载；16并发、3秒endpoint、19秒轮次及4096候选上限保持，首批到达不截断后续查询。截止显式保留未发送后缀并仅补后缀；private/tier与初始失败降级保持。producer错误先shutdown并完整join有界Stopped清理，TEX已验证库存增量回填不丢候选/虚增计数。真实HTTP/TCP旧入口红、流式入口绿；首轮完整测试暴露组合future默认栈溢出，Box::pin修复后原测试不变。新增19回归、完整Rust1864 passed/10 ignored、严格Clippy及12次30任务60MiB release下载通过；fmt仅既有两处。metadata sweep与纯v2 bootstrap未改，不称公网吞吐提升，见docs/public-tracker-pipeline-2026-10-01.md及44文件证据。未推送、未部署。

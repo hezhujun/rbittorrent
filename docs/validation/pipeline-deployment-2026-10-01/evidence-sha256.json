@@ -1,0 +1,174 @@
+{
+  "build-debian.sh": {
+    "bytes": 670,
+    "sha256": "28243b1209273d64df7c4d3eacb297fb7ec192267bde7caa0210780b198f4f19"
+  },
+  "build-oracle.sh": {
+    "bytes": 727,
+    "sha256": "e44970ee3911b1ba7962517d2581cfdafbccf37cb4bcd1610cc0a46f48cf6861"
+  },
+  "debian-build.log": {
+    "bytes": 549477,
+    "sha256": "8bf2f97acc3718a78949ac3d4e42dcf16f159412ceead8262069897e7cf356b8"
+  },
+  "debian-candidate-smoke.json": {
+    "bytes": 1865,
+    "sha256": "db4d087e34c67a079ddfafeb28dc7494d292f80473941c424dbe6a67a98eb66b"
+  },
+  "debian-deployment.json": {
+    "bytes": 996,
+    "sha256": "c9ddfd81098e16fdc5b39dd0d283a789b121942e9901fdfeacea11b3caad2f38"
+  },
+  "debian-evidence-review.md": {
+    "bytes": 4553,
+    "sha256": "913a77b9a76e26677c41de338feae568e090bdc1a1f5414005e8e3c9ce349060"
+  },
+  "debian-final-check.json": {
+    "bytes": 561,
+    "sha256": "17fb3314f2d6e0f99f77f567b1b0bf085e323d58eec94eed4a1426371c7da8b8"
+  },
+  "debian-finish.log": {
+    "bytes": 2509,
+    "sha256": "f08b356cb90ccb625e12231d96d771fbda8f6410da9ddd3af9c427ad8635ebd7"
+  },
+  "debian-recovery-rerun.log": {
+    "bytes": 598,
+    "sha256": "36af917d628c3c671b5243dcf90c93e01a52f1be6ee2019300d8bdbbd6833263"
+  },
+  "debian-resume.log": {
+    "bytes": 10501,
+    "sha256": "dc3427f633601d0874ea5c122abb1d796f80689c3ce63b8b1c25041e67bf3152"
+  },
+  "debian-staging.log": {
+    "bytes": 298,
+    "sha256": "4a9072655486f7205e54235922dd962a596b19d65d66b94412f622137b6e4a01"
+  },
+  "debian-state-preflight.json": {
+    "bytes": 108,
+    "sha256": "40a72ecd66c582e5741be63b77cd1050f845dcd35536f8ea1f0847424f4b782f"
+  },
+  "deploy-review-tests.log": {
+    "bytes": 544,
+    "sha256": "9e4d06a86038c553973816dc869f35c81002ba0e092b0688a681cd6bd1f978fa"
+  },
+  "final-host-check.py": {
+    "bytes": 2225,
+    "sha256": "dda346e4c3d0c41cc30f6fe4807da44ccb0e3401b0c1d0f891fb99375d69e9ae"
+  },
+  "finish-debian.sh": {
+    "bytes": 436,
+    "sha256": "1a919089468ef29604c896b056a3361be74ce1a04d38522cd47cac529a72ffa2"
+  },
+  "initial-startup-probes.json": {
+    "bytes": 362,
+    "sha256": "79801c927c3c1d630db4d5a0cb15b3e48a5d58e4b689b830800bf34461e7e4f0"
+  },
+  "monitor-oracle.py": {
+    "bytes": 1077,
+    "sha256": "5e893896da027160525a2a1ef1d6eea7e3a7c597deb53a0caeb69544a81589d0"
+  },
+  "oracle-build-initial.log": {
+    "bytes": 204,
+    "sha256": "61c4d21206210089f3730020f36d49a9ef9032ef70e9a1bf9c5a071ec83b30b2"
+  },
+  "oracle-build.log": {
+    "bytes": 10413,
+    "sha256": "e255d8b50bab2157169781d6bf9f3e5d22efa09f8e083a462f5a2d84df9b6679"
+  },
+  "oracle-candidate-smoke.json": {
+    "bytes": 1865,
+    "sha256": "d435ccf6326ff8aaee954c35703a4252968daa8ca232c780d973fe45a1d640b6"
+  },
+  "oracle-deployment.json": {
+    "bytes": 1062,
+    "sha256": "326cdc08b72aced6fcf5e14051c512d9a6831a4668e174ae4b54b899ccaef6ff"
+  },
+  "oracle-evidence-review.md": {
+    "bytes": 5450,
+    "sha256": "a3eb987e97504f991bfd370274aa52d8e6b289b8400b31e560e4560a95876d5d"
+  },
+  "oracle-final-check.json": {
+    "bytes": 465,
+    "sha256": "3aeb069a47b404d23f6f2bd7bf61a032efec7291858295d48246ee2f0b26a7c6"
+  },
+  "oracle-monitor.json": {
+    "bytes": 3002,
+    "sha256": "bcbd316dde81c45c60b4fac45731d9575f13e1ae5c2db79510805d15c2cb2450"
+  },
+  "oracle-restore-progress.json": {
+    "bytes": 1029,
+    "sha256": "53e61f19ab15e1be62119517be49bab6668f65e4a379a37075f27235bce36441"
+  },
+  "oracle-restore-progress.py": {
+    "bytes": 979,
+    "sha256": "3a357ea8b262b0d87392eda521df2eccbc242db6c55ff48efe3296acd46568c6"
+  },
+  "oracle-startup-probe-failure.log": {
+    "bytes": 1345,
+    "sha256": "d62bbcea3e1257ac384c45cbeb75434b36979c057aa3d05832ef8783033f9c94"
+  },
+  "oracle-startup-review.md": {
+    "bytes": 6548,
+    "sha256": "0e942c162945b66740aae6c884ec5aa77c59d958d657db47286f7b853e676724"
+  },
+  "oracle-state-preflight.json": {
+    "bytes": 107,
+    "sha256": "1d045fba2e2b227545d21d5ff284c85cb9be57d0a1db427cd01ac98bc4779f14"
+  },
+  "provenance.json": {
+    "bytes": 760,
+    "sha256": "ded243077e0c2f558a82c77076fe29b8b8ca2c6b0f808477274ceddf1f1f8b94"
+  },
+  "rb-deploy-20261001-compat-review.md": {
+    "bytes": 12403,
+    "sha256": "82caf5c00b56862f19857844f4e8c3d333d9678a1d4b3e92747187ed5394dab2"
+  },
+  "rb-deploy-20261001-review-tests.py": {
+    "bytes": 6557,
+    "sha256": "71d57c216cc3a4e54b50e80814644c8e7386b835ee6b9ccd3eff9b1a57c8eca6"
+  },
+  "rb-deploy-candidate-smoke-20261001.py": {
+    "bytes": 10611,
+    "sha256": "4650ff6f5d5680125a5a670d113a613f31376e75c2b69c7f321d4367a1c5055f"
+  },
+  "rb-deploy-pipeline-20261001.py": {
+    "bytes": 27333,
+    "sha256": "bb99d15514b349d351663c289b716590247efaf83dcf259c078ead6a7a08ba95"
+  },
+  "recovery-test-review.md": {
+    "bytes": 6534,
+    "sha256": "2840ae568b210306681518f2593d6f101ff9b17351d29c45f10b3f77f31dfc4f"
+  },
+  "resume-debian.sh": {
+    "bytes": 532,
+    "sha256": "724b405e578a337f4b6b6bc5b7a7a492b9e369dbd2d9525a0c692e569ec4f17f"
+  },
+  "smoke-review-tests.log": {
+    "bytes": 103,
+    "sha256": "baf49b59538192f3e136ca0404cac516ecb8dd2fe5ba1416604056f3080fa49c"
+  },
+  "test-rb-deploy-pipeline-20261001.py": {
+    "bytes": 4172,
+    "sha256": "06ebc5c384238420b339e782b433db7fc8b6296e739ac8804e2030db06a28584"
+  },
+  "test_rb_deploy_candidate_smoke_20261001.py": {
+    "bytes": 5450,
+    "sha256": "036d0d20b55b92618008f19757121679d614367b3cf37cb8efe2553f97538fea"
+  },
+  "verify-web-backends.py": {
+    "bytes": 1430,
+    "sha256": "57c8a0b4d2a765711bfdef918726e9d952cdd53f99cc8c52c6c80d119ba82896"
+  },
+  "web-after.json": {
+    "bytes": 245,
+    "sha256": "b42cb04eb7208233238f34be4ec77362efe86c734d6de8e13b0288c85dbc1b12"
+  },
+  "web-before.json": {
+    "bytes": 245,
+    "sha256": "b42cb04eb7208233238f34be4ec77362efe86c734d6de8e13b0288c85dbc1b12"
+  },
+  "zig-restore.log": {
+    "bytes": 290,
+    "sha256": "395d225f16a84c107398ba5bf9e85df980b65100e2e26c1ad42fd5cdb06ab5e6"
+  }
+}
