@@ -1,0 +1,156 @@
+   Compiling rbittorrent v0.1.0 (/home/user/rbittorrent)
+    Finished `release` profile [optimized] target(s) in 3.87s
+     Running unittests examples/download_baseline.rs (/tmp/rb-checkpoint-blocking-target/release/examples/download_baseline-93bf3a42e9c5215f)
+
+running 8 tests
+test checkpoint_trace::tests::checkpoint_trace_actual_cancel_before_poll_is_drop_only ... ok
+test checkpoint_trace::tests::checkpoint_trace_cap_empty_and_uninstrumented_parent_fail_closed ... ok
+test checkpoint_trace::tests::checkpoint_trace_drop_only_error_cancel_and_spoof_are_unverified ... ok
+test checkpoint_trace::tests::checkpoint_trace_failed_io_retains_uninterpreted_phase_and_create_new_preserves_evidence ... ok
+test checkpoint_trace::tests::checkpoint_trace_real_fs_pairs_have_two_poll_drop_entries_and_matching_parent ... FAILED
+test checkpoint_trace::tests::checkpoint_trace_real_runtime_separates_queued_and_running_intervals ... ok
+test checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful ... FAILED
+test checkpoint_trace::tests::checkpoint_trace_uses_first_poll_not_drop_interval ... ok
+
+failures:
+
+---- checkpoint_trace::tests::checkpoint_trace_real_fs_pairs_have_two_poll_drop_entries_and_matching_parent stdout ----
+
+thread 'checkpoint_trace::tests::checkpoint_trace_real_fs_pairs_have_two_poll_drop_entries_and_matching_parent' (10161204) panicked at examples/download_baseline/checkpoint_trace.rs:548:9:
+{
+  "schema_version": 1,
+  "capture": "tokio-blocking-checkpoint",
+  "clock": "Instant relative nanoseconds",
+  "feature": "checkpoint-blocking-diagnostics",
+  "complete": false,
+  "run_success": true,
+  "capacity": 100,
+  "overflow_events": 0,
+  "issues": [
+    "2 phases have incomplete or unverified blocking observations; check tokio_unstable and Tokio version"
+  ],
+  "phases": [
+    {
+      "phase_id": 1,
+      "write_id": 7,
+      "backend": "v1",
+      "task_id": "fixture",
+      "role": "manifest",
+      "phase": "sync_data",
+      "start_ns": 260625,
+      "await_completed_ns": 15189667,
+      "completed": true,
+      "success": true,
+      "closed": false,
+      "blocking_children": [
+        {
+          "span_id": 2,
+          "tokio_task_id": 8,
+          "function": "tokio::fs::file::File::sync_data::{{closure}}::{{closure}}",
+          "created_ns": 262917,
+          "first_enter_ns": 265583,
+          "first_exit_ns": 15177875,
+          "last_enter_ns": 15178417,
+          "last_exit_ns": 15178583,
+          "enter_count": 2,
+          "exit_count": 2,
+          "closed": true,
+          "classification": "incomplete_or_unverified",
+          "derived": null
+        }
+      ]
+    },
+    {
+      "phase_id": 3,
+      "write_id": 7,
+      "backend": "v1",
+      "task_id": "fixture",
+      "role": "manifest",
+      "phase": "rename",
+      "start_ns": 15194417,
+      "await_completed_ns": 15322500,
+      "completed": true,
+      "success": true,
+      "closed": false,
+      "blocking_children": [
+        {
+          "span_id": 4,
+          "tokio_task_id": 9,
+          "function": "tokio::fs::rename::rename<&std::path::PathBuf, &std::path::PathBuf>::{{closure}}::{{closure}}",
+          "created_ns": 15195792,
+          "first_enter_ns": 15200000,
+          "first_exit_ns": 15315833,
+          "last_enter_ns": 15316000,
+          "last_exit_ns": 15316125,
+          "enter_count": 2,
+          "exit_count": 2,
+          "closed": true,
+          "classification": "incomplete_or_unverified",
+          "derived": null
+        }
+      ]
+    }
+  ]
+}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful stdout ----
+
+thread 'checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful' (10161208) panicked at examples/download_baseline/checkpoint_trace.rs:707:9:
+{
+  "schema_version": 1,
+  "capture": "tokio-blocking-checkpoint",
+  "clock": "Instant relative nanoseconds",
+  "feature": "checkpoint-blocking-diagnostics",
+  "complete": false,
+  "run_success": false,
+  "capacity": 100,
+  "overflow_events": 0,
+  "issues": [
+    "fixture did not complete successfully",
+    "writes do not have exactly one matching sync_data/rename pair",
+    "successful sync_data and rename runtime probes are required",
+    "1 phases have incomplete or unverified blocking observations; check tokio_unstable and Tokio version"
+  ],
+  "phases": [
+    {
+      "phase_id": 1,
+      "write_id": 11,
+      "backend": "v1",
+      "task_id": "fixture",
+      "role": "manifest",
+      "phase": "sync_data",
+      "start_ns": 20500,
+      "await_completed_ns": null,
+      "completed": false,
+      "success": false,
+      "closed": false,
+      "blocking_children": [
+        {
+          "span_id": 2,
+          "tokio_task_id": 16,
+          "function": "download_baseline::checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful::{{closure}}::{{closure}}::{{closure}}::{{closure}}",
+          "created_ns": 21417,
+          "first_enter_ns": 34917,
+          "first_exit_ns": 57708,
+          "last_enter_ns": 57833,
+          "last_exit_ns": 57958,
+          "enter_count": 2,
+          "exit_count": 2,
+          "closed": true,
+          "classification": "incomplete_or_unverified",
+          "derived": null
+        }
+      ]
+    }
+  ]
+}
+
+
+failures:
+    checkpoint_trace::tests::checkpoint_trace_real_fs_pairs_have_two_poll_drop_entries_and_matching_parent
+    checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful
+
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--example download_baseline`

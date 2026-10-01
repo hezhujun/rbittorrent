@@ -347,7 +347,14 @@ impl CheckpointAccess<'_> {
                     .encode_manifest(manifest_path, &files),
             )
             .await?;
-            write_checkpoint_atomic(manifest_path, &encoded, &mut timing.atomic).await?;
+            write_checkpoint_atomic(
+                manifest_path,
+                &encoded,
+                &mut timing.atomic,
+                #[cfg(feature = "checkpoint-blocking-diagnostics")]
+                super::checkpoint_diagnostic::WriteContext::new("v1", &file.id, "manifest"),
+            )
+            .await?;
 
             let download_directory = merged.dir_path.as_deref().ok_or("dir path is none")?;
             let task_path = Path::new(download_directory)
@@ -357,7 +364,14 @@ impl CheckpointAccess<'_> {
                 self.store.checkpoint_codec.encode_file(&task_path, &merged),
             )
             .await?;
-            write_checkpoint_atomic(&task_path, &encoded, &mut timing.atomic).await?;
+            write_checkpoint_atomic(
+                &task_path,
+                &encoded,
+                &mut timing.atomic,
+                #[cfg(feature = "checkpoint-blocking-diagnostics")]
+                super::checkpoint_diagnostic::WriteContext::new("v1", &file.id, "sidecar"),
+            )
+            .await?;
             Ok(())
         }
         .await;

@@ -1,0 +1,16 @@
+   Compiling rbittorrent v0.1.0 (/home/user/rbittorrent)
+    Finished `release` profile [optimized] target(s) in 3.56s
+     Running unittests examples/download_baseline.rs (/tmp/rb-checkpoint-blocking-target/release/examples/download_baseline-93bf3a42e9c5215f)
+
+running 8 tests
+test checkpoint_trace::tests::checkpoint_trace_actual_cancel_before_poll_is_drop_only ... ok
+test checkpoint_trace::tests::checkpoint_trace_cap_empty_and_uninstrumented_parent_fail_closed ... ok
+test checkpoint_trace::tests::checkpoint_trace_drop_only_error_cancel_and_spoof_are_unverified ... ok
+test checkpoint_trace::tests::checkpoint_trace_failed_io_retains_uninterpreted_phase_and_create_new_preserves_evidence ... ok
+test checkpoint_trace::tests::checkpoint_trace_real_fs_pairs_have_two_poll_drop_entries_and_matching_parent ... ok
+test checkpoint_trace::tests::checkpoint_trace_real_runtime_separates_queued_and_running_intervals ... ok
+test checkpoint_trace::tests::checkpoint_trace_started_closure_survives_cancelled_phase_without_becoming_successful ... ok
+test checkpoint_trace::tests::checkpoint_trace_uses_first_poll_not_drop_interval ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

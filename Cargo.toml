@@ -13,6 +13,9 @@ name = "checkpoint-bench"
 path = "tools/checkpoint-bench/main.rs"
 test = false
 
+[features]
+checkpoint-blocking-diagnostics = ["tokio/tracing"]
+
 [dependencies]
 axum = "0.8.9"
 async-trait = "0.1.89"

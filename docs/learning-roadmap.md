@@ -1,5 +1,12 @@
 # rbittorrent 学习路线与当前状态
 
+## Checkpoint 真实blocking分段诊断（2026-10-01）
+
+- [x] 子agent实现、独立复核、主agent统一验收：可选feature和独占trace输出，只观测原sync/rename，区分首次poll与销毁、记录显式await完成，保持锁/I/O/可靠ACK。
+- [x] 默认完整Rust1815 passed / 9 ignored、feature存储117、诊断8、Python39、两种构建严格Clippy、18烟雾45MiB与3拒绝检查通过。首次worker订阅器测试配置错误已修正，未放松关闭判定；fmt仅既有两处。
+- [x] 同源码三模式固定42次2.625GiB与173输入SHA独立审计通过。正式12288phase有10项≥10ms：9sync主要在blocking poll，1rename主要在poll后恢复；阈值下也有排队慢记录。开启采集CPU中位增加21.28%/12.31%（含导出），保持默认关闭，见[完整报告及证据](checkpoint-blocking-diagnostics-2026-10-01.md)。未推送、未部署。
+- [ ] 继续细分sync执行区间的文件系统/内核成本；诊断不是纯syscall计时，也不证明此前具体单任务回退已定位或修复。不据此放松sync/ACK或统一改调度。
+
 ## Checkpoint 同次慢样本写入与等待定位（2026-10-01）
 
 - [x] 子 agent 实现严格后处理分析并独立核验，生产 Rust/fixture/运行器未改；新增10项Python回归与既有23+7通过，本轮未重跑Rust/Clippy。

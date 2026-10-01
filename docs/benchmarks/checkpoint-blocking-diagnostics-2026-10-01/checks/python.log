@@ -1,0 +1,97 @@
+E.E..EE.................................
+======================================================================
+ERROR: test_capture_validation_failure_is_retained_and_stops (test_blocking.RunnerTests.test_capture_validation_failure_is_retained_and_stops)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 68, in test_capture_validation_failure_is_retained_and_stops
+    self.run_fake(a,trace_reader=lambda *args:(_ for _ in ()).throw(ValueError('invalid capture')))
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 52, in run_fake
+    impl.execute(args,baseline,trace,comparison)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/blocking.py", line 99, in execute
+    metadata = {'schema_version': 1, 'comparison': 'same source: normal build, diagnostic build without capture, diagnostic build with capture; not a fix comparison', 'provenance': provenance, 'build_binding': 'caller-declared build inputs; compile logs and frozen binary hashes must be retained separately', 'tools': tool_hashes, 'schedule': plans, 'warmups_per_case_per_mode': args.warmups, 'formal_blocks_per_case': args.repetitions, 'command': sys.argv, 'platform': platform.platform(), 'machine': platform.machine(), 'logical_cpus': os.cpu_count(), 'rustc': subprocess.check_output(['rustc','--version'],text=True).strip(), 'python': sys.version.split()[0], 'working_directory': os.getcwd(), 'tokio_worker_threads_override': os.environ.get('TOKIO_WORKER_THREADS'), 'scratch_tmpdir': os.environ.get('TMPDIR'), 'checkpoint_timing': args.checkpoint_timing, 'timeout_per_run_seconds': args.timeout, 'cache_policy': 'fresh fixture per process; no cache eviction', 'trace_export_scope': 'export after download; included in whole-process CPU/RSS/time but not download_seconds', 'latency_rule': 'individual sync_data or rename await >= 10000000 ns is descriptive tail tag; retain all phases; not an acceptance threshold', 'limitations': ['capture can change scheduling and timing; observation overhead measured here is environment-specific', 'compiled feature effects are separate from enabling capture', 'blocking poll includes filesystem/kernel/runtime and observer work; not isolated syscall/device time', 'spawn-to-poll includes submission/queue/scheduling; post-poll includes cleanup/notification/resume']}
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ~~~~~~~~~~~~~~~~~^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 1399, in platform
+    bits, linkage = architecture(sys.executable)
+                    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 806, in architecture
+    fileout = _syscmd_file(executable, '')
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 764, in _syscmd_file
+    return output.decode('latin-1')
+           ^^^^^^^^^^^^^
+AttributeError: 'str' object has no attribute 'decode'. Did you mean: 'encode'?
+
+======================================================================
+ERROR: test_complete_run_retains_warmups_and_validates_capture_only (test_blocking.RunnerTests.test_complete_run_retains_warmups_and_validates_capture_only)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 56, in test_complete_run_retains_warmups_and_validates_capture_only
+    a=self.make_args(Path(d));self.run_fake(a)
+                              ~~~~~~~~~~~~~^^^
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 52, in run_fake
+    impl.execute(args,baseline,trace,comparison)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/blocking.py", line 99, in execute
+    metadata = {'schema_version': 1, 'comparison': 'same source: normal build, diagnostic build without capture, diagnostic build with capture; not a fix comparison', 'provenance': provenance, 'build_binding': 'caller-declared build inputs; compile logs and frozen binary hashes must be retained separately', 'tools': tool_hashes, 'schedule': plans, 'warmups_per_case_per_mode': args.warmups, 'formal_blocks_per_case': args.repetitions, 'command': sys.argv, 'platform': platform.platform(), 'machine': platform.machine(), 'logical_cpus': os.cpu_count(), 'rustc': subprocess.check_output(['rustc','--version'],text=True).strip(), 'python': sys.version.split()[0], 'working_directory': os.getcwd(), 'tokio_worker_threads_override': os.environ.get('TOKIO_WORKER_THREADS'), 'scratch_tmpdir': os.environ.get('TMPDIR'), 'checkpoint_timing': args.checkpoint_timing, 'timeout_per_run_seconds': args.timeout, 'cache_policy': 'fresh fixture per process; no cache eviction', 'trace_export_scope': 'export after download; included in whole-process CPU/RSS/time but not download_seconds', 'latency_rule': 'individual sync_data or rename await >= 10000000 ns is descriptive tail tag; retain all phases; not an acceptance threshold', 'limitations': ['capture can change scheduling and timing; observation overhead measured here is environment-specific', 'compiled feature effects are separate from enabling capture', 'blocking poll includes filesystem/kernel/runtime and observer work; not isolated syscall/device time', 'spawn-to-poll includes submission/queue/scheduling; post-poll includes cleanup/notification/resume']}
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ~~~~~~~~~~~~~~~~~^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 1399, in platform
+    bits, linkage = architecture(sys.executable)
+                    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 806, in architecture
+    fileout = _syscmd_file(executable, '')
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 764, in _syscmd_file
+    return output.decode('latin-1')
+           ^^^^^^^^^^^^^
+AttributeError: 'str' object has no attribute 'decode'. Did you mean: 'encode'?
+
+======================================================================
+ERROR: test_invalid_session_and_unrequested_capture_rejected (test_blocking.RunnerTests.test_invalid_session_and_unrequested_capture_rejected) (issue='session')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 81, in test_invalid_session_and_unrequested_capture_rejected
+    with self.assertRaises(ValueError):self.run_fake(a,child=child)
+                                       ~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 52, in run_fake
+    impl.execute(args,baseline,trace,comparison)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/blocking.py", line 99, in execute
+    metadata = {'schema_version': 1, 'comparison': 'same source: normal build, diagnostic build without capture, diagnostic build with capture; not a fix comparison', 'provenance': provenance, 'build_binding': 'caller-declared build inputs; compile logs and frozen binary hashes must be retained separately', 'tools': tool_hashes, 'schedule': plans, 'warmups_per_case_per_mode': args.warmups, 'formal_blocks_per_case': args.repetitions, 'command': sys.argv, 'platform': platform.platform(), 'machine': platform.machine(), 'logical_cpus': os.cpu_count(), 'rustc': subprocess.check_output(['rustc','--version'],text=True).strip(), 'python': sys.version.split()[0], 'working_directory': os.getcwd(), 'tokio_worker_threads_override': os.environ.get('TOKIO_WORKER_THREADS'), 'scratch_tmpdir': os.environ.get('TMPDIR'), 'checkpoint_timing': args.checkpoint_timing, 'timeout_per_run_seconds': args.timeout, 'cache_policy': 'fresh fixture per process; no cache eviction', 'trace_export_scope': 'export after download; included in whole-process CPU/RSS/time but not download_seconds', 'latency_rule': 'individual sync_data or rename await >= 10000000 ns is descriptive tail tag; retain all phases; not an acceptance threshold', 'limitations': ['capture can change scheduling and timing; observation overhead measured here is environment-specific', 'compiled feature effects are separate from enabling capture', 'blocking poll includes filesystem/kernel/runtime and observer work; not isolated syscall/device time', 'spawn-to-poll includes submission/queue/scheduling; post-poll includes cleanup/notification/resume']}
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ~~~~~~~~~~~~~~~~~^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 1399, in platform
+    bits, linkage = architecture(sys.executable)
+                    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 806, in architecture
+    fileout = _syscmd_file(executable, '')
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 764, in _syscmd_file
+    return output.decode('latin-1')
+           ^^^^^^^^^^^^^
+AttributeError: 'str' object has no attribute 'decode'. Did you mean: 'encode'?
+
+======================================================================
+ERROR: test_invalid_session_and_unrequested_capture_rejected (test_blocking.RunnerTests.test_invalid_session_and_unrequested_capture_rejected) (issue='capture')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 81, in test_invalid_session_and_unrequested_capture_rejected
+    with self.assertRaises(ValueError):self.run_fake(a,child=child)
+                                       ~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/test_blocking.py", line 52, in run_fake
+    impl.execute(args,baseline,trace,comparison)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/user/rbittorrent/tools/download-baseline/blocking.py", line 99, in execute
+    metadata = {'schema_version': 1, 'comparison': 'same source: normal build, diagnostic build without capture, diagnostic build with capture; not a fix comparison', 'provenance': provenance, 'build_binding': 'caller-declared build inputs; compile logs and frozen binary hashes must be retained separately', 'tools': tool_hashes, 'schedule': plans, 'warmups_per_case_per_mode': args.warmups, 'formal_blocks_per_case': args.repetitions, 'command': sys.argv, 'platform': platform.platform(), 'machine': platform.machine(), 'logical_cpus': os.cpu_count(), 'rustc': subprocess.check_output(['rustc','--version'],text=True).strip(), 'python': sys.version.split()[0], 'working_directory': os.getcwd(), 'tokio_worker_threads_override': os.environ.get('TOKIO_WORKER_THREADS'), 'scratch_tmpdir': os.environ.get('TMPDIR'), 'checkpoint_timing': args.checkpoint_timing, 'timeout_per_run_seconds': args.timeout, 'cache_policy': 'fresh fixture per process; no cache eviction', 'trace_export_scope': 'export after download; included in whole-process CPU/RSS/time but not download_seconds', 'latency_rule': 'individual sync_data or rename await >= 10000000 ns is descriptive tail tag; retain all phases; not an acceptance threshold', 'limitations': ['capture can change scheduling and timing; observation overhead measured here is environment-specific', 'compiled feature effects are separate from enabling capture', 'blocking poll includes filesystem/kernel/runtime and observer work; not isolated syscall/device time', 'spawn-to-poll includes submission/queue/scheduling; post-poll includes cleanup/notification/resume']}
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ~~~~~~~~~~~~~~~~~^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 1399, in platform
+    bits, linkage = architecture(sys.executable)
+                    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 806, in architecture
+    fileout = _syscmd_file(executable, '')
+  File "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/platform.py", line 764, in _syscmd_file
+    return output.decode('latin-1')
+           ^^^^^^^^^^^^^
+AttributeError: 'str' object has no attribute 'decode'. Did you mean: 'encode'?
+
+----------------------------------------------------------------------
+Ran 39 tests in 0.452s
+
+FAILED (errors=4)

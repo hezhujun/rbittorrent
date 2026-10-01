@@ -1,0 +1,18 @@
+   Compiling tokio v1.52.3
+   Compiling tokio-util v0.7.18
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.4
+   Compiling tokio-native-tls v0.3.1
+   Compiling hickory-net v0.26.2
+   Compiling webrtc v0.20.5
+   Compiling tokio-tungstenite v0.28.0
+   Compiling tower-http v0.6.11
+   Compiling h2 v0.4.15
+   Compiling hickory-resolver v0.26.2
+   Compiling hyper v1.10.1
+   Compiling hyper-util v0.1.20
+   Compiling hyper-rustls v0.27.9
+   Compiling axum v0.8.9
+   Compiling reqwest v0.13.4
+   Compiling rbittorrent v0.1.0 (/home/user/rbittorrent)
+    Finished `release` profile [optimized] target(s) in 1m 38s

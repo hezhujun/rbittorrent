@@ -1,0 +1,343 @@
+{
+  "schema_version": 1,
+  "comparison": "same source: normal build, diagnostic build without capture, diagnostic build with capture; not a fix comparison",
+  "provenance": {
+    "normal": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-blocking-normal-binary",
+      "git_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+      "production_dirty": true,
+      "production_diff_sha256": "51b44adafb141051c23e1b355125772f638d47a532c26f728717e33847372e2c",
+      "binary_sha256": "4e1b499b278b01cf7b23aa482f26046fd865f8a766cf36f2a843b6373824e152",
+      "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    },
+    "diagnostic_off": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-blocking-diagnostic-binary",
+      "git_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+      "production_dirty": true,
+      "production_diff_sha256": "51b44adafb141051c23e1b355125772f638d47a532c26f728717e33847372e2c",
+      "binary_sha256": "245fc1ff4a82becc24f9d3e9812c06c235c26dfd3874a269fc792f6add628931",
+      "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    },
+    "diagnostic_on": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-blocking-diagnostic-binary",
+      "git_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+      "production_dirty": true,
+      "production_diff_sha256": "51b44adafb141051c23e1b355125772f638d47a532c26f728717e33847372e2c",
+      "binary_sha256": "245fc1ff4a82becc24f9d3e9812c06c235c26dfd3874a269fc792f6add628931",
+      "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    }
+  },
+  "build_binding": "caller-declared build inputs; compile logs and frozen binary hashes must be retained separately",
+  "tools": {
+    "/home/user/rbittorrent/tools/download-baseline/blocking.py": "45274f28e7d0013be0d2b248c031f61db82655a77b72ee0c8702dc01aa9a6cf8",
+    "/home/user/rbittorrent/tools/download-baseline/run.py": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca",
+    "/home/user/rbittorrent/tools/download-baseline/blocking_trace.py": "6251685698070cafca30f408de1412c3ec0ef55e576ccfdbc466a1a03aeea243",
+    "/home/user/rbittorrent/tools/download-baseline/compare.py": "2eba2e4243163356b8f86db0103fc1402e9076be8e1d6eb14f6632676eb766b7"
+  },
+  "schedule": [
+    {
+      "block": 0,
+      "iteration": -1,
+      "warmup": true,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "diagnostic_off",
+        "normal"
+      ]
+    },
+    {
+      "block": 1,
+      "iteration": -1,
+      "warmup": true,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "diagnostic_off",
+        "normal"
+      ]
+    },
+    {
+      "block": 2,
+      "iteration": 0,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "normal",
+        "diagnostic_off",
+        "diagnostic_on"
+      ]
+    },
+    {
+      "block": 3,
+      "iteration": 0,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "normal",
+        "diagnostic_off",
+        "diagnostic_on"
+      ]
+    },
+    {
+      "block": 4,
+      "iteration": 1,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "normal",
+        "diagnostic_on",
+        "diagnostic_off"
+      ]
+    },
+    {
+      "block": 5,
+      "iteration": 1,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "normal",
+        "diagnostic_on",
+        "diagnostic_off"
+      ]
+    },
+    {
+      "block": 6,
+      "iteration": 2,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_off",
+        "normal",
+        "diagnostic_on"
+      ]
+    },
+    {
+      "block": 7,
+      "iteration": 2,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_off",
+        "normal",
+        "diagnostic_on"
+      ]
+    },
+    {
+      "block": 8,
+      "iteration": 3,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_off",
+        "diagnostic_on",
+        "normal"
+      ]
+    },
+    {
+      "block": 9,
+      "iteration": 3,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_off",
+        "diagnostic_on",
+        "normal"
+      ]
+    },
+    {
+      "block": 10,
+      "iteration": 4,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "normal",
+        "diagnostic_off"
+      ]
+    },
+    {
+      "block": 11,
+      "iteration": 4,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "normal",
+        "diagnostic_off"
+      ]
+    },
+    {
+      "block": 12,
+      "iteration": 5,
+      "warmup": false,
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "diagnostic_off",
+        "normal"
+      ]
+    },
+    {
+      "block": 13,
+      "iteration": 5,
+      "warmup": false,
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "order": [
+        "diagnostic_on",
+        "diagnostic_off",
+        "normal"
+      ]
+    }
+  ],
+  "warmups_per_case_per_mode": 1,
+  "formal_blocks_per_case": 6,
+  "command": [
+    "tools/download-baseline/blocking.py",
+    "--normal-binary",
+    "/tmp/rb-blocking-normal-binary",
+    "--diagnostic-binary",
+    "/tmp/rb-blocking-diagnostic-binary",
+    "--source-root",
+    "/home/user/rbittorrent",
+    "--output",
+    "/tmp/rb-blocking-main-20261001",
+    "--kinds",
+    "v1,hybrid",
+    "--mib",
+    "64",
+    "--piece-kib",
+    "256",
+    "--checkpoint-timing",
+    "off",
+    "--warmups",
+    "1",
+    "--repetitions",
+    "6",
+    "--timeout",
+    "300"
+  ],
+  "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "logical_cpus": 8,
+  "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+  "python": "3.14.7",
+  "working_directory": "/home/user/rbittorrent",
+  "tokio_worker_threads_override": null,
+  "scratch_tmpdir": "/var/folders/8x/bmmb3pd51zn29g60dpx2p4040000gn/T/",
+  "checkpoint_timing": "off",
+  "timeout_per_run_seconds": 300.0,
+  "cache_policy": "fresh fixture per process; no cache eviction",
+  "trace_export_scope": "export after download; included in whole-process CPU/RSS/time but not download_seconds",
+  "latency_rule": "individual sync_data or rename await >= 10000000 ns is descriptive tail tag; retain all phases; not an acceptance threshold",
+  "limitations": [
+    "capture can change scheduling and timing; observation overhead measured here is environment-specific",
+    "compiled feature effects are separate from enabling capture",
+    "blocking poll includes filesystem/kernel/runtime and observer work; not isolated syscall/device time",
+    "spawn-to-poll includes submission/queue/scheduling; post-poll includes cleanup/notification/resume"
+  ]
+}

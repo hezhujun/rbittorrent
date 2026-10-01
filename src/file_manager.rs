@@ -1,5 +1,7 @@
 mod cache_store;
 mod checkpoint_codec;
+#[cfg(feature = "checkpoint-blocking-diagnostics")]
+mod checkpoint_diagnostic;
 mod checkpoint_timing;
 mod v2_checkpoint_lock;
 use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
@@ -37,17 +39,34 @@ pub(crate) async fn write_owner_only_atomic(
     path: &Path,
     contents: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write_owner_only_atomic_inner(path, contents, None).await
+    write_owner_only_atomic_inner(
+        path,
+        contents,
+        None,
+        #[cfg(feature = "checkpoint-blocking-diagnostics")]
+        None,
+    )
+    .await
 }
 
 async fn write_checkpoint_atomic(
     path: &Path,
     contents: &[u8],
     timing: &mut AtomicTiming,
+    #[cfg(feature = "checkpoint-blocking-diagnostics")] context: Option<
+        checkpoint_diagnostic::WriteContext<'_>,
+    >,
 ) -> Result<(), Box<dyn std::error::Error>> {
     timing.attempts += 1;
     let clock = Clock::start();
-    let result = write_owner_only_atomic_inner(path, contents, Some(timing)).await;
+    let result = write_owner_only_atomic_inner(
+        path,
+        contents,
+        Some(timing),
+        #[cfg(feature = "checkpoint-blocking-diagnostics")]
+        context,
+    )
+    .await;
     timing.elapsed_us = timing.elapsed_us.saturating_add(clock.elapsed_us());
     if result.is_ok() {
         timing.writes += 1;
@@ -59,6 +78,9 @@ async fn write_owner_only_atomic_inner(
     path: &Path,
     contents: &[u8],
     mut timing: Option<&mut AtomicTiming>,
+    #[cfg(feature = "checkpoint-blocking-diagnostics")] context: Option<
+        checkpoint_diagnostic::WriteContext<'_>,
+    >,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut phase = timing.as_ref().map(|_| Clock::start());
     let directory = path.parent().ok_or("atomic state path has no parent")?;
@@ -97,12 +119,23 @@ async fn write_owner_only_atomic_inner(
                 timing.write_flush_us = timing.write_flush_us.saturating_add(clock.elapsed_us());
                 phase = Some(Clock::start());
             }
+            #[cfg(feature = "checkpoint-blocking-diagnostics")]
+            checkpoint_diagnostic::phase(context.as_ref(), "sync_data", file.sync_data()).await?;
+            #[cfg(not(feature = "checkpoint-blocking-diagnostics"))]
             file.sync_data().await?;
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.sync_us = timing.sync_us.saturating_add(clock.elapsed_us());
                 phase = Some(Clock::start());
             }
             drop(file);
+            #[cfg(feature = "checkpoint-blocking-diagnostics")]
+            checkpoint_diagnostic::phase(
+                context.as_ref(),
+                "rename",
+                tokio::fs::rename(&temporary, path),
+            )
+            .await?;
+            #[cfg(not(feature = "checkpoint-blocking-diagnostics"))]
             tokio::fs::rename(&temporary, path).await?;
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.rename_us = timing.rename_us.saturating_add(clock.elapsed_us());
@@ -456,7 +489,14 @@ impl V2FileManager {
                 serde_json::to_vec_pretty(&state)
             })
             .await?;
-            write_checkpoint_atomic(path, &encoded, &mut timing.atomic).await?;
+            write_checkpoint_atomic(
+                path,
+                &encoded,
+                &mut timing.atomic,
+                #[cfg(feature = "checkpoint-blocking-diagnostics")]
+                checkpoint_diagnostic::WriteContext::new("v2", &self.file.id, "resume"),
+            )
+            .await?;
             Ok(())
         }
         .await;

@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 checkpoint blocking诊断完成：默认关闭feature，只观测原Tokio sync_data/rename，不改I/O/锁/权限/可靠ACK；按文件角色保存原始时间点，第一对enter/exit与销毁回调区分，取消/错误/缺cfg/溢出拒收。完整默认Rust1815 passed/9 ignored、feature存储117、诊断8、Python39、双构建严格Clippy及18烟雾45MiB、3拒绝检查通过；首次测试worker缺default Dispatch导致closed断言失败，修正测试环境后通过，fmt仍仅既有两处。固定42次2.625GiB、173输入SHA独立审计通过；正式12288phase中10项≥10ms，9sync的poll区间占99.21–99.86%，1rename主要在poll后恢复，不能归为统一磁盘/排队原因。开启采集吞吐配对中位v1/hybrid −2.211%/−0.269%，整进程CPU中位+21.28%/+12.31%含导出；本项非提速对照，旧回退未解决。见docs/checkpoint-blocking-diagnostics-2026-10-01.md，未推送、未部署。
+
 2026-10-01 checkpoint写入等待定位完成：零生产Rust/Cargo/fixture/运行器改动，新增严格单任务on配对后处理及10项Python回归，既有23+7通过。原global与当前批解析直接固定56次（8预热、48正式）/3.5GiB与193输入SHA独立审计通过。off v1/hybrid吞吐中位比+0.35%/−1.13%，无≤−5%配对；on三对满足预定慢标签。最慢hybrid−12.797%，sync等待增501.057ms，前48组增519.007ms、后段抵消17.950ms，gate/资源锁仅0→0.118ms；另两慢样本是多阶段增量。只能定位await区间，不能区分blocking队列/syscall/恢复或断言优化致慢，单任务回退未解决。下步独立诊断考虑真实blocking分段与文件角色，不放松sync/ACK。未重跑Rust/Clippy、未推送部署，见docs/checkpoint-write-latency-2026-10-01.md。
 
 2026-10-01 v1/hybrid 目录身份批解析完成：每批只读目录检查合并为一次 spawn_blocking，临时句柄不持 gate/请求/注册表，存活 async 调用者才登记资源；身份逐次重查、取消/全局回退和双文件可靠 ACK 保持。完整 Rust1815 passed/9 ignored、8线程存储117/资源13、严格Clippy、Python23+分析器7及24烟雾通过，fmt仅既有两处。固定120次（24预热、96正式）/18.75GiB与独立原始数据审计通过；解析均值中位约降48.4%/51.0%，64MiB单任务吞吐无一致改善，256MiB shared中位+1.86%/+1.38%，四任务约持平。保留窄优化，不称已修复上轮单任务回退；两个版本都是资源锁，不与历史global直接比较。后续先取慢样本同次写入/排队分段；见docs/v1-directory-batch-resolution-2026-10-01.md，未推送、未部署。

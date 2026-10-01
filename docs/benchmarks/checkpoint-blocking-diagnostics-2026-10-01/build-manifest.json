@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "source_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+  "source_root": "/home/user/rbittorrent",
+  "ambient_build_environment": {
+    "RUSTFLAGS": null,
+    "CARGO_ENCODED_RUSTFLAGS": null,
+    "CARGO_PROFILE_RELEASE_OPT_LEVEL": null,
+    "CARGO_BUILD_TARGET": null,
+    "CARGO_TARGET_DIR": null
+  },
+  "build_script": "#!/bin/sh\nset -eu\ncd /home/user/rbittorrent\nexport CARGO_INCREMENTAL=0\nCARGO_TARGET_DIR=/tmp/rb-checkpoint-blocking-target RUSTFLAGS='--cfg tokio_unstable' cargo test --release --locked --offline --features checkpoint-blocking-diagnostics --example download_baseline -- --test-threads=1 > /tmp/rb-blocking-diagnostic-tests-final.log 2>&1\nCARGO_TARGET_DIR=/tmp/rb-checkpoint-blocking-target RUSTFLAGS='--cfg tokio_unstable' cargo clippy --release --locked --offline --features checkpoint-blocking-diagnostics --all-targets -- -D warnings > /tmp/rb-blocking-diagnostic-clippy.log 2>&1\ncargo build --release --locked --offline --example download_baseline > /tmp/rb-blocking-normal-build.log 2>&1\ncp target/release/examples/download_baseline /tmp/rb-blocking-normal-binary\nCARGO_TARGET_DIR=/tmp/rb-checkpoint-blocking-target RUSTFLAGS='--cfg tokio_unstable' cargo build --release --locked --offline --features checkpoint-blocking-diagnostics --example download_baseline > /tmp/rb-blocking-diagnostic-build.log 2>&1\ncp /tmp/rb-checkpoint-blocking-target/release/examples/download_baseline /tmp/rb-blocking-diagnostic-binary\ncargo build --release --locked --offline --features checkpoint-blocking-diagnostics --example download_baseline > /tmp/rb-blocking-no-cfg-build.log 2>&1\ncp target/release/examples/download_baseline /tmp/rb-blocking-no-cfg-binary\n",
+  "build_script_sha256": "03a44ab0b9e4c9bdf95633b493f094a202fa6f3ce12614d6578507196c91337e",
+  "rustc_verbose": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)\nbinary: rustc\ncommit-hash: d3cd04068e406dd961c2fd666c049c3e38930e0a\ncommit-date: 2026-05-16\nhost: aarch64-apple-darwin\nrelease: 1.97.0-nightly\nLLVM version: 22.1.4\n",
+  "builds": {
+    "normal": {
+      "fingerprint": {
+        "source_root": "/home/user/rbittorrent",
+        "binary": "/private/tmp/rb-blocking-normal-binary",
+        "git_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+        "production_dirty": true,
+        "production_diff_sha256": "51b44adafb141051c23e1b355125772f638d47a532c26f728717e33847372e2c",
+        "binary_sha256": "4e1b499b278b01cf7b23aa482f26046fd865f8a766cf36f2a843b6373824e152",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+      },
+      "features": [],
+      "rustflags": null,
+      "target_dir": "target",
+      "profile": "release",
+      "cargo_incremental": "0",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--example",
+        "download_baseline"
+      ],
+      "build_log_path": "/tmp/rb-blocking-normal-build.log",
+      "build_log_sha256": "f76503aa498bac94800ab10077a894f7c5e041bb6c4efbeca9f553a65d724108"
+    },
+    "diagnostic": {
+      "fingerprint": {
+        "source_root": "/home/user/rbittorrent",
+        "binary": "/private/tmp/rb-blocking-diagnostic-binary",
+        "git_head": "453ba7b3e2d31a98a4a0acd9eb492c264ef2e0e6",
+        "production_dirty": true,
+        "production_diff_sha256": "51b44adafb141051c23e1b355125772f638d47a532c26f728717e33847372e2c",
+        "binary_sha256": "245fc1ff4a82becc24f9d3e9812c06c235c26dfd3874a269fc792f6add628931",
+        "harness_sha256": "ebbc20409e713ba1ff5bb8642bfe1f285de934d4d3d1b350eec438371b2426a6",
+        "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+      },
+      "features": [
+        "checkpoint-blocking-diagnostics"
+      ],
+      "rustflags": "--cfg tokio_unstable",
+      "target_dir": "/tmp/rb-checkpoint-blocking-target",
+      "profile": "release",
+      "cargo_incremental": "0",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--example",
+        "download_baseline"
+      ],
+      "build_log_path": "/tmp/rb-blocking-diagnostic-build.log",
+      "build_log_sha256": "372c60e443b6bf816723c61d624a4ab901bdf0d7a77b19ec726e1402a34f8eb0"
+    }
+  }
+}

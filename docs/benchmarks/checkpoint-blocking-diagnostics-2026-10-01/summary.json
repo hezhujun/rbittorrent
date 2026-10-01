@@ -1,0 +1,1002 @@
+{
+  "status": "success",
+  "samples": 42,
+  "warmup_samples": 6,
+  "verified_bytes": 2818572288,
+  "cases": [
+    {
+      "case": {
+        "kind": "hybrid",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "variants": {
+        "normal": {
+          "verified_mib_per_second": {
+            "min": 13.142492365354203,
+            "median": 13.7661336649202,
+            "max": 14.011241977359056,
+            "values": [
+              13.572639467485974,
+              13.799529722721685,
+              13.732737607118718,
+              13.929479128076636,
+              13.142492365354203,
+              14.011241977359056
+            ]
+          },
+          "download_seconds": {
+            "min": 4.567760667,
+            "median": 4.649117771,
+            "max": 4.869700375,
+            "values": [
+              4.71536875,
+              4.637839208,
+              4.660396334,
+              4.594572375,
+              4.869700375,
+              4.567760667
+            ]
+          },
+          "process_seconds": {
+            "min": 4.915036999969743,
+            "median": 4.991068146016914,
+            "max": 5.234716583043337,
+            "values": [
+              5.0267633750336245,
+              4.980210875044577,
+              5.001925416989252,
+              4.920923750032671,
+              5.234716583043337,
+              4.915036999969743
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.40501994186661355,
+            "median": 0.45199088917977714,
+            "max": 0.4580816003808326,
+            "values": [
+              0.45146226919519955,
+              0.45363801989203484,
+              0.4580816003808326,
+              0.45251950916435474,
+              0.4349767487653017,
+              0.40501994186661355
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 155648000,
+            "median": 155705344.0,
+            "max": 155795456,
+            "values": [
+              155779072,
+              155697152,
+              155648000,
+              155795456,
+              155680768,
+              155713536
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 1.990688,
+            "median": 2.2643035,
+            "max": 2.29129,
+            "values": [
+              2.269394,
+              2.259213,
+              2.29129,
+              2.226814,
+              2.27698,
+              1.990688
+            ]
+          }
+        },
+        "diagnostic_off": {
+          "verified_mib_per_second": {
+            "min": 13.50485448084082,
+            "median": 13.650231890498663,
+            "max": 13.987985249560275,
+            "values": [
+              13.50485448084082,
+              13.74478723897048,
+              13.687395846496468,
+              13.55114493139707,
+              13.61306793450086,
+              13.987985249560275
+            ]
+          },
+          "download_seconds": {
+            "min": 4.575355125,
+            "median": 4.688599792,
+            "max": 4.739036625,
+            "values": [
+              4.739036625,
+              4.656310708,
+              4.675834667,
+              4.722848167,
+              4.701364917,
+              4.575355125
+            ]
+          },
+          "process_seconds": {
+            "min": 4.877761582960375,
+            "median": 5.0042164999758825,
+            "max": 5.0578588750213385,
+            "values": [
+              5.0578588750213385,
+              4.963063083007,
+              4.984489624970593,
+              5.024805292021483,
+              5.023943374981172,
+              4.877761582960375
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.42641649548144733,
+            "median": 0.45425214893544064,
+            "max": 0.4635397458228832,
+            "values": [
+              0.4543469987565251,
+              0.4635397458228832,
+              0.4547996225417712,
+              0.4541572991143561,
+              0.4448931512904196,
+              0.42641649548144733
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 156254208,
+            "median": 156336128.0,
+            "max": 156352512,
+            "values": [
+              156352512,
+              156303360,
+              156352512,
+              156336128,
+              156336128,
+              156254208
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 2.079958,
+            "median": 2.2744980000000004,
+            "max": 2.300577,
+            "values": [
+              2.2980229999999997,
+              2.300577,
+              2.266944,
+              2.282052,
+              2.235118,
+              2.079958
+            ]
+          }
+        },
+        "diagnostic_on": {
+          "verified_mib_per_second": {
+            "min": 13.192237089016611,
+            "median": 13.698292787355884,
+            "max": 13.920143507979477,
+            "values": [
+              13.920143507979477,
+              13.192237089016611,
+              13.256899024892935,
+              13.770242693803729,
+              13.62634288090804,
+              13.89900007361953
+            ]
+          },
+          "download_seconds": {
+            "min": 4.59765375,
+            "median": 4.672243957999999,
+            "max": 4.851337917,
+            "values": [
+              4.59765375,
+              4.851337917,
+              4.827675,
+              4.647703125,
+              4.696784791,
+              4.604647792
+            ]
+          },
+          "process_seconds": {
+            "min": 5.253977791988291,
+            "median": 5.349462041514926,
+            "max": 5.4976611250313,
+            "values": [
+              5.253977791988291,
+              5.4976611250313,
+              5.47567712503951,
+              5.329545458080247,
+              5.369378624949604,
+              5.27223350002896
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.45333215988762093,
+            "median": 0.47704663040782946,
+            "max": 0.4928738379512336,
+            "values": [
+              0.46228478614882823,
+              0.48812612108475883,
+              0.4928738379512336,
+              0.48917098475018683,
+              0.46596713973090004,
+              0.45333215988762093
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 158236672,
+            "median": 158507008.0,
+            "max": 158597120,
+            "values": [
+              158466048,
+              158531584,
+              158597120,
+              158564352,
+              158482432,
+              158236672
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 2.390073,
+            "median": 2.5545065,
+            "max": 2.698818,
+            "values": [
+              2.4288339999999997,
+              2.6835519999999997,
+              2.698818,
+              2.607059,
+              2.501954,
+              2.390073
+            ]
+          }
+        }
+      },
+      "comparisons": [
+        {
+          "before": "normal",
+          "after": "diagnostic_off",
+          "pairs": [
+            {
+              "block": 3,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "009-normal-hybrid",
+              "after_artifact": "010-diagnostic_off-hybrid",
+              "throughput_change_percent": -0.499423762102702
+            },
+            {
+              "block": 4,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "012-normal-hybrid",
+              "after_artifact": "014-diagnostic_off-hybrid",
+              "throughput_change_percent": -0.3966981835697547
+            },
+            {
+              "block": 7,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "022-normal-hybrid",
+              "after_artifact": "021-diagnostic_off-hybrid",
+              "throughput_change_percent": -0.33017277340787743
+            },
+            {
+              "block": 8,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "026-normal-hybrid",
+              "after_artifact": "024-diagnostic_off-hybrid",
+              "throughput_change_percent": -2.716068513408987
+            },
+            {
+              "block": 11,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "034-normal-hybrid",
+              "after_artifact": "035-diagnostic_off-hybrid",
+              "throughput_change_percent": 3.5805656649051887
+            },
+            {
+              "block": 12,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "038-normal-hybrid",
+              "after_artifact": "037-diagnostic_off-hybrid",
+              "throughput_change_percent": -0.16598619762874245
+            }
+          ],
+          "paired_change_median_percent": -0.3634354784888161,
+          "median_ratio_change_percent": -0.8419341061382091,
+          "regressed_pairs": 5
+        },
+        {
+          "before": "diagnostic_off",
+          "after": "diagnostic_on",
+          "pairs": [
+            {
+              "block": 3,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "010-diagnostic_off-hybrid",
+              "after_artifact": "011-diagnostic_on-hybrid",
+              "throughput_change_percent": 3.075109233704243
+            },
+            {
+              "block": 4,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "014-diagnostic_off-hybrid",
+              "after_artifact": "013-diagnostic_on-hybrid",
+              "throughput_change_percent": -4.020070593651881
+            },
+            {
+              "block": 7,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "021-diagnostic_off-hybrid",
+              "after_artifact": "023-diagnostic_on-hybrid",
+              "throughput_change_percent": -3.1452061913861185
+            },
+            {
+              "block": 8,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "024-diagnostic_off-hybrid",
+              "after_artifact": "025-diagnostic_on-hybrid",
+              "throughput_change_percent": 1.6168210399626348
+            },
+            {
+              "block": 11,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "035-diagnostic_off-hybrid",
+              "after_artifact": "033-diagnostic_on-hybrid",
+              "throughput_change_percent": 0.09751619892777175
+            },
+            {
+              "block": 12,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "037-diagnostic_off-hybrid",
+              "after_artifact": "036-diagnostic_on-hybrid",
+              "throughput_change_percent": -0.6361543449836193
+            }
+          ],
+          "paired_change_median_percent": -0.2693190730279238,
+          "median_ratio_change_percent": 0.35208850108015,
+          "regressed_pairs": 3
+        },
+        {
+          "before": "normal",
+          "after": "diagnostic_on",
+          "pairs": [
+            {
+              "block": 3,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "009-normal-hybrid",
+              "after_artifact": "011-diagnostic_on-hybrid",
+              "throughput_change_percent": 2.5603276453778134
+            },
+            {
+              "block": 4,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "012-normal-hybrid",
+              "after_artifact": "013-diagnostic_on-hybrid",
+              "throughput_change_percent": -4.400821230198392
+            },
+            {
+              "block": 7,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "022-normal-hybrid",
+              "after_artifact": "023-diagnostic_on-hybrid",
+              "throughput_change_percent": -3.464994350282502
+            },
+            {
+              "block": 8,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "026-normal-hybrid",
+              "after_artifact": "025-diagnostic_on-hybrid",
+              "throughput_change_percent": -1.1431614406309465
+            },
+            {
+              "block": 11,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "034-normal-hybrid",
+              "after_artifact": "033-diagnostic_on-hybrid",
+              "throughput_change_percent": 3.681573495369461
+            },
+            {
+              "block": 12,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "038-normal-hybrid",
+              "after_artifact": "036-diagnostic_on-hybrid",
+              "throughput_change_percent": -0.801084614204084
+            }
+          ],
+          "paired_change_median_percent": -0.9721230274175152,
+          "median_ratio_change_percent": -0.4928099582324541,
+          "regressed_pairs": 4
+        }
+      ]
+    },
+    {
+      "case": {
+        "kind": "v1",
+        "storage_layout": "shared",
+        "tasks": 1,
+        "mib_per_task": 64,
+        "piece_kib": 256,
+        "checkpoint_timing": "off"
+      },
+      "variants": {
+        "normal": {
+          "verified_mib_per_second": {
+            "min": 13.368071520435892,
+            "median": 13.832319529027084,
+            "max": 14.097824972694413,
+            "values": [
+              13.969556532667003,
+              13.69919495021988,
+              13.743644346427981,
+              14.097824972694413,
+              13.368071520435892,
+              13.920994711626186
+            ]
+          },
+          "download_seconds": {
+            "min": 4.539707375,
+            "median": 4.6270352710000004,
+            "max": 4.78752675,
+            "values": [
+              4.581390959,
+              4.671807375,
+              4.656697917,
+              4.539707375,
+              4.78752675,
+              4.597372625
+            ]
+          },
+          "process_seconds": {
+            "min": 4.793795165955089,
+            "median": 4.896084770967718,
+            "max": 5.04876650008373,
+            "values": [
+              4.856953958980739,
+              4.9526629579486325,
+              4.907208124990575,
+              4.793795165955089,
+              5.04876650008373,
+              4.884961416944861
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.39259747900148045,
+            "median": 0.4428409240102881,
+            "max": 0.4563081909579641,
+            "values": [
+              0.44312114509968636,
+              0.44256070292088984,
+              0.4507746449014221,
+              0.4563081909579641,
+              0.39259747900148045,
+              0.412430074270685
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 154386432,
+            "median": 155623424.0,
+            "max": 155713536,
+            "values": [
+              155533312,
+              155713536,
+              155680768,
+              155631616,
+              154386432,
+              155615232
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 1.9821330000000001,
+            "median": 2.1698335,
+            "max": 2.212045,
+            "values": [
+              2.152219,
+              2.191854,
+              2.212045,
+              2.187448,
+              1.9821330000000001,
+              2.0147049999999997
+            ]
+          }
+        },
+        "diagnostic_off": {
+          "verified_mib_per_second": {
+            "min": 13.058666169171751,
+            "median": 13.917427115357096,
+            "max": 14.295921934564669,
+            "values": [
+              14.295921934564669,
+              13.535088871003337,
+              14.222840653458253,
+              13.784230841898353,
+              13.058666169171751,
+              14.05062338881584
+            ]
+          },
+          "download_seconds": {
+            "min": 4.476801167,
+            "median": 4.598972354,
+            "max": 4.900959958,
+            "values": [
+              4.476801167,
+              4.728450667,
+              4.499804333,
+              4.642986666,
+              4.900959958,
+              4.554958042
+            ]
+          },
+          "process_seconds": {
+            "min": 4.7320982499513775,
+            "median": 4.85370639548637,
+            "max": 5.1816389170708135,
+            "values": [
+              4.7320982499513775,
+              4.982082042028196,
+              4.747164540924132,
+              4.903220999985933,
+              5.1816389170708135,
+              4.804191790986806
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.36349464525496955,
+            "median": 0.4439225577353543,
+            "max": 0.45681553632623995,
+            "values": [
+              0.45681553632623995,
+              0.449268996599822,
+              0.4385761188708866,
+              0.4524709369629402,
+              0.36349464525496955,
+              0.4244181099983066
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 155172864,
+            "median": 156164096.0,
+            "max": 156270592,
+            "values": [
+              156139520,
+              156188672,
+              156270592,
+              156221440,
+              155172864,
+              156008448
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 1.883498,
+            "median": 2.1218445,
+            "max": 2.238295,
+            "values": [
+              2.161696,
+              2.238295,
+              2.0819929999999998,
+              2.218565,
+              1.883498,
+              2.038986
+            ]
+          }
+        },
+        "diagnostic_on": {
+          "verified_mib_per_second": {
+            "min": 13.205937988113522,
+            "median": 13.512933790795854,
+            "max": 13.81334366740653,
+            "values": [
+              13.661774246343192,
+              13.326194679631215,
+              13.81334366740653,
+              13.61523463915666,
+              13.410632942435049,
+              13.205937988113522
+            ]
+          },
+          "download_seconds": {
+            "min": 4.633201167,
+            "median": 4.736474646,
+            "max": 4.84630475,
+            "values": [
+              4.684603833,
+              4.802571292,
+              4.633201167,
+              4.70061675,
+              4.772332542,
+              4.84630475
+            ]
+          },
+          "process_seconds": {
+            "min": 5.219355374923907,
+            "median": 5.341454520996194,
+            "max": 5.472966333036311,
+            "values": [
+              5.281821541953832,
+              5.405258416081779,
+              5.219355374923907,
+              5.2942805419443175,
+              5.388628500048071,
+              5.472966333036311
+            ]
+          },
+          "cpu_average_cores": {
+            "min": 0.4496203430206034,
+            "median": 0.4831403647003535,
+            "max": 0.49481189733816566,
+            "values": [
+              0.48793583416804637,
+              0.48861271685776175,
+              0.47834489523266055,
+              0.49481189733816566,
+              0.4768409995190943,
+              0.4496203430206034
+            ]
+          },
+          "peak_rss_bytes": {
+            "min": 158171136,
+            "median": 158302208.0,
+            "max": 158400512,
+            "values": [
+              158367744,
+              158171136,
+              158171136,
+              158400512,
+              158334976,
+              158269440
+            ]
+          },
+          "cpu_total_seconds": {
+            "min": 2.460757,
+            "median": 2.5733544999999998,
+            "max": 2.641078,
+            "values": [
+              2.57719,
+              2.641078,
+              2.496652,
+              2.6196729999999997,
+              2.569519,
+              2.460757
+            ]
+          }
+        }
+      },
+      "comparisons": [
+        {
+          "before": "normal",
+          "after": "diagnostic_off",
+          "pairs": [
+            {
+              "block": 2,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "006-normal-v1",
+              "after_artifact": "007-diagnostic_off-v1",
+              "throughput_change_percent": 2.3362617212255854
+            },
+            {
+              "block": 5,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "015-normal-v1",
+              "after_artifact": "017-diagnostic_off-v1",
+              "throughput_change_percent": -1.197924986197152
+            },
+            {
+              "block": 6,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "019-normal-v1",
+              "after_artifact": "018-diagnostic_off-v1",
+              "throughput_change_percent": 3.486675694971808
+            },
+            {
+              "block": 9,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "029-normal-v1",
+              "after_artifact": "027-diagnostic_off-v1",
+              "throughput_change_percent": -2.224414981768108
+            },
+            {
+              "block": 10,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "031-normal-v1",
+              "after_artifact": "032-diagnostic_off-v1",
+              "throughput_change_percent": -2.3145099933909674
+            },
+            {
+              "block": 13,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "041-normal-v1",
+              "after_artifact": "040-diagnostic_off-v1",
+              "throughput_change_percent": 0.9311739561354226
+            }
+          ],
+          "paired_change_median_percent": -0.13337551503086464,
+          "median_ratio_change_percent": 0.6152806559407198,
+          "regressed_pairs": 3
+        },
+        {
+          "before": "diagnostic_off",
+          "after": "diagnostic_on",
+          "pairs": [
+            {
+              "block": 2,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "007-diagnostic_off-v1",
+              "after_artifact": "008-diagnostic_on-v1",
+              "throughput_change_percent": -4.4358642354379025
+            },
+            {
+              "block": 5,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "017-diagnostic_off-v1",
+              "after_artifact": "016-diagnostic_on-v1",
+              "throughput_change_percent": -1.5433529351967734
+            },
+            {
+              "block": 6,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "018-diagnostic_off-v1",
+              "after_artifact": "020-diagnostic_on-v1",
+              "throughput_change_percent": -2.879150487790594
+            },
+            {
+              "block": 9,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "027-diagnostic_off-v1",
+              "after_artifact": "028-diagnostic_on-v1",
+              "throughput_change_percent": -1.2260111186473632
+            },
+            {
+              "block": 10,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "032-diagnostic_off-v1",
+              "after_artifact": "030-diagnostic_on-v1",
+              "throughput_change_percent": 2.6952735348591883
+            },
+            {
+              "block": 13,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "040-diagnostic_off-v1",
+              "after_artifact": "039-diagnostic_on-v1",
+              "throughput_change_percent": -6.011728998264088
+            }
+          ],
+          "paired_change_median_percent": -2.2112517114936834,
+          "median_ratio_change_percent": -2.9063800457406863,
+          "regressed_pairs": 5
+        },
+        {
+          "before": "normal",
+          "after": "diagnostic_on",
+          "pairs": [
+            {
+              "block": 2,
+              "iteration": 0,
+              "order": [
+                "normal",
+                "diagnostic_off",
+                "diagnostic_on"
+              ],
+              "before_artifact": "006-normal-v1",
+              "after_artifact": "008-diagnostic_on-v1",
+              "throughput_change_percent": -2.2032359123503986
+            },
+            {
+              "block": 5,
+              "iteration": 1,
+              "order": [
+                "normal",
+                "diagnostic_on",
+                "diagnostic_off"
+              ],
+              "before_artifact": "015-normal-v1",
+              "after_artifact": "016-diagnostic_on-v1",
+              "throughput_change_percent": -2.722789710958007
+            },
+            {
+              "block": 6,
+              "iteration": 2,
+              "order": [
+                "diagnostic_off",
+                "normal",
+                "diagnostic_on"
+              ],
+              "before_artifact": "019-normal-v1",
+              "after_artifact": "020-diagnostic_on-v1",
+              "throughput_change_percent": 0.5071385669017436
+            },
+            {
+              "block": 9,
+              "iteration": 3,
+              "order": [
+                "diagnostic_off",
+                "diagnostic_on",
+                "normal"
+              ],
+              "before_artifact": "029-normal-v1",
+              "after_artifact": "028-diagnostic_on-v1",
+              "throughput_change_percent": -3.4231545254141404
+            },
+            {
+              "block": 10,
+              "iteration": 4,
+              "order": [
+                "diagnostic_on",
+                "normal",
+                "diagnostic_off"
+              ],
+              "before_artifact": "031-normal-v1",
+              "after_artifact": "030-diagnostic_on-v1",
+              "throughput_change_percent": 0.3183811661546798
+            },
+            {
+              "block": 13,
+              "iteration": 5,
+              "order": [
+                "diagnostic_on",
+                "diagnostic_off",
+                "normal"
+              ],
+              "before_artifact": "041-normal-v1",
+              "after_artifact": "039-diagnostic_on-v1",
+              "throughput_change_percent": -5.1365346968739285
+            }
+          ],
+          "paired_change_median_percent": -2.4630128116542025,
+          "median_ratio_change_percent": -2.308981784009545,
+          "regressed_pairs": 4
+        }
+      ]
+    }
+  ]
+}

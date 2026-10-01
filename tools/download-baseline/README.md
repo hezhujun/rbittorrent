@@ -130,3 +130,40 @@ schema 2 使用 `write_lock_wait_us`，并从 batch 的 `lock_scope` 记录真�
 为发现只漏部分日志而任务覆盖仍齐全的情况，干净样本还必须满足：caller 次数 = batch requests 总数 = storage requests 总数；storage 事件数 = batch groups 总数；state write attempts = state writes = storage 事件数 × 每组文件数（v1/hybrid 为 2，v2 为 1）。这些守恒不假设一次调用恰好对应一片，额外成功的 setup/stop 保存仍纳入计数。
 
 caller elapsed 与会话 `checkpoint_wait_us` 描述重叠等待，batch/storage 及其阶段也相互包含；它们应分层比较，不相加成“总耗时”，也不能算墙钟占比。
+
+## 可选 Tokio blocking 分段诊断
+
+`checkpoint-blocking-diagnostics` 是默认关闭的 Cargo feature，仅观察原有 checkpoint `sync_data`、`rename` future。采集需要 Tokio 1.52.3 的内部 tracing spans 和 `--cfg tokio_unstable`；不替换文件操作、不调整 sync/锁/可靠 ACK。普通构建遇到 `--checkpoint-trace` 会拒绝；诊断构建未给此参数时不创建采集器。缺内部 spans、空数据、失败/取消、记录溢出或不匹配的子任务都不能作为完整成功诊断。
+
+```sh
+CARGO_INCREMENTAL=0 cargo build --release --locked --offline --example download_baseline
+cp target/release/examples/download_baseline /tmp/rb-blocking-normal-binary
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/rb-checkpoint-blocking-target \
+  RUSTFLAGS='--cfg tokio_unstable' cargo build --release --locked --offline \
+  --features checkpoint-blocking-diagnostics --example download_baseline
+cp /tmp/rb-checkpoint-blocking-target/release/examples/download_baseline /tmp/rb-blocking-diagnostic-binary
+python3 -B -m unittest discover -s tools/download-baseline -p 'test_*.py'
+python3 tools/download-baseline/blocking.py \
+  --normal-binary /tmp/rb-blocking-normal-binary \
+  --diagnostic-binary /tmp/rb-blocking-diagnostic-binary \
+  --source-root "$PWD" --output /tmp/rb-blocking-comparison \
+  --kinds v1,hybrid --mib 64 --piece-kib 256 \
+  --checkpoint-timing off --warmups 1 --repetitions 6 --timeout 300
+```
+
+这是同源码的三模式采集开销对照，不是优化前后对照：normal 为普通 release，diagnostic_off/on 复用同一个带 feature/cfg 的 release。每 case 六种模式排列各一次，各模式在每个位置出现两次，两两先后各三次。默认共42次（6预热、36正式），只测单任务 shared v1/hybrid；不选择性重跑慢样本。例程可单独使用 `--kind v2` / `--tasks 4` 做兼容验证。
+
+开启时 `--checkpoint-trace PATH` 在运行后独占创建 JSON；最多保留100,000条 phase+child记录，无逐事件文件输出。导出与独立内容校验不进入 `download_seconds`，但计入整进程 CPU/RSS/耗时。采集器的过滤器启用 Tokio blocking spans；只有 checkpoint phase 的直接子任务保留数据，无关任务仍承担部分回调成本。回调在取得采集器互斥锁后读时钟，因此区间包含观察开销。
+
+每次原子写用 write_id 对齐 sync/rename，保留 backend、task_id 和 manifest/sidecar/resume 文件角色。每个 phase 保存原始单调时间点，`blocking_trace.py` 独立重算四段：
+
+| 字段 | 观测区间 |
+|---|---|
+| `pre_spawn_ns` | phase 创建至 blocking span 创建，含前置提交准备 |
+| `spawn_to_poll_ns` | blocking span 创建至第一次进入，含提交、排队和线程调度 |
+| `closure_poll_ns` | 第一次 enter→exit，含 blocking poll/闭包及观测成本 |
+| `closure_end_to_await_ns` | 第一次 exit 至显式 await 完成，含销毁、通知、恢复 |
+
+Tokio/tracing 当前实现中，完成的 blocking future 有执行与 `Instrumented` 销毁两对 enter/exit；只取第一对。取消后仅销毁的一对不能解释为执行。解析器要求一条匹配函数名的子任务、两对回调、成功/关闭状态、完整任务/文件角色/片数、正确时间序和四段守恒；未知版本应重新核验，不能静默套用。纳秒是输出单位，不代表时钟精度。`rename` phase 从 `drop(file)` 之后开始，与旧 `atomic_rename_us` 起点不同。
+
+输出保留全部计划、源码/工具/二进制 SHA、stdout/stderr、原始 blocking.json、严格校验后的分组分位数与16/32事件窗口；预热保留但不进入正式比较。来源绑定仍需同时保留实际构建命令和日志，工具不能由哈希证明任意二进制的编译来源。>=10ms 的单次 phase 仅是预定描述性慢标签，不是验收阈值。四段不能解释为纯队列、纯系统调用或磁盘设备耗时，也不能把跨任务累计值当墙钟占比。

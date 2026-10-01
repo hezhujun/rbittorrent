@@ -1,6 +1,9 @@
 //! Real loopback download baseline. See tools/download-baseline/README.md.
 //! Fixture generation, seed CPU/RSS, and validation are in this process; only
 //! runner startup through awaited runner completion contributes to download_seconds.
+#[cfg(feature = "checkpoint-blocking-diagnostics")]
+#[path = "download_baseline/checkpoint_trace.rs"]
+mod checkpoint_trace;
 #[path = "download_baseline/fixture.rs"]
 mod fixture;
 #[path = "download_baseline/seed.rs"]
@@ -43,6 +46,7 @@ struct Options {
     piece_kib: usize,
     storage_layout: String,
     checkpoint_timing: String,
+    checkpoint_trace: Option<PathBuf>,
 }
 impl Options {
     fn parse() -> AnyResult<Self> {
@@ -53,12 +57,13 @@ impl Options {
             piece_kib: 256,
             storage_layout: "isolated".into(),
             checkpoint_timing: "on".into(),
+            checkpoint_trace: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 eprintln!(
-                    "download_baseline --kind v1|hybrid|v2 --tasks 1|4 --mib N --piece-kib N --storage-layout isolated|shared --checkpoint-timing on|off\nPrivate loopback fixtures; stdout is one JSON result, tracing goes to stderr."
+                    "download_baseline --kind v1|hybrid|v2 --tasks 1|4 --mib N --piece-kib N --storage-layout isolated|shared --checkpoint-timing on|off [--checkpoint-trace PATH]\nPrivate loopback fixtures; stdout is one JSON result, tracing goes to stderr."
                 );
                 std::process::exit(0);
             }
@@ -72,6 +77,7 @@ impl Options {
                 "--piece-kib" => opts.piece_kib = value.parse()?,
                 "--storage-layout" => opts.storage_layout = value,
                 "--checkpoint-timing" => opts.checkpoint_timing = value,
+                "--checkpoint-trace" => opts.checkpoint_trace = Some(value.into()),
                 _ => return Err(format!("unknown option {arg}").into()),
             }
         }
@@ -93,6 +99,17 @@ impl Options {
             return Err(
                 "mib must be 1..4096; piece-kib must be a power of two in 16..16384".into(),
             );
+        }
+        #[cfg(not(feature = "checkpoint-blocking-diagnostics"))]
+        if opts.checkpoint_trace.is_some() {
+            return Err("checkpoint-trace requires the checkpoint-blocking-diagnostics Cargo feature and --cfg tokio_unstable".into());
+        }
+        if opts
+            .checkpoint_trace
+            .as_ref()
+            .is_some_and(|path| path.exists())
+        {
+            return Err("checkpoint-trace output must not already exist".into());
         }
         Ok(opts)
     }
@@ -166,12 +183,39 @@ async fn main() -> AnyResult<()> {
     } else {
         "info"
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let formatter = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(std::io::stderr)
-        .init();
-    let summary = LocalSet::new().run_until(run(opts)).await?;
+        .with_filter(tracing_subscriber::EnvFilter::new(filter));
+    #[cfg(feature = "checkpoint-blocking-diagnostics")]
+    let capture = opts
+        .checkpoint_trace
+        .as_ref()
+        .map(|_| checkpoint_trace::Capture::new(checkpoint_trace::CAPACITY));
+    let subscriber = tracing_subscriber::registry().with(formatter);
+    #[cfg(feature = "checkpoint-blocking-diagnostics")]
+    let subscriber = subscriber.with(capture.clone().map(|layer| {
+        layer.with_filter(tracing_subscriber::filter::filter_fn(
+            checkpoint_trace::selected,
+        ))
+    }));
+    subscriber.init();
+    #[cfg(feature = "checkpoint-blocking-diagnostics")]
+    let trace_path = opts.checkpoint_trace.clone();
+    let result = LocalSet::new().run_until(run(opts)).await;
+    #[cfg(feature = "checkpoint-blocking-diagnostics")]
+    if let (Some(capture), Some(path)) = (capture, trace_path) {
+        let report = capture.report(result.is_ok());
+        checkpoint_trace::write_report(&path, &report)?;
+        if !report.complete {
+            if let Err(error) = result {
+                return Err(error);
+            }
+            return Err("checkpoint blocking diagnostic capture incomplete; inspect trace JSON (requires --cfg tokio_unstable and supported Tokio spans)".into());
+        }
+    }
+    let summary = result?;
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }
