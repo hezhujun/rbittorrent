@@ -419,6 +419,7 @@ impl PeerInventory<'_> {
 }
 
 pub struct PeerSession<S> {
+    pipeline_hash: Option<[u8; 20]>,
     stream: S,
     telemetry: std::sync::Arc<std::sync::Mutex<super::telemetry::PeerTelemetry>>,
     admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -1183,6 +1184,19 @@ impl SharedV2DownloadState {
         self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
     }
 
+    /// Add verified announce results without replacing candidates received by
+    /// already-running peers or counting the announce as a TEX verification.
+    pub(crate) fn merge_announced_trackers<'a>(
+        &mut self,
+        trackers: impl IntoIterator<Item = &'a str>,
+    ) {
+        if let Some(state) = &mut self.tex_trackers {
+            for tracker in trackers {
+                let _ = state.record_announce_success(tracker);
+            }
+        }
+    }
+
     pub fn tex_verified_trackers(&self) -> Vec<String> {
         self.tex_trackers
             .as_ref()
@@ -1323,6 +1337,7 @@ where
         message_timeout: Duration,
     ) -> Self {
         Self {
+            pipeline_hash: None,
             stream,
             telemetry: std::sync::Arc::new(std::sync::Mutex::new(
                 super::telemetry::PeerTelemetry::new(state.clone()),
@@ -2303,6 +2318,17 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record(plan.received_bytes() - received_before, 0);
+            if self.accepted_piece_block
+                && self.accepted_payload_bytes == 0
+                && let Some(hash) = self.pipeline_hash
+            {
+                crate::pipeline_timing::event(
+                    hash,
+                    "first_payload_block",
+                    None,
+                    plan.received_bytes() - received_before,
+                );
+            }
             self.accepted_payload_bytes = self
                 .accepted_payload_bytes
                 .saturating_add(plan.received_bytes() - received_before);
@@ -3376,6 +3402,11 @@ where
             self.completed_piece = Some(commit.into_completed());
             return Err(error);
         }
+        if self.committed_payload_bytes == 0
+            && let Some(hash) = self.pipeline_hash
+        {
+            crate::pipeline_timing::event(hash, "first_verified_piece", None, index as u64);
+        }
         self.committed_payload_bytes = self.committed_payload_bytes.saturating_add(completed_bytes);
         state.claims.complete(index as usize)?;
         state.partial_downloads.pieces.remove(&index);
@@ -3458,6 +3489,11 @@ where
         if let Err(error) = commit.publish_v2(&mut state.file_manager) {
             self.completed_piece = Some(commit.into_completed());
             return Err(error);
+        }
+        if self.committed_payload_bytes == 0
+            && let Some(hash) = self.pipeline_hash
+        {
+            crate::pipeline_timing::event(hash, "first_verified_piece", None, index as u64);
         }
         self.committed_payload_bytes = self
             .committed_payload_bytes
@@ -4139,9 +4175,17 @@ where
             if let Some((runtime_data_manager, file)) = checkpoint {
                 self.wait_stage = "checkpoint";
                 let started = tokio::time::Instant::now();
-                runtime_data_manager
-                    .save_completed_file_state(&file)
-                    .await?;
+                let stage = self
+                    .pipeline_hash
+                    .map(|hash| crate::pipeline_timing::StageTimer::start(hash, "checkpoint"));
+                let result = runtime_data_manager.save_completed_file_state(&file).await;
+                if let Some(stage) = stage {
+                    stage.finish(result.is_ok());
+                }
+                result?;
+                if let Some(hash) = self.pipeline_hash {
+                    crate::pipeline_timing::event(hash, "checkpoint_ack", None, 1);
+                }
                 self.checkpoint_wait_us = self
                     .checkpoint_wait_us
                     .saturating_add(started.elapsed().as_micros() as u64);
@@ -4500,10 +4544,11 @@ where
                 if let Some(checkpoint) = checkpoint {
                     self.wait_stage = "checkpoint";
                     let started = tokio::time::Instant::now();
-                    checkpoint
-                        .persist_completed_state()
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let stage = self.pipeline_hash.map(|hash| crate::pipeline_timing::StageTimer::start(hash, "checkpoint"));
+                    let result = checkpoint.persist_completed_state().await;
+                    if let Some(stage) = stage { stage.finish(result.is_ok()); }
+                    result.map_err(|error| error.to_string())?;
+                    if let Some(hash) = self.pipeline_hash { crate::pipeline_timing::event(hash, "checkpoint_ack", None, 1); }
                     self.checkpoint_wait_us = self.checkpoint_wait_us.saturating_add(started.elapsed().as_micros() as u64);
                 }
                 if let Some(piece_index) = downloaded_piece_index {
@@ -4867,6 +4912,7 @@ where
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(info_hash);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5057,6 +5103,7 @@ async fn download_metadata_with_pex_hash(
     }
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(info_hash);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5152,6 +5199,7 @@ pub async fn download_hybrid_metadata_from_peer_with_connector(
         return Err("peer does not support the extension protocol".into());
     }
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(v1_info_hash);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5283,6 +5331,7 @@ pub async fn download_v2_metadata_and_piece_layers_from_peer_with_connector(
         return Err("peer does not support the extension protocol".into());
     }
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(wire_info_hash);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5362,6 +5411,7 @@ pub async fn download_hybrid_piece_layers_from_peer_with_connector(
     )
     .await?;
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(v2_wire_info_hash);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
     }
@@ -5841,6 +5891,7 @@ where
     .await?;
 
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(info_hash);
     session.configure_local_advertisement(local_metadata_size, local_listen_port, allow_pex);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
@@ -5890,6 +5941,7 @@ async fn accept_routed_peer_session(
     )
     .await?;
     let mut session = PeerSession::new(stream, state, max_message_length, message_timeout);
+    session.pipeline_hash = Some(info_hash);
     session.configure_local_advertisement(local_metadata_size, Some(local_listen_port), allow_pex);
     if remote_handshake.supports_fast_extension() {
         session.enable_fast_extension();
@@ -6961,6 +7013,44 @@ struct PeerHandshakeConfig<'a> {
 }
 
 async fn exchange_handshake_and_initial_messages<S>(
+    stream: &mut S,
+    config: PeerHandshakeConfig<'_>,
+    expected_peer_id: Option<[u8; 20]>,
+    send_interested: bool,
+    handshake_timeout: Duration,
+) -> Result<(Handshake, PeerState), Box<dyn Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(handshake_timeout, async {
+        let wait = crate::pipeline_timing::StageTimer::start(config.info_hash, "handshake_wait");
+        let _permit = crate::network_budget::process()
+            .handshake
+            .acquire(config.info_hash)
+            .await;
+        wait.finish(true);
+        let stage = crate::pipeline_timing::StageTimer::start(config.info_hash, "handshake");
+        let result = Box::pin(exchange_handshake_and_initial_messages_inner(
+            stream,
+            config,
+            expected_peer_id,
+            send_interested,
+            handshake_timeout,
+        ))
+        .await;
+        stage.finish(result.is_ok());
+        result
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "peer admission or handshake timed out",
+        )
+    })?
+}
+
+async fn exchange_handshake_and_initial_messages_inner<S>(
     stream: &mut S,
     config: PeerHandshakeConfig<'_>,
     expected_peer_id: Option<[u8; 20]>,

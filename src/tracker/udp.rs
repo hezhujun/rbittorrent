@@ -183,19 +183,26 @@ impl DefaultUdpTrackerClient {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn Error>> {
-        self.client = UdpTrackerClient::new();
-        let transport = RequestUdpTrackerTransport::new(None);
-        request_udp(
-            &mut self.client,
-            &transport,
-            &self.timeout,
-            &self.clock,
-            &self.resolver,
-            &self.id_generator,
-            tracker,
-            request,
-        )
-        .await
+        let _permit = crate::network_budget::tracker_permit(request).await?;
+        let stage = crate::pipeline_timing::StageTimer::start(request.info_hash, "tracker_udp");
+        let result = async {
+            self.client = UdpTrackerClient::new();
+            let transport = RequestUdpTrackerTransport::new(None);
+            request_udp(
+                &mut self.client,
+                &transport,
+                &self.timeout,
+                &self.clock,
+                &self.resolver,
+                &self.id_generator,
+                tracker,
+                request,
+            )
+            .await
+        }
+        .await;
+        stage.finish(result.is_ok());
+        result
     }
 }
 
@@ -220,21 +227,31 @@ impl SourceBoundUdpTrackerClient {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn Error>> {
-        let tracker_address =
-            resolve_udp_tracker_url_for_source(tracker, &self.resolver, self.transport.source_ip)
-                .await?;
-        self.client = UdpTrackerClient::new();
-        let transport = RequestUdpTrackerTransport::new(Some(self.transport.source_ip));
-        request_udp_at_address(
-            &mut self.client,
-            &transport,
-            &self.timeout,
-            &self.clock,
-            &self.id_generator,
-            tracker_address,
-            request,
-        )
-        .await
+        let _permit = crate::network_budget::tracker_permit(request).await?;
+        let stage = crate::pipeline_timing::StageTimer::start(request.info_hash, "tracker_udp");
+        let result = async {
+            let tracker_address = resolve_udp_tracker_url_for_source(
+                tracker,
+                &self.resolver,
+                self.transport.source_ip,
+            )
+            .await?;
+            self.client = UdpTrackerClient::new();
+            let transport = RequestUdpTrackerTransport::new(Some(self.transport.source_ip));
+            request_udp_at_address(
+                &mut self.client,
+                &transport,
+                &self.timeout,
+                &self.clock,
+                &self.id_generator,
+                tracker_address,
+                request,
+            )
+            .await
+        }
+        .await;
+        stage.finish(result.is_ok());
+        result
     }
 }
 
@@ -286,9 +303,10 @@ impl SourceBoundUdpTrackerClients {
         request: &TrackerRequestParam,
     ) -> Vec<SourceBoundUdpTrackerResult> {
         join_all(clients.into_iter().map(|(source_ip, client)| async move {
+            let mut wait = crate::network_budget::TrackerLocalWait::start();
+            let mut client = client.lock().await;
+            wait.completed();
             let response = client
-                .lock()
-                .await
                 .request(tracker, request)
                 .await
                 .map_err(|error| error.to_string());

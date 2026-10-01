@@ -935,8 +935,11 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         match protocol {
             TrackerProtocol::Http => self.request_http(tracker, request).await,
             TrackerProtocol::Udp => tokio::time::timeout(UDP_TRACKER_TOTAL_TIMEOUT, async {
+                let mut wait = crate::network_budget::TrackerLocalWait::start();
                 let client = self.udp_client_for_tracker(tracker).await;
-                client.lock().await.request(tracker, request).await
+                let mut client = client.lock().await;
+                wait.completed();
+                client.request(tracker, request).await
             })
             .await
             .map_err(|_| {
@@ -974,148 +977,157 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         {
             previous.abort();
         }
-        let mut answers = tokio::task::JoinSet::new();
-        let (mut socket, _) = tokio::time::timeout(
-            WEBTORRENT_TRACKER_TIMEOUT,
-            tokio_tungstenite::connect_async(tracker),
-        )
-        .await
-        .map_err(|_| "WebTorrent tracker connection timed out")??;
-        let wants_peers = request.event != Some(TrackerAnnouncementEvent::Stopped);
-        let mut pending_offers = HashMap::new();
-        if wants_peers {
-            let mut offers = FuturesUnordered::new();
-            for _ in 0..WEBTORRENT_OFFERS_PER_ANNOUNCE {
-                offers.push(crate::tracker::webtorrent::create_offer());
-            }
-            while let Some(offer) = offers.next().await {
-                pending_offers.insert(
-                    rand::random::<[u8; 20]>(),
-                    offer.map_err(|error| error.to_string())?,
-                );
-            }
-        }
-        let descriptions = pending_offers
-            .iter()
-            .map(|(offer_id, offer)| (*offer_id, offer.description.clone()))
-            .collect::<Vec<_>>();
-        socket
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                crate::tracker::webtorrent::announce_message(request, &descriptions)
-                    .to_string()
-                    .into(),
-            ))
-            .await?;
-        loop {
-            while answers.try_join_next().is_some() {}
-            let message = tokio::time::timeout(WEBTORRENT_TRACKER_TIMEOUT, socket.next())
-                .await
-                .map_err(|_| "WebTorrent tracker response timed out")?
-                .ok_or("WebTorrent tracker closed before responding")??;
-            let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
-                continue;
-            };
-            let parsed = crate::tracker::webtorrent::parse_message(&text)
-                .map_err(|error| error.to_string())?;
-            match parsed {
-                crate::tracker::webtorrent::WebTorrentTrackerMessage::Interval {
-                    interval_seconds,
-                    complete,
-                    incomplete,
-                } => {
-                    if wants_peers {
-                        let sender = self.webtorrent_session_sender.clone();
-                        let key = (TrackerSessionKey::from_request(request), tracker.to_owned());
-                        let worker_request = request.clone();
-                        let task = tokio::spawn(async move {
-                            continue_webtorrent_session(
-                                socket,
-                                worker_request,
-                                pending_offers,
-                                answers,
-                                sender,
-                            )
-                            .await;
-                        });
-                        if let Some(previous) = self
-                            .webtorrent_tasks
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(key, task)
-                        {
-                            previous.abort();
-                        }
-                    } else if let Some(previous) = self
-                        .webtorrent_tasks
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&(TrackerSessionKey::from_request(request), tracker.to_owned()))
-                    {
-                        previous.abort();
-                    }
-                    return Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
-                        interval: i64::try_from(interval_seconds)?,
-                        peers: Vec::new(),
-                        complete: complete.and_then(|count| u32::try_from(count).ok()),
-                        incomplete: incomplete.and_then(|count| u32::try_from(count).ok()),
-                        downloaded: None,
-                        external_ip: None,
-                    }));
+        let _permit = crate::network_budget::tracker_permit(request).await?;
+        let stage =
+            crate::pipeline_timing::StageTimer::start(request.info_hash, "tracker_websocket");
+        let result = async {
+            let mut answers = tokio::task::JoinSet::new();
+            let (mut socket, _) = tokio::time::timeout(
+                WEBTORRENT_TRACKER_TIMEOUT,
+                tokio_tungstenite::connect_async(tracker),
+            )
+            .await
+            .map_err(|_| "WebTorrent tracker connection timed out")??;
+            let wants_peers = request.event != Some(TrackerAnnouncementEvent::Stopped);
+            let mut pending_offers = HashMap::new();
+            if wants_peers {
+                let mut offers = FuturesUnordered::new();
+                for _ in 0..WEBTORRENT_OFFERS_PER_ANNOUNCE {
+                    offers.push(crate::tracker::webtorrent::create_offer());
                 }
-                crate::tracker::webtorrent::WebTorrentTrackerMessage::Failure(fail_reason) => {
-                    return Ok(TrackerResponse::Failed(
-                        crate::tracker::response::TrackerResponseFailInfo { fail_reason },
-                    ));
-                }
-                crate::tracker::webtorrent::WebTorrentTrackerMessage::Answer {
-                    peer_id,
-                    offer_id: answer_id,
-                    answer,
-                } => {
-                    let offer = pending_offers
-                        .remove(&answer_id)
-                        .ok_or("WebTorrent tracker returned an unknown or duplicate answer")?;
-                    let transport = offer
-                        .accept_answer(answer)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    self.webtorrent_session_sender
-                        .send(NegotiatedWebTorrentPeer { peer_id, transport })
-                        .await
-                        .map_err(|_| "WebTorrent peer receiver is closed")?;
-                }
-                crate::tracker::webtorrent::WebTorrentTrackerMessage::Offer {
-                    peer_id,
-                    offer_id,
-                    offer,
-                } => {
-                    if answers.len() >= WEBTORRENT_OFFERS_PER_ANNOUNCE {
-                        continue;
-                    }
-                    let pending_answer = crate::tracker::webtorrent::accept_offer(offer)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    socket
-                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                            crate::tracker::webtorrent::answer_message(
-                                request,
-                                peer_id,
-                                offer_id,
-                                &pending_answer.description,
-                            )
-                            .to_string()
-                            .into(),
-                        ))
-                        .await?;
-                    spawn_webtorrent_answer(
-                        &mut answers,
-                        pending_answer,
-                        peer_id,
-                        self.webtorrent_session_sender.clone(),
+                while let Some(offer) = offers.next().await {
+                    pending_offers.insert(
+                        rand::random::<[u8; 20]>(),
+                        offer.map_err(|error| error.to_string())?,
                     );
                 }
             }
+            let descriptions = pending_offers
+                .iter()
+                .map(|(offer_id, offer)| (*offer_id, offer.description.clone()))
+                .collect::<Vec<_>>();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    crate::tracker::webtorrent::announce_message(request, &descriptions)
+                        .to_string()
+                        .into(),
+                ))
+                .await?;
+            loop {
+                while answers.try_join_next().is_some() {}
+                let message = tokio::time::timeout(WEBTORRENT_TRACKER_TIMEOUT, socket.next())
+                    .await
+                    .map_err(|_| "WebTorrent tracker response timed out")?
+                    .ok_or("WebTorrent tracker closed before responding")??;
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let parsed = crate::tracker::webtorrent::parse_message(&text)
+                    .map_err(|error| error.to_string())?;
+                match parsed {
+                    crate::tracker::webtorrent::WebTorrentTrackerMessage::Interval {
+                        interval_seconds,
+                        complete,
+                        incomplete,
+                    } => {
+                        if wants_peers {
+                            let sender = self.webtorrent_session_sender.clone();
+                            let key =
+                                (TrackerSessionKey::from_request(request), tracker.to_owned());
+                            let worker_request = request.clone();
+                            let task = tokio::spawn(async move {
+                                continue_webtorrent_session(
+                                    socket,
+                                    worker_request,
+                                    pending_offers,
+                                    answers,
+                                    sender,
+                                )
+                                .await;
+                            });
+                            if let Some(previous) = self
+                                .webtorrent_tasks
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(key, task)
+                            {
+                                previous.abort();
+                            }
+                        } else if let Some(previous) = self
+                            .webtorrent_tasks
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&(TrackerSessionKey::from_request(request), tracker.to_owned()))
+                        {
+                            previous.abort();
+                        }
+                        return Ok(TrackerResponse::Success(TrackerResponseSuccessInfo {
+                            interval: i64::try_from(interval_seconds)?,
+                            peers: Vec::new(),
+                            complete: complete.and_then(|count| u32::try_from(count).ok()),
+                            incomplete: incomplete.and_then(|count| u32::try_from(count).ok()),
+                            downloaded: None,
+                            external_ip: None,
+                        }));
+                    }
+                    crate::tracker::webtorrent::WebTorrentTrackerMessage::Failure(fail_reason) => {
+                        return Ok(TrackerResponse::Failed(
+                            crate::tracker::response::TrackerResponseFailInfo { fail_reason },
+                        ));
+                    }
+                    crate::tracker::webtorrent::WebTorrentTrackerMessage::Answer {
+                        peer_id,
+                        offer_id: answer_id,
+                        answer,
+                    } => {
+                        let offer = pending_offers
+                            .remove(&answer_id)
+                            .ok_or("WebTorrent tracker returned an unknown or duplicate answer")?;
+                        let transport = offer
+                            .accept_answer(answer)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        self.webtorrent_session_sender
+                            .send(NegotiatedWebTorrentPeer { peer_id, transport })
+                            .await
+                            .map_err(|_| "WebTorrent peer receiver is closed")?;
+                    }
+                    crate::tracker::webtorrent::WebTorrentTrackerMessage::Offer {
+                        peer_id,
+                        offer_id,
+                        offer,
+                    } => {
+                        if answers.len() >= WEBTORRENT_OFFERS_PER_ANNOUNCE {
+                            continue;
+                        }
+                        let pending_answer = crate::tracker::webtorrent::accept_offer(offer)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        socket
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                crate::tracker::webtorrent::answer_message(
+                                    request,
+                                    peer_id,
+                                    offer_id,
+                                    &pending_answer.description,
+                                )
+                                .to_string()
+                                .into(),
+                            ))
+                            .await?;
+                        spawn_webtorrent_answer(
+                            &mut answers,
+                            pending_answer,
+                            peer_id,
+                            self.webtorrent_session_sender.clone(),
+                        );
+                    }
+                }
+            }
         }
+        .await;
+        stage.finish(result.is_ok());
+        result
     }
 
     pub async fn request_udp_from_sources(
@@ -1127,11 +1139,13 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         if tracker_protocol(tracker)? != TrackerProtocol::Udp {
             return Err("source-bound tracker requests require a UDP tracker URL".into());
         }
+        let mut wait = crate::network_budget::TrackerLocalWait::start();
         let clients = self
             .source_bound_udp_clients
             .lock()
             .await
             .clients_for(tracker, source_ips);
+        wait.completed();
         tokio::time::timeout(
             UDP_TRACKER_TOTAL_TIMEOUT,
             SourceBoundUdpTrackerClients::request_clients(tracker, clients, request),
@@ -1154,14 +1168,21 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         tracker: &str,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
-        let mut url = Url::parse(tracker)?;
-        request.append_to_url(&mut url)?;
+        let _permit = crate::network_budget::tracker_permit(request).await?;
+        let stage = crate::pipeline_timing::StageTimer::start(request.info_hash, "tracker_http");
+        let result = async {
+            let mut url = Url::parse(tracker)?;
+            request.append_to_url(&mut url)?;
 
-        let raw_data = self.http_client.get(url).await?;
-        let data_bc = BencodeValue::decode(&raw_data)?;
-        let data_value = BittorrentValue::from(data_bc);
-        let resp = TrackerResponse::try_from(data_value)?;
-        Ok(resp)
+            let raw_data = self.http_client.get(url).await?;
+            let data_bc = BencodeValue::decode(&raw_data)?;
+            let data_value = BittorrentValue::from(data_bc);
+            let resp = TrackerResponse::try_from(data_value)?;
+            Ok(resp)
+        }
+        .await;
+        stage.finish(result.is_ok());
+        result
     }
 
     pub async fn request_http_from_source(
@@ -1170,15 +1191,22 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         source_ip: IpAddr,
         request: &TrackerRequestParam,
     ) -> Result<TrackerResponse, Box<dyn std::error::Error>> {
-        let mut url = Url::parse(tracker)?;
-        request.append_to_url(&mut url)?;
-        url.query_pairs_mut()
-            .append_pair("key", &self.announce_key.to_string());
+        let _permit = crate::network_budget::tracker_permit(request).await?;
+        let stage = crate::pipeline_timing::StageTimer::start(request.info_hash, "tracker_http");
+        let result = async {
+            let mut url = Url::parse(tracker)?;
+            request.append_to_url(&mut url)?;
+            url.query_pairs_mut()
+                .append_pair("key", &self.announce_key.to_string());
 
-        let raw_data = self.http_client.get_from(url, source_ip).await?;
-        let data_bc = BencodeValue::decode(&raw_data)?;
-        let data_value = BittorrentValue::from(data_bc);
-        TrackerResponse::try_from(data_value)
+            let raw_data = self.http_client.get_from(url, source_ip).await?;
+            let data_bc = BencodeValue::decode(&raw_data)?;
+            let data_value = BittorrentValue::from(data_bc);
+            TrackerResponse::try_from(data_value)
+        }
+        .await;
+        stage.finish(result.is_ok());
+        result
     }
 
     pub async fn request_http_from_sources(
@@ -1406,6 +1434,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     }
                     if let (Some(sink), Some((_, success))) = (&mut sink, &merged) {
                         for batch in success.peers[delivered_peers..].chunks(128) {
+                            crate::pipeline_timing::event(
+                                request.info_hash,
+                                "candidates_ready",
+                                None,
+                                batch.len() as u64,
+                            );
                             let permit = tokio::select! {
                                 biased;
                                 _ = public_peer_shutdown(&mut sink.shutdown) => {
@@ -1433,6 +1467,12 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                                 break 'round;
                             }
                             permit.send(batch.to_vec());
+                            crate::pipeline_timing::event(
+                                request.info_hash,
+                                "candidates_delivered",
+                                None,
+                                batch.len() as u64,
+                            );
                             delivered_peers += batch.len();
                         }
                     }
@@ -1710,28 +1750,41 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                             Some(TrackerAnnouncementEvent::Started)
                         };
                 }
-                let request_result = match source_ips {
-                    Some(source_ips) => match tracker_protocol(&tracker)
-                        .map_err(|error| std::io::Error::other(error.to_string()))
-                    {
-                        Ok(TrackerProtocol::Udp) => match self
-                            .request_udp_from_sources(&tracker, source_ips, &candidate_request)
-                            .await
-                        {
-                            Ok(results) => merge_source_bound_udp_results(results),
-                            Err(error) => Err(error),
-                        },
-                        Ok(TrackerProtocol::Http) => {
-                            self.request_http_from_sources(&tracker, source_ips, &candidate_request)
-                                .await
+                let admission = crate::network_budget::TrackerAdmission::default();
+                let request_result = admission
+                    .observe(async {
+                        match source_ips {
+                            Some(source_ips) => match tracker_protocol(&tracker)
+                                .map_err(|error| std::io::Error::other(error.to_string()))
+                            {
+                                Ok(TrackerProtocol::Udp) => match self
+                                    .request_udp_from_sources(
+                                        &tracker,
+                                        source_ips,
+                                        &candidate_request,
+                                    )
+                                    .await
+                                {
+                                    Ok(results) => merge_source_bound_udp_results(results),
+                                    Err(error) => Err(error),
+                                },
+                                Ok(TrackerProtocol::Http) => {
+                                    self.request_http_from_sources(
+                                        &tracker,
+                                        source_ips,
+                                        &candidate_request,
+                                    )
+                                    .await
+                                }
+                                Ok(TrackerProtocol::WebSocket) => {
+                                    self.request(&tracker, &candidate_request).await
+                                }
+                                Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
+                            },
+                            None => self.request(&tracker, &candidate_request).await,
                         }
-                        Ok(TrackerProtocol::WebSocket) => {
-                            self.request(&tracker, &candidate_request).await
-                        }
-                        Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
-                    },
-                    None => self.request(&tracker, &candidate_request).await,
-                };
+                    })
+                    .await;
                 let mut success = match successful_tracker_response(request_result) {
                     Ok(success) => success,
                     Err(TrackerCandidateFailure::Rejected(reason)) => {
@@ -1765,7 +1818,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         );
                         last_error =
                             Some(format!("tracker {tracker_label} request failed: {error}"));
-                        if candidate_request.event != Some(TrackerAnnouncementEvent::Stopped) {
+                        if candidate_request.event != Some(TrackerAnnouncementEvent::Stopped)
+                            && !admission.local_wait_interrupted()
+                        {
                             self.record_failed_tracker(&tracker).await;
                         }
                         continue;
@@ -2008,37 +2063,42 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             };
         }
 
+        let admission = crate::network_budget::TrackerAdmission::default();
         let response = {
-            let request_result = tokio::time::timeout(MAGNET_TRACKER_ENDPOINT_BUDGET, async {
-                match source_ips {
-                    Some(source_ips) => match tracker_protocol(&candidate.tracker)
-                        .map_err(|error| std::io::Error::other(error.to_string()))
-                    {
-                        Ok(TrackerProtocol::Udp) => self
-                            .request_udp_from_sources(
-                                &candidate.tracker,
-                                source_ips,
-                                &candidate_request,
-                            )
-                            .await
-                            .and_then(merge_source_bound_udp_results),
-                        Ok(TrackerProtocol::Http) => {
-                            self.request_http_from_sources(
-                                &candidate.tracker,
-                                source_ips,
-                                &candidate_request,
-                            )
-                            .await
+            let request_result = admission
+                .observe(tokio::time::timeout(
+                    MAGNET_TRACKER_ENDPOINT_BUDGET,
+                    async {
+                        match source_ips {
+                            Some(source_ips) => match tracker_protocol(&candidate.tracker)
+                                .map_err(|error| std::io::Error::other(error.to_string()))
+                            {
+                                Ok(TrackerProtocol::Udp) => self
+                                    .request_udp_from_sources(
+                                        &candidate.tracker,
+                                        source_ips,
+                                        &candidate_request,
+                                    )
+                                    .await
+                                    .and_then(merge_source_bound_udp_results),
+                                Ok(TrackerProtocol::Http) => {
+                                    self.request_http_from_sources(
+                                        &candidate.tracker,
+                                        source_ips,
+                                        &candidate_request,
+                                    )
+                                    .await
+                                }
+                                Ok(TrackerProtocol::WebSocket) => {
+                                    self.request(&candidate.tracker, &candidate_request).await
+                                }
+                                Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
+                            },
+                            None => self.request(&candidate.tracker, &candidate_request).await,
                         }
-                        Ok(TrackerProtocol::WebSocket) => {
-                            self.request(&candidate.tracker, &candidate_request).await
-                        }
-                        Err(error) => Err(Box::<dyn std::error::Error>::from(error)),
                     },
-                    None => self.request(&candidate.tracker, &candidate_request).await,
-                }
-            })
-            .await;
+                ))
+                .await;
             match request_result {
                 Ok(response) => successful_tracker_response(response),
                 Err(_) => Err(TrackerCandidateFailure::Request(format!(
@@ -2082,7 +2142,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                     order: candidate.order,
                     error: format!("tracker {tracker_label} request failed: {error}"),
                 };
-                if candidate_request.event != Some(TrackerAnnouncementEvent::Stopped) {
+                if candidate_request.event != Some(TrackerAnnouncementEvent::Stopped)
+                    && !admission.local_wait_interrupted()
+                {
                     self.record_failed_tracker(&candidate.tracker).await;
                 }
                 return failure;
@@ -2198,29 +2260,44 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
             let event_request = event_request.clone();
             async move {
                 let _attempt = self.telemetry.updating(&tracker);
-                let request_result = match source_ips {
-                    Some(source_ips) => {
-                        match tracker_protocol(&tracker).map_err(|error| error.to_string()) {
-                            Ok(TrackerProtocol::Udp) => self
-                                .request_udp_from_sources(&tracker, source_ips, &event_request)
-                                .await
-                                .and_then(merge_source_bound_udp_results),
-                            Ok(TrackerProtocol::Http) => {
-                                self.request_http_from_sources(&tracker, source_ips, &event_request)
-                                    .await
+                let admission = crate::network_budget::TrackerAdmission::default();
+                let request_result = admission
+                    .observe(async {
+                        match source_ips {
+                            Some(source_ips) => {
+                                match tracker_protocol(&tracker).map_err(|error| error.to_string())
+                                {
+                                    Ok(TrackerProtocol::Udp) => self
+                                        .request_udp_from_sources(
+                                            &tracker,
+                                            source_ips,
+                                            &event_request,
+                                        )
+                                        .await
+                                        .and_then(merge_source_bound_udp_results),
+                                    Ok(TrackerProtocol::Http) => {
+                                        self.request_http_from_sources(
+                                            &tracker,
+                                            source_ips,
+                                            &event_request,
+                                        )
+                                        .await
+                                    }
+                                    Ok(TrackerProtocol::WebSocket) => {
+                                        self.request(&tracker, &event_request).await
+                                    }
+                                    Err(error) => Err(std::io::Error::other(error).into()),
+                                }
                             }
-                            Ok(TrackerProtocol::WebSocket) => {
-                                self.request(&tracker, &event_request).await
-                            }
-                            Err(error) => Err(std::io::Error::other(error).into()),
+                            None => self.request(&tracker, &event_request).await,
                         }
-                    }
-                    None => self.request(&tracker, &event_request).await,
-                };
+                    })
+                    .await;
                 (
                     tracker,
                     successful_tracker_response(request_result),
                     _attempt,
+                    admission,
                 )
             }
         });
@@ -2228,7 +2305,7 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
 
         let mut first_success = None;
         let mut last_error = None;
-        for (tracker, response, _attempt) in request_results {
+        for (tracker, response, _attempt, admission) in request_results {
             match response {
                 Ok(success) => {
                     self.telemetry.success(&tracker, &success);
@@ -2269,7 +2346,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                         "tracker {tracker_label} {} request failed: {error}",
                         event.as_str()
                     ));
-                    if event != TrackerAnnouncementEvent::Stopped {
+                    if event != TrackerAnnouncementEvent::Stopped
+                        && !admission.local_wait_interrupted()
+                    {
                         self.record_failed_tracker(&tracker).await;
                     }
                 }
@@ -7535,5 +7614,184 @@ mod discovery_telemetry_tests {
         assert_eq!(first.discovery_result("tex").verified, 1);
         assert_eq!(first.discovery_result("pex").returned, Some(3));
         assert_eq!(second.discovery_result("pex").returned, None);
+    }
+    #[tokio::test]
+    async fn udp_client_wait_does_not_cool_healthy_tracker_in_isolated_process() {
+        const MARKER: &str = "RBITTORRENT_UDP_WAIT_HEALTH_CHILD";
+        let full_name = concat!(
+            module_path!(),
+            "::udp_client_wait_does_not_cool_healthy_tracker_in_isolated_process"
+        );
+        let (_, name) = full_name.split_once("::").unwrap();
+        if std::env::var(MARKER).ok().as_deref() == Some(name) {
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                Box::pin(exercise_udp_client_wait_health()),
+            )
+            .await
+            .expect("UDP health fixture deadline");
+            return;
+        }
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(MARKER, name)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .expect("UDP child deadline")
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "exact child test missing: {stdout}\n{stderr}"
+        );
+    }
+
+    async fn exercise_udp_client_wait_health() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct AbortUdp(tokio::task::JoinHandle<()>);
+        impl Drop for AbortUdp {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tracker = format!("udp://{}/announce", socket.local_addr().unwrap());
+        let packets = Arc::new(AtomicUsize::new(0));
+        let malformed = Arc::new(AtomicBool::new(false));
+        let count = packets.clone();
+        let fail = malformed.clone();
+        let _server = AbortUdp(tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            loop {
+                let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
+                assert!(length >= 16);
+                count.fetch_add(1, Ordering::SeqCst);
+                let action = u32::from_be_bytes(buffer[8..12].try_into().unwrap());
+                let mut response = Vec::new();
+                response.extend_from_slice(&action.to_be_bytes());
+                response.extend_from_slice(&buffer[12..16]);
+                match action {
+                    0 => response.extend_from_slice(&0x1122_u64.to_be_bytes()),
+                    1 if !fail.load(Ordering::SeqCst) => {
+                        response.extend_from_slice(&30_u32.to_be_bytes());
+                        response.extend_from_slice(&0_u32.to_be_bytes());
+                        response.extend_from_slice(&0_u32.to_be_bytes());
+                    }
+                    1 => {} // Matched transaction but truncated announce response.
+                    _ => panic!("unexpected tracker action {action}"),
+                }
+                socket.send_to(&response, source).await.unwrap();
+            }
+        }));
+        let root = tempfile::tempdir().unwrap();
+        let registry = Arc::new(TrackerRegistry::new(root.path().join("health.json")));
+        registry
+            .record_success(&tracker, unix_time_now())
+            .await
+            .unwrap();
+        let initial = registry.load().await.unwrap();
+        let manager = TrackerManager::new();
+        manager
+            .attach_successful_tracker_registry(registry.clone())
+            .unwrap();
+        let ordinary_client = manager.udp_client_for_tracker(&tracker).await;
+        let source_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let source_client = manager
+            .source_bound_udp_clients
+            .lock()
+            .await
+            .client_for(&tracker, source_ip);
+        let ordinary_guard = ordinary_client.lock().await;
+        let source_guard = source_client.lock().await;
+        let request = TrackerRequestParam {
+            info_hash: [0x38; 20],
+            peer_id: [0x39; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(TrackerAnnouncementEvent::Started),
+        };
+        let mut ordinary_tiers = [vec![tracker.clone()]];
+        let mut source_tiers = [vec![tracker.clone()]];
+        let mut ordinary_started = HashSet::new();
+        let mut source_started = HashSet::new();
+        let sources = [source_ip];
+        let (ordinary, source) = tokio::join!(
+            Box::pin(manager.request_public_tiers_for_peers(
+                &mut ordinary_tiers,
+                &request,
+                &mut ordinary_started
+            )),
+            Box::pin(manager.request_public_tiers_for_peers_from_sources(
+                &mut source_tiers,
+                &sources,
+                &request,
+                &mut source_started
+            )),
+        );
+        for result in [ordinary, source] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("timed out"), "{error}");
+        }
+        assert_eq!(packets.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.load().await.unwrap(), initial);
+        assert!(manager.runtime_retry_after.lock().await.is_empty());
+        drop((ordinary_guard, source_guard));
+        Box::pin(manager.request_public_tiers_for_peers(
+            &mut ordinary_tiers,
+            &request,
+            &mut ordinary_started,
+        ))
+        .await
+        .unwrap();
+        Box::pin(manager.request_public_tiers_for_peers_from_sources(
+            &mut source_tiers,
+            &sources,
+            &request,
+            &mut source_started,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            packets.load(Ordering::SeqCst),
+            4,
+            "both unlocked clients must really connect and announce"
+        );
+        malformed.store(true, Ordering::SeqCst);
+        assert!(
+            Box::pin(manager.request_public_tiers_for_peers(
+                &mut ordinary_tiers,
+                &request,
+                &mut ordinary_started
+            ))
+            .await
+            .is_err()
+        );
+        let received = packets.load(Ordering::SeqCst);
+        assert!(received > 4);
+        assert_eq!(registry.load().await.unwrap()[0].consecutive_failures, 1);
+        assert!(
+            Box::pin(manager.request_public_tiers_for_peers(
+                &mut ordinary_tiers,
+                &request,
+                &mut ordinary_started
+            ))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            packets.load(Ordering::SeqCst),
+            received,
+            "real UDP failure still enters cooldown"
+        );
     }
 }

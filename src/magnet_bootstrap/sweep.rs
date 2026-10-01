@@ -114,21 +114,34 @@ impl Sweep {
             tx.commit().map_err(|e|e.to_string())
         }).await
     }
+    #[cfg(test)]
     pub async fn peers(&self) -> Result<Vec<(i64, PeerInfo, Option<String>)>, String> {
-        self.run(|c| {
+        self.available_peers(Vec::new(), 8, 0).await
+    }
+    /// Exclude this invocation's in-flight claims without advancing durable state.
+    pub async fn available_peers(
+        &self,
+        excluded: Vec<i64>,
+        limit: usize,
+        priority_turn: usize,
+    ) -> Result<Vec<(i64, PeerInfo, Option<String>)>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.run(move |c| {
             let mut groups=Vec::new();
             for high in [true,false] {
-                let mut stmt=c.prepare("SELECT id,host,port,origin,identity FROM peers WHERE done=0 AND high_priority=? ORDER BY id LIMIT 8").map_err(|e|e.to_string())?;
+                let mut stmt=c.prepare("SELECT id,host,port,origin,identity FROM peers WHERE done=0 AND high_priority=? ORDER BY id LIMIT 16").map_err(|e|e.to_string())?;
                 let rows=stmt.query_map([high],|r| {
                     let identity:Option<Vec<u8>>=r.get(4)?;
                     let peer_id=identity.map(|v|v.try_into().map_err(|_|rusqlite::Error::InvalidQuery)).transpose()?;
                     Ok((r.get(0)?,PeerInfo{peer_id,ip:r.get(1)?,port:r.get(2)?},r.get(3)?))
                 }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-                groups.push(std::collections::VecDeque::from(rows));
+                groups.push(rows.into_iter().filter(|(id, _, _)| !excluded.contains(id)).collect::<std::collections::VecDeque<_>>());
             }
             let mut result=Vec::new();
-            for slot in 0..8 {
-                let preferred=slot%2;
+            for slot in 0..limit.min(8) {
+                let preferred=(priority_turn+slot)%2;
                 if let Some(p)=groups[preferred].pop_front().or_else(||groups[1-preferred].pop_front()) {result.push(p);}
             }
             Ok(result)
@@ -420,5 +433,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 5000);
+    }
+}
+
+#[cfg(test)]
+mod pipeline_claim_tests {
+    use super::*;
+    #[tokio::test]
+    async fn local_claims_do_not_advance_cursors_or_repeat_after_tracker_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("claims.sqlite");
+        let peer = |port| PeerInfo {
+            peer_id: None,
+            ip: "127.0.0.1".into(),
+            port,
+        };
+        let store = Sweep::open(
+            path.clone(),
+            vec!["tracker".into()],
+            (1..=20).map(peer).collect(),
+            "claims".into(),
+        )
+        .await
+        .unwrap();
+        let held = store.available_peers(vec![], 8, 0).await.unwrap();
+        let ids: Vec<_> = held.iter().map(|(id, _, _)| *id).collect();
+        let (tracker, url) = store.tracker().await.unwrap().unwrap();
+        store
+            .finish_tracker(tracker, url, (1..=21).map(peer).collect())
+            .await
+            .unwrap();
+        let replenished = store.available_peers(ids.clone(), 1, 0).await.unwrap();
+        assert_eq!(replenished.len(), 1);
+        assert_eq!(replenished[0].1.port, 9);
+        assert!(!ids.contains(&replenished[0].0));
+        store.finish_peer(held[3].0).await.unwrap();
+        drop(store);
+        let resumed = Sweep::open(path, vec![], vec![], "claims".into())
+            .await
+            .unwrap();
+        let pending = resumed.peers().await.unwrap();
+        assert_eq!(pending[0].0, held[0].0);
+        assert!(!pending.iter().any(|(id, _, _)| *id == held[3].0));
+        assert!(pending.iter().any(|(id, _, _)| *id == held[7].0));
+    }
+    #[tokio::test]
+    async fn one_slot_refills_keep_priority_rotation_and_skip_all_eight_claims() {
+        let directory = tempfile::tempdir().unwrap();
+        let peers = (1..=24)
+            .map(|port| PeerInfo {
+                peer_id: None,
+                ip: "127.0.0.1".into(),
+                port,
+            })
+            .collect();
+        let store = Sweep::open(
+            directory.path().join("priority.sqlite"),
+            vec![],
+            peers,
+            "priority".into(),
+        )
+        .await
+        .unwrap();
+        store
+            .configure_priorities(
+                (1..=12).map(|port| ("127.0.0.1".into(), port)).collect(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let mut claims = Vec::new();
+        for turn in 0..8 {
+            let item = store
+                .available_peers(claims.clone(), 1, turn % 2)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                item.1.port,
+                if turn % 2 == 0 {
+                    1 + turn as u16 / 2
+                } else {
+                    13 + turn as u16 / 2
+                }
+            );
+            claims.push(item.0);
+        }
+        let next = store.available_peers(claims, 8, 0).await.unwrap();
+        assert_eq!(next.len(), 8);
+        assert_eq!(
+            next.iter()
+                .map(|(_, peer, _)| peer.port)
+                .collect::<Vec<_>>(),
+            vec![5, 17, 6, 18, 7, 19, 8, 20]
+        );
     }
 }

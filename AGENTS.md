@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 下载流水线后续五项收尾：metadata单owner并发Tracker与最多8个peer、公开未完成纯v2 Tracker/DHT/TEX持续有界投递、DEBUG阶段诊断及进程公平准入预算已完成；配额及UDP客户端锁等待不再误冷却Tracker，真实网络失败保持。请求窗口候选固定模型read-pause耗时+33.523%未达门槛，淘汰候选，生产窗口不变。最终Rust1886 passed/10 ignored、严格Clippy、Python61、example5、13对真实流水线阶段与持久ACK通过；fmt仅既有两处。最终120次/300任务/9.375GiB固定release对照单任务中位-1.466%～+0.260%，四任务-0.454%～+1.456%，保留最差-6.688%配对；修健康前另一完整120次也保留。本文覆盖下方历史metadata/v2未优化状态，取消时v2只保留已进入队列的批次，不称公网提速。见docs/pipeline-optimization-2026-10-01.md及独立审计证据，未推送、未部署。
+
 2026-10-01 公共 Tracker 候选流式投递完成：v1/hybrid 首次公共发现与运行期公共补充发现每响应即时投递，最多128 peer/批，经既有有界队列及持久候选进入连接/下载；16并发、3秒endpoint、19秒轮次及4096候选上限保持，首批到达不截断后续查询。截止显式保留未发送后缀并仅补后缀；private/tier与初始失败降级保持。producer错误先shutdown并完整join有界Stopped清理，TEX已验证库存增量回填不丢候选/虚增计数。真实HTTP/TCP旧入口红、流式入口绿；首轮完整测试暴露组合future默认栈溢出，Box::pin修复后原测试不变。新增19回归、完整Rust1864 passed/10 ignored、严格Clippy及12次30任务60MiB release下载通过；fmt仅既有两处。metadata sweep与纯v2 bootstrap未改，不称公网吞吐提升，见docs/public-tracker-pipeline-2026-10-01.md及44文件证据。未推送、未部署。
 
 2026-10-01 框架后续四项完成：设置应用用例持有最多16项FIFO更新，HTTP取消不丢已受理操作；与任务控制共用managed→reload锁，临时Stop保留ServiceShutdown，用户暂停不重启，停止后checkpoint失败也补偿当前任务，保存/补偿/重启错误均保留。关闭先拒新，再与下载/采集器并行排空；新后台日志不记录可能含凭据的原始设置错误。真实Rust序列化105组共享fixture，默认双端检查只读，显式更新须前端通过；测试导出入口明确忽略但已单独执行。10个SIGKILL切点验证上传/删除真实用例及同身份metadata存储快照，非断电/跨文件原子事务保证。纯v2 runtime独立模块保留旧入口和日志target。完整Rust1845 passed/10 ignored（9既有外部边界+1导出工具）、最终service116/1、Web277、双构建严格Clippy、诊断8及12下载60MiB通过，fmt仍仅既有两处。四项分开提交，未推送/部署，详见docs/architecture-followup-2026-10-01.md。

@@ -373,28 +373,37 @@ impl OutboundPeerConnector {
             remote,
             finished: false,
         };
-        let result = if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
-            self.connect(remote, timeout).await
-        } else {
-            let encrypted: std::io::Result<PeerTransport> = async {
-                let stream = connect_tcp_stream(remote, timeout).await?;
-                let stream = tokio::time::timeout(timeout, initiate_mse(stream, info_hash))
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "MSE handshake timed out")
-                    })??;
-                Ok(PeerTransport::MseTcp(Box::new(stream)))
-            }
-            .await;
-            match encrypted {
-                Ok(stream) => Ok(stream),
-                Err(mse_error) => self.connect(remote, timeout).await.map_err(|fallback_error| {
-                    std::io::Error::other(format!(
-                        "MSE TCP connect failed: {mse_error}; plaintext fallback failed: {fallback_error}"
-                    ))
-                }),
-            }
-        };
+        let result = async {
+            let wait = crate::pipeline_timing::StageTimer::start(info_hash, "connect_wait");
+            let admission = tokio::time::timeout(timeout, crate::network_budget::process().connect.acquire(info_hash)).await;
+            wait.finish(admission.is_ok());
+            let _permit = admission.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer connection admission timed out"))?;
+            let stage = crate::pipeline_timing::StageTimer::start(info_hash, "connect");
+            let result = if !self.mse_enabled || self.policy == OutboundTransportPolicy::UtpOnly {
+                self.connect(remote, timeout).await
+            } else {
+                let encrypted: std::io::Result<PeerTransport> = async {
+                    let stream = connect_tcp_stream(remote, timeout).await?;
+                    let stream = tokio::time::timeout(timeout, initiate_mse(stream, info_hash))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "MSE handshake timed out")
+                        })??;
+                    Ok(PeerTransport::MseTcp(Box::new(stream)))
+                }
+                .await;
+                match encrypted {
+                    Ok(stream) => Ok(stream),
+                    Err(mse_error) => self.connect(remote, timeout).await.map_err(|fallback_error| {
+                        std::io::Error::other(format!(
+                            "MSE TCP connect failed: {mse_error}; plaintext fallback failed: {fallback_error}"
+                        ))
+                    }),
+                }
+            };
+            stage.finish(result.is_ok());
+            result
+        }.await;
         attempt.finished = true;
         if let Ok(transport) = &result {
             tracing::debug!(
@@ -837,3 +846,7 @@ mod tests {
         server.await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "transport/budget_tests.rs"]
+mod budget_tests;

@@ -607,61 +607,136 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
         .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut announce: Option<MagnetTrackerAnnounce> = None;
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let mut jobs = FuturesUnordered::new();
+    let mut tracker_jobs = FuturesUnordered::new();
+    let mut in_flight = std::collections::HashSet::new();
+    let mut priority_turn = 0;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(MetadataContinuation::UnfinishedCandidates.into());
         }
-        let batch = store.peers().await?;
+        // Claims are local to this invocation. Dropping any unfinished future leaves
+        // its durable cursor pending, including a peer newly discovered by a Tracker.
+        let batch = store
+            .available_peers(
+                in_flight.iter().copied().collect(),
+                8 - jobs.len(),
+                priority_turn,
+            )
+            .await?;
         if !batch.is_empty() {
-            use futures_util::{StreamExt, stream::FuturesUnordered};
-            let mut jobs = FuturesUnordered::new();
-            for (id, peer, origin) in batch {
-                jobs.push(async move {
-                    let attempt = async {
-                        match hybrid {
-                            Some(v2) => {
-                                download_hybrid_metadata_from_candidates_with_connector(
-                                    connector,
-                                    std::slice::from_ref(&peer),
-                                    magnet.info_hash,
-                                    v2,
-                                    peer_id,
-                                    max_length,
-                                    connection_timeout,
-                                    handshake_timeout,
-                                    message_timeout,
-                                )
-                                .await
-                            }
-                            None => {
-                                download_metadata_from_candidates_with_connector(
-                                    connector,
-                                    std::slice::from_ref(&peer),
-                                    magnet.info_hash,
-                                    peer_id,
-                                    max_length,
-                                    connection_timeout,
-                                    handshake_timeout,
-                                    message_timeout,
-                                )
-                                .await
-                            }
+            crate::pipeline_timing::event(
+                magnet.info_hash,
+                "candidates_ready",
+                None,
+                batch.len() as u64,
+            );
+        }
+        for (id, peer, origin) in batch {
+            in_flight.insert(id);
+            priority_turn = 1 - priority_turn;
+            jobs.push(async move {
+                let timing =
+                    crate::pipeline_timing::StageTimer::start(magnet.info_hash, "metadata_fetch");
+                let attempt = async {
+                    match hybrid {
+                        Some(v2) => {
+                            download_hybrid_metadata_from_candidates_with_connector(
+                                connector,
+                                std::slice::from_ref(&peer),
+                                magnet.info_hash,
+                                v2,
+                                peer_id,
+                                max_length,
+                                connection_timeout,
+                                handshake_timeout,
+                                message_timeout,
+                            )
+                            .await
                         }
-                        .map_err(|e| e.to_string())
-                    };
-                    let result = tokio::time::timeout(Duration::from_secs(20), attempt)
-                        .await
-                        .unwrap_or_else(
-                            |_| Err("metadata peer attempt exceeded 20 seconds".into()),
-                        );
-                    (id, peer, origin, result)
-                });
-            }
-            while let Some((id, peer, origin, result)) =
-                tokio::time::timeout_at(deadline, jobs.next())
+                        None => {
+                            download_metadata_from_candidates_with_connector(
+                                connector,
+                                std::slice::from_ref(&peer),
+                                magnet.info_hash,
+                                peer_id,
+                                max_length,
+                                connection_timeout,
+                                handshake_timeout,
+                                message_timeout,
+                            )
+                            .await
+                        }
+                    }
+                    .map_err(|e| e.to_string())
+                };
+                let result = tokio::time::timeout(Duration::from_secs(20), attempt)
                     .await
-                    .map_err(|_| MetadataContinuation::ActivePeers)?
-            {
+                    .unwrap_or_else(|_| Err("metadata peer attempt exceeded 20 seconds".into()));
+                timing.finish(result.is_ok());
+                (id, peer, origin, result)
+            });
+        }
+        if tracker_jobs.is_empty()
+            && let Some((id, url)) = store.tracker().await?
+        {
+            let mut one = magnet.clone();
+            one.trackers = vec![url.clone()];
+            tracker_jobs.push(async move {
+                let result = one
+                    .announce_trackers(manager, peer_id, port)
+                    .await
+                    .map_err(|e| e.to_string());
+                (id, url, result)
+            });
+        }
+        if jobs.is_empty() && tracker_jobs.is_empty() {
+            store.complete().await?;
+            return Err(
+                "all metadata trackers and peers exhausted; next retry starts a new traversal"
+                    .into(),
+            );
+        }
+        let expired = if jobs.is_empty() {
+            MetadataContinuation::ActiveTracker
+        } else {
+            MetadataContinuation::ActivePeers
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(expired.into());
+            }
+            Some((id, url, result)) = tracker_jobs.next(), if !tracker_jobs.is_empty() => {
+                // Keep the work branches fair, but never advance a cursor after
+                // the overall deadline even when a local timeout is also ready.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired.into());
+                }
+                match result {
+                    Ok(next) => {
+                        let mut peers = match &next.response {
+                            TrackerResponse::Success(s) => s.peers.clone(),
+                            _ => vec![],
+                        };
+                        retain_unique_usable_metadata_peers(&mut peers);
+                        let selected = next.selected_tracker.clone();
+                        // The manager registry already owns Started cleanup. Keep the
+                        // successful handoff inventory before awaiting the durable cursor.
+                        merge_sweep_announce(&mut announce, next, magnet);
+                        store.finish_tracker(id, selected, peers).await?;
+                    }
+                    Err(error) => {
+                        store.finish_tracker(id, url, vec![]).await?;
+                        tracing::debug!(%error,"metadata traversal tracker failed");
+                    }
+                }
+            }
+            Some((id, peer, origin, result)) = jobs.next(), if !jobs.is_empty() => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired.into());
+                }
+                in_flight.remove(&id);
                 match result {
                     Err(error) => {
                         store.finish_peer(id).await?;
@@ -672,7 +747,10 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                         if metainfo.private && using_public_trackers {
                             // Preserve the verified private flag so retries cannot announce
                             // to the public fallback again. An explicit tracker is required.
-                            files.save_metadata(magnet.info_hash, &raw_info).await?;
+                            let timing = crate::pipeline_timing::StageTimer::start(magnet.info_hash, "metadata_persist");
+                            let saved = files.save_metadata(magnet.info_hash, &raw_info).await;
+                            timing.finish(saved.is_ok());
+                            saved?;
                             return Err("private metadata requires an explicit tracker; public discovery stopped".into());
                         }
                         let source = if origin.is_some() || metainfo.private {
@@ -691,6 +769,9 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                         // Publish the public supplier before metadata: a cancelled or
                         // failed Tracker handoff must not leave a metadata-only cache.
                         // Metadata supply is not evidence of verified payload supply.
+                        {
+                        let timing = crate::pipeline_timing::StageTimer::start(magnet.info_hash, "metadata_persist");
+                        let saved = async {
                         if !metainfo.private && peer.ip.parse::<std::net::IpAddr>().is_ok() {
                             files
                                 .save_metadata_supplier(
@@ -704,7 +785,11 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                                 )
                                 .await?;
                         }
-                        files.save_metadata(magnet.info_hash, &raw_info).await?;
+                        files.save_metadata(magnet.info_hash, &raw_info).await
+                        }.await;
+                        timing.finish(saved.is_ok());
+                        saved?;
+                        }
                         store.supplied(id).await?;
                         // A resumed peer may refer to a tracker announced by an earlier invocation.
                         // Re-establish this invocation's lifecycle before handing off.
@@ -771,40 +856,6 @@ async fn bootstrap_metadata_sweep<C: TrackerHttpClient>(
                     }
                 }
             }
-        }
-        if let Some((id, url)) = store.tracker().await? {
-            let mut one = magnet.clone();
-            one.trackers = vec![url.clone()];
-            let result = tokio::time::timeout_at(deadline, async {
-                one.announce_trackers(manager, peer_id, port)
-                    .await
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|_| MetadataContinuation::ActiveTracker)?;
-            match result {
-                Ok(next) => {
-                    let mut peers = match &next.response {
-                        TrackerResponse::Success(s) => s.peers.clone(),
-                        _ => vec![],
-                    };
-                    retain_unique_usable_metadata_peers(&mut peers);
-                    store
-                        .finish_tracker(id, next.selected_tracker.clone(), peers)
-                        .await?;
-                    merge_sweep_announce(&mut announce, next, magnet);
-                }
-                Err(error) => {
-                    store.finish_tracker(id, url, vec![]).await?;
-                    tracing::debug!(%error,"metadata traversal tracker failed");
-                }
-            }
-        } else if store.peers().await?.is_empty() {
-            store.complete().await?;
-            return Err(
-                "all metadata trackers and peers exhausted; next retry starts a new traversal"
-                    .into(),
-            );
         }
     }
 }
@@ -2125,3 +2176,7 @@ mod tests {
         assert!(file_manager.load_peers(info_hash).await.unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "magnet_bootstrap/pipeline_tests.rs"]
+mod pipeline_tests;

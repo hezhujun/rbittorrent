@@ -1132,7 +1132,11 @@ async fn connect_peer_batches(
                         queued.push((peer, high, fixed));
                     }
                 }
+                let count = queued.len() as u64;
+                let timing = crate::pipeline_timing::StageTimer::start(info_hash, "candidate_persist");
                 candidates.insert_batch(queued, tokio::time::Instant::now()).await?;
+                timing.finish(true);
+                crate::pipeline_timing::event(info_hash, "candidates_queued", None, count);
                 candidates.set_fast_static().await?;
             }
             joined = tasks.join_next(), if !tasks.is_empty() => {

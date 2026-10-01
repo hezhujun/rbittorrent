@@ -1,3 +1,6 @@
+#[path = "support/pipeline_capture.rs"]
+mod pipeline_capture;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +26,7 @@ impl Drop for AbortOnDrop {
 // The slow response is held behind a gate, not a timing assumption about tracker ordering.
 #[tokio::test]
 async fn public_runner_verifies_payload_before_slow_tracker_round_finishes() {
+    let capture = pipeline_capture::PipelineCapture::install();
     let root = tempfile::tempdir().unwrap();
     let payload = b"public tracker pipeline";
     let seed = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -156,6 +160,8 @@ async fn public_runner_verifies_payload_before_slow_tracker_round_finishes() {
     prepared.input.lsd_peers = None;
     assert!(prepared.input.static_peers.is_empty());
     assert!(prepared.input.bootstrap_response.is_none());
+    let info_hash = prepared.input.info_hash;
+    let manifest = prepared.input.runtime_data_manager.data_path.clone();
     let state = Arc::clone(&prepared.input.shared_state);
     let (shutdown, _) = watch::channel(false);
     let run = Box::pin(run_prepared_torrent(prepared, shutdown.clone()));
@@ -189,7 +195,24 @@ async fn public_runner_verifies_payload_before_slow_tracker_round_finishes() {
         tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, verify) })
             .await
             .expect("runner must drain its owned workers on shutdown");
+    capture.retain();
     run.unwrap();
     early.expect("verified payload must arrive while the slow tracker is still gated");
+    let mut restored = rbittorrent::file_manager::RuntimeDataManager::new(manifest);
+    restored.load_data().await.unwrap();
+    let persisted = restored
+        .files
+        .values()
+        .find(|file| file.id == hex::encode(info_hash))
+        .unwrap();
+    assert_eq!(persisted.left, 0);
+    assert_eq!(persisted.verified_pieces, [true]);
+    let sidecar = restored
+        .read_file_state(&root.path().join("download/payload.bin.rbittorrent"))
+        .await
+        .unwrap();
+    assert_eq!(sidecar.left, 0);
+    assert_eq!(sidecar.verified_pieces, [true]);
+    pipeline_capture::assert_download_pipeline(&capture.text(), &hex::encode(info_hash));
     eprintln!("verified payload before tracker gate release: {elapsed:?}");
 }
