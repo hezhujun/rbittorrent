@@ -447,6 +447,65 @@ pub(crate) async fn download(
 }
 
 #[cfg(test)]
+pub(crate) fn contract_fixture_statuses() -> Vec<serde_json::Value> {
+    use rbittorrent::dht::bootstrap::{BootstrapOutcome, BootstrapStage, BootstrapStep};
+    [
+        BootstrapOutcome::NotStarted,
+        BootstrapOutcome::Running,
+        BootstrapOutcome::Succeeded,
+        BootstrapOutcome::Failed,
+        BootstrapOutcome::TimedOut,
+    ]
+    .into_iter()
+    .flat_map(|outcome| {
+        [false, true].map(move |full| {
+            serde_json::to_value(Status {
+                enabled: full,
+                udp_address: if full {
+                    "127.0.0.1:6881".into()
+                } else {
+                    String::new()
+                },
+                good_nodes: if full { 3 } else { 0 },
+                last_routing_response_at: full.then_some(1700000000),
+                bootstrap: BootstrapDiagnostics {
+                    outcome,
+                    steps: if full {
+                        [
+                            BootstrapStage::Dns,
+                            BootstrapStage::EntryQuery,
+                            BootstrapStage::Lookup,
+                        ]
+                        .into_iter()
+                        .map(|stage| BootstrapStep {
+                            stage,
+                            endpoint: Some("127.0.0.1:6881".into()),
+                            outcome,
+                            elapsed_ms: 12,
+                            error: Some("fixture diagnostic".into()),
+                        })
+                        .collect()
+                    } else {
+                        vec![BootstrapStep {
+                            stage: BootstrapStage::Dns,
+                            endpoint: None,
+                            outcome,
+                            elapsed_ms: 0,
+                            error: None,
+                        }]
+                    },
+                },
+                active: if full { 2 } else { 0 },
+                dropped: if full { 4 } else { 0 },
+                error: full.then(|| "fixture collector error".into()),
+            })
+            .unwrap()
+        })
+    })
+    .collect()
+}
+
+#[cfg(test)]
 mod tests {
 
     #[tokio::test(start_paused = true)]

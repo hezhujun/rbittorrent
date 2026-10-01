@@ -403,6 +403,31 @@ async fn harden_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn contract_fixture_responses() -> Vec<(&'static str, &'static str, serde_json::Value)> {
+    vec![
+        (
+            "authStatus",
+            "disabled",
+            serde_json::to_value(AuthStatusResponse { enabled: false }).unwrap(),
+        ),
+        (
+            "authStatus",
+            "enabled",
+            serde_json::to_value(AuthStatusResponse { enabled: true }).unwrap(),
+        ),
+        (
+            "session",
+            "login",
+            serde_json::to_value(LoginResponse {
+                token: "fixture-token-not-a-credential".into(),
+                expires_in_seconds: 86400,
+            })
+            .unwrap(),
+        ),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

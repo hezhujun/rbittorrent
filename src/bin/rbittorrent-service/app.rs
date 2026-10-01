@@ -201,6 +201,31 @@ async fn update_settings(
 }
 
 #[cfg(test)]
+pub(crate) fn contract_fixture_responses() -> Vec<(&'static str, serde_json::Value)> {
+    let mut values = vec![(
+        "health",
+        serde_json::to_value(HealthResponse { status: "ok" }).unwrap(),
+    )];
+    for full in [false, true] {
+        values.push((
+            "settings",
+            serde_json::to_value(SettingsResponse {
+                download_directory: "/downloads/fixture".into(),
+                public_trackers: if full {
+                    vec!["https://tracker.example/announce".into()]
+                } else {
+                    vec![]
+                },
+                max_working_trackers: if full { 32 } else { 1 },
+                auto_resume_interrupted: full,
+            })
+            .unwrap(),
+        ));
+    }
+    values
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 

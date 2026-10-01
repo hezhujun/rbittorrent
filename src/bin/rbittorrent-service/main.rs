@@ -11,6 +11,9 @@ mod public_trackers;
 mod state;
 mod torrents;
 
+#[cfg(test)]
+mod contract_tests;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
