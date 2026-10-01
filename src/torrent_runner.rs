@@ -3,6 +3,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -315,6 +316,41 @@ pub async fn prepare_v2_torrent_file(
     torrent_path: impl AsRef<Path>,
     download_directory: impl AsRef<Path>,
 ) -> Result<PreparedV2Torrent, Box<dyn Error>> {
+    prepare_v2_torrent_file_with_shutdown(torrent_path, download_directory, None).await
+}
+
+/// Decode a managed v2 inventory entry without reading, claiming or rewriting payload.
+/// Saved verified bits remain claims until the ordinary prepare path rechecks them.
+pub async fn load_v2_torrent_inventory(
+    torrent_path: impl AsRef<Path>,
+    download_directory: impl AsRef<Path>,
+) -> Result<V2FileManager, Box<dyn Error>> {
+    let encoded = tokio::fs::read(torrent_path.as_ref()).await?;
+    let MetainfoDocument::V2 {
+        metainfo,
+        info_hash,
+        ..
+    } = MetainfoDocument::parse(&encoded)?
+    else {
+        return Err("metainfo is not a BitTorrent v2 torrent".into());
+    };
+    let mut manager = V2FileManager::new(V2FileItem::new(
+        metainfo,
+        info_hash,
+        download_directory.as_ref().to_path_buf(),
+    )?);
+    manager
+        .load_inventory_state(download_directory.as_ref().join(".rbittorrent"))
+        .await?;
+    Ok(manager)
+}
+
+async fn prepare_v2_torrent_file_with_shutdown(
+    torrent_path: impl AsRef<Path>,
+    download_directory: impl AsRef<Path>,
+    shutdown: Option<&watch::Receiver<bool>>,
+) -> Result<PreparedV2Torrent, Box<dyn Error>> {
+    crate::file_manager::check_preparation_shutdown(shutdown)?;
     tokio::fs::create_dir_all(download_directory.as_ref()).await?;
     let encoded = tokio::fs::read(torrent_path.as_ref()).await?;
     let (info_start, info_end) = BencodeValue::location_value(&encoded, b"info")?;
@@ -336,7 +372,9 @@ pub async fn prepare_v2_torrent_file(
     file_manager
         .enable_persistence(download_directory.as_ref().join(".rbittorrent"))
         .await?;
-    file_manager.resume_from_disk().await?;
+    file_manager
+        .resume_from_disk_with_shutdown(shutdown)
+        .await?;
     Ok(PreparedV2Torrent {
         identity: TorrentIdentity::V2(info_hash),
         file_manager,
@@ -1449,6 +1487,7 @@ async fn prepare_torrent_with_discovery_and_cleanup(
         tracker,
         local_peer_id,
         metadata_public_trackers,
+        shutdown: None,
     }
     .prepare(source, download_directory)
     .await;
@@ -1474,7 +1513,9 @@ async fn prepare_torrent_with_discovery(
     tracker: Arc<TrackerManager>,
     local_peer_id: [u8; 20],
     metadata_public_trackers: Vec<String>,
+    shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
+    crate::file_manager::check_preparation_shutdown(shutdown.as_ref())?;
     tracing::info!(
         source = %redact_source_for_log(&source),
         download_directory = %download_directory.display(),
@@ -1981,12 +2022,14 @@ async fn prepare_torrent_with_discovery(
         .persistent_id();
     }
     let file_id = file.id.clone();
-    runtime_data_manager.add_file(file).await?;
+    runtime_data_manager
+        .add_file_with_shutdown(file, shutdown.as_ref())
+        .await?;
     let mut file = runtime_data_manager
         .files
         .remove(&file_id)
         .ok_or("runtime data manager did not retain the download task")?;
-    if !http_seed_urls.is_empty() {
+    if !http_seed_urls.is_empty() && !shutdown.as_ref().is_some_and(|stop| *stop.borrow()) {
         let completed = download_from_http_seeds_with_checkpoint(
             &reqwest::Client::new(),
             &http_seed_urls,
@@ -1994,17 +2037,19 @@ async fn prepare_torrent_with_discovery(
             &mut file,
             hybrid_v2_metainfo.as_ref(),
             &runtime_data_manager,
+            shutdown.as_ref(),
         )
         .await?;
         tracing::info!(completed, "downloaded pieces from BEP 17 HTTP seeds");
     }
-    if !web_seed_urls.is_empty() {
+    if !web_seed_urls.is_empty() && !shutdown.as_ref().is_some_and(|stop| *stop.borrow()) {
         let completed = download_from_web_seeds_with_checkpoint(
             &reqwest::Client::new(),
             &web_seed_urls,
             &mut file,
             hybrid_v2_metainfo.as_ref(),
             &runtime_data_manager,
+            shutdown.as_ref(),
         )
         .await?;
         tracing::info!(completed, "downloaded pieces from BEP 19 web seeds");

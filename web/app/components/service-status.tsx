@@ -1,5 +1,6 @@
 'use client';
 import type { Message } from '../lib/i18n';
+import { useStartup } from './startup-provider';
 import { useI18n } from './language-provider';
 
 import { useEffect, useState } from 'react';
@@ -15,6 +16,7 @@ const statusCopy = {
 
 export function ServiceStatus() {
   const { t } = useI18n();
+  const startup = useStartup();
   const [status, setStatus] = useState<ServiceHealth>('checking');
   const [downloadDirectory, setDownloadDirectory] = useState<string>();
   const [publicTrackers, setPublicTrackers] = useState('');
@@ -55,12 +57,12 @@ export function ServiceStatus() {
       <div className="status-card__signal" aria-hidden="true"><span /><span /><span /></div>
       <div className="status-card__copy">
         <p className="eyebrow">{t(eyebrow)}</p>
-        <h1>{t(title)}</h1>
+        <h1>{t(status === 'online' && startup.snapshot?.phase === 'recovering' ? 'Service online · recovering tasks' : title)}</h1>
         <p className="status-card__detail">{t(detail)}</p>
         {status === 'online' && downloadDirectory && (
           <><p className="status-card__directory"><span>{t("Downloads")}</span><code>{downloadDirectory}</code></p>
           <form className="tracker-settings" onSubmit={async (event) => {
-            event.preventDefault(); setSaving(true); setSettingsMessage(undefined);
+            event.preventDefault(); if (startup.mutationsBlocked || saving) return; setSaving(true); setSettingsMessage(undefined);
             try {
               const prepared = preparePublicTrackers(publicTrackers.split('\n'));
               const updated = await updateServiceSettings(prepared.trackers, maxWorkingTrackers, autoResumeInterrupted);
@@ -79,7 +81,7 @@ export function ServiceStatus() {
             <label><span>{t("Public trackers · one URL per line")}</span><textarea rows={4} value={publicTrackers} onChange={(event) => setPublicTrackers(event.target.value)} placeholder="udp://tracker.example:6969/announce" /></label>
             <label><span>{t("Maximum working trackers per task")}</span><input type="number" min="1" step="1" value={maxWorkingTrackers} onChange={(event) => setMaxWorkingTrackers(event.currentTarget.valueAsNumber)} required /></label>
             <label className="tracker-settings__toggle"><input type="checkbox" checked={autoResumeInterrupted} onChange={(event) => setAutoResumeInterrupted(event.target.checked)} /><span>{t("Resume tasks on service startup unless stopped by you")}</span></label>
-            <button type="submit" disabled={saving}>{saving ? t("Saving…") : t("Save settings")}</button>
+            <button type="submit" disabled={saving || startup.mutationsBlocked}>{saving ? t("Saving…") : t("Save settings")}</button>
             {settingsMessage && <small role="status">{t(settingsMessage)}</small>}
           </form></>
         )}

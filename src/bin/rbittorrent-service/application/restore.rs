@@ -3,8 +3,8 @@ use std::path::Path;
 use rbittorrent::{
     file_manager::{FileManager, RuntimeDataManager},
     metainfo::MetainfoDocument,
-    task_manager::{TorrentTaskManager, TorrentTaskRestartError},
-    torrent_runner::prepare_v2_torrent_file,
+    task_manager::TorrentTaskManager,
+    torrent_runner::load_v2_torrent_inventory,
 };
 
 use crate::managed_sources::ManagedSourceRegistry;
@@ -39,10 +39,11 @@ impl<'a> RestoreTasks<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn resume_interrupted(
         &self,
         enabled: bool,
-    ) -> Vec<(String, TorrentTaskRestartError)> {
+    ) -> Vec<(String, rbittorrent::task_manager::TorrentTaskRestartError)> {
         if enabled {
             self.torrent_manager
                 .restart_interrupted(self.download_directory.to_path_buf())
@@ -91,10 +92,10 @@ impl<'a> RestoreTasks<'a> {
                 {
                     return Err("managed pure v2 source id does not match resume state".into());
                 }
-                let prepared =
-                    prepare_v2_torrent_file(&source_path, self.download_directory).await?;
+                let file_manager =
+                    load_v2_torrent_inventory(&source_path, self.download_directory).await?;
                 self.torrent_manager
-                    .restore_v2_stopped(id.clone(), prepared.file_manager, source)
+                    .restore_v2_stopped(id.clone(), file_manager, source)
                     .await?;
             }
             restored += 1;

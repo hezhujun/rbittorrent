@@ -98,6 +98,7 @@ pub(crate) fn router(state: AppState) -> Router {
             }),
         )
         .route("/api/v1/health", get(health))
+        .route("/api/v1/startup", get(startup))
         .route("/api/v1/settings", get(settings).put(update_settings))
         .route("/api/v1/torrents", get(list_torrents).post(add_torrent))
         .route(
@@ -131,10 +132,46 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            protect_startup,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             crate::auth::require_auth,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), validate_host))
         .with_state(state)
+}
+
+async fn startup(
+    State(state): State<AppState>,
+) -> Json<crate::application::startup::StartupSnapshot> {
+    Json(state.startup.snapshot())
+}
+
+async fn protect_startup(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    use axum::http::Method;
+    let method = request.method();
+    let path = request.uri().path();
+    let stop = *method == Method::POST
+        && (path == "/api/v1/torrents/stop"
+            || path == "/api/v1/collector/stop"
+            || path.strip_prefix("/api/v1/torrents/").is_some_and(|tail| {
+                tail.strip_suffix("/stop")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            }));
+    let auth = path.starts_with("/api/v1/auth/");
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !stop
+        && !auth
+        && state.startup.snapshot().phase != crate::application::startup::StartupPhase::Ready
+    {
+        return crate::error::ApiError::startup_recovery_in_progress().into_response();
+    }
+    next.run(request).await
 }
 
 async fn validate_host(
@@ -206,6 +243,33 @@ pub(crate) fn contract_fixture_responses() -> Vec<(&'static str, serde_json::Val
         "health",
         serde_json::to_value(HealthResponse { status: "ok" }).unwrap(),
     )];
+    for phase in [
+        crate::application::startup::StartupPhase::Ready,
+        crate::application::startup::StartupPhase::Recovering,
+        crate::application::startup::StartupPhase::Stopping,
+    ] {
+        values.push((
+            "startup",
+            serde_json::to_value(crate::application::startup::StartupSnapshot {
+                phase,
+                total: 3,
+                completed: if phase == crate::application::startup::StartupPhase::Ready {
+                    3
+                } else {
+                    1
+                },
+                failed: 1,
+                current_task_id: (phase != crate::application::startup::StartupPhase::Ready)
+                    .then(|| "current".to_owned()),
+                queued_task_ids: if phase == crate::application::startup::StartupPhase::Ready {
+                    Default::default()
+                } else {
+                    ["queued".to_owned()].into()
+                },
+            })
+            .unwrap(),
+        ));
+    }
     for full in [false, true] {
         values.push((
             "settings",

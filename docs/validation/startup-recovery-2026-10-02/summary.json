@@ -1,0 +1,84 @@
+{
+  "baseline": {
+    "commit": "649c6bb5bf7de881654444a0308a32d72f74bb33",
+    "clean": true,
+    "binary_sha256": "2ccf813692083106f291a8c71c77ed90942202e8c6e33dc47ced76c9985cc13b",
+    "files": {
+      "src/bin/rbittorrent-service/main.rs": "a1abfac43fdf52dd557314c2f2c9a1f591e68a68a70fc221192937be7ad4d8c7",
+      "src/bin/rbittorrent-service/application/restore.rs": "690225b493695b4ad0160912ad726e28431a33031e5fa82b8367a7f413f42b8d",
+      "src/task_manager.rs": "8a32bbc68bcdf1686ef337da574fcb753a9142e381110f2ffcc473648d9a9f74",
+      "src/file_manager.rs": "db490eeb2bbd22601f93ab924276d553654ed3f6baf6b55df235f01f55ca09c9",
+      "src/torrent_runner.rs": "c4dbb7e63322c1d319ca7c6217960d423e54e48c608610f1b45b3a5bb6eacc53"
+    }
+  },
+  "rust": {
+    "groups": 34,
+    "passed": 1909,
+    "failed": 0,
+    "ignored": 10
+  },
+  "checks": [
+    {
+      "name": "rust-full",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "seconds": 333.752
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "seconds": 35.413
+    },
+    {
+      "name": "clippy-diagnostics",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "seconds": 41.601
+    }
+  ],
+  "web": {
+    "tests": 302,
+    "files": 29,
+    "production_tests": 1,
+    "lint": "passed",
+    "typecheck": "passed",
+    "build": "passed"
+  },
+  "contract_update": "Rust export / frontend candidate validation / Rust read-only check passed",
+  "baseline_red": "process-baseline-confirmed.log",
+  "current_green": "process-current.log",
+  "source_fingerprints": 273,
+  "fmt": "Only two pre-existing unchanged discovery/store.rs differences",
+  "archive_files": 34,
+  "archive_sha256": "fe60546923f723eb9a1373b37c21f8d55e6170fc23f4dfd8d95f4900960a397e",
+  "deployed": false,
+  "pushed": false
+}

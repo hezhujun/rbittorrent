@@ -72,6 +72,45 @@ pub fn build_http_seed_url(
     Ok(url)
 }
 
+pub(crate) const SEED_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn seed_shutdown_requested(
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    shutdown.is_some_and(|stop| *stop.borrow())
+}
+
+/// Only wrap network reads or retry sleeps here, never payload/checkpoint I/O.
+/// Returning None asks the seed loop to preserve and return its current snapshot.
+pub(crate) async fn wait_for_seed_network<T>(
+    network: impl std::future::Future<Output = Result<T, Box<dyn Error>>>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<T>, String> {
+    let cancelled = async {
+        if let Some(mut stop) = shutdown.cloned() {
+            loop {
+                if *stop.borrow_and_update() {
+                    return;
+                }
+                if stop.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Ok(None),
+        result = tokio::time::timeout(SEED_NETWORK_TIMEOUT, network) => {
+            match result {
+                Ok(result) => result.map(Some).map_err(|error| error.to_string()),
+                Err(_) => Err("seed network request timed out".to_owned()),
+            }
+        }
+    }
+}
+
 async fn fetch_piece(
     client: &reqwest::Client,
     url: url::Url,
@@ -132,7 +171,7 @@ pub async fn download_from_http_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
-    download_from_http_seeds_inner(client, seed_urls, info_hash, file, hybrid_v2, None).await
+    download_from_http_seeds_inner(client, seed_urls, info_hash, file, hybrid_v2, None, None).await
 }
 
 pub(crate) async fn download_from_http_seeds_with_checkpoint(
@@ -142,6 +181,7 @@ pub(crate) async fn download_from_http_seeds_with_checkpoint(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
     runtime_data_manager: &RuntimeDataManager,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize, Box<dyn Error>> {
     download_from_http_seeds_inner(
         client,
@@ -150,6 +190,7 @@ pub(crate) async fn download_from_http_seeds_with_checkpoint(
         file,
         hybrid_v2,
         Some(runtime_data_manager),
+        shutdown,
     )
     .await
 }
@@ -161,9 +202,13 @@ async fn download_from_http_seeds_inner(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
     runtime_data_manager: Option<&RuntimeDataManager>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize, Box<dyn Error>> {
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
+        if seed_shutdown_requested(shutdown) {
+            return Ok(completed);
+        }
         if !file.selected_pieces[piece_index] || file.finished_pieces[piece_index] {
             continue;
         }
@@ -179,9 +224,16 @@ async fn download_from_http_seeds_inner(
         for seed_url in seed_urls {
             for attempt in 0..3 {
                 let url = build_http_seed_url(seed_url, info_hash, piece_index_wire)?;
-                let response = fetch_piece(client, url, expected_length)
-                    .await
-                    .map_err(|error| error.to_string());
+                let response = match wait_for_seed_network(
+                    fetch_piece(client, url, expected_length),
+                    shutdown,
+                )
+                .await
+                {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => return Ok(completed),
+                    Err(error) => Err(error),
+                };
                 match response {
                     Ok(HttpSeedResponse::Piece(piece)) => {
                         match verify_http_seed_piece(file, hybrid_v2, piece_index_wire, piece) {
@@ -195,7 +247,23 @@ async fn download_from_http_seeds_inner(
                         }
                     }
                     Ok(HttpSeedResponse::RetryAfter(delay)) if attempt < 2 => {
-                        tokio::time::sleep(delay).await;
+                        // A server's RetryAfter is a minimum: skip excessive delays,
+                        // never retry sooner than requested during preparation.
+                        if delay >= SEED_NETWORK_TIMEOUT {
+                            break;
+                        }
+                        if wait_for_seed_network(
+                            async {
+                                tokio::time::sleep(delay).await;
+                                Ok(())
+                            },
+                            shutdown,
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            return Ok(completed);
+                        }
                     }
                     Ok(HttpSeedResponse::RetryAfter(_)) => break,
                     Err(error) => {
@@ -211,6 +279,11 @@ async fn download_from_http_seeds_inner(
         let Some(piece) = downloaded else {
             continue;
         };
+        if seed_shutdown_requested(shutdown) {
+            return Ok(completed);
+        }
+        // Once payload mutation starts, finish its checkpoint ACK before observing
+        // cancellation again. The caller retains this exact in-memory snapshot.
         crate::traffic::record(piece.len() as u64, 0);
         FileManager::verify_and_write_piece(file, u64::from(piece_index_wire), &piece).await?;
         if let Some(runtime_data_manager) = runtime_data_manager {
@@ -522,6 +595,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let seed_urls = [format!("http://{address}/seed")];
 
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
         let mut download = Box::pin(download_from_http_seeds_with_checkpoint(
             &client,
             &seed_urls,
@@ -529,12 +603,23 @@ mod tests {
             &mut file,
             None,
             &runtime_data_manager,
+            Some(&shutdown),
         ));
         tokio::select! {
             () = second_request_seen.notified() => {}
             result = &mut download => panic!("second piece unexpectedly finished: {result:?}"),
         }
+        stop.send_replace(true);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), &mut download)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
         drop(download);
+        assert_eq!(file.verified_pieces, vec![true, false]);
+        assert_eq!(file.downloaded, 5);
 
         let mut restored =
             crate::file_manager::RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
@@ -546,5 +631,206 @@ mod tests {
 
         release_second_request.notify_one();
         server.await.unwrap();
+    }
+    fn cancellable_seed_file(root: &std::path::Path) -> FileItem {
+        FileItem {
+            id: "cancellable-http-seed".to_owned(),
+            metainfo: Metainfo {
+                announce: String::new(),
+                announce_list: None,
+                nodes: None,
+                private: false,
+                info: MetainfoContent {
+                    name: "cancellable.bin".to_owned(),
+                    piece_length: 5,
+                    pieces: vec![Sha1::digest(b"hello").into()],
+                    file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
+                },
+            },
+            metainfo_file_path: None,
+            dir_path: Some(root.to_string_lossy().into_owned()),
+            status: FileDownloadStatus::Init,
+            total_size: 5,
+            downloaded: 0,
+            uploaded: 0,
+            left: 5,
+            selected_pieces: vec![true],
+            finished_pieces: vec![false],
+            verified_pieces: vec![false],
+            download_speed: 0,
+            upload_speed: 0,
+            piece_to_files_map: OnceCell::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_shutdown_interrupts_silent_headers_and_partial_body() {
+        for partial_body in [false, true] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (entered, seen) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                if partial_body {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nh")
+                        .await
+                        .unwrap();
+                }
+                entered.send(()).unwrap();
+                wait.await.unwrap();
+            });
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let url = url::Url::parse(&format!("http://{address}/seed")).unwrap();
+            let mut fetch = Box::pin(wait_for_seed_network(
+                fetch_piece(&client, url, 5),
+                Some(&shutdown),
+            ));
+            tokio::select! {
+                result = &mut fetch => panic!("response should remain blocked: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(2), seen) => { result.unwrap().unwrap(); }
+            }
+            stop.send_replace(true);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), fetch)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            release.send(()).unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seed_network_deadline_and_closed_false_signal_are_bounded() {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        drop(stop);
+        let start = tokio::time::Instant::now();
+        let result = wait_for_seed_network(
+            std::future::pending::<Result<(), Box<dyn Error>>>(),
+            Some(&shutdown),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "seed network request timed out");
+        assert_eq!(start.elapsed(), SEED_NETWORK_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn seed_shutdown_keeps_payload_checkpoint_ack_owned() {
+        let root = tempfile::tempdir().unwrap();
+        let mut file = cancellable_seed_file(root.path());
+        let state_path = root.path().join("state/files.json");
+        let manager = RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await
+                .unwrap();
+        });
+        let gate = crate::file_manager::lock_task_state_writes_for_test().await;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let urls = [format!("http://{address}/seed")];
+        let mut download = Box::pin(download_from_http_seeds_with_checkpoint(
+            &client,
+            &urls,
+            [0x71; 20],
+            &mut file,
+            None,
+            &manager,
+            Some(&shutdown),
+        ));
+        let payload_written = async {
+            loop {
+                if tokio::fs::read(root.path().join("cancellable.bin"))
+                    .await
+                    .ok()
+                    .as_deref()
+                    == Some(b"hello")
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut download => panic!("checkpoint gate must prevent ACK: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(2), payload_written) => result.unwrap(),
+        }
+        stop.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut download)
+                .await
+                .is_err(),
+            "cancellation must not drop an in-progress payload/checkpoint transaction"
+        );
+        drop(gate);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), &mut download)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        drop(download);
+        server.await.unwrap();
+        assert_eq!(file.verified_pieces, vec![true]);
+        let mut restored = RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
+        restored.load_data().await.unwrap();
+        assert_eq!(restored.files[&file.id].verified_pieces, vec![true]);
+        assert_eq!(restored.files[&file.id].downloaded, 5);
+    }
+
+    #[tokio::test]
+    async fn seed_excessive_retry_after_does_not_block_preparation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut file = cancellable_seed_file(root.path());
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\n99999").await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                download_from_http_seeds(
+                    &client,
+                    &[format!("http://{address}/seed")],
+                    [0x71; 20],
+                    &mut file,
+                    None,
+                )
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            0
+        );
+        server.await.unwrap();
+        assert_eq!(file.verified_pieces, vec![false]);
+        assert!(!root.path().join("cancellable.bin").exists());
     }
 }

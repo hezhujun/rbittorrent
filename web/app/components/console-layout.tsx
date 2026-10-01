@@ -3,6 +3,7 @@ import { useI18n } from './language-provider';
 /* eslint-disable @next/next/no-html-link-for-pages -- Use document navigation for the production console; client routing can leave the previous page visible. */
 import { LanguageSelector } from './language-settings';
 import { BackendProvider } from './backend-provider';
+import { StartupProvider } from './startup-provider';
 import { AuthGate } from './auth-gate';
 
 type ConsoleSection = 'torrents' | 'discovery' | 'settings';
@@ -47,7 +48,7 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
           <div className="rail__footer"><span>{t("Rust engine")}</span><code>{t("Remote ready")}</code></div>
         </nav>
         <section className="workspace" aria-label={t(label)}>
-          <BackendProvider><AuthGate>
+          <BackendProvider><AuthGate><StartupProvider>
             <nav className="mobile-section-nav" aria-label={t("Mobile console pages")}>
               {sections.map((section) => (
                 <a
@@ -60,7 +61,7 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
               ))}
             </nav>
             {children}
-          </AuthGate></BackendProvider>
+          </StartupProvider></AuthGate></BackendProvider>
         </section>
       </div>
     </main>

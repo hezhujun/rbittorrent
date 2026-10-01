@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { isTorrentDetail, isTorrentSummary, torrentStatuses } from './torrents';
 import { isTorrentPeer } from './peers';
 import { isHealthResponse, isServiceSettings, isTrafficTotals } from './service';
+import { isStartupStatus } from './startup';
 import { isAuthStatus, isSessionResponse } from './auth';
 import { isCollectorOptions, parseDiscoveryDetail, parseDiscoverySnapshot } from './discovery';
 
@@ -23,6 +24,7 @@ function accepts(kind: string, value: Json): boolean {
       case 'settings': return isServiceSettings(value, true);
       case 'traffic': return isTrafficTotals(value);
       case 'health': return isHealthResponse(value);
+      case 'startup': return isStartupStatus(value);
       case 'authStatus': return isAuthStatus(value);
       case 'session': return isSessionResponse(value);
       case 'collectorOptions': return isCollectorOptions(value);
@@ -65,6 +67,7 @@ function optional(kind: string, path: string[]): boolean {
 }
 function nullable(kind: string, path: string[]): boolean {
   const key = path.at(-1)!;
+  if (kind === 'startup') return path.length === 1 && key === 'currentTaskId';
   if (kind === 'peer' || (kind === 'torrentDetail' && path[0] === 'peers'))
     return ['client', 'transport', 'availablePieces', 'totalPieces'].includes(key);
   if (kind === 'torrentDetail') return path.join('.') === 'downloadPath'
@@ -85,7 +88,7 @@ describe('actual Rust HTTP serialization → existing TypeScript runtime contrac
     expect(new Set(fixture.cases.map(item => `${item.family}/${item.name}`)).size).toBe(fixture.cases.length);
     expect(new Set(fixture.cases.map(item => item.family))).toEqual(new Set([
       'torrentSummary', 'torrentDetail', 'peer', 'settings', 'traffic', 'health',
-      'authStatus', 'session', 'collectorOptions', 'discoverySnapshot', 'discoveryDetail',
+      'authStatus', 'session', 'collectorOptions', 'discoverySnapshot', 'discoveryDetail', 'startup',
     ]));
   });
   for (const item of fixture.cases) {
@@ -103,6 +106,11 @@ describe('actual Rust HTTP serialization → existing TypeScript runtime contrac
       }
     });
   }
+  it('covers startup phases with explicit nullable current task and queue ids', () => {
+    expect(values(family('startup'), 'phase')).toEqual(new Set(['recovering', 'ready', 'stopping']));
+    expect(family('startup').some(item => record(item.response).currentTaskId === null)).toBe(true);
+    expect(family('startup').some(item => typeof record(item.response).currentTaskId === 'string')).toBe(true);
+  });
   it('covers task states, retry/stop presence, protocols, sources, and null/filled details', () => {
     for (const kind of ['torrentSummary', 'torrentDetail']) {
       expect(values(family(kind), 'status')).toEqual(new Set(torrentStatuses));
@@ -144,11 +152,11 @@ describe('actual Rust HTTP serialization → existing TypeScript runtime contrac
     const sample = (kind: string) => family(kind).find(item => fields(item.response).length > 20)?.response ?? family(kind)[0].response;
     for (const [kind, path] of [
       ['torrentSummary', ['status']], ['torrentDetail', ['protocol']], ['torrentDetail', ['sourceType']],
-      ['peer', ['direction']], ['peer', ['transport']], ['health', ['status']],
+      ['startup', ['phase']], ['peer', ['direction']], ['peer', ['transport']], ['health', ['status']],
       ['discoveryDetail', ['torrent', 'version']], ['discoveryDetail', ['torrent', 'status']],
       ['discoveryDetail', ['torrent', 'source']], ['discoverySnapshot', ['status', 'bootstrap', 'outcome']],
     ] as [string, string[]][]) expect(accepts(kind, mutate(sample(kind), path, 'future_enum'))).toBe(false);
-    for (const [kind, key] of [['torrentSummary', 'totalBytes'], ['peer', 'sessionId'], ['traffic', 'uploadedBytes'], ['settings', 'maxWorkingTrackers'], ['session', 'expiresInSeconds'], ['collectorOptions', 'maxMetadataBytes']])
+    for (const [kind, key] of [['startup', 'total'], ['torrentSummary', 'totalBytes'], ['peer', 'sessionId'], ['traffic', 'uploadedBytes'], ['settings', 'maxWorkingTrackers'], ['session', 'expiresInSeconds'], ['collectorOptions', 'maxMetadataBytes']])
       expect(accepts(kind, mutate(sample(kind), [key], -1))).toBe(false);
     expect(accepts('torrentSummary', mutate(sample('torrentSummary'), ['verifiedPieces'], 999))).toBe(false);
     const inventory = family('peer').find(item => record(item.response).totalPieces !== null)!.response;

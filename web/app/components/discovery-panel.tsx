@@ -1,5 +1,6 @@
 'use client';
 import type { Message } from '../lib/i18n';
+import { useStartup } from './startup-provider';
 import { useI18n } from './language-provider';
 import { useEffect, useRef, useState } from 'react';
 import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, discoveryMagnetLink, type DiscoverySnapshot, type DiscoveryDetail } from '../lib/discovery';
@@ -11,6 +12,7 @@ import { copyText } from '../lib/clipboard';
 
 export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const { t, locale } = useI18n();
+  const { mutationsBlocked } = useStartup();
   const [result, setResult] = useState<{ key: string; value?: DiscoverySnapshot; error?: string }>();
   const [options, setOptions] = useState<CollectorOptions>();
   const [offline, setOffline] = useState(false);
@@ -43,7 +45,8 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     () => setError('Could not load collector settings'),
   ), [reload]);
   useEffect(() => () => { generation.current++; }, []);
-  async function mutate(action: () => Promise<void>) {
+  async function mutate(action: () => Promise<void>, stoppingCollector = false) {
+    if (mutationsBlocked && !stoppingCollector || pending) return;
     setPending(true); setError(''); setMessage('');
     try { await action(); setReload(value => value + 1); }
     catch (error) { setError(error instanceof Error ? error.message : 'Discovery request failed'); }
@@ -56,10 +59,11 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     catch (error) { if (current === generation.current) setError(error instanceof Error ? error.message : 'Could not load details'); }
     finally { if (current === generation.current) setDetailPending(false); }
   }
-  const disabled = pending || offline || !snapshot;
+  const readUnavailable = pending || offline || !snapshot;
+  const disabled = mutationsBlocked || readUnavailable;
   return <section id="discovery" className="discovery-panel" aria-labelledby="discovery-title">
     <div className="discovery-heading"><div><p className="eyebrow">{t("DHT catalogue")}</p><h2 id="discovery-title">{t("Discover torrents")}</h2></div>
-      <button disabled={disabled} onClick={() => void mutate(async () => { await updateDiscovery(!snapshot!.status.enabled); })}>
+      <button disabled={readUnavailable || mutationsBlocked && !snapshot?.status.enabled} onClick={() => void mutate(async () => { await updateDiscovery(!snapshot!.status.enabled); }, snapshot?.status.enabled === true)}>
         {pending ? t("Saving…") : snapshot?.status.enabled ? t("Stop collector") : t("Start collector")}
       </button>
     </div>

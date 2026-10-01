@@ -13,7 +13,7 @@ pub(super) struct TaskControl {
 }
 
 impl TaskControl {
-    fn admit(entry: &mut TorrentTaskEntry) -> Self {
+    pub(super) fn admit(entry: &mut TorrentTaskEntry) -> Self {
         let (finished, pending) = watch::channel(None);
         entry.control = Some(pending.clone());
         Self {
@@ -31,7 +31,7 @@ impl TaskControl {
                 .is_some_and(|current| current.same_channel(&self.pending))
     }
 
-    fn finish(
+    pub(super) fn finish(
         self,
         entry: Option<&mut TorrentTaskEntry>,
         result: Result<(), TorrentTaskStopError>,
@@ -152,7 +152,7 @@ impl TorrentTaskManager {
                 entry.status,
                 TorrentTaskStatus::ResolvingMetadata | TorrentTaskStatus::WaitingForRetry { .. }
             );
-            if !pending && entry.status != TorrentTaskStatus::Running {
+            if entry.recovery.is_none() && !pending && entry.status != TorrentTaskStatus::Running {
                 return Err(TorrentTaskStopError::NotRunning);
             }
             let saved = if pending && self.pending_store.is_some() {
@@ -168,7 +168,7 @@ impl TorrentTaskManager {
             } else {
                 None
             };
-            let checkpoint = if pending {
+            let checkpoint = if pending || entry.recovery.is_some() {
                 None
             } else {
                 Some(match &entry.state {
@@ -217,7 +217,12 @@ impl TorrentTaskManager {
                     }));
                     Some(pending)
                 } else {
-                    entry.status = TorrentTaskStatus::Stopped;
+                    entry.status = if entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing) {
+                        TorrentTaskStatus::Stopping
+                    } else {
+                        entry.recovery = None;
+                        TorrentTaskStatus::Stopped
+                    };
                     None
                 };
                 entry
@@ -255,13 +260,15 @@ impl TorrentTaskManager {
             let entry = entries
                 .get_mut(id)
                 .ok_or(TorrentTaskRemoveError::NotFound)?;
-            if matches!(
-                entry.status,
-                TorrentTaskStatus::ResolvingMetadata
-                    | TorrentTaskStatus::WaitingForRetry { .. }
-                    | TorrentTaskStatus::Running
-                    | TorrentTaskStatus::Stopping
-            ) {
+            if entry.recovery.is_some()
+                || matches!(
+                    entry.status,
+                    TorrentTaskStatus::ResolvingMetadata
+                        | TorrentTaskStatus::WaitingForRetry { .. }
+                        | TorrentTaskStatus::Running
+                        | TorrentTaskStatus::Stopping
+                )
+            {
                 return Err(TorrentTaskRemoveError::Active);
             }
             let state = entry.state.clone();

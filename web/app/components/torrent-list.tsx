@@ -4,7 +4,8 @@ import { useI18n } from './language-provider';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { watchRequest } from '../lib/watch-request';
-import { pollTorrentDetail } from '../lib/poll-torrent-detail';
+import { useStartup } from './startup-provider';
+import { hasRecoveryTasks, taskRecovery } from '../lib/startup';
 import {
   fetchTorrents,
   fetchTorrent,
@@ -51,6 +52,8 @@ export function TorrentList({
   addSubmissionPending: boolean;
 }) {
   const { t } = useI18n();
+  const startup = useStartup();
+  const startupPhase = startup.snapshot?.phase ?? (startup.snapshot === null ? 'legacy' : 'checking');
   const [state, setState] = useState<TorrentListState>({ connection: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
   const [filter, setFilter] = useState<TorrentFilter>('all');
@@ -85,16 +88,15 @@ export function TorrentList({
     torrents => setState(torrentListLoaded(torrents)),
     () => setState(torrentListUnavailable),
     {
-      successDelay: torrents => torrentRefreshDelay(torrents, addSubmissionPending),
+      successDelay: torrents => startupPhase === 'recovering' ? 1000 : torrentRefreshDelay(torrents, addSubmissionPending),
       failureDelay: addSubmissionPending ? 250 : 1000,
     },
-  ), [externalRefreshKey, reloadKey, addSubmissionPending]);
+  ), [externalRefreshKey, reloadKey, addSubmissionPending, startupPhase]);
 
   const torrents = state.torrents;
   const overview = torrents ? summarizeTorrents(torrents) : undefined;
   const hasLive = torrents !== undefined && hasLiveTorrents(torrents);
-  const hasStoppable =
-    torrents !== undefined && hasStoppableTorrents(torrents);
+  const hasStoppable = hasRecoveryTasks(startup) || torrents !== undefined && hasStoppableTorrents(torrents);
   const hasRestartable =
     torrents !== undefined && hasRestartableTorrents(torrents);
   const filterCounts =
@@ -127,7 +129,7 @@ export function TorrentList({
           )}
           {hasRestartable && (
             <RestartAllTorrentsButton
-              disabled={globalControlsDisabled}
+              disabled={globalControlsDisabled || startup.mutationsBlocked}
               onFailed={handleBatchFailure}
               onPendingChange={setBatchPending}
               onRestarted={reloadSnapshot}
@@ -278,19 +280,23 @@ function TorrentRow({
   onChanged: () => void;
 }) {
   const { t, locale } = useI18n();
+  const startup = useStartup();
+  const recovery = taskRecovery(startup, torrent.id);
+  const recovering = startup.snapshot?.phase === 'recovering';
   const [detail, setDetail] = useState<DetailState>({ kind: 'closed' });
   const detailRequest = useRef(0);
   const [detailRefreshError, setDetailRefreshError] = useState<string>();
   const detailOpen = detail.kind === 'ready';
   const live = ['running', 'stopping', 'resolving_metadata', 'waiting_for_retry'].includes(torrent.status);
   useEffect(() => {
-    if (!detailOpen || !live) return;
-    return pollTorrentDetail(
+    if (!detailOpen) return;
+    return watchRequest(
       signal => fetchTorrent(torrent.id, undefined, signal),
       (updated) => { setDetail({ kind: 'ready', torrent: updated }); setDetailRefreshError(undefined); },
       () => setDetailRefreshError('Could not refresh details; showing the last received data'),
+      { initialDelay: 1000, successDelay: live || recovering ? 1000 : null, failureDelay: 1000 },
     );
-  }, [detailOpen, live, torrent.id]);
+  }, [detailOpen, live, recovering, torrent.id]);
   useEffect(() => () => { detailRequest.current += 1; }, []);
 
   const [rowMutationPending, setRowMutationPending] = useState(false);
@@ -327,7 +333,7 @@ function TorrentRow({
     <article className="torrent-row">
       <div className="torrent-row__identity">
         <span className={`torrent-state torrent-state--${torrent.status}`}>
-          {t(torrent.status.replaceAll('_', ' '))}
+          {t(recovery === 'current' ? 'Restoring task' : recovery === 'queued' ? 'Waiting for recovery' : torrent.status.replaceAll('_', ' '))}
         </span>
         <h3>{torrent.name}</h3>
         <code>{torrent.id}</code>
@@ -361,7 +367,7 @@ function TorrentRow({
           >
             {detail.kind === 'loading' ? t("Loading…") : detail.kind === 'closed' ? t("Details") : t("Close")}
           </button>
-        {['resolving_metadata', 'waiting_for_retry', 'running'].includes(torrent.status) && (
+        {(recovery !== undefined || ['resolving_metadata', 'waiting_for_retry', 'running'].includes(torrent.status)) && (
           <StopTorrentButton
             taskId={torrent.id}
             taskName={torrent.name}
@@ -374,7 +380,7 @@ function TorrentRow({
           <RestartTorrentButton
             taskId={torrent.id}
             taskName={torrent.name}
-            disabled={rowMutationsDisabled}
+            disabled={rowMutationsDisabled || startup.mutationsBlocked}
             onPendingChange={setRowPending}
             onRestarted={onChanged}
           />
@@ -383,7 +389,7 @@ function TorrentRow({
           <RemoveTorrentButton
             taskId={torrent.id}
             taskName={torrent.name}
-            disabled={rowMutationsDisabled}
+            disabled={rowMutationsDisabled || startup.mutationsBlocked}
             onPendingChange={setRowPending}
             onRemoved={onChanged}
           />
@@ -392,7 +398,7 @@ function TorrentRow({
       {detail.kind === 'ready' && (
         <TorrentDetailPanel
           torrent={detail.torrent}
-          disabled={rowMutationsDisabled}
+          disabled={rowMutationsDisabled || startup.mutationsBlocked}
           onPendingChange={setRowPending}
           onChanged={onChanged}
           onDetailChanged={(updated) => setDetail({ kind: 'ready', torrent: updated })}

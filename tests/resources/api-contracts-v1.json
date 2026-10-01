@@ -4384,8 +4384,48 @@
       }
     },
     {
+      "family": "startup",
+      "name": "startup-1",
+      "response": {
+        "completed": 3,
+        "currentTaskId": null,
+        "failed": 1,
+        "phase": "ready",
+        "queuedTaskIds": [],
+        "total": 3
+      }
+    },
+    {
+      "family": "startup",
+      "name": "startup-2",
+      "response": {
+        "completed": 1,
+        "currentTaskId": "current",
+        "failed": 1,
+        "phase": "recovering",
+        "queuedTaskIds": [
+          "queued"
+        ],
+        "total": 3
+      }
+    },
+    {
+      "family": "startup",
+      "name": "startup-3",
+      "response": {
+        "completed": 1,
+        "currentTaskId": "current",
+        "failed": 1,
+        "phase": "stopping",
+        "queuedTaskIds": [
+          "queued"
+        ],
+        "total": 3
+      }
+    },
+    {
       "family": "settings",
-      "name": "settings-1",
+      "name": "settings-4",
       "response": {
         "autoResumeInterrupted": false,
         "downloadDirectory": "/downloads/fixture",
@@ -4395,7 +4435,7 @@
     },
     {
       "family": "settings",
-      "name": "settings-2",
+      "name": "settings-5",
       "response": {
         "autoResumeInterrupted": true,
         "downloadDirectory": "/downloads/fixture",

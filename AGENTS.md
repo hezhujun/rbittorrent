@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-02 启动恢复与HTTP解耦完成：先登记清单，再由服务持有的串行恢复worker准备任务；认证读取与Stop/StopAll可用，冲突写入409。排队/准备/pending交接均受代际和持久暂停保护，SIGTERM先取消队列再完整收尾。纯v2库存只读历史claim，运行前仍完整重验；片读取边界可取消，已开始checkpoint不丢ACK。HTTP/Web seed纯网络可取消并有30秒片请求预算。旧二进制同用例HTTP阻塞红、新实现进程绿；最终Rust1909 passed/10 ignored、双配置严格Clippy、Web302及生产回归/契约通过，fmt仅既有两处。未部署、未推送；边界与原始失败记录见docs/startup-recovery-2026-10-02.md。
+
 2026-10-01 用户授权部署完成：源码45c4d85已部署Debian API/Web及Oracle API；分别保留1个手动暂停v1、8个任务（5v1+3pending），Oracle原15976条ready原始元数据哈希全部保持。API/Web健康、匿名401、进程指纹及零自动重启通过，Oracle正式登录清单通过；Debian旧环境密码不可用，使用磁盘/启动清单验收且认证文件保持，不称已登录UI验证。Linux库1674/4忽略、service116/1忽略、流水线1通过；恢复首轮5/1超时保留，原样单项及三轮6/0复验通过但根因未定。Web277及生产回归、双平台各39隔离检查通过。Oracle冷恢复HTTP曾超时，等待完成后验收成功；不称公网提速。完整备份/原始证据见docs/pipeline-deployment-2026-10-01.md。此部署记录覆盖下方历史“未部署”；未推送。
 
 2026-10-01 下载流水线后续五项收尾：metadata单owner并发Tracker与最多8个peer、公开未完成纯v2 Tracker/DHT/TEX持续有界投递、DEBUG阶段诊断及进程公平准入预算已完成；配额及UDP客户端锁等待不再误冷却Tracker，真实网络失败保持。请求窗口候选固定模型read-pause耗时+33.523%未达门槛，淘汰候选，生产窗口不变。最终Rust1886 passed/10 ignored、严格Clippy、Python61、example5、13对真实流水线阶段与持久ACK通过；fmt仅既有两处。最终120次/300任务/9.375GiB固定release对照单任务中位-1.466%～+0.260%，四任务-0.454%～+1.456%，保留最差-6.688%配对；修健康前另一完整120次也保留。本文覆盖下方历史metadata/v2未优化状态，取消时v2只保留已进入队列的批次，不称公网提速。见docs/pipeline-optimization-2026-10-01.md及独立审计证据，未推送、未部署。

@@ -1,4 +1,5 @@
 'use client';
+import { useStartup } from './startup-provider';
 import { useI18n } from './language-provider';
 
 import { ChangeEvent, FormEvent, useRef, useState } from 'react';
@@ -19,6 +20,7 @@ export function AddTorrentForm({
   onSubmissionPendingChange: (pending: boolean) => void;
 }) {
   const { t } = useI18n();
+  const { mutationsBlocked } = useStartup();
   const [source, setSource] = useState('');
   const [file, setFile] = useState<File>();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -26,6 +28,7 @@ export function AddTorrentForm({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (mutationsBlocked || state.kind === 'submitting') return;
     setState({ kind: 'submitting', mode: 'source' });
     onSubmissionPendingChange(true);
     try {
@@ -45,6 +48,7 @@ export function AddTorrentForm({
   }
 
   async function upload() {
+    if (mutationsBlocked || state.kind === 'submitting') return;
     if (!file) {
       setState({ kind: 'error', message: 'Choose a .torrent file' });
       return;
@@ -107,7 +111,7 @@ export function AddTorrentForm({
           />
           <button
             type="submit"
-            disabled={state.kind === 'submitting' || !hasTorrentSource(source)}
+            disabled={mutationsBlocked || state.kind === 'submitting' || !hasTorrentSource(source)}
           >
             {state.kind === 'submitting' && state.mode === 'source' ? t("Adding…") : t("Add torrent")}
           </button>
@@ -126,7 +130,7 @@ export function AddTorrentForm({
           <button
             type="button"
             onClick={() => void upload()}
-            disabled={state.kind === 'submitting' || !file}
+            disabled={mutationsBlocked || state.kind === 'submitting' || !file}
           >
             {state.kind === 'submitting' && state.mode === 'file' ? t("Uploading…") : t("Upload file")}
           </button>

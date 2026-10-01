@@ -23,6 +23,14 @@ struct ErrorDetails {
 }
 
 impl ApiError {
+    pub(crate) fn startup_recovery_in_progress() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "startup_recovery_in_progress",
+            message: "Startup recovery is in progress; reads and Stop remain available".into(),
+        }
+    }
+
     pub(crate) fn dht_node_busy() -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,

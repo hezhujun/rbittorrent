@@ -5,7 +5,13 @@ use rbittorrent::{
     discovery::store::DiscoveryStore, network_services::NetworkServices,
     task_manager::DiscoveryPolicy,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::Mutex;
 #[cfg(test)]
 use {rbittorrent::dht::bootstrap::DhtBootstrapHost, std::net::SocketAddrV4};
@@ -14,6 +20,7 @@ use {rbittorrent::dht::bootstrap::DhtBootstrapHost, std::net::SocketAddrV4};
 pub(crate) struct CollectorManager {
     pub store: DiscoveryStore,
     inner: Arc<Mutex<Inner>>,
+    initial_start_cancelled: Arc<AtomicBool>,
 }
 
 struct Inner {
@@ -54,6 +61,7 @@ impl CollectorManager {
         let store = DiscoveryStore::open(&root).await?;
         Ok(Self {
             store,
+            initial_start_cancelled: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 pool,
                 network,
@@ -72,7 +80,20 @@ impl CollectorManager {
             .map(|running| running.state.clone())
     }
     pub async fn set_running(&self, enabled: bool) -> Result<(), String> {
+        self.initial_start_cancelled.store(true, Ordering::Release);
+        self.set_running_inner(enabled, false).await
+    }
+    pub(crate) fn close_initial_start(&self) {
+        self.initial_start_cancelled.store(true, Ordering::Release);
+    }
+    pub(crate) async fn start_initially(&self, enabled: bool) -> Result<(), String> {
+        self.set_running_inner(enabled, true).await
+    }
+    async fn set_running_inner(&self, enabled: bool, initial: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
+        if initial && self.initial_start_cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if enabled && inner.closed {
             return Err("collector is shutting down".into());
         }
@@ -93,6 +114,7 @@ impl CollectorManager {
         Ok(())
     }
     pub async fn shutdown(&self) {
+        self.initial_start_cancelled.store(true, Ordering::Release);
         let mut inner = self.inner.lock().await;
         inner.closed = true;
         if let Some(mut running) = inner.running.take() {
@@ -129,6 +151,24 @@ impl CollectorManager {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn explicit_stop_suppresses_a_late_initial_collector_start() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = super::CollectorManager::new(
+            root.path().into(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+        )
+        .await
+        .unwrap();
+        manager.set_running(false).await.unwrap();
+        manager.start_initially(true).await.unwrap();
+        assert!(manager.state().await.is_none());
+        assert!(!manager.store.enabled().await.unwrap());
+        manager.shutdown().await;
+    }
     use super::*;
     #[tokio::test]
     async fn api_roundtrips_limits_without_starting_and_serves_full_v2_identity() {

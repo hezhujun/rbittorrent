@@ -27,8 +27,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    // Install handlers before authentication, inventory I/O or payload recovery.
+    let signals = ServiceSignals::register()?;
     let config = config::parse_arguments(std::env::args().skip(1), &std::env::current_dir()?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let signal_stop = stop.clone();
+    let signal_owner = tokio::spawn(async move {
+        signals.wait().await;
+        signal_stop.send_replace(true);
+    });
+    let result = run_service(config, stop, stopped).await;
+    signal_owner.abort();
+    let _ = signal_owner.await;
+    result
+}
+
+struct ServiceSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ServiceSignals {
+    fn register() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+    async fn wait(mut self) {
+        #[cfg(unix)]
+        tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+async fn run_service(
+    config: config::ServiceConfig,
+    stop: tokio::sync::watch::Sender<bool>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let download_directory = config::prepare_download_directory(&config.download_directory).await?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let torrent_manager =
@@ -43,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
     torrent_manager.configure_shared_dht(pool.clone()).await;
     let dht = dht::ServiceDht::new(pool.clone());
+    let auth = auth::AuthState::load(&download_directory, config.auth_password).await?;
     let collector = collector::CollectorManager::with_pool(
         download_directory.clone(),
         pool,
@@ -51,32 +97,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .map_err(std::io::Error::other)?;
-    let auth = auth::AuthState::load(&download_directory, config.auth_password).await?;
     let mut state = state::AppState::new(torrent_manager.clone(), download_directory);
     state.auth = auth;
     state.dht = Some(dht.clone());
     state.collector = Some(collector.clone());
-    let settings = state.load_settings().await?;
-    state.restore_tasks().restore_inventory().await?;
-    let restored_ids: Vec<_> = torrent_manager
-        .list()
-        .await
-        .into_iter()
-        .map(|task| task.id)
-        .collect();
-    tracing::info!(task_count = restored_ids.len(), task_ids = ?restored_ids, "restored service task inventory");
-    collector
-        .set_running(config.enable_discovery)
-        .await
-        .map_err(std::io::Error::other)?;
-    for (id, error) in state
-        .restore_tasks()
-        .resume_interrupted(settings.auto_resume_interrupted)
-        .await
-    {
-        eprintln!("failed to restore interrupted torrent task {id}: {error}");
-    }
-    state.restore_tasks().cleanup_orphaned_uploads().await?;
+    let setup: Result<_, Box<dyn std::error::Error>> = async {
+        let settings = state.load_settings().await?;
+        state.restore_tasks().restore_inventory().await?;
+        // This must finish before uploads/removals can arrive over HTTP.
+        state.restore_tasks().cleanup_orphaned_uploads().await?;
+        let restored_ids: Vec<_> = torrent_manager.list().await.into_iter().map(|task| task.id).collect();
+        tracing::info!(task_count = restored_ids.len(), task_ids = ?restored_ids, "restored service task inventory");
+        Ok(settings)
+    }.await;
+    let settings = match setup {
+        Ok(settings) if !*stopped.borrow() => settings,
+        result => {
+            cleanup_service(&state, &collector, &dht).await;
+            return result.map(|_| ());
+        }
+    };
+    state
+        .startup
+        .start(
+            torrent_manager.clone(),
+            state.download_directory.clone(),
+            settings.auto_resume_interrupted,
+        )
+        .await;
+    // The initial collector has an owner too. An explicit collector Stop suppresses
+    // a start that has not acquired its admission lock yet.
+    let collector_owner = tokio::spawn({
+        let collector = collector.clone();
+        let stop = stop.clone();
+        async move {
+            let result = collector.start_initially(config.enable_discovery).await;
+            if result.is_err() {
+                stop.send_replace(true);
+            }
+            result
+        }
+    });
     let (harvest_stop, mut harvest_cancel) = tokio::sync::watch::channel(false);
     let harvest_state = state.clone();
     let harvest = tokio::spawn(async move {
@@ -97,14 +158,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let (http_stop, http_stopped) = tokio::sync::oneshot::channel();
-    let shutdown = tokio::spawn(shutdown_signal(
-        torrent_manager,
-        state.clone(),
-        collector.clone(),
-        dht.clone(),
-        harvest_stop,
-        http_stop,
-    ));
+    let shutdown = tokio::spawn({
+        let state = state.clone();
+        let collector = collector.clone();
+        let dht = dht.clone();
+        async move {
+            let mut stopped = stopped;
+            while !*stopped.borrow() {
+                if stopped.changed().await.is_err() {
+                    break;
+                }
+            }
+            tracing::info!("service shutdown requested; stopping HTTP admission");
+            state.startup.close();
+            state.close_settings_updates();
+            let _ = harvest_stop.send(true);
+            let _ = http_stop.send(());
+            cleanup_service(&state, &collector, &dht).await;
+        }
+    });
     let (draining, drain_started) = tokio::sync::oneshot::channel();
     let server = axum::serve(listener, app::router(state))
         .with_graceful_shutdown(async {
@@ -125,53 +197,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    // HTTP clients cannot extend shutdown indefinitely. Download persistence still
-    // owns its independent lifetime and must finish before the runtime exits.
-    shutdown.await?;
-    harvest.await?;
+    // Server errors also seal admission and drain every startup/background owner.
+    stop.send_replace(true);
+    let shutdown_result = shutdown.await;
+    let collector_result = collector_owner.await;
+    let harvest_result = harvest.await;
+    shutdown_result?;
+    collector_result?.map_err(std::io::Error::other)?;
+    harvest_result?;
     result?;
     Ok(())
 }
 
-async fn shutdown_signal(
-    torrent_manager: rbittorrent::task_manager::TorrentTaskManager,
-    state: state::AppState,
-    collector: collector::CollectorManager,
-    dht: dht::ServiceDht,
-    harvest_stop: tokio::sync::watch::Sender<bool>,
-    http_stop: tokio::sync::oneshot::Sender<()>,
+async fn cleanup_service(
+    state: &state::AppState,
+    collector: &collector::CollectorManager,
+    dht: &dht::ServiceDht,
 ) {
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to register SIGTERM handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = terminate => {},
-    }
-    tracing::info!("service shutdown requested; stopping HTTP admission");
+    state.startup.close();
     state.close_settings_updates();
-    let _ = harvest_stop.send(true);
-    let _ = http_stop.send(());
+    collector.close_initial_start();
+    let recovery = async {
+        if state.startup.drain().await.is_err() {
+            tracing::error!("startup recovery worker failed");
+        }
+    };
     tokio::join!(
-        shutdown_components(
-            &torrent_manager,
+        shutdown_components_with_recovery(
+            &state.torrent_manager,
             collector.shutdown(),
             state.drain_settings_updates(),
+            recovery
         ),
         dht.shutdown(),
     );
 }
 
+#[cfg(test)]
 async fn shutdown_components(
     torrent_manager: &rbittorrent::task_manager::TorrentTaskManager,
     collector_shutdown: impl std::future::Future<Output = ()>,
     settings_shutdown: impl std::future::Future<Output = Vec<String>>,
+) {
+    shutdown_components_with_recovery(
+        torrent_manager,
+        collector_shutdown,
+        settings_shutdown,
+        async {},
+    )
+    .await;
+}
+
+async fn shutdown_components_with_recovery(
+    torrent_manager: &rbittorrent::task_manager::TorrentTaskManager,
+    collector_shutdown: impl std::future::Future<Output = ()>,
+    settings_shutdown: impl std::future::Future<Output = Vec<String>>,
+    recovery_shutdown: impl std::future::Future<Output = ()>,
 ) {
     let downloads = async {
         tracing::info!("stopping download tasks");
@@ -200,7 +281,7 @@ async fn shutdown_components(
         tracing::info!("settings transactions finished");
     };
     let cleanup = async {
-        tokio::join!(downloads, collector, settings);
+        tokio::join!(downloads, collector, settings, recovery_shutdown);
     };
     tokio::pin!(cleanup);
     loop {

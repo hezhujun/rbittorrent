@@ -3,7 +3,7 @@ use std::error::Error;
 
 use crate::bencode::BencodeValue;
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
-use crate::http_seed::verify_http_seed_piece;
+use crate::http_seed::{seed_shutdown_requested, verify_http_seed_piece, wait_for_seed_network};
 use crate::logging::redact_url_origin;
 use crate::metainfo::{MetainfoFile, MetainfoV2};
 
@@ -209,7 +209,7 @@ pub async fn download_from_web_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
-    download_from_web_seeds_inner(client, seed_urls, file, hybrid_v2, None).await
+    download_from_web_seeds_inner(client, seed_urls, file, hybrid_v2, None, None).await
 }
 
 pub(crate) async fn download_from_web_seeds_with_checkpoint(
@@ -218,6 +218,7 @@ pub(crate) async fn download_from_web_seeds_with_checkpoint(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
     runtime_data_manager: &RuntimeDataManager,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize, Box<dyn Error>> {
     download_from_web_seeds_inner(
         client,
@@ -225,6 +226,7 @@ pub(crate) async fn download_from_web_seeds_with_checkpoint(
         file,
         hybrid_v2,
         Some(runtime_data_manager),
+        shutdown,
     )
     .await
 }
@@ -235,10 +237,14 @@ async fn download_from_web_seeds_inner(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
     runtime_data_manager: Option<&RuntimeDataManager>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize, Box<dyn Error>> {
     let mut discarded = HashSet::new();
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
+        if seed_shutdown_requested(shutdown) {
+            return Ok(completed);
+        }
         if !file.selected_pieces[piece_index] || file.finished_pieces[piece_index] {
             continue;
         }
@@ -246,15 +252,14 @@ async fn download_from_web_seeds_inner(
             if discarded.contains(seed_url) {
                 continue;
             }
-            let (piece, downloaded_bytes) = match fetch_web_seed_piece(
-                client,
-                seed_url,
-                file,
-                piece_index,
+            let (piece, downloaded_bytes) = match wait_for_seed_network(
+                fetch_web_seed_piece(client, seed_url, file, piece_index),
+                shutdown,
             )
             .await
             {
-                Ok(piece) => piece,
+                Ok(Some(piece)) => piece,
+                Ok(None) => return Ok(completed),
                 Err(error) => {
                     tracing::debug!(%error, seed = %redact_url_origin(seed_url), piece_index, "web seed range request failed");
                     continue;
@@ -269,6 +274,10 @@ async fn download_from_web_seeds_inner(
                     continue;
                 }
             };
+            if seed_shutdown_requested(shutdown) {
+                return Ok(completed);
+            }
+            // Do not cancel payload or checkpoint I/O after mutation begins.
             crate::traffic::record(downloaded_bytes, 0);
             FileManager::verify_and_write_piece_with_downloaded_bytes(
                 file,
@@ -473,10 +482,6 @@ mod tests {
                     let start = piece_index * piece.len();
                     let end = start + piece.len() - 1;
                     assert!(request.contains(&format!("range: bytes={start}-{end}\r\n")));
-                    if piece_index == 1 {
-                        second_request_seen.notify_one();
-                        release_second_request.notified().await;
-                    }
                     let _ = stream
                         .write_all(
                             format!(
@@ -486,7 +491,14 @@ mod tests {
                             .as_bytes(),
                         )
                         .await;
-                    let _ = stream.write_all(piece).await;
+                    if piece_index == 1 {
+                        stream.write_all(&piece[..1]).await.unwrap();
+                        second_request_seen.notify_one();
+                        release_second_request.notified().await;
+                        let _ = stream.write_all(&piece[1..]).await;
+                    } else {
+                        stream.write_all(piece).await.unwrap();
+                    }
                 }
             })
         };
@@ -531,18 +543,30 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let seed_urls = [format!("http://{address}/file")];
 
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
         let mut download = Box::pin(download_from_web_seeds_with_checkpoint(
             &client,
             &seed_urls,
             &mut file,
             None,
             &runtime_data_manager,
+            Some(&shutdown),
         ));
         tokio::select! {
             () = second_request_seen.notified() => {}
             result = &mut download => panic!("second piece unexpectedly finished: {result:?}"),
         }
+        stop.send_replace(true);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut download)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
         drop(download);
+        assert_eq!(file.verified_pieces, vec![true, false]);
+        assert_eq!(file.downloaded, 5);
 
         let mut restored = RuntimeDataManager::new(state_path.to_string_lossy().into_owned());
         restored.load_data().await.unwrap();

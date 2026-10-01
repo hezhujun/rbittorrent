@@ -5,6 +5,8 @@ mod checkpoint_diagnostic;
 #[cfg(all(test, unix))]
 mod checkpoint_permission_tests;
 mod checkpoint_timing;
+#[cfg(test)]
+mod revalidation_tests;
 mod v2_checkpoint_lock;
 use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
 mod payload_policy;
@@ -36,6 +38,18 @@ use crate::tracker::response::PeerInfo;
 static PAYLOAD_PATH_RESERVATIONS: std::sync::LazyLock<
     tokio::sync::Mutex<HashMap<PathBuf, String>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+pub(crate) fn check_preparation_shutdown(
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> std::io::Result<()> {
+    if shutdown.is_some_and(|receiver| *receiver.borrow()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "torrent preparation cancelled",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) async fn write_owner_only_atomic(
     path: &Path,
@@ -404,6 +418,46 @@ impl V2FileManager {
         Ok(())
     }
 
+    /// Load saved claims for a stopped inventory entry without accessing payload.
+    /// A running task must still call `resume_from_disk` before using these claims.
+    pub async fn load_inventory_state(
+        &mut self,
+        state_directory: impl AsRef<Path>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = state_directory
+            .as_ref()
+            .join(format!("{}.v2.json", self.file.id));
+        let encoded = tokio::fs::read(&path).await?;
+        self.restore_state(serde_json::from_slice(&encoded)?)?;
+        let verified_bytes = self
+            .file
+            .verified_pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, verified)| **verified)
+            .try_fold(0_u64, |total, (index, _)| {
+                total.checked_add(
+                    self.file
+                        .metainfo
+                        .piece_location(index)
+                        .expect("resume piece count validated")
+                        .length,
+                )
+            })
+            .ok_or("verified v2 byte count overflow")?;
+        self.file.left = self.file.total_size.saturating_sub(verified_bytes);
+        self.file.status = if self.file.left == 0 {
+            FileDownloadStatus::Completed
+        } else if verified_bytes > 0 {
+            FileDownloadStatus::Downloading
+        } else {
+            FileDownloadStatus::Init
+        };
+        self.state_path = Some(path);
+        self.restored_from_state = true;
+        Ok(())
+    }
+
     fn restore_state(&mut self, state: V2ResumeState) -> Result<(), Box<dyn std::error::Error>> {
         let piece_count = self.file.metainfo.piece_count();
         if state.info_hash != self.file.info_hash || state.total_size != self.file.total_size {
@@ -559,6 +613,14 @@ impl V2FileManager {
     }
 
     pub async fn resume_from_disk(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.resume_from_disk_with_shutdown(None).await
+    }
+
+    pub(crate) async fn resume_from_disk_with_shutdown(
+        &mut self,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        check_preparation_shutdown(shutdown)?;
         let normalized_payload_paths =
             RuntimeDataManager::normalized_v2_payload_paths(&self.file).await?;
         let mut payload_reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
@@ -586,9 +648,10 @@ impl V2FileManager {
                     )
                     .await?
                 };
-                let verified = FileManager::verify_existing_v2_pieces(
+                let verified = FileManager::verify_existing_v2_pieces_with_shutdown(
                     &self.file.metainfo,
                     &self.file.download_directory,
+                    shutdown,
                 )
                 .await?;
                 if unmanaged_payload_exists && verified.iter().any(|verified| !verified) {
@@ -608,6 +671,9 @@ impl V2FileManager {
                         total.checked_add(length)
                     })
                     .ok_or("verified v2 byte count overflow")?;
+                check_preparation_shutdown(shutdown)?;
+                // Once exact persistence begins, finish it and return the new
+                // snapshot even if Stop arrives; its owner must retain cleared bits.
                 self.file.finished_pieces.clone_from(&verified);
                 self.file.verified_pieces = verified;
                 self.file.left = self.file.total_size.saturating_sub(verified_bytes);
@@ -631,11 +697,16 @@ impl V2FileManager {
             .await;
             match result {
                 Ok(()) => return Ok(()),
-                Err(error) => error.to_string(),
+                Err(error) => (
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+                    error.to_string(),
+                ),
             }
         };
         RuntimeDataManager::rollback_new_payload_reservations(&self.file.id, &newly_reserved).await;
-        Err(std::io::Error::other(error).into())
+        Err(std::io::Error::new(error.0, error.1).into())
     }
 
     pub async fn verify_and_write_piece(
@@ -1091,7 +1162,16 @@ impl RuntimeDataManager {
 }
 
 impl RuntimeDataManager {
-    pub async fn add_file(&mut self, mut file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn add_file(&mut self, file: FileItem) -> Result<(), Box<dyn std::error::Error>> {
+        self.add_file_with_shutdown(file, None).await
+    }
+
+    pub(crate) async fn add_file_with_shutdown(
+        &mut self,
+        mut file: FileItem,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        check_preparation_shutdown(shutdown)?;
         let dir_path = file.dir_path.as_deref().ok_or("dir path is none")?;
         let dir = Path::new(dir_path);
 
@@ -1127,7 +1207,8 @@ impl RuntimeDataManager {
             let selection_changed =
                 PayloadPolicy::merge_piece_selection(&mut updated, &file.selected_pieces)?;
             Self::validate_restored_payload_paths(&updated).await?;
-            let disk_state_changed = Self::revalidate_restored_pieces(&mut updated).await?;
+            let disk_state_changed =
+                Self::revalidate_restored_pieces(&mut updated, shutdown).await?;
             if updated.verified_pieces.iter().all(|verified| *verified) {
                 FileManager::materialize_empty_files(&updated).await?;
                 FileManager::materialize_symlinks(&updated).await?;
@@ -1164,7 +1245,7 @@ impl RuntimeDataManager {
                     PayloadPolicy::validate_restored_file(&file, &file_item)?;
                     PayloadPolicy::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
                     Self::validate_restored_payload_paths(&file_item).await?;
-                    Self::revalidate_restored_pieces(&mut file_item).await?;
+                    Self::revalidate_restored_pieces(&mut file_item, shutdown).await?;
                     if file_item.verified_pieces.iter().all(|verified| *verified) {
                         FileManager::materialize_empty_files(&file_item).await?;
                         FileManager::materialize_symlinks(&file_item).await?;
@@ -1596,9 +1677,11 @@ impl RuntimeDataManager {
 
     async fn revalidate_restored_pieces(
         file: &mut FileItem,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut changed = false;
         for piece_index in 0..file.verified_pieces.len() {
+            check_preparation_shutdown(shutdown)?;
             if !file.verified_pieces[piece_index] {
                 continue;
             }
@@ -1617,6 +1700,13 @@ impl RuntimeDataManager {
                     _ => return Err(error),
                 },
             };
+            #[cfg(test)]
+            revalidation_tests::after_piece_read(
+                Path::new(file.dir_path.as_deref().unwrap()),
+                piece_index,
+            )
+            .await;
+            check_preparation_shutdown(shutdown)?;
             if !verified {
                 file.finished_pieces[piece_index] = false;
                 file.verified_pieces[piece_index] = false;
@@ -1624,6 +1714,7 @@ impl RuntimeDataManager {
             }
         }
 
+        check_preparation_shutdown(shutdown)?;
         let previous_left = file.left;
         let previous_status = file.status.clone();
         file.refresh_selection_progress();
@@ -2170,8 +2261,17 @@ impl FileManager {
         metainfo: &MetainfoV2,
         download_directory: &Path,
     ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        Self::verify_existing_v2_pieces_with_shutdown(metainfo, download_directory, None).await
+    }
+
+    async fn verify_existing_v2_pieces_with_shutdown(
+        metainfo: &MetainfoV2,
+        download_directory: &Path,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
         let mut verified = Vec::with_capacity(metainfo.piece_count());
         for piece_index in 0..metainfo.piece_count() {
+            check_preparation_shutdown(shutdown)?;
             let location = metainfo
                 .piece_location(piece_index)
                 .expect("piece indices below piece_count always have a location");
@@ -2193,7 +2293,11 @@ impl FileManager {
                 }
                 Err(error) => return Err(error.into()),
             }
+            #[cfg(test)]
+            revalidation_tests::after_piece_read(download_directory, piece_index).await;
+            check_preparation_shutdown(shutdown)?;
         }
+        check_preparation_shutdown(shutdown)?;
         Ok(verified)
     }
 
@@ -4794,7 +4898,7 @@ mod tests {
         }
     }
 
-    fn single_file_item(
+    pub(super) fn single_file_item(
         dir_path: &Path,
         name: &str,
         piece_length: i64,
@@ -4831,7 +4935,7 @@ mod tests {
         }
     }
 
-    fn single_v2_metainfo(path: &[&str], piece: &[u8]) -> MetainfoV2 {
+    pub(super) fn single_v2_metainfo(path: &[&str], piece: &[u8]) -> MetainfoV2 {
         MetainfoV2 {
             announce: String::new(),
             announce_list: None,

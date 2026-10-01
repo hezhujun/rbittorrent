@@ -50,6 +50,7 @@ pub struct PreparationContext {
     pub(super) tracker: Arc<TrackerManager>,
     pub(super) local_peer_id: [u8; 20],
     pub(super) metadata_public_trackers: Vec<String>,
+    pub(super) shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl PreparationContext {
@@ -64,7 +65,14 @@ impl PreparationContext {
             tracker,
             local_peer_id,
             metadata_public_trackers: Vec::new(),
+            shutdown: None,
         }
+    }
+
+    /// Cooperatively cancel preparation after the currently awaited I/O completes.
+    pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     pub fn with_dht_config(mut self, runtime: Option<DhtRuntimeConfig>) -> Self {
@@ -128,6 +136,7 @@ impl PreparationContext {
                 self.tracker,
                 self.local_peer_id,
                 self.metadata_public_trackers,
+                self.shutdown,
             )
             .await,
         );
@@ -144,7 +153,7 @@ impl PreparationContext {
         source: &str,
         directory: &Path,
     ) -> Result<PreparedV2Torrent, PreparationFailure> {
-        prepare_v2_torrent_file(source, directory)
+        prepare_v2_torrent_file_with_shutdown(source, directory, self.shutdown.as_ref())
             .await
             .map_err(|error| PreparationFailure(error.to_string()))
     }

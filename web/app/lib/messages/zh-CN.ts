@@ -1,5 +1,17 @@
 // English source text is the stable key and fallback for missing translations.
 export const zhCN = {
+  "Recovery status unavailable": "暂时无法读取恢复状态",
+  "Checking startup recovery…": "正在检查启动恢复状态…",
+  "Service stopping": "服务正在停止",
+  "Recovery finished with errors": "恢复已结束，部分任务恢复失败",
+  "Service online · recovering tasks": "服务在线 · 正在恢复任务",
+  "Recovery plan: {completed} / {total} processed · {failed} failed": "恢复计划：已处理 {completed} / {total} 项 · {failed} 项失败",
+  "Retrying recovery status. Task data remains readable; conflicting changes are paused.": "正在重试读取恢复状态。仍可查看任务数据，可能冲突的修改暂不可用。",
+  "You can read task details and stop tasks. Adding, restarting, removing and changing settings are paused until recovery is ready.": "可以查看任务详情和停止任务。恢复就绪前，添加、重启、移除任务和修改设置暂不可用。",
+  "Restoring task": "正在恢复",
+  "Waiting for recovery": "等待恢复",
+  "Startup status request failed": "恢复状态请求失败",
+  "Invalid startup status response": "恢复状态响应格式错误",
   "Could not load collector settings": "无法加载采集设置",
   "No matching torrents": "没有匹配的种子",
   "Search results stay fixed. Press Search to refresh.": "搜索结果保持不变，点击“搜索”可刷新。",
