@@ -936,6 +936,19 @@ impl SharedDownloadState {
         }
     }
 
+    /// Add verified announce results without replacing candidates received by
+    /// already-running peers or counting the announce as a TEX verification.
+    pub(crate) fn merge_announced_trackers<'a>(
+        &mut self,
+        trackers: impl IntoIterator<Item = &'a str>,
+    ) {
+        if let Some(state) = &mut self.tex_trackers {
+            for tracker in trackers {
+                let _ = state.record_announce_success(tracker);
+            }
+        }
+    }
+
     pub fn tex_verified_trackers(&self) -> Vec<String> {
         self.tex_trackers
             .as_ref()

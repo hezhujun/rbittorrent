@@ -1,0 +1,28 @@
+{
+  "status": "passed",
+  "base_commit": "4a1da19",
+  "rust": {
+    "groups": 33,
+    "passed": 1864,
+    "failed": 0,
+    "ignored": 10
+  },
+  "lifecycle_final_passed": 9,
+  "clippy": "all-targets strict passed",
+  "fmt": "byte-identical to existing two-difference baseline",
+  "smoke": {
+    "runs": 12,
+    "tasks": 30,
+    "verified_bytes": 62914560
+  },
+  "validation_limits": [
+    "Local HTTP/TCP functional latency and private loopback regression only; no public-network throughput claim.",
+    "Early verified payload does not establish early checkpoint ACK."
+  ],
+  "earlier_failures": [
+    "Old runner entry timed out at 2 seconds while slow tracker was gated.",
+    "First complete suite hit default-stack overflow in the new lifecycle test; bounded worker futures and compatibility wrapper were boxed, with unchanged tests and no RUST_MIN_STACK override."
+  ],
+  "raw_files": 44,
+  "archive_sha256": "2238a867fc2fbf5bd37f75f3a7b71cd2161a052fb73da84ba5e42706fb91c447"
+}

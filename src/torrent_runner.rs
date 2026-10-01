@@ -24,8 +24,8 @@ use crate::file_manager::{
 };
 use crate::http_seed::{download_from_http_seeds_with_checkpoint, parse_http_seed_urls};
 use crate::lifecycle::{
-    OutboundPeerFailure, run_bep03_lifecycle, run_static_peer_lifecycle,
-    watch_tex_tracker_candidates,
+    OutboundPeerFailure, run_bep03_lifecycle_with_public_bootstrap_policy,
+    run_static_peer_lifecycle, watch_tex_tracker_candidates,
 };
 use crate::lsd::SharedLsdService;
 use crate::magnet::{
@@ -2182,33 +2182,30 @@ pub async fn run_torrent_task(
     tracker_request.set_port_from_listener(input.listener.listener())?;
 
     let used_bootstrap_response = input.bootstrap_response.is_some();
+    let deferred_public_bootstrap = input.public_tracker_discovery
+        && !file.metainfo.private
+        && input.bootstrap_response.is_none()
+        && input.static_peers.is_empty();
     let (selected_tracker, initial_response) = match (
         input.bootstrap_response,
         input.static_peers.is_empty(),
     ) {
         (Some(response), _) => (input.selected_tracker.take(), Some(response)),
+        (None, true) if deferred_public_bootstrap => {
+            // Start peer consumers before awaiting the public round: each completed
+            // tracker can now feed connections while other trackers remain pending.
+            let response = TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 1,
+                peers: Vec::new(),
+                complete: None,
+                incomplete: None,
+                downloaded: None,
+                external_ip: None,
+            });
+            (None, Some(response))
+        }
         (None, true) => {
-            let announce = if input.public_tracker_discovery && input.tracker_source_ips.is_empty()
-            {
-                input
-                    .tracker
-                    .request_public_tiers_for_peers(
-                        &mut input.tracker_tiers,
-                        &tracker_request,
-                        &mut input.started_trackers,
-                    )
-                    .await
-            } else if input.public_tracker_discovery {
-                input
-                    .tracker
-                    .request_public_tiers_for_peers_from_sources(
-                        &mut input.tracker_tiers,
-                        &input.tracker_source_ips,
-                        &tracker_request,
-                        &mut input.started_trackers,
-                    )
-                    .await
-            } else if input.tracker_source_ips.is_empty() {
+            let announce = if input.tracker_source_ips.is_empty() {
                 input
                     .tracker
                     .request_tiers(
@@ -2243,7 +2240,8 @@ pub async fn run_torrent_task(
         (None, false) => (None, None),
     };
 
-    if let Some(TrackerResponse::Success(success)) = &initial_response {
+    if !deferred_public_bootstrap && let Some(TrackerResponse::Success(success)) = &initial_response
+    {
         tracing::info!(
             interval = success.interval,
             peers = success.peers.len(),
@@ -2269,7 +2267,7 @@ pub async fn run_torrent_task(
 
     let (peer_service, outbound_failures) = match initial_response {
         Some(initial_response) => {
-            let result = run_bep03_lifecycle(
+            let result = run_bep03_lifecycle_with_public_bootstrap_policy(
                 input.runtime_data_manager,
                 input.outbound_connector,
                 input.static_peers,
@@ -2301,6 +2299,7 @@ pub async fn run_torrent_task(
                 40,
                 Duration::from_secs(10),
                 shutdown,
+                deferred_public_bootstrap && !has_lsd_peer_source,
             )
             .await?;
             (result.peer_service, result.outbound_failures)

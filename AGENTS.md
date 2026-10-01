@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 公共 Tracker 候选流式投递完成：v1/hybrid 首次公共发现与运行期公共补充发现每响应即时投递，最多128 peer/批，经既有有界队列及持久候选进入连接/下载；16并发、3秒endpoint、19秒轮次及4096候选上限保持，首批到达不截断后续查询。截止显式保留未发送后缀并仅补后缀；private/tier与初始失败降级保持。producer错误先shutdown并完整join有界Stopped清理，TEX已验证库存增量回填不丢候选/虚增计数。真实HTTP/TCP旧入口红、流式入口绿；首轮完整测试暴露组合future默认栈溢出，Box::pin修复后原测试不变。新增19回归、完整Rust1864 passed/10 ignored、严格Clippy及12次30任务60MiB release下载通过；fmt仅既有两处。metadata sweep与纯v2 bootstrap未改，不称公网吞吐提升，见docs/public-tracker-pipeline-2026-10-01.md及44文件证据。未推送、未部署。
+
 2026-10-01 框架后续四项完成：设置应用用例持有最多16项FIFO更新，HTTP取消不丢已受理操作；与任务控制共用managed→reload锁，临时Stop保留ServiceShutdown，用户暂停不重启，停止后checkpoint失败也补偿当前任务，保存/补偿/重启错误均保留。关闭先拒新，再与下载/采集器并行排空；新后台日志不记录可能含凭据的原始设置错误。真实Rust序列化105组共享fixture，默认双端检查只读，显式更新须前端通过；测试导出入口明确忽略但已单独执行。10个SIGKILL切点验证上传/删除真实用例及同身份metadata存储快照，非断电/跨文件原子事务保证。纯v2 runtime独立模块保留旧入口和日志target。完整Rust1845 passed/10 ignored（9既有外部边界+1导出工具）、最终service116/1、Web277、双构建严格Clippy、诊断8及12下载60MiB通过，fmt仍仅既有两处。四项分开提交，未推送/部署，详见docs/architecture-followup-2026-10-01.md。
 
 2026-10-01 优化收尾验收完成：A跳过已为0600/0700的重复chmod（每次新metadata完整07777校验、atomic temp fchmod保持），B借用进度编码（精确字节和metadata准备顺序保持）已保留；C固定80次未达至少3/4单任务≥+2%的预设门槛，生产快路径完整撤回，保留双文件失败重试回归。四矩阵430次（86预热/344正式）、70GiB内容校验及1993输入SHA独立审计通过。最终历史global对照主矩阵单任务中位比−3.025%～+4.291%、四任务+6.776%～+31.356%；long v1/hybrid/v2为+0.600%/+3.838%/+1.663%，全部满足预设底线，最差配对−20.192%/−9.078%原样保留，不称消除波动或证明公网提速。最终Rust1827 passed/9 ignored、Python43、诊断8、双构建严格Clippy、90烟雾405MiB通过；fmt仍仅既有两处。系统栈确认Apple F_FULLFSYNC路径，未证明内核/设备根因。九阶段迁移及本轮列明优化已闭环；详细口径与全部证据见docs/checkpoint-optimization-closeout-2026-10-01.md，未推送、未部署。
@@ -262,7 +264,7 @@ Tracker 详情中的 seeds/leechers 分别来自 announce 响应的 `complete/in
 
 Service 的公共 Tracker 设置保存在统一下载根目录 `.rbittorrent/public-trackers.json`，Web 可通过 settings API 读取和替换任意数量经过校验、去重的 Tracker endpoint；保存数量不得用运行容量截断，读取旧文件时也必须原子回写去重结果。独立的 `maxWorkingTrackers` 设置限制每个新准备或 Restart 的公开 torrent 实际注入最高优先级公共 tier 的数量，默认 32；底层网络并发和超时预算继续独立有界。公共端点失败后仍回退 torrent 原有 BEP 12 tiers。private torrent 不得注入。设置变更必须串行停止并等待当前活动任务完成 checkpoint 与 Tracker Stopped，原子保存后通过既有 Restart lifecycle 恢复；保存失败回滚旧设置并恢复已停止任务。该过程不得重建共享 DHT、listener 或缓存，Web 必须用服务端返回的规范化设置和刷新后的任务快照更新页面。
 
-公开 torrent 注入公共 Tracker 后，首次 peer discovery 与连接不足时的 replenishment 必须使用最多 16 个并发的有界滑窗，19 秒内聚合各成功响应，最多保留 4096 个去重候选；合法地址不代表握手成功，首个非空响应不得截断后续候选。自身过滤仅凭相同 peer ID 或 Tracker external ip 与 announce 端口同时匹配，不能排除同公网 IP 的其他端口。取消连接与 Tracker 请求必须收尾诊断状态。周期状态 announce 仍可接受真实空响应；未注入公共 Tracker 的普通 `.torrent` 与 private torrent 继续保持原 BEP 12 tier 顺序语义。
+公开 torrent 注入公共 Tracker 后，首次 peer discovery 与连接不足时的 replenishment 必须使用最多 16 个并发的有界滑窗，19 秒内处理各成功响应并立即经有界队列按最多 128 个候选一批交付，最多保留 4096 个去重候选；查询与 peer 连接/下载并行，合法地址不代表握手成功，首个非空响应不得截断后续候选。轮次截止与队列背压共用预算，已观察但未投递的候选必须显式保留后缀并仅补发后缀；shutdown 与接收端关闭不得挂住生产者。初始失败的降级规则、Started/Stopped 清理及 TEX 已成功公告列表须随并行启动保留。自身过滤仅凭相同 peer ID 或 Tracker external ip 与 announce 端口同时匹配，不能排除同公网 IP 的其他端口。取消连接与 Tracker 请求必须收尾诊断状态。周期状态 announce 仍可接受真实空响应；未注入公共 Tracker 的普通 `.torrent` 与 private torrent 继续保持原 BEP 12 tier 顺序语义。
 
 BEP 6 会话的 Choke/Unchoke 不隐式撤销在途 Request，Unchoke 不得重发尚未收到 Piece/Reject 的请求；否则真实客户端可能返回两次 Piece，导致本地 Fast 账本误判未请求响应并断线。非 Fast 会话继续只重发未完成 block。
 

@@ -15,8 +15,8 @@ use crate::tracker::request_param::TrackerRequestParam;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{
-    TrackerHttpClient, TrackerManager, TrackerSleeper, redact_tracker_error_text,
-    redact_tracker_url,
+    PublicTrackerPeerDelivery, TrackerHttpClient, TrackerManager, TrackerSleeper,
+    redact_tracker_error_text, redact_tracker_url,
 };
 
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
@@ -24,6 +24,46 @@ const STATIC_PEER_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const TEX_CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TRACKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_PENDING_OUTBOUND_PEERS: usize = 4096;
+
+// Retain the periodic owner until its bounded Stopped cleanup has finished,
+// even when either candidate producer fails first.
+async fn supervise_tracker_workers<P, R, T>(
+    periodic: P,
+    replenishment: R,
+    tex: T,
+    shutdown: &tokio::sync::watch::Sender<bool>,
+) -> Result<TrackerResponse, String>
+where
+    P: std::future::Future<Output = Result<TrackerResponse, String>>,
+    R: std::future::Future<Output = Result<(), String>>,
+    T: std::future::Future<Output = Result<(), String>>,
+{
+    let periodic = async {
+        let result = periodic.await;
+        if result.is_err() {
+            shutdown.send_replace(true);
+        }
+        result
+    };
+    let replenishment = async {
+        let result = replenishment.await;
+        if result.is_err() {
+            shutdown.send_replace(true);
+        }
+        result
+    };
+    let tex = async {
+        let result = tex.await;
+        if result.is_err() {
+            shutdown.send_replace(true);
+        }
+        result
+    };
+    let (periodic, replenishment, tex) = tokio::join!(periodic, replenishment, tex);
+    replenishment?;
+    tex?;
+    periodic
+}
 
 #[derive(Debug, Eq, PartialEq)]
 enum PeerBatchSendStatus {
@@ -194,6 +234,9 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
     let mut interval = tokio::time::interval(TEX_CANDIDATE_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -579,6 +622,59 @@ async fn request_tracker_peers_if_below_target_with_mode<C: TrackerHttpClient>(
     Ok(Some((tracker, peers)))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn request_public_tracker_tiers_streaming<C: TrackerHttpClient>(
+    tracker_manager: &TrackerManager<C>,
+    tracker_tiers: &mut [Vec<String>],
+    started_trackers: &mut std::collections::HashSet<String>,
+    request: &TrackerRequestParam,
+    source_ips: &[std::net::IpAddr],
+    peer_batches: &tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<(String, TrackerResponse)>, Box<dyn Error>> {
+    let round = tracker_manager
+        .request_public_tiers_for_peers_streaming(
+            tracker_tiers,
+            request,
+            started_trackers,
+            (!source_ips.is_empty()).then_some(source_ips),
+            peer_batches,
+            shutdown.clone(),
+        )
+        .await?;
+    if *shutdown.borrow() || round.delivery == PublicTrackerPeerDelivery::Shutdown {
+        return Ok(None);
+    }
+    if round.delivery == PublicTrackerPeerDelivery::ReceiverClosed {
+        return Err("outbound peer batch receiver is closed".into());
+    }
+    let Some((tracker, response)) = round.response else {
+        return Err("public tracker round returned no response".into());
+    };
+    if let TrackerResponse::Success(success) = &response {
+        let tail = success
+            .peers
+            .get(round.delivered_peers..)
+            .ok_or("public tracker delivery count exceeds aggregate peers")?;
+        // A round deadline bounds discovery, not ownership of its completed
+        // candidates. Deliver only the unsent suffix in the same bounded batches.
+        for batch in tail.chunks(128) {
+            if send_peer_batch_until_shutdown(
+                peer_batches,
+                batch.to_vec(),
+                shutdown,
+                "outbound peer batch receiver is closed",
+            )
+            .await?
+                == PeerBatchSendStatus::Shutdown
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((tracker, response)))
+}
+
 async fn request_magnet_tracker_tiers_with_budget<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     tracker_tiers: &mut [Vec<String>],
@@ -635,6 +731,7 @@ async fn watch_tracker_peer_replenishment<C: TrackerHttpClient>(
         tracker_request,
         tracker_source_ips,
         false,
+        false,
         active_sessions,
         None,
         target_sessions,
@@ -654,6 +751,7 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
     tracker_request: TrackerRequestParam,
     tracker_source_ips: Vec<std::net::IpAddr>,
     magnet_tracker_lifecycle: bool,
+    public_tracker_discovery: bool,
     mut active_sessions: tokio::sync::watch::Receiver<usize>,
     progress: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
     target_sessions: usize,
@@ -667,12 +765,18 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
     if minimum_interval.is_zero() {
         return Err("peer replenishment interval must be positive".into());
     }
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     let mut previous_active = *active_sessions.borrow_and_update();
     let mut last_request = None;
     let mut interval = tokio::time::interval(minimum_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         let should_check = tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -705,16 +809,41 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
         }
         let peers = if should_check && interval_elapsed {
             last_request = Some(tokio::time::Instant::now());
-            let request = request_tracker_peers_if_below_target_with_mode(
-                tracker_manager,
-                &mut tracker_tiers,
-                &mut started_trackers,
-                &tracker_request,
-                &tracker_source_ips,
-                magnet_tracker_lifecycle,
-                current_active_sessions,
-                target_sessions,
-            );
+            let mut request_shutdown = shutdown.clone();
+            let request = async {
+                if (magnet_tracker_lifecycle || public_tracker_discovery)
+                    && private_tracker_observations.is_none()
+                {
+                    if current_active_sessions < target_sessions {
+                        let mut request = tracker_request.clone();
+                        request.event = None;
+                        request_public_tracker_tiers_streaming(
+                            tracker_manager,
+                            &mut tracker_tiers,
+                            &mut started_trackers,
+                            &request,
+                            &tracker_source_ips,
+                            &peer_batches,
+                            &mut request_shutdown,
+                        )
+                        .await?;
+                    }
+                    // Streaming already delivered each batch (and any deadline tail).
+                    Ok(None)
+                } else {
+                    request_tracker_peers_if_below_target_with_mode(
+                        tracker_manager,
+                        &mut tracker_tiers,
+                        &mut started_trackers,
+                        &tracker_request,
+                        &tracker_source_ips,
+                        magnet_tracker_lifecycle,
+                        current_active_sessions,
+                        target_sessions,
+                    )
+                    .await
+                }
+            };
             let request_result = tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -728,6 +857,13 @@ async fn watch_tracker_peer_replenishment_with_mode<C: TrackerHttpClient>(
             match request_result {
                 Ok(peers) => peers,
                 Err(error) => {
+                    if peer_batches.is_closed() {
+                        return if *shutdown.borrow() {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        };
+                    }
                     tracing::warn!(%error, "tracker peer replenishment failed; will retry");
                     continue;
                 }
@@ -1534,6 +1670,82 @@ where
     C: TrackerHttpClient,
     S: TrackerSleeper,
 {
+    Box::pin(run_bep03_lifecycle_with_public_bootstrap_policy(
+        file_manager,
+        outbound_connector,
+        static_peers,
+        tracker_manager,
+        sleeper,
+        tracker_tiers,
+        started_trackers,
+        tracker_source_ips,
+        tracker_request,
+        selected_tracker,
+        magnet_tracker_lifecycle,
+        public_tracker_discovery,
+        initial_tracker_response,
+        listener,
+        routed_inbound,
+        info_hash,
+        local_peer_id,
+        local_dht_port,
+        dht_candidates,
+        discovered_peers,
+        external_peer_batches,
+        verified_metadata,
+        file,
+        shared_state,
+        max_message_length,
+        handshake_timeout,
+        message_timeout,
+        max_inbound_sessions,
+        max_outbound_sessions,
+        connection_timeout,
+        shutdown,
+        false,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_bep03_lifecycle_with_public_bootstrap_policy<C, S>(
+    file_manager: std::sync::Arc<RuntimeDataManager>,
+    outbound_connector: OutboundPeerConnector,
+    static_peers: Vec<PeerInfo>,
+    tracker_manager: &TrackerManager<C>,
+    sleeper: &S,
+    tracker_tiers: Vec<Vec<String>>,
+    started_trackers: std::collections::HashSet<String>,
+    tracker_source_ips: Vec<std::net::IpAddr>,
+    tracker_request: &TrackerRequestParam,
+    selected_tracker: Option<String>,
+    magnet_tracker_lifecycle: bool,
+    public_tracker_discovery: bool,
+    initial_tracker_response: TrackerResponse,
+    listener: &TcpListener,
+    routed_inbound: Option<&mut tokio::sync::mpsc::Receiver<RoutedInboundPeer>>,
+    info_hash: [u8; 20],
+    local_peer_id: [u8; 20],
+    local_dht_port: Option<u16>,
+    dht_candidates: Option<tokio::sync::mpsc::Sender<std::net::SocketAddr>>,
+    discovered_peers: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
+    external_peer_batches: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
+    verified_metadata: Option<Vec<u8>>,
+    file: FileItem,
+    shared_state: Option<std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>>,
+    max_message_length: usize,
+    handshake_timeout: Duration,
+    message_timeout: Duration,
+    max_inbound_sessions: usize,
+    max_outbound_sessions: usize,
+    connection_timeout: Duration,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    fail_public_bootstrap: bool,
+) -> Result<Bep03LifecycleResult, Box<dyn Error>>
+where
+    C: TrackerHttpClient,
+    S: TrackerSleeper,
+{
     let local_metadata_size = verified_metadata
         .as_ref()
         .map(|metadata| u64::try_from(metadata.len()))
@@ -1542,8 +1754,13 @@ where
         TrackerResponse::Success(success) => success.peers.clone(),
         TrackerResponse::Failed(_) => Vec::new(),
     };
-    let deferred_magnet_tracker_bootstrap =
-        magnet_tracker_lifecycle && selected_tracker.is_none() && !tracker_tiers.is_empty();
+    let deferred_public_tracker_bootstrap =
+        !file.metainfo.private && public_tracker_discovery && selected_tracker.is_none();
+    let deferred_magnet_tracker_bootstrap = !file.metainfo.private
+        && !deferred_public_tracker_bootstrap
+        && magnet_tracker_lifecycle
+        && selected_tracker.is_none()
+        && !tracker_tiers.is_empty();
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     let (
         private_tracker_observations,
@@ -1708,6 +1925,40 @@ where
         let mut started_trackers = started_trackers;
         let mut latest_response = initial_tracker_response;
         let mut tracker_shutdown = shutdown.subscribe();
+        let mut bootstrap_error = None;
+        if deferred_public_tracker_bootstrap && !*tracker_shutdown.borrow() {
+            match request_public_tracker_tiers_streaming(
+                tracker_manager,
+                &mut tracker_tiers,
+                &mut started_trackers,
+                tracker_request,
+                &tracker_source_ips,
+                &tracker_peer_batches,
+                &mut tracker_shutdown,
+            )
+            .await
+            .map_err(|error| error.to_string())
+            {
+                Ok(Some((_, response))) => latest_response = response,
+                Ok(None) => {}
+                Err(error) if !*tracker_shutdown.borrow() && fail_public_bootstrap => {
+                    bootstrap_error = Some(error);
+                    shutdown.send_replace(true);
+                }
+                Err(error) if !*tracker_shutdown.borrow() => {
+                    tracing::warn!(%error, "initial public tracker announce failed; continuing peer lifecycle");
+                }
+                Err(_) => {}
+            }
+        }
+        if deferred_public_tracker_bootstrap {
+            // Sessions already run during bootstrap. Preserve their pending TEX
+            // candidates while adding successful public announces, even on stop.
+            tracker_shared_state
+                .lock()
+                .await
+                .merge_announced_trackers(started_trackers.iter().map(String::as_str));
+        }
         if deferred_magnet_tracker_bootstrap && !*tracker_shutdown.borrow() {
             let bootstrap = request_magnet_tracker_tiers_with_budget(
                 tracker_manager,
@@ -1813,7 +2064,8 @@ where
                     replenishment_started,
                     tracker_request.clone(),
                     replenishment_source_ips,
-                    magnet_tracker_lifecycle || public_tracker_discovery,
+                    magnet_tracker_lifecycle,
+                    public_tracker_discovery,
                     active_sessions_receiver,
                     Some(replenishment_shared_state),
                     max_outbound_sessions,
@@ -1844,7 +2096,16 @@ where
             tex_peer_batches,
             shutdown.subscribe(),
         );
-        let (latest, (), ()) = tokio::try_join!(periodic_tracker, replenishment, tex_candidates)?;
+        let latest = supervise_tracker_workers(
+            Box::pin(periodic_tracker),
+            Box::pin(replenishment),
+            Box::pin(tex_candidates),
+            &shutdown,
+        )
+        .await?;
+        if let Some(error) = bootstrap_error {
+            return Err(error);
+        }
         Ok::<TrackerResponse, String>(latest)
     };
     let peer_lifecycle = async {
@@ -2776,6 +3037,7 @@ mod tests {
             std::collections::HashSet::new(),
             request,
             Vec::new(),
+            false,
             false,
             active,
             Some(shared.clone()),
@@ -4893,3 +5155,7 @@ mod tests {
         assert_eq!(result.peer_service.sessions.len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle/public_discovery_tests.rs"]
+mod public_discovery_tests;

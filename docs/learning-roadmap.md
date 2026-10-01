@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## 公共 Tracker 流式发现（2026-10-01，已完成）
+
+- [x] v1/hybrid 公共首次发现、运行期补充发现经有界128候选批次即时驱动连接和下载；整轮继续查询、过滤和去重。
+- [x] 截止后仅补未发送后缀；满队列/接收端关闭/停止可收尾，初始失败策略与private边界保持。
+- [x] 并行producer失败先停止再等待Stopped清理，TEX库存增量合并；大型future堆分配修复默认栈溢出。
+- [x] 新增19项回归、完整Rust1864 passed/10 ignored、严格Clippy、12次30任务60MiB release下载通过；fmt保持既有两处。真实HTTP/TCP测试验证慢Tracker未返回即完成首片校验，未测公网提速。
+
+范围、红绿对照及原始证据见[公共 Tracker 流式投递](public-tracker-pipeline-2026-10-01.md)。metadata sweep与纯v2 bootstrap保持原策略，作为后续独立优化；未推送、未部署。
+
 ## 框架后续四项优化（2026-10-01，已完成）
 
 - [x] 设置更新应用用例：有界FIFO、取消独立所有权、关闭排空、保留暂停意图、rename后保存失败补偿及停止后checkpoint失败恢复。提交 `7642b9c`。
@@ -1701,7 +1710,7 @@ BEP 25 是 BEP 22 的简化替代：公网 IP 仍先做 PTR，但随后逐级查
 
 - [x] Web 页面改为紧凑管理后台：移除顶部宣传标题与底部功能介绍，采用深色侧栏、浅色面板、连续任务行；首屏展示添加入口和任务，服务设置移至下方，保留窄屏导航。78 个前端测试、lint、typecheck 与生产 build 通过。
 - [x] Web 管理台拆成三个独立页面：`/` 只展示 Torrent 添加与列表，`/discovery` 展示 DHT catalogue/collector，`/settings` 展示 service 健康与公共 Tracker 设置；桌面侧栏和移动导航改为页面链接并标记当前页，登录保护继续包裹全部页面。前端 100 项测试、lint、typecheck 与生产 build 通过。
-- [x] 公开 Tracker 发现从首个非空响应竞速改为多响应聚合：最多 16 个并发、19 秒内部预算、4096 个去重候选，保留预算结束前已完成响应。公开 v1/hybrid 的首次发现与公开任务补充发现使用该路径，metadata magnet 竞速保持不变。按 peer ID 或 BEP 24 external ip 加 announce 端口过滤明确自身候选，保留同 NAT 其他端口。peer 连接及 Tracker 竞速取消后收尾诊断状态，service 初始化协议日志以暴露连接和握手失败原因。
+- [x] 公开 Tracker 发现从首个非空响应竞速改为多响应聚合：最多 16 个并发、19 秒内部预算、4096 个去重候选，保留预算结束前已完成响应。公开 v1/hybrid 的首次发现与公开任务补充发现使用该路径，metadata magnet 竞速保持不变。 2026-10-01 后续改为每个成功响应即时投递有界小批次，整轮仍继续聚合，见[公共 Tracker 流式投递](public-tracker-pipeline-2026-10-01.md)。按 peer ID 或 BEP 24 external ip 加 announce 端口过滤明确自身候选，保留同 NAT 其他端口。peer 连接及 Tracker 竞速取消后收尾诊断状态，service 初始化协议日志以暴露连接和握手失败原因。
 - [x] Debian qBittorrent 对照发现 Fast Extension 在连续 Unchoke 后重复发送在途 Request，首个 2 MiB 分片落盘后迟到的重复 Piece 导致断线；新增 wire 回归复现并修复 Fast 会话恢复逻辑，Unchoke 不再重发仍等待 Piece/Reject 的请求，非 Fast 重发策略不变。
 - [x] 完善任务 Tracker/发现信息：TrackerManager 为 torrent、公共、TEX 与本地 Tracker 保存本次生命周期的 tier、请求状态、最近响应的 `complete/incomplete/downloaded`、返回 endpoint 数和下次 announce 时间，失败信息继续脱敏；service 详情透传并在 Web Trackers 页签与 DHT/PeX/LSD/TEX 的真实配置状态一起展示。Seeds/Leechers 明确表示 Tracker 的完整/未完整 swarm 估算，Returned 才是最近 announce 返回的 endpoint 数，缺失统计显示未知而不是零。
 
