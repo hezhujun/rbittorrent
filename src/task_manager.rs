@@ -1854,6 +1854,14 @@ impl TorrentTaskManager {
             .await
     }
 
+    /// Interrupt a running task for a service settings transaction while keeping
+    /// its automatic-resume intent. The service serializes this operation with
+    /// explicit user Stop/Restart commands; already paused tasks are not selected.
+    pub async fn stop_for_settings_reload(&self, id: &str) -> Result<(), TorrentTaskStopError> {
+        self.stop_with_reason(id, TorrentTaskStopReason::ServiceShutdown)
+            .await
+    }
+
     async fn stop_with_reason(
         &self,
         id: &str,

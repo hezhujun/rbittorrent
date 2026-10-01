@@ -20,6 +20,7 @@ pub(crate) struct AppState {
     pub(crate) public_trackers: PublicTrackerSettings,
     pub(crate) auto_resume_interrupted: Arc<RwLock<bool>>,
     settings_reload_lock: Arc<Mutex<()>>,
+    settings_updates: crate::application::settings::SettingsUpdates,
 }
 
 impl AppState {
@@ -38,6 +39,7 @@ impl AppState {
             public_trackers,
             auto_resume_interrupted: Arc::new(RwLock::new(true)),
             settings_reload_lock: Arc::default(),
+            settings_updates: Default::default(),
         }
     }
 
@@ -75,53 +77,28 @@ impl AppState {
         max_working_trackers: usize,
         auto_resume_interrupted: bool,
     ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
-        let _reload_guard = self.settings_reload_lock.lock().await;
-        let active_ids = self.torrent_manager.active_task_ids().await;
-        let old_trackers = self.torrent_manager.public_trackers().await;
-        let old_maximum = self.torrent_manager.max_working_trackers().await;
-        let old_auto_resume = *self.auto_resume_interrupted.read().await;
-        let mut stopped_ids: Vec<String> = Vec::new();
-        for id in &active_ids {
-            if let Err(error) = self.torrent_manager.stop(id).await {
-                let error = error.to_string();
-                for stopped_id in &stopped_ids {
-                    self.torrent_manager.wait_for_terminal(stopped_id).await;
-                }
-                self.restart_tasks(&stopped_ids).await?;
-                return Err(format!("failed to stop task {id} for tracker reload: {error}").into());
-            }
-            stopped_ids.push(id.clone());
-        }
-        for id in &active_ids {
-            self.torrent_manager.wait_for_terminal(id).await;
-        }
-
-        let settings = match self
-            .public_trackers
-            .save(trackers, max_working_trackers, auto_resume_interrupted)
+        self.settings_updates
+            .execute(crate::application::settings::UpdateSettings {
+                torrent_manager: self.torrent_manager.clone(),
+                public_trackers: self.public_trackers.clone(),
+                auto_resume_interrupted: self.auto_resume_interrupted.clone(),
+                managed_task_lock: self.managed_task_lock.clone(),
+                settings_reload_lock: self.settings_reload_lock.clone(),
+                download_directory: self.download_directory.clone(),
+                trackers,
+                max_working_trackers,
+                auto_resume: auto_resume_interrupted,
+            })
             .await
-            .map_err(|error| error.to_string())
-        {
-            Ok(settings) => settings,
-            Err(error) => {
-                self.torrent_manager.set_public_trackers(old_trackers).await;
-                self.torrent_manager
-                    .set_max_working_trackers(old_maximum)
-                    .await?;
-                *self.auto_resume_interrupted.write().await = old_auto_resume;
-                self.restart_tasks(&active_ids).await?;
-                return Err(error.into());
-            }
-        };
-        self.torrent_manager
-            .set_public_trackers(settings.trackers.clone())
-            .await;
-        self.torrent_manager
-            .set_max_working_trackers(settings.max_working_trackers)
-            .await?;
-        *self.auto_resume_interrupted.write().await = settings.auto_resume_interrupted;
-        self.restart_tasks(&active_ids).await?;
-        Ok(settings)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn close_settings_updates(&self) {
+        self.settings_updates.close();
+    }
+
+    pub(crate) async fn drain_settings_updates(&self) -> Vec<String> {
+        self.settings_updates.drain().await
     }
 
     pub(crate) async fn collect_discovered_trackers(&self) -> Result<usize, String> {
@@ -162,25 +139,6 @@ impl AppState {
                 .await;
         }
         Ok(added)
-    }
-
-    async fn restart_tasks(&self, ids: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-        let mut first_error = None;
-        for id in ids {
-            if let Err(error) = self
-                .torrent_manager
-                .restart(id, self.download_directory.clone())
-                .await
-            {
-                first_error.get_or_insert_with(|| {
-                    format!("failed to restart task {id} after tracker reload: {error}")
-                });
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error.into());
-        }
-        Ok(())
     }
 
     pub(crate) fn restore_tasks(&self) -> crate::application::restore::RestoreTasks<'_> {
@@ -690,3 +648,7 @@ mod tests {
         assert!(state.torrent_manager.list().await.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "application/settings_tests.rs"]
+mod settings_tests;

@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (http_stop, http_stopped) = tokio::sync::oneshot::channel();
     let shutdown = tokio::spawn(shutdown_signal(
         torrent_manager,
+        state.clone(),
         collector.clone(),
         dht.clone(),
         harvest_stop,
@@ -128,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal(
     torrent_manager: rbittorrent::task_manager::TorrentTaskManager,
+    state: state::AppState,
     collector: collector::CollectorManager,
     dht: dht::ServiceDht,
     harvest_stop: tokio::sync::watch::Sender<bool>,
@@ -147,10 +149,15 @@ async fn shutdown_signal(
         _ = terminate => {},
     }
     tracing::info!("service shutdown requested; stopping HTTP admission");
+    state.close_settings_updates();
     let _ = harvest_stop.send(true);
     let _ = http_stop.send(());
     tokio::join!(
-        shutdown_components(&torrent_manager, collector.shutdown()),
+        shutdown_components(
+            &torrent_manager,
+            collector.shutdown(),
+            state.drain_settings_updates(),
+        ),
         dht.shutdown(),
     );
 }
@@ -158,6 +165,7 @@ async fn shutdown_signal(
 async fn shutdown_components(
     torrent_manager: &rbittorrent::task_manager::TorrentTaskManager,
     collector_shutdown: impl std::future::Future<Output = ()>,
+    settings_shutdown: impl std::future::Future<Output = Vec<String>>,
 ) {
     let downloads = async {
         tracing::info!("stopping download tasks");
@@ -173,15 +181,27 @@ async fn shutdown_components(
         collector_shutdown.await;
         tracing::info!("discovery collector stopped");
     };
+    let settings = async {
+        let errors = settings_shutdown.await;
+        if !errors.is_empty() {
+            // Validation errors may contain tracker credentials; retain detailed
+            // errors for the requesting client without copying them into logs.
+            tracing::warn!(
+                failed_updates = errors.len(),
+                "settings transactions failed during shutdown"
+            );
+        }
+        tracing::info!("settings transactions finished");
+    };
     let cleanup = async {
-        tokio::join!(downloads, collector);
+        tokio::join!(downloads, collector, settings);
     };
     tokio::pin!(cleanup);
     loop {
         tokio::select! {
             _ = &mut cleanup => break,
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
-                tracing::warn!("service shutdown still waiting for task or collector cleanup");
+                tracing::warn!("service shutdown still waiting for task, collector or settings cleanup");
             }
         }
     }
@@ -198,7 +218,7 @@ mod shutdown_tests {
     };
 
     #[tokio::test]
-    async fn slow_collector_does_not_delay_download_cancellation() {
+    async fn slow_collector_and_settings_do_not_delay_download_cancellation() {
         let manager = TorrentTaskManager::new();
         let file = FileManager::new(FileItem {
             id: "task".into(),
@@ -240,12 +260,20 @@ mod shutdown_tests {
             .await
             .unwrap();
         let (release, blocked_collector) = tokio::sync::oneshot::channel::<()>();
+        let (release_settings, blocked_settings) = tokio::sync::oneshot::channel::<()>();
         let shutdown = tokio::spawn({
             let manager = manager.clone();
             async move {
-                shutdown_components(&manager, async {
-                    let _ = blocked_collector.await;
-                })
+                shutdown_components(
+                    &manager,
+                    async {
+                        let _ = blocked_collector.await;
+                    },
+                    async {
+                        let _ = blocked_settings.await;
+                        Vec::new()
+                    },
+                )
                 .await;
             }
         });
@@ -265,6 +293,12 @@ mod shutdown_tests {
         );
         assert!(!shutdown.is_finished());
         release.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown.is_finished(),
+            "accepted settings still own their lifetime"
+        );
+        release_settings.send(()).unwrap();
         shutdown.await.unwrap();
     }
 }
