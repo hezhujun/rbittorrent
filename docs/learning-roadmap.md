@@ -1,5 +1,10 @@
 # rbittorrent 学习路线与当前状态
 
+## Checkpoint 优化收尾（2026-10-01，进行中）
+
+- [x] A：当次权限匹配时跳过重复chmod，123项存储回归及独立复核通过；保留临时文件fchmod及全部完整性检查。
+- [ ] B借用编码、C空闲门实验、最终默认构建对照与完整验收；固定范围和保留判据见[收尾计划](checkpoint-optimization-closeout-2026-10-01.md)。
+
 ## Checkpoint 真实blocking分段诊断（2026-10-01）
 
 - [x] 子agent实现、独立复核、主agent统一验收：可选feature和独占trace输出，只观测原sync/rename，区分首次poll与销毁、记录显式await完成，保持锁/I/O/可靠ACK。

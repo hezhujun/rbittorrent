@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-01 优化收尾进行中：A权限重设优化已通过123项存储回归及独立复核；每次用新metadata检查完整07777权限，正确0600/0700不重复chmod，atomic temp fchmod、symlink/type检查与冷恢复保持。6项新增回归已先验证3红3绿，再全部通过。B借用编码、C快路径实验及最终固定矩阵尚未完成，当前计划见docs/checkpoint-optimization-closeout-2026-10-01.md。
+
 2026-10-01 checkpoint blocking诊断完成：默认关闭feature，只观测原Tokio sync_data/rename，不改I/O/锁/权限/可靠ACK；按文件角色保存原始时间点，第一对enter/exit与销毁回调区分，取消/错误/缺cfg/溢出拒收。完整默认Rust1815 passed/9 ignored、feature存储117、诊断8、Python39、双构建严格Clippy及18烟雾45MiB、3拒绝检查通过；首次测试worker缺default Dispatch导致closed断言失败，修正测试环境后通过，fmt仍仅既有两处。固定42次2.625GiB、173输入SHA独立审计通过；正式12288phase中10项≥10ms，9sync的poll区间占99.21–99.86%，1rename主要在poll后恢复，不能归为统一磁盘/排队原因。开启采集吞吐配对中位v1/hybrid −2.211%/−0.269%，整进程CPU中位+21.28%/+12.31%含导出；本项非提速对照，旧回退未解决。见docs/checkpoint-blocking-diagnostics-2026-10-01.md，未推送、未部署。
 
 2026-10-01 checkpoint写入等待定位完成：零生产Rust/Cargo/fixture/运行器改动，新增严格单任务on配对后处理及10项Python回归，既有23+7通过。原global与当前批解析直接固定56次（8预热、48正式）/3.5GiB与193输入SHA独立审计通过。off v1/hybrid吞吐中位比+0.35%/−1.13%，无≤−5%配对；on三对满足预定慢标签。最慢hybrid−12.797%，sync等待增501.057ms，前48组增519.007ms、后段抵消17.950ms，gate/资源锁仅0→0.118ms；另两慢样本是多阶段增量。只能定位await区间，不能区分blocking队列/syscall/恢复或断言优化致慢，单任务回退未解决。下步独立诊断考虑真实blocking分段与文件角色，不放松sync/ACK。未重跑Rust/Clippy、未推送部署，见docs/checkpoint-write-latency-2026-10-01.md。

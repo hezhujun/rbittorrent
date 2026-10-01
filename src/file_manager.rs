@@ -2,6 +2,8 @@ mod cache_store;
 mod checkpoint_codec;
 #[cfg(feature = "checkpoint-blocking-diagnostics")]
 mod checkpoint_diagnostic;
+#[cfg(all(test, unix))]
+mod checkpoint_permission_tests;
 mod checkpoint_timing;
 mod v2_checkpoint_lock;
 use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
@@ -106,6 +108,10 @@ async fn write_owner_only_atomic_inner(
             {
                 use std::os::unix::fs::PermissionsExt;
 
+                #[cfg(test)]
+                checkpoint_permission_tests::record(
+                    checkpoint_permission_tests::Chmod::AtomicTemporary,
+                );
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .await?;
             }
@@ -173,13 +179,22 @@ async fn prepare_sensitive_file_for_read(
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err("sensitive state path is not a regular file".into());
         }
-        Ok(_) => {
+        Ok(metadata) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
 
-                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+                // Inspect this operation's metadata, including special mode bits.
+                // Do not remember permission checks across checkpoint operations.
+                if metadata.permissions().mode() & 0o7777 != 0o600 {
+                    #[cfg(test)]
+                    checkpoint_permission_tests::record(checkpoint_permission_tests::Chmod::File);
+                    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                        .await?;
+                }
             }
+            #[cfg(not(unix))]
+            let _ = metadata;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),

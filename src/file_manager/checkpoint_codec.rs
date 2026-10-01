@@ -105,7 +105,14 @@ impl CheckpointCodec {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).await?;
+            // The directory was checked immediately above; no cross-operation
+            // permission or directory identity cache is consulted here.
+            if metadata.permissions().mode() & 0o7777 != 0o700 {
+                #[cfg(test)]
+                checkpoint_permission_tests::record(checkpoint_permission_tests::Chmod::Directory);
+                tokio::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .await?;
+            }
         }
         Ok(())
     }
