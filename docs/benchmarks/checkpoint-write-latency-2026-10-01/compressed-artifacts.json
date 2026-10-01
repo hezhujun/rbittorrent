@@ -1,0 +1,23 @@
+[
+  {
+    "artifact": "current-analysis.json.gz",
+    "uncompressed_sha256": "f7c526537fde313da2b4b4aaea50e73d851edc62237a0990ffe9cbc7534e1012",
+    "uncompressed_bytes": 6205190,
+    "compressed_sha256": "143c7faf9e8aa30a3802a9218a6015b5ce687b1a8538603cf0e51c050c2b5711",
+    "compressed_bytes": 393216
+  },
+  {
+    "artifact": "previous-analysis.json.gz",
+    "uncompressed_sha256": "359e98cef5bd7b522cad8322ac480184084d82ed3d2e78aa19f026afb4730142",
+    "uncompressed_bytes": 4146702,
+    "compressed_sha256": "f084d9b26fa95cf803d9627660d18ea17d2d5c0aec071dd6921e1406314628e1",
+    "compressed_bytes": 269464
+  },
+  {
+    "artifact": "interpretation.json.gz",
+    "uncompressed_sha256": "44a36e17153872c753f3ff0a1ae8afb68118d5bcb7aa10f78e9422d1da144ed6",
+    "uncompressed_bytes": 383949,
+    "compressed_sha256": "4e5344761028c835f5859100b2ad39838e91e2719d74ce968ad6e78d3e8c4f47",
+    "compressed_bytes": 35510
+  }
+]

@@ -1,0 +1,76 @@
+{
+  "baseline_head": "639739e334bb80bd43af5565aad7fe5550bb09c0",
+  "comparison": "original global v1/hybrid checkpoint lock versus committed batch-resolved resource lock; same fixture and no new Rust or timing changes",
+  "provenance": {
+    "before": {
+      "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+      "binary": "/private/tmp/rb-v1-lock-before-binary",
+      "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+      "production_dirty": false,
+      "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+    },
+    "after": {
+      "source_root": "/home/user/rbittorrent",
+      "binary": "/private/tmp/rb-v1-batch-after-binary",
+      "git_head": "639739e334bb80bd43af5565aad7fe5550bb09c0",
+      "production_dirty": false,
+      "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "binary_sha256": "1c2977c0ad95690ab62530f7858055c777e28a93f1f96e89f7e9eb532e286cc7",
+      "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+      "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+    }
+  },
+  "groups": [
+    {
+      "name": "off",
+      "output": "/tmp/rb-write-latency-off-20261001",
+      "checkpoint_timing": "off",
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 6,
+      "expected_runs": 28,
+      "expected_verified_gib": 1.75
+    },
+    {
+      "name": "on",
+      "output": "/tmp/rb-write-latency-on-20261001",
+      "checkpoint_timing": "on",
+      "kinds": [
+        "v1",
+        "hybrid"
+      ],
+      "storage_layouts": [
+        "shared"
+      ],
+      "tasks": [
+        1
+      ],
+      "mib_per_task": 64,
+      "piece_kib": 256,
+      "warmups_per_case_per_variant": 1,
+      "formal_pairs_per_case": 6,
+      "expected_runs": 28,
+      "expected_verified_gib": 1.75
+    }
+  ],
+  "selection": "All frozen runs retained, no adaptive repetitions. on paired throughput <= -5% is a descriptive slow-case tag fixed before measurement, not a significance or acceptance threshold; no slow pair still yields full report. Existing -8.39% sample is separately retrospective. on/off collected in different groups cannot estimate logging overhead or assign on stages to off outliers.",
+  "stage_limits": "Single task only; nested scopes cannot be added. sync includes scheduling/syscall/resume; no direct queue or disk attribution. No Rust, fixture, tool changes or Cargo/parallel benchmarks during measurement.",
+  "tools": {
+    "run.py": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca",
+    "compare.py": "2eba2e4243163356b8f86db0103fc1402e9076be8e1d6eb14f6632676eb766b7"
+  }
+}

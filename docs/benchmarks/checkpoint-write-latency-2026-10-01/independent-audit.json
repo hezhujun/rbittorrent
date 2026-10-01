@@ -1,0 +1,1973 @@
+{
+  "audit_status": "passed",
+  "plan": "/tmp/rb-write-latency-plan-20261001.json",
+  "groups": [
+    {
+      "name": "off",
+      "validated_samples": 28,
+      "warmup_samples": 4,
+      "formal_samples": 24,
+      "verified_gib": 1.75,
+      "cases": [
+        {
+          "case": {
+            "checkpoint_timing": "off",
+            "kind": "hybrid",
+            "mib_per_task": 64,
+            "piece_kib": 256,
+            "storage_layout": "shared",
+            "tasks": 1
+          },
+          "pairs": 6,
+          "orders": [
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ]
+          ],
+          "before_first_pairs": 3,
+          "after_first_pairs": 3,
+          "improved_pairs": 2,
+          "regressed_pairs": 4,
+          "before_throughput_median": 13.619430376903395,
+          "after_throughput_median": 13.465283747407998,
+          "ratio_of_throughput_medians": 0.9886818592826901,
+          "paired_ratio_median": 0.9849459507526455,
+          "paired_ratio_min": 0.9536695673734077,
+          "paired_ratio_max": 1.2960520678674157,
+          "all_pairs": [
+            {
+              "pair_index": 3,
+              "iteration": 0,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "006-before-hybrid-shared-t1-p256",
+              "after_artifact": "007-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.8544389515137,
+              "after_mib_per_second": 13.212556801091358,
+              "throughput_after_over_before": 0.9536695673734077,
+              "throughput_change_percent": -4.633043262659231,
+              "download_seconds_after_over_before": 1.0485812216428332
+            },
+            {
+              "pair_index": 4,
+              "iteration": 1,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "009-before-hybrid-shared-t1-p256",
+              "after_artifact": "008-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.676134304065659,
+              "after_mib_per_second": 13.46451357568407,
+              "throughput_after_over_before": 0.9845262759434383,
+              "throughput_change_percent": -1.5473724056561666,
+              "download_seconds_after_over_before": 1.01571692339215
+            },
+            {
+              "pair_index": 7,
+              "iteration": 2,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "014-before-hybrid-shared-t1-p256",
+              "after_artifact": "015-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.501535034874834,
+              "after_mib_per_second": 13.149697465783628,
+              "throughput_after_over_before": 0.9739409209262206,
+              "throughput_change_percent": -2.6059079073779357,
+              "download_seconds_after_over_before": 1.0267563242429503
+            },
+            {
+              "pair_index": 8,
+              "iteration": 3,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "017-before-hybrid-shared-t1-p256",
+              "after_artifact": "016-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.572812771410792,
+              "after_mib_per_second": 13.678844926274632,
+              "throughput_after_over_before": 1.0078120988368144,
+              "throughput_change_percent": 0.7812098836814441,
+              "download_seconds_after_over_before": 0.9922484569833692
+            },
+            {
+              "pair_index": 11,
+              "iteration": 4,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "022-before-hybrid-shared-t1-p256",
+              "after_artifact": "023-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.666047982395998,
+              "after_mib_per_second": 13.466053919131927,
+              "throughput_after_over_before": 0.9853656255618526,
+              "throughput_change_percent": -1.4634374438147413,
+              "download_seconds_after_over_before": 1.0148517200707126
+            },
+            {
+              "pair_index": 12,
+              "iteration": 5,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "025-before-hybrid-shared-t1-p256",
+              "after_artifact": "024-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 10.677486446636435,
+              "after_mib_per_second": 13.838578388789456,
+              "throughput_after_over_before": 1.2960520678674157,
+              "throughput_change_percent": 29.60520678674157,
+              "download_seconds_after_over_before": 0.7715739396530932
+            }
+          ],
+          "slow_pairs_at_least_5_percent": [],
+          "regressions_at_least_10_percent": 0,
+          "by_first_variant": {
+            "before": {
+              "pair_changes_percent": [
+                -4.633043262659231,
+                -2.6059079073779357,
+                -1.4634374438147413
+              ],
+              "paired_ratio_median": 0.9739409209262206
+            },
+            "after": {
+              "pair_changes_percent": [
+                -1.5473724056561666,
+                0.7812098836814441,
+                29.60520678674157
+              ],
+              "paired_ratio_median": 1.0078120988368144
+            }
+          }
+        },
+        {
+          "case": {
+            "checkpoint_timing": "off",
+            "kind": "v1",
+            "mib_per_task": 64,
+            "piece_kib": 256,
+            "storage_layout": "shared",
+            "tasks": 1
+          },
+          "pairs": 6,
+          "orders": [
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ]
+          ],
+          "before_first_pairs": 3,
+          "after_first_pairs": 3,
+          "improved_pairs": 4,
+          "regressed_pairs": 2,
+          "before_throughput_median": 13.75102010348971,
+          "after_throughput_median": 13.798898853891282,
+          "ratio_of_throughput_medians": 1.0034818326234154,
+          "paired_ratio_median": 1.0125148263446149,
+          "paired_ratio_min": 0.9576814983167081,
+          "paired_ratio_max": 1.2348721036681036,
+          "all_pairs": [
+            {
+              "pair_index": 2,
+              "iteration": 0,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "004-before-v1-shared-t1-p256",
+              "after_artifact": "005-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.907836604947297,
+              "after_mib_per_second": 14.032067184516846,
+              "throughput_after_over_before": 1.008932415809757,
+              "throughput_change_percent": 0.893241580975701,
+              "download_seconds_after_over_before": 0.9911466658521543
+            },
+            {
+              "pair_index": 5,
+              "iteration": 1,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "011-before-v1-shared-t1-p256",
+              "after_artifact": "010-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.611518747740275,
+              "after_mib_per_second": 13.867473627437773,
+              "throughput_after_over_before": 1.018804285138276,
+              "throughput_change_percent": 1.8804285138275922,
+              "download_seconds_after_over_before": 0.9815427895106233
+            },
+            {
+              "pair_index": 6,
+              "iteration": 2,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "012-before-v1-shared-t1-p256",
+              "after_artifact": "013-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.538373288575258,
+              "after_mib_per_second": 12.965449615773652,
+              "throughput_after_over_before": 0.9576814983167081,
+              "throughput_change_percent": -4.231850168329188,
+              "download_seconds_after_over_before": 1.0441884924765426
+            },
+            {
+              "pair_index": 9,
+              "iteration": 3,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "019-before-v1-shared-t1-p256",
+              "after_artifact": "018-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.890521459239144,
+              "after_mib_per_second": 14.114120473547919,
+              "throughput_after_over_before": 1.016097236879473,
+              "throughput_change_percent": 1.6097236879472954,
+              "download_seconds_after_over_before": 0.984157779103003
+            },
+            {
+              "pair_index": 10,
+              "iteration": 4,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "020-before-v1-shared-t1-p256",
+              "after_artifact": "021-after-v1-shared-t1-p256",
+              "before_mib_per_second": 11.118822782990884,
+              "after_mib_per_second": 13.730324080344792,
+              "throughput_after_over_before": 1.2348721036681036,
+              "throughput_change_percent": 23.487210366810363,
+              "download_seconds_after_over_before": 0.809800461950325
+            },
+            {
+              "pair_index": 13,
+              "iteration": 5,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "off"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "027-before-v1-shared-t1-p256",
+              "after_artifact": "026-after-v1-shared-t1-p256",
+              "before_mib_per_second": 14.129932308729007,
+              "after_mib_per_second": 13.670290690988606,
+              "throughput_after_over_before": 0.9674703595390581,
+              "throughput_change_percent": -3.2529640460941867,
+              "download_seconds_after_over_before": 1.0336233974924465
+            }
+          ],
+          "slow_pairs_at_least_5_percent": [],
+          "regressions_at_least_10_percent": 0,
+          "by_first_variant": {
+            "before": {
+              "pair_changes_percent": [
+                0.893241580975701,
+                -4.231850168329188,
+                23.487210366810363
+              ],
+              "paired_ratio_median": 1.008932415809757
+            },
+            "after": {
+              "pair_changes_percent": [
+                1.8804285138275922,
+                1.6097236879472954,
+                -3.2529640460941867
+              ],
+              "paired_ratio_median": 1.016097236879473
+            }
+          }
+        }
+      ],
+      "checkpoint_event_counts": [],
+      "provenance": {
+        "before": {
+          "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+          "binary": "/private/tmp/rb-v1-lock-before-binary",
+          "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+        },
+        "after": {
+          "source_root": "/home/user/rbittorrent",
+          "binary": "/private/tmp/rb-v1-batch-after-binary",
+          "git_head": "639739e334bb80bd43af5565aad7fe5550bb09c0",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "1c2977c0ad95690ab62530f7858055c777e28a93f1f96e89f7e9eb532e286cc7",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+        }
+      },
+      "environment": {
+        "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+        "machine": "arm64",
+        "logical_cpus": 8,
+        "python": "3.14.7",
+        "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+        "checkpoint_timing": "off",
+        "rust_log": "info",
+        "no_color": "1",
+        "tokio_worker_threads_override": null,
+        "scratch_tmpdir": "/var/folders/8x/bmmb3pd51zn29g60dpx2p4040000gn/T/",
+        "working_directory": "/home/user/rbittorrent",
+        "timeout_per_sample_seconds": 300
+      }
+    },
+    {
+      "name": "on",
+      "validated_samples": 28,
+      "warmup_samples": 4,
+      "formal_samples": 24,
+      "verified_gib": 1.75,
+      "cases": [
+        {
+          "case": {
+            "checkpoint_timing": "on",
+            "kind": "hybrid",
+            "mib_per_task": 64,
+            "piece_kib": 256,
+            "storage_layout": "shared",
+            "tasks": 1
+          },
+          "pairs": 6,
+          "orders": [
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ]
+          ],
+          "before_first_pairs": 3,
+          "after_first_pairs": 3,
+          "improved_pairs": 0,
+          "regressed_pairs": 6,
+          "before_throughput_median": 12.940138278174537,
+          "after_throughput_median": 12.627001195902558,
+          "ratio_of_throughput_medians": 0.975801102311238,
+          "paired_ratio_median": 0.9639983638579244,
+          "paired_ratio_min": 0.8720260890286463,
+          "paired_ratio_max": 0.9981230216744458,
+          "all_pairs": [
+            {
+              "pair_index": 3,
+              "iteration": 0,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "006-before-hybrid-shared-t1-p256",
+              "after_artifact": "007-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 12.924168626979489,
+              "after_mib_per_second": 12.639544666154395,
+              "throughput_after_over_before": 0.9779773872471043,
+              "throughput_change_percent": -2.2022612752895743,
+              "download_seconds_after_over_before": 1.0225185296102672
+            },
+            {
+              "pair_index": 4,
+              "iteration": 1,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "009-before-hybrid-shared-t1-p256",
+              "after_artifact": "008-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 12.820449899634907,
+              "after_mib_per_second": 12.796386193049438,
+              "throughput_after_over_before": 0.9981230216744458,
+              "throughput_change_percent": -0.18769783255542238,
+              "download_seconds_after_over_before": 1.001880507998308
+            },
+            {
+              "pair_index": 7,
+              "iteration": 2,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "014-before-hybrid-shared-t1-p256",
+              "after_artifact": "015-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.511340909295027,
+              "after_mib_per_second": 12.61445772565072,
+              "throughput_after_over_before": 0.9336199723132362,
+              "throughput_change_percent": -6.638002768676376,
+              "download_seconds_after_over_before": 1.071099622603717
+            },
+            {
+              "pair_index": 8,
+              "iteration": 3,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "017-before-hybrid-shared-t1-p256",
+              "after_artifact": "016-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.275205564094987,
+              "after_mib_per_second": 12.611702034588525,
+              "throughput_after_over_before": 0.9500193404687444,
+              "throughput_change_percent": -4.998065953125563,
+              "download_seconds_after_over_before": 1.0526101495013722
+            },
+            {
+              "pair_index": 11,
+              "iteration": 4,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "022-before-hybrid-shared-t1-p256",
+              "after_artifact": "023-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 12.67431295755167,
+              "after_mib_per_second": 11.052331559498878,
+              "throughput_after_over_before": 0.8720260890286463,
+              "throughput_change_percent": -12.79739109713537,
+              "download_seconds_after_over_before": 1.146754681518651
+            },
+            {
+              "pair_index": 12,
+              "iteration": 5,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "025-before-hybrid-shared-t1-p256",
+              "after_artifact": "024-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 12.956107929369583,
+              "after_mib_per_second": 12.747155075241205,
+              "throughput_after_over_before": 0.9838722511986248,
+              "throughput_change_percent": -1.6127748801375241,
+              "download_seconds_after_over_before": 1.0163921167425216
+            }
+          ],
+          "slow_pairs_at_least_5_percent": [
+            {
+              "pair_index": 7,
+              "iteration": 2,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "014-before-hybrid-shared-t1-p256",
+              "after_artifact": "015-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 13.511340909295027,
+              "after_mib_per_second": 12.61445772565072,
+              "throughput_after_over_before": 0.9336199723132362,
+              "throughput_change_percent": -6.638002768676376,
+              "download_seconds_after_over_before": 1.071099622603717
+            },
+            {
+              "pair_index": 11,
+              "iteration": 4,
+              "warmup": false,
+              "case": {
+                "kind": "hybrid",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "022-before-hybrid-shared-t1-p256",
+              "after_artifact": "023-after-hybrid-shared-t1-p256",
+              "before_mib_per_second": 12.67431295755167,
+              "after_mib_per_second": 11.052331559498878,
+              "throughput_after_over_before": 0.8720260890286463,
+              "throughput_change_percent": -12.79739109713537,
+              "download_seconds_after_over_before": 1.146754681518651
+            }
+          ],
+          "regressions_at_least_10_percent": 1,
+          "by_first_variant": {
+            "before": {
+              "pair_changes_percent": [
+                -2.2022612752895743,
+                -6.638002768676376,
+                -12.79739109713537
+              ],
+              "paired_ratio_median": 0.9336199723132362
+            },
+            "after": {
+              "pair_changes_percent": [
+                -0.18769783255542238,
+                -4.998065953125563,
+                -1.6127748801375241
+              ],
+              "paired_ratio_median": 0.9838722511986248
+            }
+          }
+        },
+        {
+          "case": {
+            "checkpoint_timing": "on",
+            "kind": "v1",
+            "mib_per_task": 64,
+            "piece_kib": 256,
+            "storage_layout": "shared",
+            "tasks": 1
+          },
+          "pairs": 6,
+          "orders": [
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ],
+            [
+              "before",
+              "after"
+            ],
+            [
+              "after",
+              "before"
+            ]
+          ],
+          "before_first_pairs": 3,
+          "after_first_pairs": 3,
+          "improved_pairs": 1,
+          "regressed_pairs": 5,
+          "before_throughput_median": 13.066587754825559,
+          "after_throughput_median": 12.958118109099832,
+          "ratio_of_throughput_medians": 0.9916987014696573,
+          "paired_ratio_median": 0.9940192845143154,
+          "paired_ratio_min": 0.9288714652889435,
+          "paired_ratio_max": 1.0046322534977232,
+          "all_pairs": [
+            {
+              "pair_index": 2,
+              "iteration": 0,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "004-before-v1-shared-t1-p256",
+              "after_artifact": "005-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.919076211651257,
+              "after_mib_per_second": 12.92903271618498,
+              "throughput_after_over_before": 0.9288714652889435,
+              "throughput_change_percent": -7.112853471105652,
+              "download_seconds_after_over_before": 1.0765752177443955
+            },
+            {
+              "pair_index": 5,
+              "iteration": 1,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "011-before-v1-shared-t1-p256",
+              "after_artifact": "010-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.079716272342175,
+              "after_mib_per_second": 12.989653157740284,
+              "throughput_after_over_before": 0.9931142914168303,
+              "throughput_change_percent": -0.6885708583169725,
+              "download_seconds_after_over_before": 1.0069334503014211
+            },
+            {
+              "pair_index": 6,
+              "iteration": 2,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "012-before-v1-shared-t1-p256",
+              "after_artifact": "013-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.053459237308942,
+              "after_mib_per_second": 12.987203502014683,
+              "throughput_after_over_before": 0.9949242776118005,
+              "throughput_change_percent": -0.5075722388199533,
+              "download_seconds_after_over_before": 1.0051016167786992
+            },
+            {
+              "pair_index": 9,
+              "iteration": 3,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "019-before-v1-shared-t1-p256",
+              "after_artifact": "018-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.308306323018357,
+              "after_mib_per_second": 13.27397332206009,
+              "throughput_after_over_before": 0.9974201825442743,
+              "throughput_change_percent": -0.25798174557256637,
+              "download_seconds_after_over_before": 1.0025864901281072
+            },
+            {
+              "pair_index": 10,
+              "iteration": 4,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "020-before-v1-shared-t1-p256",
+              "after_artifact": "021-after-v1-shared-t1-p256",
+              "before_mib_per_second": 12.827108811762779,
+              "after_mib_per_second": 12.886527231421743,
+              "throughput_after_over_before": 1.0046322534977232,
+              "throughput_change_percent": 0.46322534977232266,
+              "download_seconds_after_over_before": 0.9953891053352154
+            },
+            {
+              "pair_index": 13,
+              "iteration": 5,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "after",
+                "before"
+              ],
+              "before_artifact": "027-before-v1-shared-t1-p256",
+              "after_artifact": "026-after-v1-shared-t1-p256",
+              "before_mib_per_second": 12.976429481697583,
+              "after_mib_per_second": 12.737769520012714,
+              "throughput_after_over_before": 0.9816081949182182,
+              "throughput_change_percent": -1.8391805081781842,
+              "download_seconds_after_over_before": 1.0187364013228457
+            }
+          ],
+          "slow_pairs_at_least_5_percent": [
+            {
+              "pair_index": 2,
+              "iteration": 0,
+              "warmup": false,
+              "case": {
+                "kind": "v1",
+                "storage_layout": "shared",
+                "tasks": 1,
+                "piece_kib": 256,
+                "mib_per_task": 64,
+                "checkpoint_timing": "on"
+              },
+              "order": [
+                "before",
+                "after"
+              ],
+              "before_artifact": "004-before-v1-shared-t1-p256",
+              "after_artifact": "005-after-v1-shared-t1-p256",
+              "before_mib_per_second": 13.919076211651257,
+              "after_mib_per_second": 12.92903271618498,
+              "throughput_after_over_before": 0.9288714652889435,
+              "throughput_change_percent": -7.112853471105652,
+              "download_seconds_after_over_before": 1.0765752177443955
+            }
+          ],
+          "regressions_at_least_10_percent": 0,
+          "by_first_variant": {
+            "before": {
+              "pair_changes_percent": [
+                -7.112853471105652,
+                -0.5075722388199533,
+                0.46322534977232266
+              ],
+              "paired_ratio_median": 0.9949242776118005
+            },
+            "after": {
+              "pair_changes_percent": [
+                -0.6885708583169725,
+                -0.25798174557256637,
+                -1.8391805081781842
+              ],
+              "paired_ratio_median": 0.9931142914168303
+            }
+          }
+        }
+      ],
+      "checkpoint_event_counts": [
+        {
+          "artifact_directory": "000-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "001-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "002-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "003-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "004-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "005-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "006-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "007-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "008-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "009-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "010-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "011-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "012-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "013-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "014-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "015-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "016-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "017-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "018-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "019-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "020-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "021-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "022-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "023-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "024-after-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "025-before-hybrid-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "026-after-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        },
+        {
+          "artifact_directory": "027-before-v1-shared-t1-p256",
+          "callers": 256,
+          "storage_groups": 256,
+          "state_writes": 512
+        }
+      ],
+      "provenance": {
+        "before": {
+          "source_root": "/private/tmp/rb-v1-lock-reference-20260930",
+          "binary": "/private/tmp/rb-v1-lock-before-binary",
+          "git_head": "76d07185c4cab568ee5e578a0d50290572aafa83",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65"
+        },
+        "after": {
+          "source_root": "/home/user/rbittorrent",
+          "binary": "/private/tmp/rb-v1-batch-after-binary",
+          "git_head": "639739e334bb80bd43af5565aad7fe5550bb09c0",
+          "production_dirty": false,
+          "production_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "binary_sha256": "1c2977c0ad95690ab62530f7858055c777e28a93f1f96e89f7e9eb532e286cc7",
+          "harness_sha256": "4004ef55e7c83a6215bfb60b73a0908b56325dfa40f9511748167f29fb70e89e",
+          "source_runner_sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca"
+        }
+      },
+      "environment": {
+        "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+        "machine": "arm64",
+        "logical_cpus": 8,
+        "python": "3.14.7",
+        "rustc": "rustc 1.97.0-nightly (d3cd04068 2026-05-16)",
+        "checkpoint_timing": "on",
+        "rust_log": "info,rbittorrent::checkpoint_timing=debug",
+        "no_color": "1",
+        "tokio_worker_threads_override": null,
+        "scratch_tmpdir": "/var/folders/8x/bmmb3pd51zn29g60dpx2p4040000gn/T/",
+        "working_directory": "/home/user/rbittorrent",
+        "timeout_per_sample_seconds": 300
+      }
+    }
+  ],
+  "input_sha256": {
+    "/private/tmp/rb-write-latency-plan-20261001.json": {
+      "sha256": "9f835c2ef994a9b550b6f30ddf5d24d80ffacd44c1f41e6747857b9d9bb150f4",
+      "bytes": 3226
+    },
+    "/home/user/rbittorrent/tools/download-baseline/run.py": {
+      "sha256": "1c96b0c4ae956e8eab784fa2c49d18cd6e1759509167641ba0fd294a86fba0ca",
+      "bytes": 20018
+    },
+    "/home/user/rbittorrent/tools/download-baseline/compare.py": {
+      "sha256": "2eba2e4243163356b8f86db0103fc1402e9076be8e1d6eb14f6632676eb766b7",
+      "bytes": 14330
+    },
+    "/private/tmp/rb-write-latency-off-20261001/metadata.json": {
+      "sha256": "35726587970af3565685cb4c0a77fdbaefa66cfe384623976afc50ffde614bab",
+      "bytes": 7740
+    },
+    "/private/tmp/rb-write-latency-off-20261001/summary.json": {
+      "sha256": "758f7fae29e77f45a29bc327bbe3b9478108ba74c67338d285e0884fd61922c0",
+      "bytes": 14984
+    },
+    "/private/tmp/rb-write-latency-off-20261001/results.jsonl": {
+      "sha256": "101176f1fe209fe1d76ab5cbeaac61ebb97451d3d0a6a299d3ef589ab2529e69",
+      "bytes": 67071
+    },
+    "/private/tmp/rb-write-latency-off-20261001/pairs.jsonl": {
+      "sha256": "6bb7c11af922b8210faac4bddf94a175d47f03b90271f7bf4c38fdb684dde354",
+      "bytes": 7906
+    },
+    "/private/tmp/rb-v1-lock-before-binary": {
+      "sha256": "77ba39274be734530943d7b040202cb379a31375a0934dc541275db07d0e916e",
+      "bytes": 28955968
+    },
+    "/private/tmp/rb-v1-lock-reference-20260930/tools/download-baseline/run.py": {
+      "sha256": "f385061ee72fc673b9b12144f981b5465025e5b71dcfee6e2436aafee6d9ab65",
+      "bytes": 20058
+    },
+    "/private/tmp/rb-v1-lock-reference-20260930/examples/download_baseline/fixture.rs": {
+      "sha256": "45345b264caf1c92321eb929b516d5790c66529c01a659a529f33b0e813f733b",
+      "bytes": 3355
+    },
+    "/private/tmp/rb-v1-lock-reference-20260930/examples/download_baseline/seed.rs": {
+      "sha256": "d0c7832bd3ab8b653880e2c784d032520084e7d24aa4fc9a6764734499a39b4c",
+      "bytes": 7580
+    },
+    "/private/tmp/rb-v1-lock-reference-20260930/examples/download_baseline.rs": {
+      "sha256": "57bd4cf88a81b10b7e2f9ca752b14ef7dec1faf3663b6922aae775aad412f06a",
+      "bytes": 19464
+    },
+    "/private/tmp/rb-write-latency-off-20261001/before.production.diff": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "/private/tmp/rb-v1-batch-after-binary": {
+      "sha256": "1c2977c0ad95690ab62530f7858055c777e28a93f1f96e89f7e9eb532e286cc7",
+      "bytes": 29002528
+    },
+    "/home/user/rbittorrent/examples/download_baseline/fixture.rs": {
+      "sha256": "45345b264caf1c92321eb929b516d5790c66529c01a659a529f33b0e813f733b",
+      "bytes": 3355
+    },
+    "/home/user/rbittorrent/examples/download_baseline/seed.rs": {
+      "sha256": "d0c7832bd3ab8b653880e2c784d032520084e7d24aa4fc9a6764734499a39b4c",
+      "bytes": 7580
+    },
+    "/home/user/rbittorrent/examples/download_baseline.rs": {
+      "sha256": "57bd4cf88a81b10b7e2f9ca752b14ef7dec1faf3663b6922aae775aad412f06a",
+      "bytes": 19464
+    },
+    "/private/tmp/rb-write-latency-off-20261001/after.production.diff": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "/private/tmp/rb-write-latency-off-20261001/000-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "b25ccada4eb826d43712294d0c4e926e808918051c9f043598a4e59bc108ea7d",
+      "bytes": 664
+    },
+    "/private/tmp/rb-write-latency-off-20261001/000-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "0f1f3276c1bbc808c9c90ff07d73777c070503db48870b2f22cd99dcbda68739",
+      "bytes": 2465
+    },
+    "/private/tmp/rb-write-latency-off-20261001/000-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/001-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "3432cc4650994f63443e1f85d6dbce43216ddc75c23c4a42f4846495ea5a4282",
+      "bytes": 662
+    },
+    "/private/tmp/rb-write-latency-off-20261001/001-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "810abc9993beffc36a37ff57fd9e6b7c0dc99d88b9f73c1b997fdaaf7a37d452",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/001-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/002-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "b530f715167c858ee267c5a008f1ea08d25a7c63a82396043aa2436142ce2ba7",
+      "bytes": 734
+    },
+    "/private/tmp/rb-write-latency-off-20261001/002-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "7edb2a5208063b796e1b146ecade0f875b5e7d8fb7ecef5e082977e6e9eeb5bd",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/002-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/003-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "b771570639c1d91a5e97a1e32505fe038d84e2b5e71d62e780a05d176574c10c",
+      "bytes": 727
+    },
+    "/private/tmp/rb-write-latency-off-20261001/003-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "90cae404e39893ea0c689e9a55e48b1dcbe5dd3c41bca3e5117601861dd91a0f",
+      "bytes": 2694
+    },
+    "/private/tmp/rb-write-latency-off-20261001/003-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/004-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "252796ff675fb37f38d70d13bf1353a26f8f88f14f8d4c5a96a0580338fdc3b4",
+      "bytes": 675
+    },
+    "/private/tmp/rb-write-latency-off-20261001/004-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "22cfa12a44833feb3f7fe8f15b75c842501aaea3dc80288acaf13efef8f84e19",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/004-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/005-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "528e39c99bc042cd7a441eeda18e660255b69ab08a036d1011c451c77b534524",
+      "bytes": 661
+    },
+    "/private/tmp/rb-write-latency-off-20261001/005-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "4af04c4b2df0efe5d1db5b69329aebe771cd59aeceda4a59ed4a4ab3e79d31c6",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/005-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/006-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "d679e40fd3c4b49c2ed1c90f3f5d8d94ce8f564050c06f92fc774ef1c0094aa7",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-off-20261001/006-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "caa1ed38d242bccc214823cfc7489bc6bb3688edd854af75716c205c0c6fb053",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/006-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/007-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "e135d5ada559cd3f931c9071473c73e6921a2ea4b51fbc6995a7209d391d2e8f",
+      "bytes": 740
+    },
+    "/private/tmp/rb-write-latency-off-20261001/007-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "f675702708da3964b2aad384e82d89a8e700b611777aa0e252542c4c894a169b",
+      "bytes": 2595
+    },
+    "/private/tmp/rb-write-latency-off-20261001/007-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/008-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "9fdaffdf55541a9b741896c77e69f0e70180da4cfb0f2097b47ee87068c28c24",
+      "bytes": 756
+    },
+    "/private/tmp/rb-write-latency-off-20261001/008-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "3c6f6e5d147aad26d28657c0c588537e4b88d2d41b50d8de01cf20d11b0ed608",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/008-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/009-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "b11f04ffec9ed51710ba87438500bd5359e152b0526b632429c96ad1ae9c0d53",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-off-20261001/009-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "961d23c212f70061877dd2d388ff175e64ebc843cc57bb682ebb77fb97f6af81",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/009-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/010-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "57e711d93e803123231ab28b65f5699d462c372ae06d648ae0791ed4950b2fee",
+      "bytes": 660
+    },
+    "/private/tmp/rb-write-latency-off-20261001/010-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "d2a88723dc7a44c2dd808e9cd41a4653d1644fafac0022618868a31e3cc4d6db",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/010-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/011-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "bc73e4855da883e2b5ddf50df30dcc4da8c899566615c5ee77d850902a23bf06",
+      "bytes": 658
+    },
+    "/private/tmp/rb-write-latency-off-20261001/011-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "3f69830242ae8235ae1578aa31536a537232cc00c356473ea06c1559a4c879ca",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/011-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/012-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "f88b251d187f374d480dcd31a493a6771f6a750c15e744114adbcc185876dece",
+      "bytes": 671
+    },
+    "/private/tmp/rb-write-latency-off-20261001/012-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "975f61f42235bcb5a230b01caa4898b7831caa58a157ec789f1300f774d80c50",
+      "bytes": 2465
+    },
+    "/private/tmp/rb-write-latency-off-20261001/012-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/013-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "4c5febe300f97875d1861fe4373b2bd04f25bb5cf098a03d6728408ce86ed71d",
+      "bytes": 661
+    },
+    "/private/tmp/rb-write-latency-off-20261001/013-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "09518cf5cf6dbee6828092346ae5373329d31e62fcd00ec7fd4fe2bb55fd90ca",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/013-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/014-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "caba70cc161f9b68354358337dd5da82c61be4e5e254fe4b924a331360cc76c9",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-off-20261001/014-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "0c58fc5479809abe8e9cf142ac9e069a8943a98d949befef827ed4fb64f64516",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/014-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/015-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "37de45569a0363e5eb97f4e189a8885ad8e6b085f6ffcdd722141da7a2e8bafe",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-off-20261001/015-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "5287f78c482a997b259807c6e681acb8e0b6db191ff71f11c7ecd6e748f38ae6",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/015-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/016-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "e77c9dd4ac33680eb5a7785b25f48f1ca9467ff2cbae24456d32742f2f5eafcb",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-off-20261001/016-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "fa563ad6d59b9a6d9746f40c5e1525cb11d923fdd7d0216aa64a198b3e9c4174",
+      "bytes": 2595
+    },
+    "/private/tmp/rb-write-latency-off-20261001/016-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/017-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "18579016f8507292eb11c495bcf765527e247290ae24b1e7e2e12f1c47957a96",
+      "bytes": 746
+    },
+    "/private/tmp/rb-write-latency-off-20261001/017-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "6cbccb90146495cca357c3aea89725c6c54dbecfe3d478b7802ae8f523a8d6d3",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/017-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/018-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "97b583624ae6c982f8a34f0f9f8f0f1ea1d33fa1ad363134398fec41bd6f95ef",
+      "bytes": 667
+    },
+    "/private/tmp/rb-write-latency-off-20261001/018-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "7f174d1c3e2ac5df1690ba25c8adb5290a0e8bfe611ccddde6361b0732f12e19",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/018-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/019-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "61a3daacec98f2a8c25ff656d5b7fc773218edc908564930d7e601ac049fac2c",
+      "bytes": 669
+    },
+    "/private/tmp/rb-write-latency-off-20261001/019-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "bc05cf712fa32432294dcee43bc3830afdfb1480b988828a26844959f75ca732",
+      "bytes": 2465
+    },
+    "/private/tmp/rb-write-latency-off-20261001/019-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/020-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "e3e5f181a9e82baf00994bf35d47d91d881171063909cc0d77835696601afc4c",
+      "bytes": 659
+    },
+    "/private/tmp/rb-write-latency-off-20261001/020-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "a36ba20cceaee6531d977cb43ef41de5c6629af720a733f6ead434de812d7694",
+      "bytes": 2563
+    },
+    "/private/tmp/rb-write-latency-off-20261001/020-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/021-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "a582e444fbc8e14235d7efb3c11d67766527b1985562b37fa8585c0a39375af3",
+      "bytes": 678
+    },
+    "/private/tmp/rb-write-latency-off-20261001/021-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "866b3eb119635a2db58aa1a5afe0eac7871e0b68e042cd12422cbcdce80940c7",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/021-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/022-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "14de399e46421c17bce43dd33ee5a606b44bb4f85f2e65dd25f6ba368b40d7fb",
+      "bytes": 737
+    },
+    "/private/tmp/rb-write-latency-off-20261001/022-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "e372530b5b0e95dcc880eef0043f868f18944b2bec2df0c676a29601bb5250e2",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/022-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/023-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "5540432f087d3d93beedfec3d050328f7a82f0a24cf6f54cea233d249b6aedbb",
+      "bytes": 728
+    },
+    "/private/tmp/rb-write-latency-off-20261001/023-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "f939984c68f1a05d27742a5e6db29ef0457504aa3787c16ba2eef4736389d8a4",
+      "bytes": 2596
+    },
+    "/private/tmp/rb-write-latency-off-20261001/023-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/024-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "22fd95a682e0085e1a42cbe8afc279df6382ae4a98f3a42d0b065ae480ad5b3b",
+      "bytes": 729
+    },
+    "/private/tmp/rb-write-latency-off-20261001/024-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "ae2559d665c1731e2954ebe1f64bc26035213c326090ce6eaf077a7929acfb24",
+      "bytes": 2595
+    },
+    "/private/tmp/rb-write-latency-off-20261001/024-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "aa514dca4f0e68efc1f91835117833382dbafbc79985824dcf6b6986eaabc433",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/025-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "20f2a6671b36c5f1db1025a2ad38f35b703b9d3f506dbb83bab5fdfb9607ad52",
+      "bytes": 740
+    },
+    "/private/tmp/rb-write-latency-off-20261001/025-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "8b11a9af8d7c53b0884bcfdc9c92f36fce6f00c223a0901262e70476e9446789",
+      "bytes": 2693
+    },
+    "/private/tmp/rb-write-latency-off-20261001/025-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "426a16f3223929839ceed096ed061c63f975aa64bcd92602fc0de8aa93672032",
+      "bytes": 203
+    },
+    "/private/tmp/rb-write-latency-off-20261001/026-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "c0ef901479de933cdf3e8860b8f9393d3718379ccaf55ada89a2c8bdaae488d6",
+      "bytes": 663
+    },
+    "/private/tmp/rb-write-latency-off-20261001/026-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "f07964179cb7a51a23a9b0502f9df4e346b2ff989b319a6b9b159e360bf76bf3",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/026-after-v1-shared-t1-p256/command.json": {
+      "sha256": "9161e5b62d5110045cd6c4f51237cd376ff4bbe7d6ddf36a75f55e8069ce51cd",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-off-20261001/027-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "620fc0b2b25ae80af7de51adb39a267c9185adf853122a7bea1b3937ad1ca9d7",
+      "bytes": 669
+    },
+    "/private/tmp/rb-write-latency-off-20261001/027-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "74d1561dd172293e874c9b7d1d5335546212e92620c7d340d47d353a34ad17f7",
+      "bytes": 2466
+    },
+    "/private/tmp/rb-write-latency-off-20261001/027-before-v1-shared-t1-p256/command.json": {
+      "sha256": "df9eb2e8224baacc7b91de2be5134a003f7ab0af5fd9e6210ea4364ea4d071f3",
+      "bytes": 199
+    },
+    "/private/tmp/rb-write-latency-on-20261001/metadata.json": {
+      "sha256": "16a52ff5723642fd552f22e18c0238b8074a7102eedf5b225e51d34121910196",
+      "bytes": 7760
+    },
+    "/private/tmp/rb-write-latency-on-20261001/summary.json": {
+      "sha256": "2cb277c54fa9e63e5638d54e909285c43ae4ff284c48e8881e40c7f4af8b2585",
+      "bytes": 23040
+    },
+    "/private/tmp/rb-write-latency-on-20261001/results.jsonl": {
+      "sha256": "18ac2d47cd4f87a240a9bbeb608bbefec1f280b048a5c7efa9694e646cb22b89",
+      "bytes": 67214
+    },
+    "/private/tmp/rb-write-latency-on-20261001/pairs.jsonl": {
+      "sha256": "3fcbc9209ab1c1dc0a3988ccce35abbd53190192395ce10961bce3daf4828840",
+      "bytes": 7902
+    },
+    "/private/tmp/rb-write-latency-on-20261001/before.production.diff": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "/private/tmp/rb-write-latency-on-20261001/after.production.diff": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "/private/tmp/rb-write-latency-on-20261001/000-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "bb0e28e06ffcae613615e23f336fb9a9977829223e71a46ad4d805d31d67a1c6",
+      "bytes": 660
+    },
+    "/private/tmp/rb-write-latency-on-20261001/000-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "458bc589062ee28754ad208afe09df0013567d304d8f53780fabe8c88edb5dab",
+      "bytes": 382967
+    },
+    "/private/tmp/rb-write-latency-on-20261001/000-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/001-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "6fac220b6a2d16697e8ddba00ba8f671407279dc374b8c0028e20aac4c5fac05",
+      "bytes": 662
+    },
+    "/private/tmp/rb-write-latency-on-20261001/001-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "92911204b837a8ce5ddd2301b01d6d68c5fe625ada8e17936e882ca732c4c216",
+      "bytes": 382010
+    },
+    "/private/tmp/rb-write-latency-on-20261001/001-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/002-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "a9a00ae966e23b5f873a698274e08495ca622b11af52da37e770e512c27273d9",
+      "bytes": 731
+    },
+    "/private/tmp/rb-write-latency-on-20261001/002-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "9b75162e429968d29db488060690f40d8d755aba1af4f9acb8344d376466fbdc",
+      "bytes": 483074
+    },
+    "/private/tmp/rb-write-latency-on-20261001/002-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/003-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "443290767e12b8cac84969b55a3d65545cdbb5e10bbe3995b3430c23de1bc029",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-on-20261001/003-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "346035257c9480a54bcd96eba284e5533202f3d4495e997cb95d4513e5ba3bd8",
+      "bytes": 481762
+    },
+    "/private/tmp/rb-write-latency-on-20261001/003-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/004-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "2658ae5baaa6a0832966d947ea82b6eb9cc4375b598aee029ccd2d073b57ba4d",
+      "bytes": 663
+    },
+    "/private/tmp/rb-write-latency-on-20261001/004-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "be2bdbf41320226cec586d8d80878b6fe39bf6a9d4925ae5e2194d1b49023671",
+      "bytes": 381964
+    },
+    "/private/tmp/rb-write-latency-on-20261001/004-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/005-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "d5efbec7fa4a1f33dab2e23c6c17427e5784b99976c655c0d52325a94f987b5c",
+      "bytes": 663
+    },
+    "/private/tmp/rb-write-latency-on-20261001/005-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "b445c6a2a12b367886a51ee0ec4bd77339e0b609de9c476d5e2bb9d721dffeb2",
+      "bytes": 382909
+    },
+    "/private/tmp/rb-write-latency-on-20261001/005-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/006-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "7c145b18d8fb4acbec14ebc6dcea53ecc889a210dbd4535557a3b31977034357",
+      "bytes": 731
+    },
+    "/private/tmp/rb-write-latency-on-20261001/006-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "e31c3c446194b14f0433bfcdfb567814f2891001311364a3c9432d302086747b",
+      "bytes": 482050
+    },
+    "/private/tmp/rb-write-latency-on-20261001/006-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/007-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "3672a413e3acfd71265d720016f305f3cd2652c7ada3dc39912d9d6d676019bd",
+      "bytes": 741
+    },
+    "/private/tmp/rb-write-latency-on-20261001/007-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "e3854e84674d7f467e3a85c2b476b4ff0cb5817a2ac095cd241d73840fe74531",
+      "bytes": 483188
+    },
+    "/private/tmp/rb-write-latency-on-20261001/007-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/008-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "fe721cdc7bf3071b3a6880bf6594aebd6a3fee77a1212ea59b6bb27512e057fd",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-on-20261001/008-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "0f26218f0b331ea99113004a235e67d11c9393ec252679348edd88d28f23a984",
+      "bytes": 482887
+    },
+    "/private/tmp/rb-write-latency-on-20261001/008-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/009-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "c4c00987c4cbd1bfaf96e1125d0ff5ea8b6a13e533737bfdd1a2fb911746722f",
+      "bytes": 730
+    },
+    "/private/tmp/rb-write-latency-on-20261001/009-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "61d37489513495ab0b17a4e5bb5a244b679cc487078962fef53d6b861bfdf7e5",
+      "bytes": 482048
+    },
+    "/private/tmp/rb-write-latency-on-20261001/009-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/010-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "26684f9f2ba081fa85f9471fbc708dfa4da6b95c5a0342cab9bf5d3613ac16ec",
+      "bytes": 662
+    },
+    "/private/tmp/rb-write-latency-on-20261001/010-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "488e18dcace0bed3fa506ad640c5979964f8042078ee8c93d58741d32046d0b5",
+      "bytes": 382889
+    },
+    "/private/tmp/rb-write-latency-on-20261001/010-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/011-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "c89dd53e0d0c4b60842c339686d8a8d3429fd5e879bb8c41dea9a2e225b7a477",
+      "bytes": 661
+    },
+    "/private/tmp/rb-write-latency-on-20261001/011-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "3aa7ca2f65ef49df58634f772be906997d5162c76acf022f7ebbcf089e18631c",
+      "bytes": 382075
+    },
+    "/private/tmp/rb-write-latency-on-20261001/011-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/012-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "a8c396a57eb420e9c4a799589c37a1bca3b47c36bf109cbfb5126d73b3e6f307",
+      "bytes": 673
+    },
+    "/private/tmp/rb-write-latency-on-20261001/012-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "e59002f7cb7784c8a43f9b780ae41765c76484e1e831d8699a3b6319a3b49355",
+      "bytes": 382095
+    },
+    "/private/tmp/rb-write-latency-on-20261001/012-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/013-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "c902615721c28e764a2d54f2a2ced64fb2c70fe4e9c914a45ced82874f41e0c9",
+      "bytes": 669
+    },
+    "/private/tmp/rb-write-latency-on-20261001/013-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "7d8d36c23914ec5b7514299782dfa947f0ce667390a499dc0cebd937b2d99a5a",
+      "bytes": 383151
+    },
+    "/private/tmp/rb-write-latency-on-20261001/013-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/014-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "a1d82248fd1be5063d398c24c7cf9ec668c97fccde42b74b81c2d65646e291d6",
+      "bytes": 742
+    },
+    "/private/tmp/rb-write-latency-on-20261001/014-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "d43eb84afeb8570eaccd31387b8cf515dade9d468d03b2216e25cad838c9a02b",
+      "bytes": 481687
+    },
+    "/private/tmp/rb-write-latency-on-20261001/014-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/015-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "54b8be4dceda82a84ac3216f2a2e6279eede9597a03737b9b29f50a89b2f70a9",
+      "bytes": 726
+    },
+    "/private/tmp/rb-write-latency-on-20261001/015-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "46f430ebdf60c45b718986ae0e9872885e9308aaa37898c10378e927db1cd069",
+      "bytes": 482997
+    },
+    "/private/tmp/rb-write-latency-on-20261001/015-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/016-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "90ae253c122061ffaaab7a1bcf54e392284264ed352376bafd251cece4c4f7c1",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-on-20261001/016-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "bddbd6c52a72f61e84c306c97f1e8fb4eab1796379ca2fd58e719a47c8f1c4c3",
+      "bytes": 483202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/016-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/017-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "36d9cdff9fafb4d14f5a9555d0c983cdbd9dca130238be4e25a064bac0a87a32",
+      "bytes": 729
+    },
+    "/private/tmp/rb-write-latency-on-20261001/017-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "3b27680e039d470a61f2276a18f138ed4a381f95e484c18fa9f50b668ea874f5",
+      "bytes": 481975
+    },
+    "/private/tmp/rb-write-latency-on-20261001/017-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/018-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "afeff8c39b7d0211e4753a277f4cc99814354820954aa52728878b68ecc398e6",
+      "bytes": 658
+    },
+    "/private/tmp/rb-write-latency-on-20261001/018-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "354e47fd130be7830ee209e34df1f6e8880ad1fe859fc139087bef52490c3773",
+      "bytes": 383077
+    },
+    "/private/tmp/rb-write-latency-on-20261001/018-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/019-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "ca4b747092d2fca352bf052546d3892c0aa50a1e2ecd640a1a7c869837e8a052",
+      "bytes": 666
+    },
+    "/private/tmp/rb-write-latency-on-20261001/019-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "dbbcf3a95e8a9679f2fde9f1735e22c753c1ef20ac070edf48d650d61924ecf1",
+      "bytes": 382022
+    },
+    "/private/tmp/rb-write-latency-on-20261001/019-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/020-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "e63f7dc86bb732cca38e2b6ded86d1eb160218dbe553846699298249ecc2004d",
+      "bytes": 658
+    },
+    "/private/tmp/rb-write-latency-on-20261001/020-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "948aee5bd3fe1301d8ec964011180d2fd131d368224fadd85ffa32e45753a3cc",
+      "bytes": 382137
+    },
+    "/private/tmp/rb-write-latency-on-20261001/020-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/021-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "9c231af747836469ece6a11ad0f8da8fc84c559580d1be29726983174f11a3d0",
+      "bytes": 668
+    },
+    "/private/tmp/rb-write-latency-on-20261001/021-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "a3c242babf17786e77c6a3f4a7597c9e974ba35d7545aee6133d1f39eca142cf",
+      "bytes": 383131
+    },
+    "/private/tmp/rb-write-latency-on-20261001/021-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/022-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "68e30154bbaf2b98bfcbf709f3931a26c91e465707146d6dc4de16a33ba705ce",
+      "bytes": 730
+    },
+    "/private/tmp/rb-write-latency-on-20261001/022-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "c5b86a3c04d85dbab90e3a131255d7982fc7f6989758110b4075d469a7b63930",
+      "bytes": 482136
+    },
+    "/private/tmp/rb-write-latency-on-20261001/022-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/023-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "3171bef9003ac5349ffd2d53582d525f5982a4b9f90ec9b01d1a9bb448719198",
+      "bytes": 731
+    },
+    "/private/tmp/rb-write-latency-on-20261001/023-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "e031d9b03f3c442f33c2d8b15bbadfcec49638425e573206421671291f306f4c",
+      "bytes": 482996
+    },
+    "/private/tmp/rb-write-latency-on-20261001/023-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/024-after-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "229f89819d357fb002cb59b4d4f9f4ec25d1dbfd2f18c0c92a3a97d79c46214c",
+      "bytes": 732
+    },
+    "/private/tmp/rb-write-latency-on-20261001/024-after-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "b994cfd9b57de39cb842a4cd53528f4a6655f9d9093cc1117e822a2a2170ada3",
+      "bytes": 483167
+    },
+    "/private/tmp/rb-write-latency-on-20261001/024-after-hybrid-shared-t1-p256/command.json": {
+      "sha256": "1a73347eda14b96afb1c12e1a316495a8a3dcb952e8699e0ec43ef36de08ba62",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/025-before-hybrid-shared-t1-p256/stdout.jsonl": {
+      "sha256": "207f81f16b6e06b886f986bf837bff15c121b352fcc90ecc2dea6474156abe18",
+      "bytes": 727
+    },
+    "/private/tmp/rb-write-latency-on-20261001/025-before-hybrid-shared-t1-p256/stderr.log": {
+      "sha256": "6015fa28c7894d15a487306f15de0d2c27d2c9403105e03dadc1eebe84f61b57",
+      "bytes": 482031
+    },
+    "/private/tmp/rb-write-latency-on-20261001/025-before-hybrid-shared-t1-p256/command.json": {
+      "sha256": "23f38385a397563aeda083ee0166eee4730d518c4997e0e3731c6d674d620a46",
+      "bytes": 202
+    },
+    "/private/tmp/rb-write-latency-on-20261001/026-after-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "b4e30f1d57e4f4649ce5e3d0808a168238d57021640f4b7c6792c7369a9215cf",
+      "bytes": 672
+    },
+    "/private/tmp/rb-write-latency-on-20261001/026-after-v1-shared-t1-p256/stderr.log": {
+      "sha256": "e0b9976ffcbcc78897aed3d29188e00375b396e0ab1e77c4bcc1ea850f741a58",
+      "bytes": 383025
+    },
+    "/private/tmp/rb-write-latency-on-20261001/026-after-v1-shared-t1-p256/command.json": {
+      "sha256": "d6716b259b3804eac97c056332b9d4343c0659806744c3b1ede891b4545f03b5",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-on-20261001/027-before-v1-shared-t1-p256/stdout.jsonl": {
+      "sha256": "a4c3edbc0b5f2d643300924c6183f57cde64f40d715e22fa6db723af7f2e1398",
+      "bytes": 662
+    },
+    "/private/tmp/rb-write-latency-on-20261001/027-before-v1-shared-t1-p256/stderr.log": {
+      "sha256": "4c0f7437b115ea3327c4d12cac21c337ff45011114088ded3c9194efac4c24f9",
+      "bytes": 382131
+    },
+    "/private/tmp/rb-write-latency-on-20261001/027-before-v1-shared-t1-p256/command.json": {
+      "sha256": "2898cb4cde37e6f8eff516efe886bac50484d0b141c2f3e5a10afe25b960f115",
+      "bytes": 198
+    },
+    "/private/tmp/rb-write-latency-independent-audit.py": {
+      "sha256": "c3e70b5e36e4743c598a339841d8053315f3e6ed188db4a26d656f85f71c82a5",
+      "bytes": 16812
+    }
+  },
+  "limits": [
+    "Raw fixture, session and checkpoint parsers are reused as validators; schedule, all pair arithmetic and every summary metric are recomputed independently without calling run.aggregate or compare.pair_summary.",
+    "os.wait4 CPU/RSS measurements cannot be independently replayed after process exit; their finite values, ratio arithmetic and summary aggregation are checked.",
+    "Source roots are caller-declared build provenance, checked against frozen hashes and current files; hashes alone do not prove compilation from arbitrary sources.",
+    "off/on are separately collected groups, not a logging-overhead experiment; on stages cannot diagnose specific off samples. Negative pairs are retained; thresholds are descriptive."
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "reviewed_head": "639739e",
+  "production_change": false,
+  "observed_boundaries": {
+    "slot_wait_us": "snapshot capacity admission",
+    "writer_wait_us": "per-manager completed checkpoint writer",
+    "write_lock_wait_us": "gate admission plus resource-set or fallback global lock acquisition",
+    "lock_resolve_us": "identity resolution, blocking submit/queue/work/resume, then registry",
+    "atomic_prepare_us": "temporary create_new plus permissions",
+    "atomic_write_flush_us": "write_all plus flush await intervals",
+    "atomic_sync_us": "sync_data await including scheduling; not isolated syscall or device time",
+    "atomic_rename_us": "file drop plus rename await"
+  },
+  "local_tokio": {
+    "version": "1.52.3",
+    "file_source_sha256": "8d0ed954f888f5e696154f0603213541a17020228b7da4bf7cde137b29f9fa65",
+    "sync_data": "File::sync_data awaits complete_inflight then asyncify(move || std.sync_data())",
+    "write_flush": "poll_write can return after copying and submitting blocking write; flush joins unfinished write",
+    "internal_trace": "blocking task span requires tokio_unstable and tracing not enabled in current build; enabling changes measurement workload"
+  },
+  "decision": "Reuse existing real-path timing and analyze every scheduled on pair. Do not replace file I/O with std calls or infer blocking queue/syscall/resume separately. Per-file atomic events are optional future work only if identifying manifest versus sidecar is necessary."
+}
