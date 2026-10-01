@@ -23,9 +23,13 @@ CHECKPOINT_FIELDS = {
                 'atomic_write_us', 'atomic_prepare_us', 'atomic_write_flush_us', 'atomic_sync_us',
                 'atomic_rename_us', 'state_write_attempts', 'state_writes', 'elapsed_us'),
 }
+CHECKPOINT_SCOPE_FIELDS = ('events', 'requests', 'groups', 'write_lock_wait_us', 'lock_resolve_us')
+CHECKPOINT_SCOPE_METRICS = tuple(f'checkpoint_batch_{scope}_{field}'
+                                 for scope in ('global', 'resource')
+                                 for field in CHECKPOINT_SCOPE_FIELDS)
 CHECKPOINT_METRICS = tuple(f'checkpoint_{event}_{field}'
                            for event, fields in CHECKPOINT_FIELDS.items()
-                           for field in ('events', *fields))
+                           for field in ('events', *fields)) + CHECKPOINT_SCOPE_METRICS
 TIMING_FILTER = 'info,rbittorrent::checkpoint_timing=debug'
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
@@ -90,8 +94,7 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
             if scope not in ('global', 'resource'):
                 raise ValueError('unsupported checkpoint write lock scope')
             lock_scopes.add(scope)
-            if len(lock_scopes) != 1:
-                raise ValueError('mixed checkpoint write lock scopes in one fixture')
+            totals[f'checkpoint_batch_{scope}_events'] += 1
         if field('backend') != ('v2' if kind == 'v2' else 'v1'):
             raise ValueError('checkpoint backend differs from fixture kind')
         if field('completed') != 'true' or field('success') != 'true':
@@ -106,6 +109,8 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
                 # Historical logs did not measure path resolution. Missing is
                 # not zero; never include it in a before/after wait total.
                 totals['checkpoint_batch_lock_resolve_us'] = None
+                for old_scope in ('global', 'resource'):
+                    totals[f'checkpoint_batch_{old_scope}_lock_resolve_us'] = None
                 continue
             source_name = ('global_lock_wait_us'
                            if event == 'batch' and schema == '1' and name == 'write_lock_wait_us'
@@ -114,6 +119,8 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
             if not re.fullmatch(r'[0-9]+', value):
                 raise ValueError(f'invalid checkpoint timing/count: {name}')
             totals[f'checkpoint_{event}_{name}'] += int(value)
+            if event == 'batch' and name in CHECKPOINT_SCOPE_FIELDS:
+                totals[f'checkpoint_batch_{scope}_{name}'] += int(value)
     if any(totals[f'checkpoint_{event}_events'] == 0 for event in CHECKPOINT_FIELDS):
         raise ValueError('missing production checkpoint timing events; rebuild instrumented binary')
     if observed['caller'] != set(task_ids) or observed['storage'] != set(task_ids):
@@ -128,7 +135,8 @@ def checkpoint_metrics(log, kind, task_ids, enabled=True):
             == totals['checkpoint_storage_state_writes'] == expected_writes):
         raise ValueError('checkpoint state write counts do not balance')
     totals['checkpoint_event_schema'] = next(iter(schemas))
-    totals['checkpoint_lock_scope'] = next(iter(lock_scopes))
+    totals['checkpoint_lock_scope'] = ('mixed' if len(lock_scopes) > 1
+                                       else next(iter(lock_scopes)))
     return totals
 
 
@@ -242,7 +250,10 @@ def aggregate(records):
                 'checkpoint_event_schema': schema, 'checkpoint_lock_scope': lock_scope,
                 'tasks': tasks, 'piece_kib': piece_kib, 'samples': len(rows)}
         for field in fields:
-            values = [row[field] for row in rows]
+            # Older stored results predate the per-scope breakdown. Preserve
+            # unavailable values, rather than reconstructing unmeasured totals.
+            values = [row.get(field) if field in CHECKPOINT_SCOPE_METRICS else row[field]
+                      for row in rows]
             if all(value is None for value in values):
                 item[field] = None
             elif any(value is None for value in values):

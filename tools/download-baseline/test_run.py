@@ -158,8 +158,7 @@ class Measurements(unittest.TestCase):
                    current.replace('lock_scope="resource"', 'lock_scope="unknown"'),
                    current.replace('lock_resolve_us=2', ''),
                    current.replace('write_lock_wait_us=2', 'global_lock_wait_us=2'),
-                   current + '\n' + self.checkpoint_log(backend='v2'),
-                   current + '\n' + self.checkpoint_log(backend='v2', schema=2, scope='global')]
+                   current + '\n' + self.checkpoint_log(backend='v2')]
         for log in invalid:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 runner.checkpoint_metrics(log, 'v2', {'a'})
@@ -184,12 +183,100 @@ class Measurements(unittest.TestCase):
                 self.assertEqual({row['checkpoint_lock_scope'] for row in groups}, {'resource', 'global'})
                 self.assertTrue(all(row['samples'] == 1 for row in groups))
                 invalid = [(resource.replace('lock_scope="resource"', 'lock_scope="unknown"'), 'scope'),
-                           (resource + '\n' + global_log, 'mixed checkpoint write lock scopes'),
                            (resource.replace('backend="v1"', 'backend="v2"'), 'backend'),
                            (resource.replace('state_writes=2', 'state_writes=1'), 'counts do not balance')]
                 for log, message in invalid:
                     with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                         runner.checkpoint_metrics(log, kind, {'a'})
+
+    def test_mixed_scopes_keep_independent_totals_and_aggregate_numerically(self):
+        for kind in ('v1', 'hybrid', 'v2'):
+            backend = 'v2' if kind == 'v2' else 'v1'
+            global_log = self.checkpoint_log(schema=2, scope='global', backend=backend)
+            resource_log = self.checkpoint_log(schema=2, scope='resource', backend=backend)
+            resource_log = resource_log.replace('write_lock_wait_us=2', 'write_lock_wait_us=7')
+            resource_log = resource_log.replace('lock_resolve_us=2', 'lock_resolve_us=11')
+            with self.subTest(kind=kind):
+                metrics = runner.checkpoint_metrics(global_log + '\n' + resource_log, kind, {'a'})
+                self.assertEqual(metrics['checkpoint_lock_scope'], 'mixed')
+                self.assertEqual(metrics['checkpoint_event_schema'], 2)
+                self.assertEqual(metrics['checkpoint_batch_write_lock_wait_us'], 9)
+                self.assertEqual(metrics['checkpoint_batch_lock_resolve_us'], 13)
+                for scope, wait, resolve in (('global', 2, 2), ('resource', 7, 11)):
+                    for name in ('events', 'requests', 'groups'):
+                        self.assertEqual(metrics[f'checkpoint_batch_{scope}_{name}'], 1)
+                    self.assertEqual(metrics[f'checkpoint_batch_{scope}_write_lock_wait_us'], wait)
+                    self.assertEqual(metrics[f'checkpoint_batch_{scope}_lock_resolve_us'], resolve)
+                for name in runner.CHECKPOINT_SCOPE_FIELDS:
+                    self.assertEqual(sum(metrics[f'checkpoint_batch_{scope}_{name}']
+                                         for scope in ('global', 'resource')),
+                                     metrics[f'checkpoint_batch_{name}'])
+                fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
+                          'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
+                          'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
+                common = {'kind': kind, 'storage_layout': 'shared', 'checkpoint_timing': 'on',
+                          'tasks': 1, 'piece_kib': 256, 'warmup': False, **dict.fromkeys(fields, 1)}
+                single = runner.checkpoint_metrics(global_log, kind, {'a'})
+                groups = runner.aggregate([{**common, **metrics}, {**common, **metrics},
+                                           {**common, **single}])
+                self.assertEqual({row['checkpoint_lock_scope'] for row in groups}, {'mixed', 'global'})
+                mixed = next(row for row in groups if row['checkpoint_lock_scope'] == 'mixed')
+                self.assertEqual(mixed['samples'], 2)
+                self.assertEqual(mixed['checkpoint_batch_resource_write_lock_wait_us'],
+                                 {'median': 7, 'min': 7, 'max': 7})
+                self.assertTrue(all(type(metrics[field]) is int for field in runner.CHECKPOINT_METRICS))
+
+    def test_scope_breakdown_counts_real_batches_without_multiplying_by_requests(self):
+        first = self.checkpoint_log(schema=2, scope='global').splitlines()
+        # Two callers share one physical group; the resource batch has one caller.
+        first[1] = first[1].replace('requests=1', 'requests=2')
+        first[2] = first[2].replace('requests=1', 'requests=2')
+        log = '\n'.join([*first, first[0], self.checkpoint_log(schema=2, scope='resource')])
+        metrics = runner.checkpoint_metrics(log, 'hybrid', {'a'})
+        self.assertEqual(metrics['checkpoint_caller_events'], 3)
+        self.assertEqual(metrics['checkpoint_storage_events'], 2)
+        self.assertEqual(metrics['checkpoint_batch_global_events'], 1)
+        self.assertEqual(metrics['checkpoint_batch_global_requests'], 2)
+        self.assertEqual(metrics['checkpoint_batch_global_groups'], 1)
+        self.assertEqual(metrics['checkpoint_batch_global_write_lock_wait_us'], 2)
+        self.assertEqual(metrics['checkpoint_batch_resource_requests'], 1)
+        self.assertEqual(metrics['checkpoint_storage_state_writes'], 4)
+
+    def test_mixed_scopes_still_reject_missing_counts_unknown_scope_and_schema(self):
+        global_log = self.checkpoint_log(schema=2, scope='global')
+        resource_log = self.checkpoint_log(schema=2, scope='resource')
+        valid = global_log + '\n' + resource_log
+        missing_batch = '\n'.join(line for index, line in enumerate(valid.splitlines()) if index != 1)
+        invalid = [missing_batch,
+                   valid.replace('groups=1', 'groups=2', 1),
+                   valid.replace('requests=1', 'requests=2', 1),
+                   valid.replace('state_writes=2', 'state_writes=1', 1),
+                   valid.replace('lock_scope="resource"', 'lock_scope="mixed"'),
+                   valid.replace('lock_scope="resource"', 'lock_scope="unknown"'),
+                   valid.replace('lock_resolve_us=2', 'lock_resolve_us=true', 1),
+                   valid + '\n' + self.checkpoint_log()]
+        for log in invalid:
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                runner.checkpoint_metrics(log, 'v1', {'a'})
+
+    def test_scope_breakdown_preserves_legacy_unknown_and_historical_rows(self):
+        legacy = runner.checkpoint_metrics(self.checkpoint_log(), 'v1', {'a'})
+        self.assertEqual(legacy['checkpoint_batch_global_events'], 1)
+        self.assertEqual(legacy['checkpoint_batch_resource_events'], 0)
+        for scope in ('global', 'resource'):
+            self.assertIsNone(legacy[f'checkpoint_batch_{scope}_lock_resolve_us'])
+        fields = ('verified_mib_per_second', 'download_seconds', 'shutdown_ms',
+                  'process_seconds', 'cpu_user_seconds', 'cpu_system_seconds',
+                  'cpu_average_cores', 'peak_rss_bytes', *runner.METRICS)
+        historical = {key: value for key, value in legacy.items()
+                      if key not in runner.CHECKPOINT_SCOPE_METRICS}
+        common = {'kind': 'v1', 'storage_layout': 'shared', 'checkpoint_timing': 'on',
+                  'tasks': 1, 'piece_kib': 256, 'warmup': False, **dict.fromkeys(fields, 1)}
+        summary = runner.aggregate([{**common, **historical}])[0]
+        self.assertTrue(all(summary[field] is None for field in runner.CHECKPOINT_SCOPE_METRICS))
+        # Different instrumentation availability must not silently drop samples.
+        with self.assertRaisesRegex(ValueError, 'missing timing values'):
+            runner.aggregate([{**common, **legacy}, {**common, **historical}])
 
     def test_checkpoint_validation_rejects_missing_failed_or_malformed_events(self):
         valid = self.checkpoint_log()
