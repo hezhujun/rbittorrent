@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-02 恢复扫描计时与基准完成：默认关闭DEBUG target rbittorrent::recovery_timing，十阶段互斥纳秒守恒，计数明确区分完整读取与logical checkpoint ACK，恢复算法/并发/取消边界不变。312次固定release对照（56预热/256正式）及6次真实Stop/SIGTERM全部内容/状态验收通过，独立审计逐项重算；完整恢复hash占比中位58.1%–69.0%。性能未宣称无回退：主hybrid单文件损坏+6.50%，固定复验v1同场景+11.32%/CPU+0.18%，归因未闭环，全部慢尾保留。Rust1913 passed/10 ignored、example5、Python28、双配置严格Clippy通过；fmt仅既有两处。共享target旧binary复用由烟雾拒收并清理重建；测量后仅fixture类型别名修正，原源码/二进制与最终36烟雾分别绑定。详细口径及原始证据见docs/recovery-scan-baseline-2026-10-02.md，未部署、未推送。
+
 2026-10-02 启动恢复与HTTP解耦完成：先登记清单，再由服务持有的串行恢复worker准备任务；认证读取与Stop/StopAll可用，冲突写入409。排队/准备/pending交接均受代际和持久暂停保护，SIGTERM先取消队列再完整收尾。纯v2库存只读历史claim，运行前仍完整重验；片读取边界可取消，已开始checkpoint不丢ACK。HTTP/Web seed纯网络可取消并有30秒片请求预算。旧二进制同用例HTTP阻塞红、新实现进程绿；最终Rust1909 passed/10 ignored、双配置严格Clippy、Web302及生产回归/契约通过，fmt仅既有两处。未部署、未推送；边界与原始失败记录见docs/startup-recovery-2026-10-02.md。
 
 2026-10-01 用户授权部署完成：源码45c4d85已部署Debian API/Web及Oracle API；分别保留1个手动暂停v1、8个任务（5v1+3pending），Oracle原15976条ready原始元数据哈希全部保持。API/Web健康、匿名401、进程指纹及零自动重启通过，Oracle正式登录清单通过；Debian旧环境密码不可用，使用磁盘/启动清单验收且认证文件保持，不称已登录UI验证。Linux库1674/4忽略、service116/1忽略、流水线1通过；恢复首轮5/1超时保留，原样单项及三轮6/0复验通过但根因未定。Web277及生产回归、双平台各39隔离检查通过。Oracle冷恢复HTTP曾超时，等待完成后验收成功；不称公网提速。完整备份/原始证据见docs/pipeline-deployment-2026-10-01.md。此部署记录覆盖下方历史“未部署”；未推送。

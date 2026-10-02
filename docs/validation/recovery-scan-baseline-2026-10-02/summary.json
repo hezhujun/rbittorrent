@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "scope": "recovery measurement only; no production algorithm/concurrency changes",
+  "base_commit": "e53bcd4f6b5377d2645c6be58db01f20f6f3206d",
+  "rust": {
+    "passed": 1913,
+    "failed": 0,
+    "ignored": 10,
+    "groups": 34
+  },
+  "example_tests": 5,
+  "python_tests": 28,
+  "clippy": [
+    "default",
+    "checkpoint-blocking-diagnostics"
+  ],
+  "warmup_runs": 56,
+  "formal_runs": 256,
+  "independently_audited_events": 78,
+  "main_smoke_runs": 72,
+  "post_lint_smoke_runs": 36,
+  "cancellation_runs": 6,
+  "preserved_invalid_smoke_runs": 72,
+  "source_files_final": 190,
+  "post_measurement_style_patch": "style-only-post-measurement.patch",
+  "audit_passed": true,
+  "performance_regressions_resolved": false,
+  "remaining_issue": "v1/single/corrupt fixed follow-up off elapsed median +11.32%, CPU +0.18%; causal attribution remains unresolved",
+  "worst_elapsed_pair_percent": {
+    "matrix-baseline": 45.23380093544211,
+    "matrix-timing": 45.16178584097113,
+    "followup-baseline": 71.80264080217913,
+    "followup-timing": 46.77874356356722
+  },
+  "deployed": false,
+  "pushed": false,
+  "artifact_exclusions": [
+    "generated payload and service runtime data",
+    "binaries",
+    "dependencies",
+    "git objects"
+  ],
+  "benchmark_runs": 312,
+  "archive_file_count": 7675,
+  "archive_sha256": "e7f2d0d4b15953fd47d88fbfd8919551258f6b277b6d8cfb372e61d568e18425",
+  "raw_file_sha256_sha256": "b52d66c95ce4cff9cb95f6b037b1ed05a9e3409d00ffd1613ce6a56d89c517e0"
+}

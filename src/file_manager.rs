@@ -1,3 +1,5 @@
+mod recovery_timing;
+use recovery_timing::{Phase as RecoveryPhase, RecoveryTiming};
 mod cache_store;
 mod checkpoint_codec;
 #[cfg(feature = "checkpoint-blocking-diagnostics")]
@@ -620,10 +622,26 @@ impl V2FileManager {
         &mut self,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut timing = RecoveryTiming::new("v2", "resume_v2", &self.file.id);
+        let result = self
+            .resume_from_disk_with_shutdown_timed(shutdown, &mut timing)
+            .await;
+        timing.finish(&result);
+        result
+    }
+
+    async fn resume_from_disk_with_shutdown_timed(
+        &mut self,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+        timing: &mut RecoveryTiming,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         check_preparation_shutdown(shutdown)?;
+        timing.phase(RecoveryPhase::Path);
         let normalized_payload_paths =
             RuntimeDataManager::normalized_v2_payload_paths(&self.file).await?;
+        timing.phase(RecoveryPhase::LockWait);
         let mut payload_reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        timing.phase(RecoveryPhase::State);
         RuntimeDataManager::ensure_payload_reservations_available(
             &self.file.id,
             &normalized_payload_paths,
@@ -638,6 +656,7 @@ impl V2FileManager {
 
         let error = {
             let result: Result<(), Box<dyn std::error::Error>> = async {
+                timing.phase(RecoveryPhase::Path);
                 let unmanaged_payload_exists = if self.restored_from_state {
                     RuntimeDataManager::prepare_restored_v2_payload_paths(&self.file).await?;
                     false
@@ -652,11 +671,13 @@ impl V2FileManager {
                     &self.file.metainfo,
                     &self.file.download_directory,
                     shutdown,
+                    timing,
                 )
                 .await?;
                 if unmanaged_payload_exists && verified.iter().any(|verified| !verified) {
                     return Err("refusing to overwrite an unmanaged v2 payload".into());
                 }
+                timing.phase(RecoveryPhase::State);
                 let verified_bytes = verified
                     .iter()
                     .enumerate()
@@ -685,13 +706,18 @@ impl V2FileManager {
                     FileDownloadStatus::Init
                 };
                 if self.file.verified_pieces.iter().all(|verified| *verified) {
+                    timing.phase(RecoveryPhase::Path);
                     FileManager::materialize_v2_empty_files(
                         &self.file.metainfo,
                         &self.file.download_directory,
                     )
                     .await?;
                 }
+                timing.phase(RecoveryPhase::Checkpoint);
+                timing.checkpoint_attempts += u64::from(self.state_path.is_some());
                 self.persist_state_exact().await?;
+                timing.checkpoint_writes += u64::from(self.state_path.is_some());
+                timing.phase(RecoveryPhase::State);
                 Ok(())
             }
             .await;
@@ -705,6 +731,7 @@ impl V2FileManager {
                 ),
             }
         };
+        timing.phase(RecoveryPhase::State);
         RuntimeDataManager::rollback_new_payload_reservations(&self.file.id, &newly_reserved).await;
         Err(std::io::Error::new(error.0, error.1).into())
     }
@@ -1168,10 +1195,25 @@ impl RuntimeDataManager {
 
     pub(crate) async fn add_file_with_shutdown(
         &mut self,
-        mut file: FileItem,
+        file: FileItem,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut timing = RecoveryTiming::new("v1", "add_file", &file.id);
+        let result = self
+            .add_file_with_shutdown_timed(file, shutdown, &mut timing)
+            .await;
+        timing.finish(&result);
+        result
+    }
+
+    async fn add_file_with_shutdown_timed(
+        &mut self,
+        mut file: FileItem,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+        timing: &mut RecoveryTiming,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         check_preparation_shutdown(shutdown)?;
+        timing.phase(RecoveryPhase::Path);
         let dir_path = file.dir_path.as_deref().ok_or("dir path is none")?;
         let dir = Path::new(dir_path);
 
@@ -1182,7 +1224,9 @@ impl RuntimeDataManager {
             return Err("dir path is not a directory".into());
         }
 
+        timing.phase(RecoveryPhase::LockWait);
         let mut payload_reservations = PAYLOAD_PATH_RESERVATIONS.lock().await;
+        timing.phase(RecoveryPhase::Path);
         let normalized_payload_paths = Self::normalized_payload_paths(&file).await?;
         Self::ensure_payload_reservations_available(
             &file.id,
@@ -1193,7 +1237,9 @@ impl RuntimeDataManager {
         let download_info_filename = format!("{}.rbittorrent", file.metainfo.info.name);
         let download_info_path = dir.join(&download_info_filename);
         {
+            timing.phase(RecoveryPhase::LockWait);
             let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
+            timing.phase(RecoveryPhase::Path);
             prepare_sensitive_file_for_read(
                 &download_info_path,
                 &download_info_path.with_extension("rbittorrent.tmp"),
@@ -1201,15 +1247,18 @@ impl RuntimeDataManager {
             .await?;
         }
 
+        timing.phase(RecoveryPhase::State);
         if let Some(restored) = self.files.get(&file.id) {
             PayloadPolicy::validate_restored_file(&file, restored)?;
             let mut updated = restored.clone();
             let selection_changed =
                 PayloadPolicy::merge_piece_selection(&mut updated, &file.selected_pieces)?;
+            timing.phase(RecoveryPhase::Path);
             Self::validate_restored_payload_paths(&updated).await?;
             let disk_state_changed =
-                Self::revalidate_restored_pieces(&mut updated, shutdown).await?;
+                Self::revalidate_restored_pieces(&mut updated, shutdown, timing).await?;
             if updated.verified_pieces.iter().all(|verified| *verified) {
+                timing.phase(RecoveryPhase::Path);
                 FileManager::materialize_empty_files(&updated).await?;
                 FileManager::materialize_symlinks(&updated).await?;
             }
@@ -1221,13 +1270,18 @@ impl RuntimeDataManager {
             );
             drop(payload_reservations);
             if changed {
+                timing.phase(RecoveryPhase::Checkpoint);
+                timing.checkpoint_attempts += 1;
                 self.save_file_state_exact(&updated).await?;
+                timing.checkpoint_writes += 1;
+                timing.phase(RecoveryPhase::State);
                 self.files.insert(updated.id.clone(), updated);
             }
             return Ok(());
         }
 
         let mut restored_from_sidecar = false;
+        timing.phase(RecoveryPhase::State);
         if download_info_path.exists() {
             let buffer = tokio::fs::read(&download_info_path).await?;
             let file_item = self
@@ -1244,9 +1298,11 @@ impl RuntimeDataManager {
                     }
                     PayloadPolicy::validate_restored_file(&file, &file_item)?;
                     PayloadPolicy::merge_piece_selection(&mut file_item, &file.selected_pieces)?;
+                    timing.phase(RecoveryPhase::Path);
                     Self::validate_restored_payload_paths(&file_item).await?;
-                    Self::revalidate_restored_pieces(&mut file_item, shutdown).await?;
+                    Self::revalidate_restored_pieces(&mut file_item, shutdown, timing).await?;
                     if file_item.verified_pieces.iter().all(|verified| *verified) {
+                        timing.phase(RecoveryPhase::Path);
                         FileManager::materialize_empty_files(&file_item).await?;
                         FileManager::materialize_symlinks(&file_item).await?;
                     }
@@ -1264,9 +1320,11 @@ impl RuntimeDataManager {
         }
 
         if !restored_from_sidecar {
+            timing.phase(RecoveryPhase::Path);
             Self::ensure_fresh_payload_paths_available(&file).await?;
         }
         if file.verified_pieces.iter().all(|verified| *verified) {
+            timing.phase(RecoveryPhase::Path);
             FileManager::materialize_empty_files(&file).await?;
             FileManager::materialize_symlinks(&file).await?;
         }
@@ -1280,7 +1338,11 @@ impl RuntimeDataManager {
         // Keep the reservation if persistence fails. The manifest rename may already have
         // succeeded before a sidecar write fails, so releasing it could let another task
         // overwrite payload that this identity may already own.
+        timing.phase(RecoveryPhase::Checkpoint);
+        timing.checkpoint_attempts += 1;
         self.save_file_state_exact(&file).await?;
+        timing.checkpoint_writes += 1;
+        timing.phase(RecoveryPhase::State);
         self.files.insert(file.id.clone(), file);
         Ok(())
     }
@@ -1678,6 +1740,7 @@ impl RuntimeDataManager {
     async fn revalidate_restored_pieces(
         file: &mut FileItem,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+        timing: &mut RecoveryTiming,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut changed = false;
         for piece_index in 0..file.verified_pieces.len() {
@@ -1685,21 +1748,34 @@ impl RuntimeDataManager {
             if !file.verified_pieces[piece_index] {
                 continue;
             }
+            timing.pieces_considered += 1;
             let expected_hash = &file.metainfo.info.pieces[piece_index];
-            let verified = match FileManager::read_piece_from_file(file, piece_index as u64).await {
-                Ok(piece) => verify_piece_hash(&piece, expected_hash),
-                Err(error) => match error.downcast_ref::<std::io::Error>() {
-                    Some(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
-                        ) =>
-                    {
-                        false
+            let verified =
+                match FileManager::read_piece_from_file_timed(file, piece_index as u64, timing)
+                    .await
+                {
+                    Ok(piece) => {
+                        timing.pieces_read += 1;
+                        timing.phase(RecoveryPhase::Hash);
+                        let verified = verify_piece_hash(&piece, expected_hash);
+                        timing.phase(RecoveryPhase::State);
+                        verified
                     }
-                    _ => return Err(error),
-                },
-            };
+                    Err(error) => match error.downcast_ref::<std::io::Error>() {
+                        Some(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            false
+                        }
+                        _ => return Err(error),
+                    },
+                };
+            timing.phase(RecoveryPhase::State);
+            timing.pieces_verified += u64::from(verified);
+            timing.pieces_invalid += u64::from(!verified);
             #[cfg(test)]
             revalidation_tests::after_piece_read(
                 Path::new(file.dir_path.as_deref().unwrap()),
@@ -1777,6 +1853,15 @@ impl FileManager {
         file: &FileItem,
         piece_idx: u64,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Self::read_piece_from_file_timed(file, piece_idx, &mut RecoveryTiming::default()).await
+    }
+
+    async fn read_piece_from_file_timed(
+        file: &FileItem,
+        piece_idx: u64,
+        timing: &mut RecoveryTiming,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        timing.phase(RecoveryPhase::Path);
         if piece_idx >= file.metainfo.info.pieces.len() as u64 {
             return Err("piece index out of range".into());
         }
@@ -1795,13 +1880,24 @@ impl FileManager {
 
                 let file_offset = piece_idx * file.metainfo.info.piece_length as u64;
                 if let Some(file_path) = file.get_file_absolute_path(0) {
+                    timing.phase(RecoveryPhase::Open);
+                    timing.open_attempts += 1;
                     let mut file = tokio::fs::File::options()
                         .read(true)
                         .open(file_path)
                         .await?;
+                    timing.opens += 1;
+                    timing.phase(RecoveryPhase::Seek);
                     file.seek(SeekFrom::Start(file_offset)).await?;
+                    timing.phase(RecoveryPhase::Allocate);
                     let mut buf = vec![0; piece_size as usize];
-                    file.read_exact(&mut buf).await?;
+                    timing.phase(RecoveryPhase::Read);
+                    timing.read_attempts += 1;
+                    let read = file.read_exact(&mut buf).await;
+                    timing.read_errors += u64::from(read.is_err());
+                    read?;
+                    timing.bytes_read += buf.len() as u64;
+                    timing.phase(RecoveryPhase::State);
                     Ok(buf)
                 } else {
                     Err("file path is none".into())
@@ -1818,8 +1914,10 @@ impl FileManager {
                     .ok_or("piece index out of range")?;
                 let mut piece_offset = 0u64;
                 let piece_size = chunks.iter().map(PieceFileChunk::length).sum::<u64>();
+                timing.phase(RecoveryPhase::Allocate);
                 let mut piece = vec![0; usize::try_from(piece_size)?];
                 for chunk in chunks {
+                    timing.phase(RecoveryPhase::Path);
                     if chunk.file_index >= inner.files.len() {
                         return Err("file index out of range".into());
                     }
@@ -1827,22 +1925,36 @@ impl FileManager {
                     if file_info.attributes.padding {
                         piece_offset += chunk.length;
                     } else if let Some(file_path) = file.get_file_absolute_path(chunk.file_index) {
+                        timing.phase(RecoveryPhase::Open);
+                        timing.open_attempts += 1;
                         let mut file = tokio::fs::File::options()
                             .read(true)
                             .open(file_path)
                             .await?;
+                        timing.opens += 1;
+                        timing.phase(RecoveryPhase::Seek);
                         file.seek(SeekFrom::Start(chunk.file_offset)).await?;
-                        file.read_exact(
-                            &mut piece
-                                [piece_offset as usize..(piece_offset + chunk.length) as usize],
-                        )
-                        .await?;
+                        timing.phase(RecoveryPhase::Read);
+                        timing.read_attempts += 1;
+                        let read = file
+                            .read_exact(
+                                &mut piece
+                                    [piece_offset as usize..(piece_offset + chunk.length) as usize],
+                            )
+                            .await;
+                        timing.read_errors += u64::from(read.is_err());
+                        read?;
+                        timing.bytes_read += chunk.length;
+                        timing.phase(RecoveryPhase::State);
                         piece_offset += chunk.length;
                     } else {
                         return Err("file path is none".into());
                     }
                 }
-                Ok(piece[0..piece_offset as usize].to_vec())
+                timing.phase(RecoveryPhase::Allocate);
+                let result = piece[0..piece_offset as usize].to_vec();
+                timing.phase(RecoveryPhase::State);
+                Ok(result)
             }
         }
     }
@@ -2261,38 +2373,70 @@ impl FileManager {
         metainfo: &MetainfoV2,
         download_directory: &Path,
     ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
-        Self::verify_existing_v2_pieces_with_shutdown(metainfo, download_directory, None).await
+        Self::verify_existing_v2_pieces_with_shutdown(
+            metainfo,
+            download_directory,
+            None,
+            &mut RecoveryTiming::default(),
+        )
+        .await
     }
 
     async fn verify_existing_v2_pieces_with_shutdown(
         metainfo: &MetainfoV2,
         download_directory: &Path,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+        timing: &mut RecoveryTiming,
     ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        timing.phase(RecoveryPhase::Allocate);
         let mut verified = Vec::with_capacity(metainfo.piece_count());
         for piece_index in 0..metainfo.piece_count() {
             check_preparation_shutdown(shutdown)?;
+            timing.pieces_considered += 1;
+            timing.phase(RecoveryPhase::Path);
             let location = metainfo
                 .piece_location(piece_index)
                 .expect("piece indices below piece_count always have a location");
             let file_path = v2_file_path(download_directory, &location.path)?;
+            timing.phase(RecoveryPhase::Open);
+            timing.open_attempts += 1;
             let mut file = match tokio::fs::File::open(file_path).await {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    timing.pieces_invalid += 1;
                     verified.push(false);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
+            timing.opens += 1;
+            timing.phase(RecoveryPhase::Seek);
             file.seek(SeekFrom::Start(location.offset)).await?;
+            timing.phase(RecoveryPhase::Allocate);
             let mut piece = vec![0; usize::try_from(location.length)?];
+            timing.phase(RecoveryPhase::Read);
+            timing.read_attempts += 1;
             match file.read_exact(&mut piece).await {
-                Ok(_) => verified.push(metainfo.verify_piece(piece_index, &piece)?),
+                Ok(_) => {
+                    timing.bytes_read += piece.len() as u64;
+                    timing.pieces_read += 1;
+                    timing.phase(RecoveryPhase::Hash);
+                    let valid = metainfo.verify_piece(piece_index, &piece)?;
+                    timing.pieces_verified += u64::from(valid);
+                    timing.pieces_invalid += u64::from(!valid);
+                    verified.push(valid);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    timing.read_errors += 1;
+                    timing.pieces_invalid += 1;
                     verified.push(false);
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    timing.read_errors += 1;
+                    return Err(error.into());
+                }
             }
+            timing.phase(RecoveryPhase::State);
             #[cfg(test)]
             revalidation_tests::after_piece_read(download_directory, piece_index).await;
             check_preparation_shutdown(shutdown)?;

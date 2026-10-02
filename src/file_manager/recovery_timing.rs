@@ -1,0 +1,382 @@
+//! Aggregate recovery diagnostics. Await phases include runtime scheduling and
+//! blocking-pool delay; these are not syscall/CPU-only timings. Checkpoints count
+//! logical exact-save acknowledgements. bytes_read counts successful read_exact
+//! buffers only (partial bytes on failed reads are unknown).
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(super) enum Phase {
+    Path,
+    Open,
+    Seek,
+    Allocate,
+    Read,
+    Hash,
+    Checkpoint,
+    LockWait,
+    State,
+    Other,
+}
+struct Active {
+    start: Instant,
+    last: Instant,
+    phase: Phase,
+    ns: [u64; 10],
+    backend: &'static str,
+    operation: &'static str,
+    task_id: String,
+    outcome: &'static str,
+}
+#[derive(Default)]
+pub(super) struct RecoveryTiming {
+    active: Option<Box<Active>>,
+    pub pieces_considered: u64,
+    pub pieces_read: u64,
+    pub pieces_verified: u64,
+    pub pieces_invalid: u64,
+    pub bytes_read: u64,
+    pub open_attempts: u64,
+    pub opens: u64,
+    pub read_attempts: u64,
+    pub read_errors: u64,
+    pub checkpoint_attempts: u64,
+    pub checkpoint_writes: u64,
+}
+impl RecoveryTiming {
+    pub fn new(backend: &'static str, operation: &'static str, task_id: &str) -> Self {
+        if !tracing::enabled!(target: "rbittorrent::recovery_timing", tracing::Level::DEBUG) {
+            return Self::default();
+        }
+        let now = Instant::now();
+        Self {
+            active: Some(Box::new(Active {
+                start: now,
+                last: now,
+                phase: Phase::Other,
+                ns: [0; 10],
+                backend,
+                operation,
+                task_id: task_id.to_owned(),
+                outcome: "dropped",
+            })),
+            ..Self::default()
+        }
+    }
+    pub fn phase(&mut self, phase: Phase) {
+        if let Some(active) = &mut self.active {
+            let now = Instant::now();
+            active.ns[active.phase as usize] += nanos(now.duration_since(active.last));
+            active.last = now;
+            active.phase = phase;
+        }
+    }
+    pub fn finish(&mut self, result: &Result<(), Box<dyn std::error::Error>>) {
+        if let Some(active) = &mut self.active {
+            active.outcome = match result {
+                Ok(()) => "ok",
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted) =>
+                {
+                    "cancelled"
+                }
+                Err(_) => "error",
+            };
+        }
+    }
+}
+fn nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+impl Drop for RecoveryTiming {
+    fn drop(&mut self) {
+        self.phase(Phase::Other);
+        let Some(active) = &self.active else {
+            return;
+        };
+        // Use the same final timestamp as the phase accumulator: exact conservation.
+        let elapsed_ns = nanos(active.last.duration_since(active.start));
+        tracing::debug!(target: "rbittorrent::recovery_timing",
+            schema = 1, backend = active.backend, task_id = active.task_id,
+            operation = active.operation, outcome = active.outcome, elapsed_ns,
+            path_ns = active.ns[0], open_ns = active.ns[1], seek_ns = active.ns[2],
+            allocate_ns = active.ns[3], read_ns = active.ns[4], hash_ns = active.ns[5],
+            checkpoint_ns = active.ns[6], lock_wait_ns = active.ns[7], state_ns = active.ns[8], other_ns = active.ns[9],
+            pieces_considered = self.pieces_considered, pieces_read = self.pieces_read,
+            pieces_verified = self.pieces_verified, pieces_invalid = self.pieces_invalid,
+            bytes_read = self.bytes_read, open_attempts = self.open_attempts, opens = self.opens,
+            read_attempts = self.read_attempts, read_errors = self.read_errors,
+            checkpoint_attempts = self.checkpoint_attempts, checkpoint_writes = self.checkpoint_writes,
+            "recovery timing");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::file_manager::{
+        self as storage, FileManager, RuntimeDataManager, V2FileItem, V2FileManager,
+    };
+    use sha1::{Digest, Sha1};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock, Mutex},
+    };
+    use tracing::{
+        Event, Subscriber,
+        field::{Field, Visit},
+        instrument::WithSubscriber,
+    };
+    use tracing_subscriber::{layer::Context, prelude::*};
+    type Rows = Arc<Mutex<Vec<HashMap<String, String>>>>;
+    struct Collector(Rows);
+    struct Fields(HashMap<String, String>);
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+    }
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for Collector {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == "rbittorrent::recovery_timing" {
+                let mut fields = Fields(HashMap::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+    static SILENT: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    fn capture(enabled: bool) -> (tracing::Dispatch, Rows) {
+        LazyLock::force(&SILENT);
+        let rows = Rows::default();
+        let layer = Collector(rows.clone()).with_filter(if enabled {
+            tracing_subscriber::filter::LevelFilter::DEBUG
+        } else {
+            tracing_subscriber::filter::LevelFilter::INFO
+        });
+        (
+            tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+            rows,
+        )
+    }
+    fn number(row: &HashMap<String, String>, name: &str) -> u64 {
+        row[name].parse().unwrap()
+    }
+    fn conserved(row: &HashMap<String, String>) {
+        let sum: u64 = [
+            "path_ns",
+            "open_ns",
+            "seek_ns",
+            "allocate_ns",
+            "read_ns",
+            "hash_ns",
+            "checkpoint_ns",
+            "lock_wait_ns",
+            "state_ns",
+            "other_ns",
+        ]
+        .into_iter()
+        .map(|key| number(row, key))
+        .sum();
+        assert_eq!(sum, number(row, "elapsed_ns"));
+        assert_eq!(row["schema"], "1");
+        assert!(number(row, "opens") <= number(row, "open_attempts"));
+        assert!(number(row, "read_errors") <= number(row, "read_attempts"));
+        assert!(number(row, "checkpoint_writes") <= number(row, "checkpoint_attempts"));
+    }
+
+    #[tokio::test]
+    async fn recovery_timing_v1_counts_corrupt_truncated_missing_payload_without_changing_repair() {
+        for (payload, read, valid, bytes, opens, errors) in [
+            (Some(b"goodbad!".as_slice()), 2, 1, 8, 2, 0),
+            (Some(b"goodb".as_slice()), 1, 1, 4, 2, 1),
+            (None, 0, 0, 0, 0, 0),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut file = storage::tests::single_file_item(
+                root.path(),
+                "payload.bin",
+                4,
+                vec![Sha1::digest(b"good").into(); 2],
+                8,
+            );
+            file.finished_pieces = vec![true; 2];
+            file.verified_pieces = vec![true; 2];
+            file.refresh_selection_progress();
+            if let Some(payload) = payload {
+                tokio::fs::write(root.path().join("payload.bin"), payload)
+                    .await
+                    .unwrap();
+            }
+            let mut manager = RuntimeDataManager::new(
+                root.path()
+                    .join("state/files.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            manager.files.insert(file.id.clone(), file.clone());
+            let (dispatch, rows) = capture(true);
+            async {
+                manager.add_file(file.clone()).await.unwrap();
+            }
+            .with_subscriber(dispatch)
+            .await;
+            assert_eq!(
+                manager.files[&file.id].verified_pieces,
+                vec![valid == 1, false]
+            );
+            let rows = rows.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            conserved(row);
+            for (key, value) in [
+                ("pieces_considered", 2),
+                ("pieces_read", read),
+                ("pieces_verified", valid),
+                ("pieces_invalid", 2 - valid),
+                ("bytes_read", bytes),
+                ("open_attempts", 2),
+                ("opens", opens),
+                ("read_errors", errors),
+                ("checkpoint_attempts", 1),
+                ("checkpoint_writes", 1),
+            ] {
+                assert_eq!(number(row, key), value, "{key}");
+            }
+            assert_eq!(row["outcome"], "ok");
+            assert_eq!(row["backend"], "v1");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_timing_v2_real_scan_and_logical_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let metainfo = storage::tests::single_v2_metainfo(&["payload.bin"], b"good");
+        let mut manager =
+            V2FileManager::new(V2FileItem::new(metainfo, [0x86; 32], root.path().into()).unwrap());
+        manager
+            .enable_persistence(root.path().join("state"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.path().join("payload.bin"), b"good")
+            .await
+            .unwrap();
+        let (dispatch, rows) = capture(true);
+        async {
+            manager.resume_from_disk().await.unwrap();
+        }
+        .with_subscriber(dispatch)
+        .await;
+        assert_eq!(manager.verified_pieces, vec![true]);
+        let rows = rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        conserved(row);
+        assert_eq!(row["backend"], "v2");
+        assert_eq!(row["operation"], "resume_v2");
+        for key in [
+            "pieces_considered",
+            "pieces_read",
+            "pieces_verified",
+            "open_attempts",
+            "opens",
+            "read_attempts",
+            "checkpoint_attempts",
+            "checkpoint_writes",
+        ] {
+            assert_eq!(number(row, key), 1, "{key}");
+        }
+        assert_eq!(number(row, "bytes_read"), 4);
+        assert_eq!(number(row, "pieces_invalid"), 0);
+    }
+
+    #[tokio::test]
+    async fn recovery_timing_error_cancel_and_dropped_wait_do_not_write_state() {
+        let root = tempfile::tempdir().unwrap();
+        let file = storage::tests::single_file_item(
+            root.path(),
+            "payload.bin",
+            4,
+            vec![Sha1::digest(b"good").into()],
+            4,
+        );
+        let path = root.path().join("state/files.json");
+        let mut manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        let (dispatch, rows) = capture(true);
+        async {
+            let mut invalid = file.clone();
+            invalid.dir_path = None;
+            assert!(manager.add_file(invalid).await.is_err());
+            let (_sender, stop) = tokio::sync::watch::channel(true);
+            assert!(
+                manager
+                    .add_file_with_shutdown(file.clone(), Some(&stop))
+                    .await
+                    .is_err()
+            );
+            let reservations = storage::PAYLOAD_PATH_RESERVATIONS.lock().await;
+            let mut pending = Box::pin(manager.add_file(file.clone()));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            drop(pending);
+            drop(reservations);
+        }
+        .with_subscriber(dispatch)
+        .await;
+        assert!(!path.exists());
+        assert!(!root.path().join("payload.bin").exists());
+        assert!(manager.files.is_empty());
+        let rows = rows.lock().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, outcome) in rows.iter().zip(["error", "cancelled", "dropped"]) {
+            conserved(row);
+            assert_eq!(row["outcome"], outcome);
+            assert_eq!(number(row, "checkpoint_attempts"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_timing_disabled_and_ordinary_reads_emit_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let file = storage::tests::single_file_item(
+            root.path(),
+            "payload.bin",
+            4,
+            vec![Sha1::digest(b"good").into()],
+            4,
+        );
+        let mut manager = RuntimeDataManager::new(
+            root.path()
+                .join("state/files.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let (dispatch, rows) = capture(false);
+        async {
+            manager.add_file(file.clone()).await.unwrap();
+        }
+        .with_subscriber(dispatch)
+        .await;
+        assert!(rows.lock().unwrap().is_empty());
+        tokio::fs::write(root.path().join("payload.bin"), b"good")
+            .await
+            .unwrap();
+        let (dispatch, rows) = capture(true);
+        async {
+            assert_eq!(
+                FileManager::read_piece_from_file(&file, 0).await.unwrap(),
+                b"good"
+            );
+        }
+        .with_subscriber(dispatch)
+        .await;
+        assert!(rows.lock().unwrap().is_empty());
+    }
+}

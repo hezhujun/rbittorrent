@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Measure Stop/SIGTERM during real recovery in new, isolated fixture directories."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import queue
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import threading
+import urllib.error
+import urllib.request
+
+PHASES = tuple(name + '_ns' for name in (
+    'path', 'open', 'seek', 'allocate', 'read', 'hash', 'checkpoint',
+    'lock_wait', 'state', 'other'))
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def cancellation_event(log, identity, kind, pieces, payload_bytes):
+    lines = [line for line in log.splitlines()
+             if 'rbittorrent::recovery_timing:' in line and 'recovery timing' in line]
+    if len(lines) != 1:
+        raise ValueError('expected exactly one recovery event')
+    pairs = re.findall(r'(\w+)=([^\s]+)', lines[0].split('rbittorrent::recovery_timing:', 1)[1])
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate event field')
+    for name in ('task_id', 'backend', 'operation', 'outcome'):
+        fields[name] = fields.get(name, '').strip('"')
+    expected = dict(task_id=identity, backend='v2' if kind == 'v2' else 'v1',
+                    operation='resume_v2' if kind == 'v2' else 'add_file', outcome='cancelled')
+    if any(fields.get(name) != value for name, value in expected.items()):
+        raise ValueError('event identity, operation or cancellation outcome mismatch')
+    names = ('schema', 'elapsed_ns', 'pieces_considered', 'pieces_read',
+             'pieces_verified', 'pieces_invalid', 'bytes_read', 'open_attempts', 'opens',
+             'read_attempts', 'read_errors', 'checkpoint_attempts', 'checkpoint_writes', *PHASES)
+    for name in names:
+        if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
+            raise ValueError('missing or invalid numeric field: ' + name)
+        fields[name] = int(fields[name])
+    if fields['schema'] != 1 or fields['elapsed_ns'] <= 0:
+        raise ValueError('unsupported schema or empty duration')
+    if sum(fields[name] for name in PHASES) != fields['elapsed_ns']:
+        raise ValueError('phase durations do not conserve elapsed time')
+    if not 0 < fields['pieces_read'] < pieces:
+        raise ValueError('cancellation must interrupt an already active, incomplete scan')
+    if not fields['pieces_read'] <= fields['pieces_considered'] <= pieces:
+        raise ValueError('invalid partial progress counters')
+    if fields['pieces_verified'] + fields['pieces_invalid'] != fields['pieces_read']:
+        raise ValueError('completed piece classification does not conserve reads')
+    if fields['pieces_considered'] > fields['pieces_read'] + 1:
+        raise ValueError('serial complete-payload scan has excess in-flight pieces')
+    if fields['opens'] > fields['open_attempts'] or fields['read_errors'] > fields['read_attempts']:
+        raise ValueError('open/read outcomes exceed attempts')
+    if fields['pieces_read'] > fields['read_attempts'] or fields['read_attempts'] > fields['opens']:
+        raise ValueError('piece/read/open counts are inconsistent')
+    if fields['bytes_read'] > payload_bytes:
+        raise ValueError('successful read bytes exceed fixture payload')
+    if fields['checkpoint_attempts'] or fields['checkpoint_writes']:
+        raise ValueError('cancelled partial scan must not commit partial verification')
+    return fields
+
+
+def request(base, path, method='GET'):
+    req = urllib.request.Request(base + path, method=method,
+                                 data=b'{}' if method == 'POST' else None,
+                                 headers={'content-type': 'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=1) as response:
+        data = response.read()
+        return response.status, json.loads(data) if data else None
+
+
+def wait_until(operation, seconds=10):
+    deadline = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            value = operation()
+            if value:
+                return value
+        except (OSError, urllib.error.URLError) as error:
+            last = str(error)
+        time.sleep(.005)
+    raise TimeoutError('condition not met; last transport error: ' + str(last))
+
+
+def wait_for_exit(proc, seconds):
+    """Observe blocking waitpid completion without Popen timeout polling quantization.
+
+    The timestamp still includes waiter-thread scheduling; it is not the kernel's
+    process-exit timestamp. The caller must kill/reap the process on timeout.
+    """
+    result = queue.Queue(maxsize=1)
+
+    def waiter():
+        try:
+            proc.wait()
+            result.put((time.monotonic_ns(), None))
+        except Exception as error:
+            result.put((None, error))
+
+    threading.Thread(target=waiter, daemon=True).start()
+    try:
+        observed, error = result.get(timeout=seconds)
+    except queue.Empty as error:
+        raise subprocess.TimeoutExpired(proc.args, seconds) from error
+    if error is not None:
+        raise error
+    return observed
+
+
+def fixture_command(binary, args, prefix):
+    with prefix.with_suffix('.stdout').open('wb') as stdout, prefix.with_suffix('.stderr').open('wb') as stderr:
+        subprocess.run([str(binary), *args], stdout=stdout, stderr=stderr, check=True, timeout=180)
+    return json.loads(prefix.with_suffix('.stdout').read_text())
+
+
+def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms):
+    directory.mkdir()
+    fixture_root = directory / 'fixture'
+    fixture = fixture_command(fixture_binary, ['prepare', '--root', str(fixture_root),
+                              '--kind', kind, '--layout', 'single', '--condition', 'complete',
+                              '--mib', str(mib), '--piece-kib', '16'], directory / 'prepare')
+    identity = fixture['identity']
+    download = fixture_root / 'download'
+    state = download / '.rbittorrent'
+    before = {str(p.relative_to(download)): sha(p) for p in download.rglob('*')
+              if p.is_file() and (p.name == 'files.json' or p.suffix == '.rbittorrent' or p.name.endswith('.v2.json'))}
+    if not before:
+        raise ValueError('fixture checkpoint is missing')
+    if kind == 'v2':
+        uploads = state / 'uploads'
+        uploads.mkdir()
+        shutil.copyfile(fixture_root / 'source.torrent', uploads / (identity + '.torrent'))
+        (state / 'managed-sources.json').write_text(json.dumps({identity: 'uploads/' + identity + '.torrent'}))
+    (state / 'task-stop-reasons.json').write_text(json.dumps({identity: 'service_shutdown'}))
+    (state / 'public-trackers.json').write_text(json.dumps(
+        {'trackers': [], 'max_working_trackers': 20, 'auto_resume_interrupted': True}))
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        address = '127.0.0.1:' + str(reservation.getsockname()[1])
+    log_path = directory / 'service.stderr'
+    with log_path.open('wb') as log:
+        proc = subprocess.Popen([str(binary), '--listen', address, '--download-directory', str(download),
+                                 '--dht-listen', '127.0.0.1:0', '--dht-bootstrap', '127.0.0.1:9'],
+                                stdout=subprocess.DEVNULL, stderr=log, start_new_session=True,
+                                env={'RUST_LOG': 'warn,rbittorrent::recovery_timing=debug'})
+        base = 'http://' + address
+        try:
+            def active():
+                if proc.poll() is not None:
+                    raise RuntimeError('service exited during startup')
+                status = request(base, '/api/v1/startup')[1]
+                return status['phase'] == 'recovering' and status['currentTaskId'] == identity
+            wait_until(active)
+            time.sleep(delay_ms / 1000)
+            if not active():
+                raise ValueError('scan completed before cancellation; sample is invalid')
+            start = time.monotonic_ns()
+            ack_ns = None
+            if mode == 'stop':
+                status, _ = request(base, '/api/v1/torrents/' + identity + '/stop', 'POST')
+                if status != 204:
+                    raise ValueError('Stop did not return 204')
+                ack_ns = time.monotonic_ns() - start
+                def terminal():
+                    rows = request(base, '/api/v1/torrents')[1]
+                    return (len(rows) == 1 and rows[0]['id'] == identity
+                            and rows[0]['status'] == 'stopped'
+                            and rows[0]['stopReason'] == 'user_stopped'
+                            and request(base, '/api/v1/startup')[1]['phase'] == 'ready')
+                wait_until(terminal)
+                terminal_ns = time.monotonic_ns() - start
+                os.killpg(proc.pid, signal.SIGTERM)
+                wait_for_exit(proc, 15)
+            else:
+                os.killpg(proc.pid, signal.SIGTERM)
+                terminal_ns = wait_for_exit(proc, 15) - start
+            if proc.returncode != 0:
+                raise ValueError('service did not exit successfully')
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'])
+    if any(sha(download / path) != digest for path, digest in before.items()):
+        raise ValueError('partial cancellation changed a payload checkpoint')
+    reasons = json.loads((state / 'task-stop-reasons.json').read_text())
+    if reasons.get(identity) != ('user_stopped' if mode == 'stop' else 'service_shutdown'):
+        raise ValueError('durable pause/shutdown reason mismatch')
+    verification = fixture_command(fixture_binary, ['verify', '--root', str(fixture_root)], directory / 'verify')
+    if verification['verification_passed'] is not True:
+        raise ValueError('independent verification failed')
+    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, delay_ms=delay_ms,
+                  stop_ack_ns=ack_ns, cancellation_to_terminal_ns=terminal_ns, event=event,
+                  checkpoint_unchanged=True, independent_verification=True,
+                  stop_poll_interval_ms=5 if mode == 'stop' else None,
+                  stop_http_request_timeout_seconds=1 if mode == 'stop' else None,
+                  sigterm_exit_observation='blocking wait thread; includes waiter scheduling' if mode == 'sigterm' else None,
+                  scope='Stop request to observed terminal (HTTP and scheduling included); SIGTERM to blocking waiter observation of exit')
+    (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--fixture-binary', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--kinds', nargs='+', choices=['v1', 'hybrid', 'v2'], default=['v1', 'hybrid', 'v2'])
+    parser.add_argument('--modes', nargs='+', choices=['stop', 'sigterm'], default=['stop', 'sigterm'])
+    parser.add_argument('--mib', type=int, default=256)
+    parser.add_argument('--delay-ms', type=int, default=50)
+    parser.add_argument('--samples', type=int, default=1)
+    args = parser.parse_args()
+    if not 1 <= args.mib <= 4096 or not 0 <= args.delay_ms <= 10000 or not 1 <= args.samples <= 10:
+        parser.error('invalid size, delay or sample count')
+    args.binary = args.binary.resolve(strict=True)
+    args.fixture_binary = args.fixture_binary.resolve(strict=True)
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=False)
+    results = []
+    metadata = dict(service_sha256=sha(args.binary), fixture_binary_sha256=sha(args.fixture_binary), results=results)
+    try:
+        for kind in args.kinds:
+            for mode in args.modes:
+                for number in range(args.samples):
+                    results.append(sample(args.binary, args.fixture_binary, args.output / f'{kind}-{mode}-{number}',
+                                          kind, mode, args.mib, args.delay_ms))
+                    (args.output / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    except Exception as error:
+        metadata['failure'] = str(error)
+        (args.output / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
+        raise
+    print(json.dumps({'samples': len(results), 'verified': True}))
+
+
+if __name__ == '__main__':
+    main()
