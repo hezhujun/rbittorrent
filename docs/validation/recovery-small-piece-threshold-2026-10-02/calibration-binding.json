@@ -1,0 +1,27 @@
+{
+  "label": "calibration",
+  "minimum_kib": 512,
+  "source_files": 150,
+  "binaries": {
+    "baseline": "1f0daf877dc5db8765590c6769c9589c5258d7ff7fa504d9f8da7abc0be5bffb",
+    "calibration": "99a6f7880210774cd88630175f4a57f03c006082aae02fdda23b6a10bfc99e46"
+  },
+  "build": {
+    "argv": [
+      "cargo",
+      "build",
+      "--locked",
+      "--offline",
+      "--release",
+      "--example",
+      "recovery_baseline"
+    ],
+    "cwd": "/home/user/rbittorrent",
+    "timeout_seconds": 600,
+    "start_unix": 1790955003.92324,
+    "cargo_incremental": "0",
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 43.6214599609375
+  }
+}

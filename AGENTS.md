@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-02 小片恢复串行阈值评估完成，候选未采纳：固定16/32/64/128/256KiB五档300次对照及24烟雾，独立审计972阶段/5508证据SHA。16KiB CPU中位−9.36%～−14.26%，但hybrid单文件耗时+4.16%超预设3%，其余档也失败，最差配对+192.10%完整保留。生产Rust/harness逐字节恢复0790e07；仅保留预期阈值校验及取消前后checkpoint SHA归档工具，Python43和原策略6次真实取消通过。未运行候选独立确认或最终完整Rust，fmt仍仅既有两处。小片CPU与Tracker并行测试问题未解决；见docs/recovery-small-piece-threshold-2026-10-02.md，未推送、未部署。
+
 2026-10-02 有界恢复读取→哈希流水线完成：一个hash worker与一个预读，scanner最多两个payload Vec/4MiB，2MiB以上及异常v1几何串行回退；完整重验、协作取消排空与exact checkpoint ACK保持。schema2主阶段守恒、重叠worker计时分列。396次固定release对照及84烟雾、6次真实取消通过；256KiB完整恢复中位−21.58%～−29.45%，16KiB小片CPU+9.47%～+13.96%，主矩阵仍保留+79.22%单对慢尾。Rust1922/10忽略、example5、Python38、双配置严格Clippy通过；首轮并行Tracker一失败一挂起，原样单项及完整四线程复验通过，根因未确认；fmt仅既有两处。详见docs/recovery-pipeline-2026-10-02.md及独立审计，未推送、未部署。
 
 2026-10-02 恢复扫描计时与基准完成：默认关闭DEBUG target rbittorrent::recovery_timing，十阶段互斥纳秒守恒，计数明确区分完整读取与logical checkpoint ACK，恢复算法/并发/取消边界不变。312次固定release对照（56预热/256正式）及6次真实Stop/SIGTERM全部内容/状态验收通过，独立审计逐项重算；完整恢复hash占比中位58.1%–69.0%。性能未宣称无回退：主hybrid单文件损坏+6.50%，固定复验v1同场景+11.32%/CPU+0.18%，归因未闭环，全部慢尾保留。Rust1913 passed/10 ignored、example5、Python28、双配置严格Clippy通过；fmt仅既有两处。共享target旧binary复用由烟雾拒收并清理重建；测量后仅fixture类型别名修正，原源码/二进制与最终36烟雾分别绑定。详细口径及原始证据见docs/recovery-scan-baseline-2026-10-02.md，未部署、未推送。

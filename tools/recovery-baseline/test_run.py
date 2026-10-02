@@ -136,6 +136,22 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(missing=field), self.assertRaises(ValueError):
                 runner.recovery_event(json.dumps(broken), fixture(), True)
 
+    def test_declared_pipeline_minimum_rejects_wrong_algorithm(self):
+        serial = event(); serial['fields'].update(schema=2, pipeline=0, pipeline_ns=0,
+            **dict.fromkeys(runner.WORK_PHASES, 0))
+        pipelined = event(); pipelined['fields'].update(schema=2, pipeline=1, pipeline_ns=500,
+            **dict.fromkeys(runner.PHASES, 0), **dict.fromkeys(runner.WORK_PHASES, 10))
+        row = {**fixture(), 'piece_kib': 256}
+        self.assertEqual(runner.recovery_event(json.dumps(serial), row, True, 512)['pipeline'], 0)
+        for size in (512, 2048):
+            self.assertEqual(runner.recovery_event(json.dumps(pipelined), {**row, 'piece_kib': size}, True, 512)['pipeline'], 1)
+        with self.assertRaisesRegex(ValueError, 'pipeline mode'):
+            runner.recovery_event(json.dumps(pipelined), row, True, 512)
+        with self.assertRaisesRegex(ValueError, 'pipeline mode'):
+            runner.recovery_event(json.dumps(serial), row, True)
+        self.assertEqual(runner.recovery_event(json.dumps(event()), row, True, 512)['schema'], 1)
+        self.assertIsNone(runner.recovery_event('', row, False, 512))
+
     def test_large_piece_fallback_is_explicit_and_work_zero(self):
         row = {**fixture(), 'piece_kib': 4096}
         value = event(); value['fields'].update(schema=2, pipeline=0, pipeline_ns=0,
@@ -188,6 +204,15 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(runner.peak_rss_bytes(7, 'Linux'), 7168)
         with self.assertRaises(ValueError):
             runner.peak_rss_bytes(7, 'Unknown')
+
+    def test_pipeline_minimum_cli_defaults_bounds_and_invalid_values(self):
+        base = ['--binary', '/tmp/binary', '--source-root', '/tmp/repo', '--output', '/tmp/out']
+        self.assertEqual(runner.parse_args(base).pipeline_min_kib, 1)
+        for value in (1, 512, 2048):
+            self.assertEqual(runner.parse_args(base + ['--pipeline-min-kib', str(value)]).pipeline_min_kib, value)
+        for value in ('0', '-1', '3', '4096', '1.5'):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                runner.parse_args(base + ['--pipeline-min-kib', value])
 
     def test_cli_rejects_incomplete_comparisons_and_invalid_sizes(self):
         base = ['--binary', '/tmp/binary', '--source-root', '/tmp/repo', '--output', '/tmp/out']
@@ -247,7 +272,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
-            def measure(binary, path, case, timing, timeout):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
                 return {'elapsed_ns': 1000, 'process_seconds': .001, 'cpu_seconds': .001,
                         'peak_rss_bytes': 1024, 'fixture': fixture(root=path / 'fixture'), 'recovery_event': None}
             with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure), \
@@ -270,7 +295,8 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
+                self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 2:
                     raise ValueError('independent verify failed')
@@ -280,7 +306,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
                  patch.object(runner, 'payload_discard_plan', side_effect=lambda row: row['directory']) as plans, patch.object(runner, 'discard_verified_payload') as discard:
                 code = runner.main(['--binary', str(binary), '--source-root', str(root), '--output', str(root / 'results'),
                                     '--kinds', 'v1', '--layouts', 'single', '--conditions', 'complete', '--mib', '1',
-                                    '--warmup-pairs', '0', '--pairs', '2', '--discard-verified-payload'])
+                                    '--warmup-pairs', '0', '--pairs', '2', '--discard-verified-payload', '--pipeline-min-kib', '512'])
             self.assertEqual(code, 1)
             self.assertEqual([call.args[0]['directory'] for call in plans.call_args_list], list(map(str, calls[2:])))
             self.assertEqual(discard.call_count, 2)
@@ -291,7 +317,8 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
+                self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 1:
                     raise ValueError('fixture failure preserved')
@@ -300,7 +327,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure):
                 code = runner.main(['--binary', str(binary), '--source-root', str(root), '--output', str(output),
                                     '--kinds', 'v1', '--layouts', 'single', '--conditions', 'complete',
-                                    '--mib', '1', '--warmup-pairs', '0', '--pairs', '2'])
+                                    '--mib', '1', '--warmup-pairs', '0', '--pairs', '2', '--pipeline-min-kib', '512'])
             self.assertEqual(code, 1)
             self.assertEqual(len(set(calls)), 4)
             rows = [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
@@ -308,6 +335,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             summary = json.loads((output / 'summary.json').read_text())
             self.assertFalse(summary['data_valid'])
             self.assertTrue(summary['completed'])
+            self.assertEqual(json.loads((output / 'metadata.json').read_text())['pipeline_min_kib'], 512)
             self.assertEqual(summary['observed_samples'], 4)
             self.assertEqual(summary['groups'][0]['paired_samples'], 1)
 

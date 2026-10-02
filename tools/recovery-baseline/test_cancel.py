@@ -4,6 +4,9 @@ import unittest
 import subprocess
 import threading
 import time
+import json
+import tempfile
+import hashlib
 
 spec = importlib.util.spec_from_file_location('recovery_cancel', Path(__file__).with_name('cancel.py'))
 module = importlib.util.module_from_spec(spec)
@@ -71,6 +74,44 @@ class CancellationTraceTests(unittest.TestCase):
             module.cancellation_event(serial.replace('work_hash_ns=0', 'work_hash_ns=1'), 'fixture', 'v1', 100, 1638400, 4096)
         with self.assertRaises(ValueError):
             module.cancellation_event(self.event() + ' pipeline=1', 'fixture', 'v1', 100, 1638400)
+
+    def test_declared_minimum_accepts_serial_below_and_pipeline_at_boundary(self):
+        serial = self.event(schema=2, pipeline=0, pipeline_ns=0, **dict.fromkeys(module.WORK_PHASES, 0))
+        self.assertEqual(module.cancellation_event(serial, 'fixture', 'v1', 100, 1638400, 256, 512)['pipeline'], 0)
+        for size in (512, 2048):
+            self.assertEqual(module.cancellation_event(self.pipeline_event(), 'fixture', 'v1', 100, 1638400, size, 512)['pipeline'], 1)
+        with self.assertRaisesRegex(ValueError, 'pipeline mode'):
+            module.cancellation_event(self.pipeline_event(), 'fixture', 'v1', 100, 1638400, 256, 512)
+        with self.assertRaisesRegex(ValueError, 'pipeline mode'):
+            module.cancellation_event(serial, 'fixture', 'v1', 100, 1638400, 256)
+        self.assertEqual(module.cancellation_event(self.event(), 'fixture', 'v1', 100, 1638400, 256, 512)['schema'], 1)
+
+    def test_pipeline_minimum_cli_default_bounds_and_invalid_values(self):
+        base = ['--binary', '/tmp/service', '--fixture-binary', '/tmp/fixture', '--output', '/tmp/out']
+        self.assertEqual(module.parse_args(base).pipeline_min_kib, 1)
+        self.assertEqual(module.parse_args(base).piece_kib, 16)
+        for value in (1, 512, 2048):
+            self.assertEqual(module.parse_args(base + ['--pipeline-min-kib', str(value)]).pipeline_min_kib, value)
+        for value in ('0', '-1', '3', '4096', '1.5'):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                module.parse_args(base + ['--pipeline-min-kib', value])
+
+    def test_checkpoint_evidence_preserves_before_and_actual_after_hashes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            original = hashlib.sha256(b'original checkpoint').hexdigest()
+            changed = hashlib.sha256(b'changed checkpoint').hexdigest()
+            before = {'file.bin.rbittorrent': original, '.rbittorrent/files.json': original}
+            module.record_checkpoint_evidence(directory, before)
+            evidence = json.loads((directory / 'checkpoint-sha256.json').read_text())
+            self.assertEqual(evidence, {'schema_version': 1, 'path_base': 'fixture/download',
+                'before_sha256': before, 'after_sha256': None, 'unchanged': None})
+            for after in (dict(before), {**before, 'file.bin.rbittorrent': changed}):
+                module.record_checkpoint_evidence(directory, before, after)
+                evidence = json.loads((directory / 'checkpoint-sha256.json').read_text())
+                self.assertEqual(evidence['before_sha256'], before)
+                self.assertEqual(evidence['after_sha256'], after)
+                self.assertEqual(evidence['unchanged'], before == after)
 
     def test_requires_exactly_one_event(self):
         for log in ['', self.event() + '\n' + self.event()]:

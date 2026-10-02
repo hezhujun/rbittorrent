@@ -1,0 +1,154 @@
+{
+  "valid": true,
+  "scope": "Tool-only final validation after rejected production threshold. Not independent candidate performance confirmation.",
+  "production_commit": "0790e0743a4e6ad8104a966461e449f251dcc9fe",
+  "restored_source_files_verified": 150,
+  "production_and_harness_diff_empty": true,
+  "binaries": {
+    "service_sha256": "204feca79969f68bdcf2ce95ae9d85dc4ba53a2d5459589ab88af024df2ee1a3",
+    "fixture_binary_sha256": "1f0daf877dc5db8765590c6769c9589c5258d7ff7fa504d9f8da7abc0be5bffb"
+  },
+  "tool_sha256": "946ace1b849ac93939b2406fb2ec4c1cbc66c44d55d56424e5fa145f0461d858",
+  "samples": [
+    {
+      "kind": "v1",
+      "mode": "stop",
+      "pieces_read": 1158,
+      "pieces_classified": 1157,
+      "total_pieces": 16384,
+      "latency_ms": 33.187542,
+      "stop_ack_ms": 19.045459,
+      "checkpoint_sha256": {
+        "file-0.bin.rbittorrent": "655d284ddf9502c8390b41c5502e07683c208b990a6b2c2e807da270e66f52eb",
+        ".rbittorrent/files.json": "51bec42d4e61b5c636594d3999d5ea3a1b9062c78e69284995f52cd92b51c9a3"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "4dc681a86a8616a8acd0154f37b9b006857b65e8ce8fb5d2e547df05cfeeba59",
+      "durable_reason": "user_stopped"
+    },
+    {
+      "kind": "v1",
+      "mode": "sigterm",
+      "pieces_read": 854,
+      "pieces_classified": 853,
+      "total_pieces": 16384,
+      "latency_ms": 17.957917,
+      "stop_ack_ms": null,
+      "checkpoint_sha256": {
+        "file-0.bin.rbittorrent": "9378a2d27540cb95d35eb52934b1b6703e08882e0fefb73d815a07abd3b254a0",
+        ".rbittorrent/files.json": "80bf80378906f71ab1635661c1c2e94d9719c8b0e29d8d1497805f7826fbeff1"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "4dc681a86a8616a8acd0154f37b9b006857b65e8ce8fb5d2e547df05cfeeba59",
+      "durable_reason": "service_shutdown"
+    },
+    {
+      "kind": "hybrid",
+      "mode": "stop",
+      "pieces_read": 1335,
+      "pieces_classified": 1334,
+      "total_pieces": 16384,
+      "latency_ms": 32.372041,
+      "stop_ack_ms": 18.75275,
+      "checkpoint_sha256": {
+        "bundle.rbittorrent": "8a8448345f26a6fa75f8aed48843aa9adaca513413a6bab9e51e673189745fcd",
+        ".rbittorrent/files.json": "4c4afa794bbad3eac91ac9a5538dc47f3fed6a87923b318026a4ca626009c754"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/bundle/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "98f0094880a1310b2b4e89183c0c1cb2d9973b14a6c5acf387ac6eba0268b4f1",
+      "durable_reason": "user_stopped"
+    },
+    {
+      "kind": "hybrid",
+      "mode": "sigterm",
+      "pieces_read": 865,
+      "pieces_classified": 864,
+      "total_pieces": 16384,
+      "latency_ms": 11.106167,
+      "stop_ack_ms": null,
+      "checkpoint_sha256": {
+        "bundle.rbittorrent": "ebd6ff2454ce11e7d440890d18f910543cb4b4ead73677b267d823e082f1abb7",
+        ".rbittorrent/files.json": "30e05702e354ec1bc3f172a9c5e0c53c9e44ea0c507ae0ef2466e98b905bbe75"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/bundle/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "98f0094880a1310b2b4e89183c0c1cb2d9973b14a6c5acf387ac6eba0268b4f1",
+      "durable_reason": "service_shutdown"
+    },
+    {
+      "kind": "v2",
+      "mode": "stop",
+      "pieces_read": 1721,
+      "pieces_classified": 1720,
+      "total_pieces": 16384,
+      "latency_ms": 33.080333,
+      "stop_ack_ms": 18.97825,
+      "checkpoint_sha256": {
+        ".rbittorrent/4ff04d20a822be23a5dc6f858c72213847e2d5ebbf7bd380fd248718fe56e6e7.v2.json": "bfc8e1b54b3614e11f0c3950226ba4cd9c145ab97fcb86a93eeb14c6e8dc28ef"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "59cced8e939b3e404c073acc8d101156a0c5d32002fc72ba19aa8d3a75849018",
+      "durable_reason": "user_stopped"
+    },
+    {
+      "kind": "v2",
+      "mode": "sigterm",
+      "pieces_read": 1215,
+      "pieces_classified": 1214,
+      "total_pieces": 16384,
+      "latency_ms": 15.39375,
+      "stop_ack_ms": null,
+      "checkpoint_sha256": {
+        ".rbittorrent/4ff04d20a822be23a5dc6f858c72213847e2d5ebbf7bd380fd248718fe56e6e7.v2.json": "bfc8e1b54b3614e11f0c3950226ba4cd9c145ab97fcb86a93eeb14c6e8dc28ef"
+      },
+      "payloads": [
+        {
+          "relative_path": "download/file-0.bin",
+          "length": 268435456,
+          "sha256": "748c093c9d518b6e17f9df6aed0dc83f95e3de0dcaf51e1632e0dfcf3c19931e"
+        }
+      ],
+      "source_sha256": "59cced8e939b3e404c073acc8d101156a0c5d32002fc72ba19aa8d3a75849018",
+      "durable_reason": "service_shutdown"
+    }
+  ],
+  "counts": {
+    "samples": 6,
+    "checkpoint_files_rehashed": 10,
+    "payload_bytes_rehashed": 1610612736
+  },
+  "limitations": [
+    "This validates the enhanced tool on restored 0790e07 production, not the rejected 512KiB-threshold candidate.",
+    "Archived before/after digests are independently compared to each other and to retained current files. The historical before bytes themselves are not retained, so their origin also relies on the reviewed pre-service snapshot code.",
+    "All six samples are warm local complete 256MiB fixtures with 16KiB pieces, 50ms delay and pipeline_min_kib=1; latency observations are not worst-case bounds."
+  ]
+}

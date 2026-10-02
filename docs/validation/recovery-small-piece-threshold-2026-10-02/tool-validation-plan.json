@@ -1,0 +1,24 @@
+{
+  "scope": "Tool-only final validation after rejected production threshold. Not independent candidate performance confirmation.",
+  "production_commit": "0790e0743a4e6ad8104a966461e449f251dcc9fe",
+  "service_path": "/tmp/rb-recovery-pipeline-20261002/bin/current-service",
+  "service_sha256": "204feca79969f68bdcf2ce95ae9d85dc4ba53a2d5459589ab88af024df2ee1a3",
+  "fixture_binary": "/tmp/rb-recovery-threshold-20261002/bin/baseline",
+  "runs": 6,
+  "kinds": [
+    "v1",
+    "hybrid",
+    "v2"
+  ],
+  "modes": [
+    "stop",
+    "sigterm"
+  ],
+  "mib": 256,
+  "piece_kib": 16,
+  "pipeline_min_kib": 1,
+  "delay_ms": 50,
+  "samples_each": 1,
+  "criteria": "partial pipeline cancellation, zero checkpoint attempts, archived before/after same checkpoint set SHA, unchanged durable state and independent payload verification; retain any failure without silently retrying",
+  "not_run": "candidate confirmation, final candidate smoke and full Rust suite do not apply after candidate rejection; production/harness restored byte-for-byte; final tool Python tests and source/diff checks apply"
+}

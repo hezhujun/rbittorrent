@@ -1,0 +1,252 @@
+{
+  "selection_rule": "predeclared consecutive prefix from16, all6 CPU<=.95 and wall<=1.03",
+  "groups": [
+    {
+      "piece_kib": 16,
+      "qualified": false,
+      "included_in_prefix": false,
+      "cases": [
+        {
+          "kind": "hybrid",
+          "layout": "multi",
+          "wall_ratio": 0.9466296808053977,
+          "cpu_ratio": 0.8697911187352156,
+          "qualified": true
+        },
+        {
+          "kind": "hybrid",
+          "layout": "single",
+          "wall_ratio": 1.0416005746768704,
+          "cpu_ratio": 0.9063949297132903,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "multi",
+          "wall_ratio": 0.9580497178918879,
+          "cpu_ratio": 0.8740678897701124,
+          "qualified": true
+        },
+        {
+          "kind": "v1",
+          "layout": "single",
+          "wall_ratio": 0.9679867117965826,
+          "cpu_ratio": 0.8574174542221562,
+          "qualified": true
+        },
+        {
+          "kind": "v2",
+          "layout": "multi",
+          "wall_ratio": 0.9429947932245815,
+          "cpu_ratio": 0.8669426433678815,
+          "qualified": true
+        },
+        {
+          "kind": "v2",
+          "layout": "single",
+          "wall_ratio": 0.9766316207847073,
+          "cpu_ratio": 0.8783575809770674,
+          "qualified": true
+        }
+      ]
+    },
+    {
+      "piece_kib": 32,
+      "qualified": false,
+      "included_in_prefix": false,
+      "cases": [
+        {
+          "kind": "hybrid",
+          "layout": "multi",
+          "wall_ratio": 1.0673822051804616,
+          "cpu_ratio": 0.846345670552947,
+          "qualified": false
+        },
+        {
+          "kind": "hybrid",
+          "layout": "single",
+          "wall_ratio": 1.0847829475107262,
+          "cpu_ratio": 0.8449187270919487,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "multi",
+          "wall_ratio": 1.1366907883629598,
+          "cpu_ratio": 0.8406819440386963,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "single",
+          "wall_ratio": 1.0657083196869825,
+          "cpu_ratio": 0.8528089999652242,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "multi",
+          "wall_ratio": 1.1647502389566915,
+          "cpu_ratio": 0.9149401330621263,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "single",
+          "wall_ratio": 1.153358053263785,
+          "cpu_ratio": 0.8984376762096169,
+          "qualified": false
+        }
+      ]
+    },
+    {
+      "piece_kib": 64,
+      "qualified": false,
+      "included_in_prefix": false,
+      "cases": [
+        {
+          "kind": "hybrid",
+          "layout": "multi",
+          "wall_ratio": 1.4549300260838876,
+          "cpu_ratio": 0.8861984740560697,
+          "qualified": false
+        },
+        {
+          "kind": "hybrid",
+          "layout": "single",
+          "wall_ratio": 1.498442589927253,
+          "cpu_ratio": 0.9049215310585761,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "multi",
+          "wall_ratio": 1.4413294802304384,
+          "cpu_ratio": 0.8787167548856417,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "single",
+          "wall_ratio": 1.4138800535066873,
+          "cpu_ratio": 0.8959358345757016,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "multi",
+          "wall_ratio": 1.507778857245971,
+          "cpu_ratio": 0.8866370938182053,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "single",
+          "wall_ratio": 1.5328674650931944,
+          "cpu_ratio": 0.9298190065236992,
+          "qualified": false
+        }
+      ]
+    },
+    {
+      "piece_kib": 128,
+      "qualified": false,
+      "included_in_prefix": false,
+      "cases": [
+        {
+          "kind": "hybrid",
+          "layout": "multi",
+          "wall_ratio": 1.4113704189781493,
+          "cpu_ratio": 0.897695387477218,
+          "qualified": false
+        },
+        {
+          "kind": "hybrid",
+          "layout": "single",
+          "wall_ratio": 1.4535673082599145,
+          "cpu_ratio": 0.9243013172291795,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "multi",
+          "wall_ratio": 1.4589699694491425,
+          "cpu_ratio": 0.9228192643311586,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "single",
+          "wall_ratio": 1.4929243436081348,
+          "cpu_ratio": 0.923583020949998,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "multi",
+          "wall_ratio": 1.3689915786010272,
+          "cpu_ratio": 0.9064922218651204,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "single",
+          "wall_ratio": 1.3735303022219427,
+          "cpu_ratio": 0.9229807244888344,
+          "qualified": false
+        }
+      ]
+    },
+    {
+      "piece_kib": 256,
+      "qualified": false,
+      "included_in_prefix": false,
+      "cases": [
+        {
+          "kind": "hybrid",
+          "layout": "multi",
+          "wall_ratio": 1.3349665025540123,
+          "cpu_ratio": 0.9578530156995002,
+          "qualified": false
+        },
+        {
+          "kind": "hybrid",
+          "layout": "single",
+          "wall_ratio": 1.3951802613298878,
+          "cpu_ratio": 0.9867529544218445,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "multi",
+          "wall_ratio": 1.3102978058127253,
+          "cpu_ratio": 0.9244357627922402,
+          "qualified": false
+        },
+        {
+          "kind": "v1",
+          "layout": "single",
+          "wall_ratio": 1.338083722599025,
+          "cpu_ratio": 0.9322718909061547,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "multi",
+          "wall_ratio": 1.3199236117804842,
+          "cpu_ratio": 0.9456286910424098,
+          "qualified": false
+        },
+        {
+          "kind": "v2",
+          "layout": "single",
+          "wall_ratio": 1.2486634009142499,
+          "cpu_ratio": 0.935783307363675,
+          "qualified": false
+        }
+      ]
+    }
+  ],
+  "selected_min_kib": null,
+  "candidate_accepted_for_confirmation": false
+}

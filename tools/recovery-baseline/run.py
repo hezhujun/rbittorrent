@@ -310,7 +310,7 @@ PIPELINE_PIECE_KIB_LIMIT = 2048
 TARGET = 'rbittorrent::recovery_timing'
 
 
-def recovery_event(log, fixture, enabled):
+def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
     import re
     events = []
     for raw in log.splitlines():
@@ -344,7 +344,7 @@ def recovery_event(log, fixture, enabled):
         integer(event.get(key), key, 1 if key == 'elapsed_ns' else 0)
     exclusive = PHASES
     if schema == 2:
-        if type(event.get('pipeline')) is not int or event['pipeline'] not in (0, 1) or event['pipeline'] != int(fixture['piece_kib'] <= PIPELINE_PIECE_KIB_LIMIT):
+        if type(event.get('pipeline')) is not int or event['pipeline'] not in (0, 1) or event['pipeline'] != int(pipeline_min_kib <= fixture['piece_kib'] <= PIPELINE_PIECE_KIB_LIMIT):
             raise ValueError('pipeline mode differs from declared piece-size bound')
         for key in ('pipeline_ns', *WORK_PHASES):
             integer(event.get(key), key)
@@ -374,7 +374,7 @@ def recovery_event(log, fixture, enabled):
     return event
 
 
-def measure(binary, directory, case, timing, timeout):
+def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1):
     root = directory / 'fixture'
     prepare = [str(binary), 'prepare', '--root', str(root)]
     for name in ('kind', 'layout', 'condition', 'mib', 'piece_kib'):
@@ -386,7 +386,7 @@ def measure(binary, directory, case, timing, timeout):
                           directory / 'run', timeout)
     successful(resources)
     result = load_result(directory / 'run/stdout.jsonl', 'run', case, root, fixture)
-    event = recovery_event((directory / 'run/stderr.log').read_text(), result, timing == 'on')
+    event = recovery_event((directory / 'run/stderr.log').read_text(), result, timing == 'on', pipeline_min_kib)
     successful(run_child([str(binary), 'verify', '--root', str(root)], directory / 'verify', timeout))
     verified = load_result(directory / 'verify/stdout.jsonl', 'verify', case, root, fixture)
     recovery_event((directory / 'verify/stderr.log').read_text(), verified, False)
@@ -495,6 +495,7 @@ def parse_args(argv=None):
     parser.add_argument('--conditions', nargs='+', choices=('complete', 'corrupt', 'missing'), default=['complete', 'corrupt'])
     parser.add_argument('--mib', type=int, default=64)
     parser.add_argument('--piece-kib', type=int, default=256)
+    parser.add_argument('--pipeline-min-kib', type=int, default=1, help='expected application pipeline lower bound, not an application setting; power of two in 1..2048')
     parser.add_argument('--pairs', type=int, default=4)
     parser.add_argument('--warmup-pairs', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=120)
@@ -503,6 +504,8 @@ def parse_args(argv=None):
         parser.error('only Darwin/Linux os.wait4 resource accounting is supported')
     if not 1 <= args.mib <= 4096 or not 16 <= args.piece_kib <= 16384 or args.piece_kib & (args.piece_kib - 1):
         parser.error('mib must be 1..4096; piece-kib a power of two in 16..16384')
+    if not 1 <= args.pipeline_min_kib <= PIPELINE_PIECE_KIB_LIMIT or args.pipeline_min_kib & (args.pipeline_min_kib - 1):
+        parser.error('pipeline-min-kib must be a power of two in 1..2048')
     if args.pairs < 1 or args.warmup_pairs < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('pairs/timeout must be positive; warmup-pairs nonnegative')
     if any(len(values) != len(set(values)) for values in (args.kinds, args.layouts, args.conditions)):
@@ -546,7 +549,7 @@ def main(argv=None):
                 'python': sys.version, 'runner_sha256': runner_hash, 'provenance': provenance,
                 'variants': {key: value['timing'] for key, value in variants.items()},
                 'formal_order_balanced_per_case': args.pairs % 2 == 0,
-                'timeout_seconds': args.timeout, 'discard_verified_payload': args.discard_verified_payload, 'schedule': plans}
+                'timeout_seconds': args.timeout, 'pipeline_min_kib': args.pipeline_min_kib, 'discard_verified_payload': args.discard_verified_payload, 'schedule': plans}
     write_json(output / 'metadata.json', metadata)
     rows = []; pairs = []
     completed = False
@@ -564,7 +567,7 @@ def main(argv=None):
                        'directory': str(directory), 'status': 'failed'}
                 try:
                     verify_fingerprint(variant)
-                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout))
+                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout, args.pipeline_min_kib))
                     row['status'] = 'success'
                 except Exception as error:
                     row['error'] = str(error)

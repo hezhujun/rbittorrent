@@ -27,7 +27,7 @@ def sha(path):
 
 WORK_PHASES = tuple('work_' + name + '_ns' for name in ('path', 'open', 'seek', 'allocate', 'read', 'state', 'other', 'hash'))
 
-def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16):
+def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16, pipeline_min_kib=1):
     lines = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in log.splitlines()
              if 'rbittorrent::recovery_timing:' in line]
     if len(lines) != 1 or 'recovery timing' not in lines[0]:
@@ -60,7 +60,7 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16)
             raise ValueError('missing or invalid pipeline 0/1 flag')
         fields['pipeline'] = int(fields['pipeline'])
         pipeline = fields['pipeline'] == 1
-        if pipeline != (piece_kib <= 2048):
+        if pipeline != (pipeline_min_kib <= piece_kib <= 2048):
             raise ValueError('pipeline mode disagrees with piece-size bound')
         for name in ('pipeline_ns', *WORK_PHASES):
             if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
@@ -153,7 +153,15 @@ def fixture_command(binary, args, prefix):
     return json.loads(prefix.with_suffix('.stdout').read_text())
 
 
-def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_kib=16):
+def record_checkpoint_evidence(directory, before, after=None):
+    """Archive the exact checkpoint set compared by the existing probe."""
+    evidence = dict(schema_version=1, path_base='fixture/download',
+                    before_sha256=before, after_sha256=after,
+                    unchanged=None if after is None else before == after)
+    (directory / 'checkpoint-sha256.json').write_text(json.dumps(evidence, indent=2) + '\n')
+
+
+def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_kib=16, pipeline_min_kib=1):
     directory.mkdir()
     fixture_root = directory / 'fixture'
     fixture = fixture_command(fixture_binary, ['prepare', '--root', str(fixture_root),
@@ -166,6 +174,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
               if p.is_file() and (p.name == 'files.json' or p.suffix == '.rbittorrent' or p.name.endswith('.v2.json'))}
     if not before:
         raise ValueError('fixture checkpoint is missing')
+    record_checkpoint_evidence(directory, before)
     if kind == 'v2':
         uploads = state / 'uploads'
         uploads.mkdir()
@@ -220,8 +229,10 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'], piece_kib)
-    if any(sha(download / path) != digest for path, digest in before.items()):
+    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'], piece_kib, pipeline_min_kib)
+    after = {path: sha(download / path) for path in before}
+    record_checkpoint_evidence(directory, before, after)
+    if before != after:
         raise ValueError('partial cancellation changed a payload checkpoint')
     reasons = json.loads((state / 'task-stop-reasons.json').read_text())
     if reasons.get(identity) != ('user_stopped' if mode == 'stop' else 'service_shutdown'):
@@ -229,7 +240,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
     verification = fixture_command(fixture_binary, ['verify', '--root', str(fixture_root)], directory / 'verify')
     if verification['verification_passed'] is not True:
         raise ValueError('independent verification failed')
-    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, piece_kib=piece_kib, delay_ms=delay_ms,
+    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, piece_kib=piece_kib, pipeline_min_kib=pipeline_min_kib, delay_ms=delay_ms,
                   stop_ack_ns=ack_ns, cancellation_to_terminal_ns=terminal_ns, event=event,
                   checkpoint_unchanged=True, independent_verification=True,
                   stop_poll_interval_ms=5 if mode == 'stop' else None,
@@ -240,7 +251,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
     return result
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--fixture-binary', type=Path, required=True)
@@ -249,25 +260,33 @@ def main():
     parser.add_argument('--modes', nargs='+', choices=['stop', 'sigterm'], default=['stop', 'sigterm'])
     parser.add_argument('--mib', type=int, default=256)
     parser.add_argument('--piece-kib', type=int, default=16)
+    parser.add_argument('--pipeline-min-kib', type=int, default=1, help='expected application pipeline lower bound, not an application setting; power of two in 1..2048')
     parser.add_argument('--delay-ms', type=int, default=50)
     parser.add_argument('--samples', type=int, default=1)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1 <= args.mib <= 4096 or not 0 <= args.delay_ms <= 10000 or not 1 <= args.samples <= 10:
         parser.error('invalid size, delay or sample count')
     if not 16 <= args.piece_kib <= 16384 or args.piece_kib & (args.piece_kib - 1):
         parser.error('piece-kib must be a power of two in 16..16384')
+    if not 1 <= args.pipeline_min_kib <= 2048 or args.pipeline_min_kib & (args.pipeline_min_kib - 1):
+        parser.error('pipeline-min-kib must be a power of two in 1..2048')
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     args.binary = args.binary.resolve(strict=True)
     args.fixture_binary = args.fixture_binary.resolve(strict=True)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     results = []
-    metadata = dict(service_sha256=sha(args.binary), fixture_binary_sha256=sha(args.fixture_binary), results=results)
+    metadata = dict(pipeline_min_kib=args.pipeline_min_kib, service_sha256=sha(args.binary), fixture_binary_sha256=sha(args.fixture_binary), results=results)
     try:
         for kind in args.kinds:
             for mode in args.modes:
                 for number in range(args.samples):
                     results.append(sample(args.binary, args.fixture_binary, args.output / f'{kind}-{mode}-{number}',
-                                          kind, mode, args.mib, args.delay_ms, args.piece_kib))
+                                          kind, mode, args.mib, args.delay_ms, args.piece_kib, args.pipeline_min_kib))
                     (args.output / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
     except Exception as error:
         metadata['failure'] = str(error)

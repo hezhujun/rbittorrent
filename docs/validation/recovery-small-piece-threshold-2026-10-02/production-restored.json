@@ -1,0 +1,10 @@
+{
+  "baseline_commit": "0790e0743a4e6ad8104a966461e449f251dcc9fe",
+  "reason": "fixed calibration gate failed; retain prior production policy",
+  "restored_files": {
+    "src/file_manager.rs": "3ab2e561d6dfcaa0582b6c4e99319a391889f3d2a4f89ddccb6fff93c50e0e7e",
+    "src/file_manager/recovery_pipeline.rs": "38b6a7a13c5807ef9c2f2d1f28e6836ebb63ade8d02824b7355d45dc8a0a941d",
+    "src/file_manager/recovery_pipeline_tests.rs": "9aaa2daa110074d1ec91e51b2c40badbace239fd2d6dd00e2cfd3a3596f977d9"
+  },
+  "production_and_harness_diff_empty": true
+}

@@ -1,0 +1,98 @@
+{
+  "created_utc": "2026-10-02T15:24:39.024373+00:00",
+  "baseline_commit": "0790e0743a4e6ad8104a966461e449f251dcc9fe",
+  "scope": "Choose a lower pipeline admission bound, using unchanged serial and pipeline algorithms; complete rehash, 2MiB upper cap, owned-buffer bound, cancellation and reliable ACK unchanged.",
+  "cache": "warm after new deterministic prepare; no cache flush; no remote/cold-disk claim",
+  "common": {
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "layouts": [
+      "single",
+      "multi"
+    ],
+    "mib": 64,
+    "paired_order": "AB/BA alternating; rotating cases; no data-dependent order; new fixture each run"
+  },
+  "calibration": {
+    "candidate_min_kib": 512,
+    "sizes_kib": [
+      16,
+      32,
+      64,
+      128,
+      256
+    ],
+    "conditions": [
+      "complete"
+    ],
+    "warmup_pairs": 1,
+    "formal_pairs": 4,
+    "runs": 300
+  },
+  "selection": "For each size, serial-after vs pipeline-before must reduce paired CPU median at least 5% in every one of the six format/layout cases, with paired elapsed median <=1.03 in every case. Select the largest consecutive prefix starting at 16KiB that satisfies both. Production MIN is the next power of two after the last qualifying size (32,64,128,256,512). If 16KiB fails, reject the threshold candidate and retain prior policy. Later isolated qualifying sizes cannot be cherry-picked.",
+  "confirmation_complete": {
+    "sizes_kib": [
+      16,
+      32,
+      64,
+      128,
+      256
+    ],
+    "conditions": [
+      "complete"
+    ],
+    "warmup_pairs": 1,
+    "formal_pairs": 4,
+    "runs": 300
+  },
+  "confirmation_corrupt": {
+    "sizes": "unique sorted [16, selected_min_kib, 256]",
+    "conditions": [
+      "corrupt"
+    ],
+    "warmup_pairs": 1,
+    "formal_pairs": 2,
+    "maximum_runs": 108
+  },
+  "confirmation_large": {
+    "sizes_kib": [
+      2048,
+      4096
+    ],
+    "conditions": [
+      "complete"
+    ],
+    "warmup_pairs": 1,
+    "formal_pairs": 2,
+    "runs": 72
+  },
+  "acceptance": "Independent confirmation required. For every complete case below MIN, CPU paired median <=0.95 and elapsed <=1.03 vs0790. For complete cases at/above MIN including large guards, elapsed and CPU paired medians <=1.05. For corrupt cases elapsed<=1.05 and CPU<=1.05 (CPU reductions welcome). All identities, payload SHA, claims and schema/counters correct. Original calibration is never pooled into confirmation.",
+  "fixed_recheck": "At most one extra full case-set run per confirmation experiment (all its sizes/formats/layouts/conditions), warm1/formal6, only if a confirmation gate fails. Keep originals, compare separate and pooled medians; both pooled and recheck must pass. No threshold retuning. Persistent failure rejects production candidate.",
+  "smoke": {
+    "calibration": "4MiB, sizes16 and256, 3formats*2layouts*complete, current off/on, warm0/pair1=24runs; explicit expected min512",
+    "final": "4MiB, all five sizes plus2048/4096, 3formats*2layouts, complete/corrupt/missing, current off/on, warm0/pair1=252runs; expected selected MIN"
+  },
+  "cancellation": {
+    "sizes": "16KiB serial and selected MIN pipeline",
+    "mib": 256,
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "modes": [
+      "stop",
+      "sigterm"
+    ],
+    "delay_ms": 50,
+    "samples_each": 1,
+    "runs": 12,
+    "criterion": "already active partial scan, zero checkpoint attempt, issued work drained, before/after checkpoint SHA and independent payload hashes retained and unchanged"
+  },
+  "verification": "targeted storage tests then default+diagnostic strict Clippy, full Rust with --test-threads=4 and 600s bound fixed before execution; example and Python tests; no builds/tests during measurements; independent source and raw-data audit",
+  "storage": "--discard-verified-payload only after a whole successful verified pair, retain failed pairs and all metadata; do not delete earlier experiment data",
+  "memory": "4MiB bounds two scan-owned payload Vecs, not Tokio internal buffers, Merkle scratch or process RSS; this bound is unchanged"
+}
