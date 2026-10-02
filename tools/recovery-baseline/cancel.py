@@ -25,10 +25,12 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def cancellation_event(log, identity, kind, pieces, payload_bytes):
-    lines = [line for line in log.splitlines()
-             if 'rbittorrent::recovery_timing:' in line and 'recovery timing' in line]
-    if len(lines) != 1:
+WORK_PHASES = tuple('work_' + name + '_ns' for name in ('path', 'open', 'seek', 'allocate', 'read', 'state', 'other', 'hash'))
+
+def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16):
+    lines = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in log.splitlines()
+             if 'rbittorrent::recovery_timing:' in line]
+    if len(lines) != 1 or 'recovery timing' not in lines[0]:
         raise ValueError('expected exactly one recovery event')
     pairs = re.findall(r'(\w+)=([^\s]+)', lines[0].split('rbittorrent::recovery_timing:', 1)[1])
     fields = dict(pairs)
@@ -47,18 +49,44 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes):
         if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
             raise ValueError('missing or invalid numeric field: ' + name)
         fields[name] = int(fields[name])
-    if fields['schema'] != 1 or fields['elapsed_ns'] <= 0:
+        if fields[name] > 2**64 - 1:
+            raise ValueError('numeric field exceeds u64: ' + name)
+    if fields['schema'] not in (1, 2) or fields['elapsed_ns'] <= 0:
         raise ValueError('unsupported schema or empty duration')
-    if sum(fields[name] for name in PHASES) != fields['elapsed_ns']:
-        raise ValueError('phase durations do not conserve elapsed time')
+    exclusive = PHASES
+    pipeline = False
+    if fields['schema'] == 2:
+        if fields.get('pipeline') not in ('0', '1'):
+            raise ValueError('missing or invalid pipeline 0/1 flag')
+        fields['pipeline'] = int(fields['pipeline'])
+        pipeline = fields['pipeline'] == 1
+        if pipeline != (piece_kib <= 2048):
+            raise ValueError('pipeline mode disagrees with piece-size bound')
+        for name in ('pipeline_ns', *WORK_PHASES):
+            if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
+                raise ValueError('missing or invalid pipeline phase: ' + name)
+            fields[name] = int(fields[name])
+            if fields[name] > 2**64 - 1:
+                raise ValueError('pipeline phase exceeds u64')
+        if not pipeline and any(fields[name] for name in ('pipeline_ns', *WORK_PHASES)):
+            raise ValueError('serial fallback contains pipeline work')
+        exclusive = (*PHASES, 'pipeline_ns')
+    elif any(name in fields for name in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
+        raise ValueError('schema 1 cannot contain pipeline timing')
+    if sum(fields[name] for name in exclusive) != fields['elapsed_ns']:
+        raise ValueError('exclusive phase durations do not conserve elapsed time')
     if not 0 < fields['pieces_read'] < pieces:
         raise ValueError('cancellation must interrupt an already active, incomplete scan')
     if not fields['pieces_read'] <= fields['pieces_considered'] <= pieces:
         raise ValueError('invalid partial progress counters')
-    if fields['pieces_verified'] + fields['pieces_invalid'] != fields['pieces_read']:
+    classified = fields['pieces_verified'] + fields['pieces_invalid']
+    if pipeline:
+        if not 0 <= fields['pieces_read'] - classified <= 1:
+            raise ValueError('pipeline cancellation may retain at most one unclassified read')
+    elif classified != fields['pieces_read']:
         raise ValueError('completed piece classification does not conserve reads')
     if fields['pieces_considered'] > fields['pieces_read'] + 1:
-        raise ValueError('serial complete-payload scan has excess in-flight pieces')
+        raise ValueError('complete-payload scan has excess issued reads')
     if fields['opens'] > fields['open_attempts'] or fields['read_errors'] > fields['read_attempts']:
         raise ValueError('open/read outcomes exceed attempts')
     if fields['pieces_read'] > fields['read_attempts'] or fields['read_attempts'] > fields['opens']:
@@ -125,12 +153,12 @@ def fixture_command(binary, args, prefix):
     return json.loads(prefix.with_suffix('.stdout').read_text())
 
 
-def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms):
+def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_kib=16):
     directory.mkdir()
     fixture_root = directory / 'fixture'
     fixture = fixture_command(fixture_binary, ['prepare', '--root', str(fixture_root),
                               '--kind', kind, '--layout', 'single', '--condition', 'complete',
-                              '--mib', str(mib), '--piece-kib', '16'], directory / 'prepare')
+                              '--mib', str(mib), '--piece-kib', str(piece_kib)], directory / 'prepare')
     identity = fixture['identity']
     download = fixture_root / 'download'
     state = download / '.rbittorrent'
@@ -192,7 +220,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms):
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'])
+    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'], piece_kib)
     if any(sha(download / path) != digest for path, digest in before.items()):
         raise ValueError('partial cancellation changed a payload checkpoint')
     reasons = json.loads((state / 'task-stop-reasons.json').read_text())
@@ -201,7 +229,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms):
     verification = fixture_command(fixture_binary, ['verify', '--root', str(fixture_root)], directory / 'verify')
     if verification['verification_passed'] is not True:
         raise ValueError('independent verification failed')
-    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, delay_ms=delay_ms,
+    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, piece_kib=piece_kib, delay_ms=delay_ms,
                   stop_ack_ns=ack_ns, cancellation_to_terminal_ns=terminal_ns, event=event,
                   checkpoint_unchanged=True, independent_verification=True,
                   stop_poll_interval_ms=5 if mode == 'stop' else None,
@@ -220,11 +248,14 @@ def main():
     parser.add_argument('--kinds', nargs='+', choices=['v1', 'hybrid', 'v2'], default=['v1', 'hybrid', 'v2'])
     parser.add_argument('--modes', nargs='+', choices=['stop', 'sigterm'], default=['stop', 'sigterm'])
     parser.add_argument('--mib', type=int, default=256)
+    parser.add_argument('--piece-kib', type=int, default=16)
     parser.add_argument('--delay-ms', type=int, default=50)
     parser.add_argument('--samples', type=int, default=1)
     args = parser.parse_args()
     if not 1 <= args.mib <= 4096 or not 0 <= args.delay_ms <= 10000 or not 1 <= args.samples <= 10:
         parser.error('invalid size, delay or sample count')
+    if not 16 <= args.piece_kib <= 16384 or args.piece_kib & (args.piece_kib - 1):
+        parser.error('piece-kib must be a power of two in 16..16384')
     args.binary = args.binary.resolve(strict=True)
     args.fixture_binary = args.fixture_binary.resolve(strict=True)
     args.output = args.output.resolve()
@@ -236,7 +267,7 @@ def main():
             for mode in args.modes:
                 for number in range(args.samples):
                     results.append(sample(args.binary, args.fixture_binary, args.output / f'{kind}-{mode}-{number}',
-                                          kind, mode, args.mib, args.delay_ms))
+                                          kind, mode, args.mib, args.delay_ms, args.piece_kib))
                     (args.output / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
     except Exception as error:
         metadata['failure'] = str(error)

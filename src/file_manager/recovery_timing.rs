@@ -17,20 +17,26 @@ pub(super) enum Phase {
     LockWait,
     State,
     Other,
+    Pipeline,
 }
 struct Active {
     start: Instant,
     last: Instant,
     phase: Phase,
-    ns: [u64; 10],
+    ns: [u64; 11],
     backend: &'static str,
     operation: &'static str,
     task_id: String,
     outcome: &'static str,
+    emit: bool,
+    sealed: bool,
 }
 #[derive(Default)]
 pub(super) struct RecoveryTiming {
     active: Option<Box<Active>>,
+    pub pipeline: bool,
+    work: [u64; 11],
+    pub work_hash_ns: u64,
     pub pieces_considered: u64,
     pub pieces_read: u64,
     pub pieces_verified: u64,
@@ -54,17 +60,68 @@ impl RecoveryTiming {
                 start: now,
                 last: now,
                 phase: Phase::Other,
-                ns: [0; 10],
+                ns: [0; 11],
                 backend,
                 operation,
                 task_id: task_id.to_owned(),
                 outcome: "dropped",
+                emit: true,
+                sealed: false,
             })),
             ..Self::default()
         }
     }
+    pub fn enabled(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn read_work(enabled: bool) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let now = Instant::now();
+        Self {
+            active: Some(Box::new(Active {
+                start: now,
+                last: now,
+                phase: Phase::Other,
+                ns: [0; 11],
+                backend: "",
+                operation: "",
+                task_id: String::new(),
+                outcome: "dropped",
+                emit: false,
+                sealed: false,
+            })),
+            ..Self::default()
+        }
+    }
+    pub fn merge_read_work(&mut self, work: &mut Self) {
+        // Taking/resetting prevents a prefetched result being counted twice when
+        // it becomes the current piece in the next iteration.
+        if let Some(active) = work.active.take() {
+            for (total, ns) in self.work.iter_mut().zip(active.ns) {
+                *total += ns;
+            }
+        }
+        self.pieces_considered += std::mem::take(&mut work.pieces_considered);
+        self.pieces_read += std::mem::take(&mut work.pieces_read);
+        self.bytes_read += std::mem::take(&mut work.bytes_read);
+        self.open_attempts += std::mem::take(&mut work.open_attempts);
+        self.opens += std::mem::take(&mut work.opens);
+        self.read_attempts += std::mem::take(&mut work.read_attempts);
+        self.read_errors += std::mem::take(&mut work.read_errors);
+    }
+    pub fn seal(&mut self) {
+        self.phase(Phase::Other);
+        if let Some(active) = &mut self.active {
+            active.sealed = true;
+        }
+    }
     pub fn phase(&mut self, phase: Phase) {
         if let Some(active) = &mut self.active {
+            if active.sealed {
+                return;
+            }
             let now = Instant::now();
             active.ns[active.phase as usize] += nanos(now.duration_since(active.last));
             active.last = now;
@@ -96,14 +153,21 @@ impl Drop for RecoveryTiming {
         let Some(active) = &self.active else {
             return;
         };
+        if !active.emit {
+            return;
+        }
         // Use the same final timestamp as the phase accumulator: exact conservation.
         let elapsed_ns = nanos(active.last.duration_since(active.start));
         tracing::debug!(target: "rbittorrent::recovery_timing",
-            schema = 1, backend = active.backend, task_id = active.task_id,
+            schema = 2, pipeline = u64::from(self.pipeline), backend = active.backend, task_id = active.task_id,
             operation = active.operation, outcome = active.outcome, elapsed_ns,
             path_ns = active.ns[0], open_ns = active.ns[1], seek_ns = active.ns[2],
             allocate_ns = active.ns[3], read_ns = active.ns[4], hash_ns = active.ns[5],
             checkpoint_ns = active.ns[6], lock_wait_ns = active.ns[7], state_ns = active.ns[8], other_ns = active.ns[9],
+            pipeline_ns = active.ns[10],
+            work_path_ns = self.work[0], work_open_ns = self.work[1], work_seek_ns = self.work[2],
+            work_allocate_ns = self.work[3], work_read_ns = self.work[4], work_state_ns = self.work[8],
+            work_other_ns = self.work[9], work_hash_ns = self.work_hash_ns,
             pieces_considered = self.pieces_considered, pieces_read = self.pieces_read,
             pieces_verified = self.pieces_verified, pieces_invalid = self.pieces_invalid,
             bytes_read = self.bytes_read, open_attempts = self.open_attempts, opens = self.opens,
@@ -182,12 +246,13 @@ mod tests {
             "lock_wait_ns",
             "state_ns",
             "other_ns",
+            "pipeline_ns",
         ]
         .into_iter()
         .map(|key| number(row, key))
         .sum();
         assert_eq!(sum, number(row, "elapsed_ns"));
-        assert_eq!(row["schema"], "1");
+        assert_eq!(row["schema"], "2");
         assert!(number(row, "opens") <= number(row, "open_attempts"));
         assert!(number(row, "read_errors") <= number(row, "read_attempts"));
         assert!(number(row, "checkpoint_writes") <= number(row, "checkpoint_attempts"));

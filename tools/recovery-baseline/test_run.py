@@ -105,7 +105,7 @@ class ParsingTests(unittest.TestCase):
 
     def test_rejects_failure_cancel_schema_identity_and_counter_drift(self):
         changes = [{'outcome': value} for value in ('error', 'cancelled', 'dropped')]
-        changes += [{'schema': 2}, {'schema': True}, {'backend': 'v2'}, {'task_id': 'foreign'},
+        changes += [{'schema': 3}, {'schema': True}, {'backend': 'v2'}, {'task_id': 'foreign'},
                     {'operation': 'resume_v2'}, {'elapsed_ns': float('inf')}, {'read_ns': -1},
                     {'read_ns': 60}, {'pieces_considered': 3}, {'pieces_invalid': 1},
                     {'pieces_verified': 3}, {'pieces_read': 5}, {'pieces_read': 3},
@@ -119,6 +119,34 @@ class ParsingTests(unittest.TestCase):
             value = event(); del value['fields'][key]
             with self.subTest(missing=key), self.assertRaises(ValueError):
                 runner.recovery_event(json.dumps(value), fixture(), True)
+
+    def test_pipeline_schema_keeps_overlapping_work_outside_wall_partition(self):
+        value = event(); value['fields'].update(schema=2, pipeline=1, pipeline_ns=500,
+            **dict.fromkeys(runner.PHASES, 0), **dict.fromkeys(runner.WORK_PHASES, 400))
+        parsed = runner.recovery_event(json.dumps(value), fixture(), True)
+        self.assertGreater(sum(parsed[key] for key in runner.WORK_PHASES), parsed['elapsed_ns'])
+        self.assertEqual(parsed['pipeline_ns'], parsed['elapsed_ns'])
+        for change in ({'pipeline': True}, {'pipeline': 2}, {'pipeline': 0}, {'pipeline_ns': 501},
+                       {'work_hash_ns': -1}, {'work_read_ns': float('inf')}):
+            broken = {**value, 'fields': {**value['fields'], **change}}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                runner.recovery_event(json.dumps(broken), fixture(), True)
+        for field in ('pipeline', 'pipeline_ns', *runner.WORK_PHASES):
+            broken = {**value, 'fields': dict(value['fields'])}; del broken['fields'][field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                runner.recovery_event(json.dumps(broken), fixture(), True)
+
+    def test_large_piece_fallback_is_explicit_and_work_zero(self):
+        row = {**fixture(), 'piece_kib': 4096}
+        value = event(); value['fields'].update(schema=2, pipeline=0, pipeline_ns=0,
+            **dict.fromkeys(runner.WORK_PHASES, 0))
+        self.assertEqual(runner.recovery_event(json.dumps(value), row, True)['pipeline'], 0)
+        value['fields']['work_hash_ns'] = 1
+        with self.assertRaisesRegex(ValueError, 'fallback'):
+            runner.recovery_event(json.dumps(value), row, True)
+        value = event(); value['fields']['pipeline_ns'] = 0
+        with self.assertRaisesRegex(ValueError, 'schema 1'):
+            runner.recovery_event(json.dumps(value), fixture(), True)
 
     def test_corrupt_or_missing_pieces_are_not_event_errors(self):
         result = fixture(); result['expected_valid'][0] = False
@@ -214,6 +242,49 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             self.assertEqual(failure['provenance'], {'before': before, 'after': after})
             self.assertFalse((output / 'results.jsonl').exists())
 
+    def test_last_pair_cleanup_failure_invalidates_complete_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
+            output = root / 'results'
+            proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
+            def measure(binary, path, case, timing, timeout):
+                return {'elapsed_ns': 1000, 'process_seconds': .001, 'cpu_seconds': .001,
+                        'peak_rss_bytes': 1024, 'fixture': fixture(root=path / 'fixture'), 'recovery_event': None}
+            with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure), \
+                 patch.object(runner, 'payload_discard_plan', return_value={}), patch.object(runner, 'discard_verified_payload', side_effect=OSError('unlink failed')):
+                with self.assertRaisesRegex(OSError, 'unlink failed'):
+                    runner.main(['--binary', str(binary), '--source-root', str(root), '--output', str(output),
+                                 '--kinds', 'v1', '--layouts', 'single', '--conditions', 'complete', '--mib', '1',
+                                 '--warmup-pairs', '0', '--pairs', '1', '--discard-verified-payload'])
+            summary = json.loads((output / 'summary.json').read_text())
+            self.assertFalse(summary['data_valid'])
+            self.assertFalse(summary['completed'])
+            self.assertEqual(summary['observed_samples'], summary['planned_samples'])
+            self.assertEqual(summary['failed_samples'], 0)
+            self.assertEqual(summary['groups'][0]['paired_samples'], 1)
+            self.assertEqual(len((output / 'pairs.jsonl').read_text().splitlines()), 1)
+            self.assertEqual(json.loads((output / 'failure.json').read_text())['message'], 'unlink failed')
+
+    def test_discard_flag_never_cleans_either_member_of_a_failed_pair(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
+            proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
+            calls = []
+            def measure(binary, path, case, timing, timeout):
+                calls.append(path)
+                if len(calls) == 2:
+                    raise ValueError('independent verify failed')
+                return {'elapsed_ns': 1000, 'process_seconds': .001, 'cpu_seconds': .001,
+                        'peak_rss_bytes': 1024, 'fixture': fixture(root=path / 'fixture'), 'recovery_event': None}
+            with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure), \
+                 patch.object(runner, 'payload_discard_plan', side_effect=lambda row: row['directory']) as plans, patch.object(runner, 'discard_verified_payload') as discard:
+                code = runner.main(['--binary', str(binary), '--source-root', str(root), '--output', str(root / 'results'),
+                                    '--kinds', 'v1', '--layouts', 'single', '--conditions', 'complete', '--mib', '1',
+                                    '--warmup-pairs', '0', '--pairs', '2', '--discard-verified-payload'])
+            self.assertEqual(code, 1)
+            self.assertEqual([call.args[0]['directory'] for call in plans.call_args_list], list(map(str, calls[2:])))
+            self.assertEqual(discard.call_count, 2)
+
     def test_main_preserves_failed_sample_and_finishes_fixed_schedule(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); binary = root / 'binary'; binary.write_bytes(b'fixture')
@@ -236,8 +307,78 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             self.assertEqual([row['status'] for row in rows], ['failed', 'success', 'success', 'success'])
             summary = json.loads((output / 'summary.json').read_text())
             self.assertFalse(summary['data_valid'])
+            self.assertTrue(summary['completed'])
             self.assertEqual(summary['observed_samples'], 4)
             self.assertEqual(summary['groups'][0]['paired_samples'], 1)
+
+
+class PayloadRetentionTests(unittest.TestCase):
+    def prepared(self, directory):
+        root = directory / 'fixture'; (root / 'download').mkdir(parents=True)
+        source = root / 'source.torrent'; source.write_bytes(b'fixture source')
+        payload = root / 'download/file-0.bin'; payload.write_bytes(b'x' * 1048576)
+        proof = fixture(root=root); proof['source_sha256'] = runner.digest(source)
+        manifest = {**proof, 'payloads': [{'relative_path': 'download/file-0.bin', 'length': 1048576, 'sha256': runner.digest(payload)}]}
+        runner.write_json(root / 'fixture.json', manifest)
+        (root / 'download/state.json').write_text('retained checkpoint')
+        for command in ('prepare', 'run', 'verify'):
+            location = directory / command; location.mkdir()
+            row = fixture(command, root); row['source_sha256'] = proof['source_sha256']
+            (location / 'stdout.jsonl').write_text(json.dumps(row) + '\n')
+            runner.write_json(location / 'resources.json', {'exit_code': 0, 'timed_out': False, 'interrupted': False})
+            (location / 'stderr.log').write_text('')
+        return {'status': 'success', 'independent_verification_passed': True,
+                'directory': str(directory), 'case': CASE, 'fixture': proof}
+
+    def test_discards_only_exact_verified_payload_and_keeps_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve(); row = self.prepared(directory)
+            plan = runner.payload_discard_plan(row)
+            self.assertIn('fixture/fixture.json', plan['retained_evidence_sha256'])
+            self.assertIn('verify/stdout.jsonl', plan['retained_evidence_sha256'])
+            self.assertNotIn('fixture/download/file-0.bin', plan['retained_evidence_sha256'])
+            runner.discard_verified_payload(plan)
+            self.assertFalse((directory / 'fixture/download/file-0.bin').exists())
+            for name in ('fixture.json', 'source.torrent', 'download/state.json'):
+                self.assertTrue((directory / 'fixture' / name).exists())
+            result = json.loads((directory / 'payload-retention.json').read_text())
+            self.assertEqual(result['status'], 'complete')
+            self.assertEqual(result['deleted'], ['download/file-0.bin'])
+            self.assertEqual(result['payloads'][0]['length'], 1048576)
+
+    def test_failed_or_unverified_sample_never_gets_deletion_plan(self):
+        for changes in ({'status': 'failed'}, {'independent_verification_passed': False}):
+            with tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary).resolve(); row = self.prepared(directory)
+                with self.assertRaises(ValueError):
+                    runner.payload_discard_plan({**row, **changes})
+                self.assertTrue((directory / 'fixture/download/file-0.bin').exists())
+
+    def test_path_traversal_symlink_and_changed_length_are_rejected(self):
+        for corruption in ('path', 'symlink', 'length'):
+            with self.subTest(corruption=corruption), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary).resolve(); row = self.prepared(directory)
+                payload = directory / 'fixture/download/file-0.bin'
+                if corruption == 'path':
+                    file = directory / 'fixture/fixture.json'; data = json.loads(file.read_text())
+                    data['payloads'][0]['relative_path'] = '../outside.bin'; runner.write_json(file, data)
+                elif corruption == 'symlink':
+                    payload.rename(directory / 'outside.bin'); payload.symlink_to(directory / 'outside.bin')
+                else:
+                    payload.write_bytes(b'changed')
+                with self.assertRaises(ValueError):
+                    runner.payload_discard_plan(row)
+                self.assertTrue(payload.exists())
+
+    def test_changed_payload_after_plan_refuses_unlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve(); row = self.prepared(directory)
+            plan = runner.payload_discard_plan(row)
+            payload = directory / 'fixture/download/file-0.bin'; payload.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                runner.discard_verified_payload(plan)
+            self.assertTrue(payload.exists())
+            self.assertEqual(json.loads((directory / 'payload-retention.json').read_text())['status'], 'failed')
 
 
 @unittest.skipUnless(sys.platform in ('darwin', 'linux'), 'Unix resource accounting')

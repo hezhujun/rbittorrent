@@ -276,10 +276,19 @@ def summarize(rows, pairs, planned_count):
             observed = [row.get('recovery_event') for row in valid]
             if any(value is not None for value in observed) and any(value is None for value in observed):
                 raise ValueError('cannot aggregate mixed measured and unmeasured recovery phases')
-            item['variants'][variant]['recovery_event'] = {
-                field: distribution([value[field] for value in observed])
-                for field in ('elapsed_ns', *PHASES, *COUNTS)
-            } if observed and all(value is not None for value in observed) else None
+            if observed and all(value is not None for value in observed):
+                schemas = {value['schema'] for value in observed}
+                pipelines = {value.get('pipeline') for value in observed}
+                if len(schemas) != 1 or len(pipelines) != 1:
+                    raise ValueError('cannot aggregate mixed recovery schemas or algorithms')
+                item['variants'][variant]['recovery_event'] = {
+                    'schema': observed[0]['schema'], 'pipeline': observed[0].get('pipeline'),
+                    **{field: distribution([value[field] for value in observed])
+                       if all(field in value for value in observed) else None
+                       for field in ('elapsed_ns', *PHASES, 'pipeline_ns', *WORK_PHASES, *COUNTS)},
+                }
+            else:
+                item['variants'][variant]['recovery_event'] = None
         item['paired_ratios'] = {field: distribution([pair['ratios'][field] for pair in matched])
                                 if matched and all(pair['ratios'][field] is not None for pair in matched) else None
                                 for field in ('elapsed_ns_after_over_before', 'process_seconds_after_over_before',
@@ -296,6 +305,8 @@ PHASES = ('path_ns', 'open_ns', 'seek_ns', 'allocate_ns', 'read_ns', 'hash_ns',
 COUNTS = ('pieces_considered', 'pieces_read', 'pieces_verified', 'pieces_invalid',
           'bytes_read', 'open_attempts', 'opens', 'read_attempts', 'read_errors',
           'checkpoint_attempts', 'checkpoint_writes')
+WORK_PHASES = tuple('work_' + name for name in ('path_ns', 'open_ns', 'seek_ns', 'allocate_ns', 'read_ns', 'state_ns', 'other_ns', 'hash_ns'))
+PIPELINE_PIECE_KIB_LIMIT = 2048
 TARGET = 'rbittorrent::recovery_timing'
 
 
@@ -320,7 +331,10 @@ def recovery_event(log, fixture, enabled):
     if len(events) != 1:
         raise ValueError('timing on requires exactly one recovery event')
     event = events[0]
-    expected = {'schema': 1, 'backend': 'v2' if fixture['kind'] == 'v2' else 'v1',
+    schema = integer(event.get('schema'), 'schema', 1)
+    if schema not in (1, 2):
+        raise ValueError('unsupported recovery event schema')
+    expected = {'backend': 'v2' if fixture['kind'] == 'v2' else 'v1',
                 'task_id': fixture['identity'], 'operation': 'resume_v2' if fixture['kind'] == 'v2' else 'add_file',
                 'outcome': 'ok'}
     for key, value in expected.items():
@@ -328,7 +342,18 @@ def recovery_event(log, fixture, enabled):
             raise ValueError(f'unsupported or unsuccessful recovery event: {key}')
     for key in ('elapsed_ns', *PHASES, *COUNTS):
         integer(event.get(key), key, 1 if key == 'elapsed_ns' else 0)
-    if sum(event[key] for key in PHASES) != event['elapsed_ns']:
+    exclusive = PHASES
+    if schema == 2:
+        if type(event.get('pipeline')) is not int or event['pipeline'] not in (0, 1) or event['pipeline'] != int(fixture['piece_kib'] <= PIPELINE_PIECE_KIB_LIMIT):
+            raise ValueError('pipeline mode differs from declared piece-size bound')
+        for key in ('pipeline_ns', *WORK_PHASES):
+            integer(event.get(key), key)
+        if not event['pipeline'] and any(event[key] for key in ('pipeline_ns', *WORK_PHASES)):
+            raise ValueError('serial fallback must not report pipeline or worker time')
+        exclusive = (*PHASES, 'pipeline_ns')
+    elif any(key in event for key in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
+        raise ValueError('schema 1 must not silently carry pipeline timing fields')
+    if sum(event[key] for key in exclusive) != event['elapsed_ns']:
         raise ValueError('exclusive phase times do not sum to elapsed_ns')
     if event['elapsed_ns'] > fixture['elapsed_ns']:
         raise ValueError('inner recovery event exceeds outer measured recovery time')
@@ -370,6 +395,92 @@ def measure(binary, directory, case, timing, timeout):
             'fixture': result, 'recovery_event': event, 'independent_verification_passed': True}
 
 
+
+def payload_discard_plan(row):
+    """Validate a generated successful fixture; never accept arbitrary delete paths."""
+    import re
+    import stat
+    if row['status'] != 'success' or row.get('independent_verification_passed') is not True:
+        raise ValueError('only independently verified successful samples may discard payload')
+    directory = Path(row['directory'])
+    root = directory / 'fixture'
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory or root.resolve(strict=True) != root:
+        raise ValueError('discard requires canonical sample and fixture directories')
+    fixture = load_result(directory / 'prepare/stdout.jsonl', 'prepare', row['case'], root)
+    measured = load_result(directory / 'run/stdout.jsonl', 'run', row['case'], root, fixture)
+    verified = load_result(directory / 'verify/stdout.jsonl', 'verify', row['case'], root, fixture)
+    if measured != row['fixture'] or verified['verification_passed'] is not True:
+        raise ValueError('discard evidence differs from successful sample')
+    for command in ('prepare', 'run', 'verify'):
+        successful(strict_json((directory / command / 'resources.json').read_text()))
+    manifest = strict_json((root / 'fixture.json').read_text())
+    for key in ('root', 'kind', 'layout', 'condition', 'mib', 'piece_kib', 'identity', 'source_sha256', 'expected_valid'):
+        if manifest.get(key) != fixture[key]:
+            raise ValueError('discard manifest differs from verified fixture')
+    if digest(root / 'source.torrent') != fixture['source_sha256']:
+        raise ValueError('discard source metainfo digest changed')
+    count = 1 if fixture['layout'] == 'single' else 2
+    payloads = manifest.get('payloads')
+    if not isinstance(payloads, list) or len(payloads) != count:
+        raise ValueError('discard requires expected physical payload count')
+    lengths = [fixture['payload_bytes']] if count == 1 else [fixture['payload_bytes'] // 2 + 123, fixture['payload_bytes'] - (fixture['payload_bytes'] // 2 + 123)]
+    planned = []
+    for index, payload in enumerate(payloads):
+        base = 'download' if fixture['kind'] == 'v2' or fixture['kind'] == 'v1' and fixture['layout'] == 'single' else 'download/bundle'
+        relative = f'{base}/file-{index}.bin'
+        if payload.get('relative_path') != relative or type(payload.get('length')) is not int or payload['length'] != lengths[index]:
+            raise ValueError('discard payload path/length is outside fixed fixture whitelist')
+        path = root / relative
+        missing = fixture['condition'] == 'missing' and index == 0
+        if missing:
+            if payload.get('sha256') is not None or path.exists() or path.is_symlink():
+                raise ValueError('missing fixture payload unexpectedly exists')
+        else:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path or info.st_size != payload['length']:
+                raise ValueError('discard requires a canonical regular payload of verified length')
+            if not isinstance(payload.get('sha256'), str) or re.fullmatch('[0-9a-f]{64}', payload['sha256']) is None:
+                raise ValueError('discard requires independently verified payload SHA')
+        planned.append({'relative_path': relative, 'length': payload['length'],
+                        'sha256': payload['sha256'], 'action': 'already_missing' if missing else 'unlink'})
+    payload_paths = {item['relative_path'] for item in planned}
+    evidence = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError('discard fixture tree contains a symlink or special file')
+        if path.is_file() and str(path.relative_to(root)) not in payload_paths:
+            evidence[str(path.relative_to(directory))] = digest(path)
+    for command in ('prepare', 'run', 'verify'):
+        for path in sorted((directory / command).iterdir()):
+            if path.is_file():
+                evidence[str(path.relative_to(directory))] = digest(path)
+    return {'schema_version': 1, 'sample_directory': str(directory), 'fixture_root': str(root),
+            'payload_sha_source': 'fixture declaration confirmed by successful independent verify process; not rehashed during deletion',
+            'status': 'planned', 'payloads': planned, 'retained_evidence_sha256': evidence}
+
+
+def discard_verified_payload(plan):
+    import stat
+    directory = Path(plan['sample_directory'])
+    root = Path(plan['fixture_root'])
+    output = directory / 'payload-retention.json'
+    write_json(output, plan)
+    deleted = []
+    try:
+        for payload in plan['payloads']:
+            if payload['action'] == 'unlink':
+                path = root / payload['relative_path']
+                # Recheck at the actual unlink boundary; never follow a symlink.
+                if root.resolve(strict=True) != root or path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size != payload['length']:
+                    raise ValueError('payload changed after discard planning')
+                path.unlink()
+                deleted.append(payload['relative_path'])
+                write_json(output, {**plan, 'status': 'deleting', 'deleted': deleted})
+        write_json(output, {**plan, 'status': 'complete', 'deleted': deleted})
+    except BaseException:
+        write_json(output, {**plan, 'status': 'failed', 'deleted': deleted})
+        raise
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
@@ -377,7 +488,8 @@ def parse_args(argv=None):
     parser.add_argument('--baseline-binary', type=Path)
     parser.add_argument('--baseline-source-root', type=Path)
     parser.add_argument('--comparison', choices=('timing', 'baseline'), default='timing')
-    parser.add_argument('--output', required=True, type=Path, help='new directory; every sample retains a fresh fixture')
+    parser.add_argument('--output', required=True, type=Path, help='new directory; every sample prepares a fresh fixture')
+    parser.add_argument('--discard-verified-payload', action='store_true', help='after a successful complete pair, unlink only verified fixture payload files; retain both fixtures on measurement or verification failure')
     parser.add_argument('--kinds', nargs='+', choices=('v1', 'hybrid', 'v2'), default=['v1', 'hybrid', 'v2'])
     parser.add_argument('--layouts', nargs='+', choices=('single', 'multi'), default=['single', 'multi'])
     parser.add_argument('--conditions', nargs='+', choices=('complete', 'corrupt', 'missing'), default=['complete', 'corrupt'])
@@ -434,9 +546,10 @@ def main(argv=None):
                 'python': sys.version, 'runner_sha256': runner_hash, 'provenance': provenance,
                 'variants': {key: value['timing'] for key, value in variants.items()},
                 'formal_order_balanced_per_case': args.pairs % 2 == 0,
-                'timeout_seconds': args.timeout, 'schedule': plans}
+                'timeout_seconds': args.timeout, 'discard_verified_payload': args.discard_verified_payload, 'schedule': plans}
     write_json(output / 'metadata.json', metadata)
     rows = []; pairs = []
+    completed = False
     def verify_fingerprint(name):
         observed, _ = source_fingerprint(variants[name]['source_root'], variants[name]['binary'])
         if observed != provenance[name] or digest(__file__) != runner_hash:
@@ -470,12 +583,19 @@ def main(argv=None):
                     raise ValueError('paired deterministic fixtures differ')
                 pair = pair_results(plan, pair_rows)
                 pairs.append(pair); append_json(output / 'pairs.jsonl', pair)
+                if args.discard_verified_payload:
+                    # Validate both plans before deleting anything in either sample.
+                    cleanup = [payload_discard_plan(row) for row in pair_rows]
+                    for discard in cleanup:
+                        discard_verified_payload(discard)
+        completed = True
     except BaseException as error:
         write_json(output / 'failure.json', {'type': type(error).__name__, 'message': str(error)})
         raise
     finally:
         summary = summarize(rows, pairs, len(plans) * 2)
-        summary['data_valid'] = summary['data_valid'] and len(pairs) == len(plans)
+        summary['completed'] = completed
+        summary['data_valid'] = summary['data_valid'] and completed and len(pairs) == len(plans) and not (output / 'failure.json').exists()
         write_json(output / 'summary.json', summary)
     if not summary['data_valid']:
         return 1

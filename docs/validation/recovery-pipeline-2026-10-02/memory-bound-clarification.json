@@ -1,0 +1,7 @@
+{
+  "recorded_before_performance_sampling": true,
+  "bound": "The scan owns at most two application PieceBuffer Vec allocations, each <=2MiB, total <=4MiB for admitted geometry.",
+  "excluded": "Tokio File internal I/O buffers, v2 Merkle scratch, immutable metadata, task/runtime allocations, allocator and OS caches. This is not an RSS or all-process-memory bound.",
+  "geometry": "Inconsistent v1 geometry or oversized prepopulated chunk maps fall back to existing serial behavior; payload semantics are unchanged.",
+  "plan_thresholds_changed": false
+}

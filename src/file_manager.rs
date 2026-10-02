@@ -1,3 +1,6 @@
+mod recovery_pipeline;
+#[cfg(test)]
+mod recovery_pipeline_tests;
 mod recovery_timing;
 use recovery_timing::{Phase as RecoveryPhase, RecoveryTiming};
 mod cache_store;
@@ -1742,6 +1745,42 @@ impl RuntimeDataManager {
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
         timing: &mut RecoveryTiming,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let directory = Path::new(file.dir_path.as_deref().ok_or("dir path is none")?);
+        let hooks = recovery_pipeline::Hooks::for_path(directory);
+        if recovery_pipeline::admits_v1(file) {
+            timing.pipeline = true;
+            timing.phase(RecoveryPhase::Pipeline);
+            let enabled = timing.enabled();
+            let result = recovery_pipeline::scan(
+                (0..file.verified_pieces.len()).filter(|index| file.verified_pieces[*index]),
+                |index| FileManager::read_recovery_piece(file, index, enabled, &hooks),
+                |index| recovery_pipeline::HashJob::V1(file.metainfo.info.pieces[index]),
+                directory,
+                shutdown,
+                timing,
+                &hooks,
+            )
+            .await;
+            timing.phase(RecoveryPhase::State);
+            let mut changed = false;
+            let mut results = result?.into_iter();
+            for index in 0..file.verified_pieces.len() {
+                if file.verified_pieces[index]
+                    && !results
+                        .next()
+                        .expect("scan returns one result per claimed piece")
+                {
+                    file.finished_pieces[index] = false;
+                    file.verified_pieces[index] = false;
+                    changed = true;
+                }
+            }
+            check_preparation_shutdown(shutdown)?;
+            let previous_left = file.left;
+            let previous_status = file.status.clone();
+            file.refresh_selection_progress();
+            return Ok(changed || file.left != previous_left || file.status != previous_status);
+        }
         let mut changed = false;
         for piece_index in 0..file.verified_pieces.len() {
             check_preparation_shutdown(shutdown)?;
@@ -1750,29 +1789,30 @@ impl RuntimeDataManager {
             }
             timing.pieces_considered += 1;
             let expected_hash = &file.metainfo.info.pieces[piece_index];
-            let verified =
-                match FileManager::read_piece_from_file_timed(file, piece_index as u64, timing)
-                    .await
-                {
-                    Ok(piece) => {
-                        timing.pieces_read += 1;
-                        timing.phase(RecoveryPhase::Hash);
-                        let verified = verify_piece_hash(&piece, expected_hash);
-                        timing.phase(RecoveryPhase::State);
-                        verified
-                    }
-                    Err(error) => match error.downcast_ref::<std::io::Error>() {
-                        Some(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
-                            ) =>
-                        {
-                            false
-                        }
-                        _ => return Err(error),
-                    },
-                };
+            hooks.read_started(piece_index).await;
+            let verified = match FileManager::read_piece_buffer_timed(
+                file,
+                piece_index as u64,
+                timing,
+                true,
+                &hooks,
+            )
+            .await
+            .map_err(recovery_pipeline::ReadError::from_box)
+            {
+                Ok(piece) => {
+                    hooks.read_finished(piece_index).await;
+                    timing.pieces_read += 1;
+                    timing.phase(RecoveryPhase::Hash);
+                    hooks.hash_started(piece_index);
+                    let verified = verify_piece_hash(&piece, expected_hash);
+                    hooks.hash_finished(piece_index);
+                    timing.phase(RecoveryPhase::State);
+                    verified
+                }
+                Err(error) if error.incomplete() => false,
+                Err(error) => return Err(error.into_box()),
+            };
             timing.phase(RecoveryPhase::State);
             timing.pieces_verified += u64::from(verified);
             timing.pieces_invalid += u64::from(!verified);
@@ -1856,11 +1896,47 @@ impl FileManager {
         Self::read_piece_from_file_timed(file, piece_idx, &mut RecoveryTiming::default()).await
     }
 
+    async fn read_recovery_piece(
+        file: &FileItem,
+        index: usize,
+        enabled: bool,
+        hooks: &recovery_pipeline::Hooks,
+    ) -> recovery_pipeline::ReadWork {
+        hooks.read_started(index).await;
+        let mut timing = RecoveryTiming::read_work(enabled);
+        timing.pieces_considered = 1;
+        let result = Self::read_piece_buffer_timed(file, index as u64, &mut timing, true, hooks)
+            .await
+            .map_err(recovery_pipeline::ReadError::from_box);
+        timing.pieces_read = u64::from(result.is_ok());
+        timing.seal();
+        hooks.read_finished(index).await;
+        recovery_pipeline::ReadWork { result, timing }
+    }
+
     async fn read_piece_from_file_timed(
         file: &FileItem,
         piece_idx: u64,
         timing: &mut RecoveryTiming,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Self::read_piece_buffer_timed(
+            file,
+            piece_idx,
+            timing,
+            false,
+            &recovery_pipeline::Hooks::default(),
+        )
+        .await
+        .map(recovery_pipeline::PieceBuffer::into_vec)
+    }
+
+    async fn read_piece_buffer_timed(
+        file: &FileItem,
+        piece_idx: u64,
+        timing: &mut RecoveryTiming,
+        recovery_buffer: bool,
+        hooks: &recovery_pipeline::Hooks,
+    ) -> Result<recovery_pipeline::PieceBuffer, Box<dyn std::error::Error>> {
         timing.phase(RecoveryPhase::Path);
         if piece_idx >= file.metainfo.info.pieces.len() as u64 {
             return Err("piece index out of range".into());
@@ -1890,7 +1966,8 @@ impl FileManager {
                     timing.phase(RecoveryPhase::Seek);
                     file.seek(SeekFrom::Start(file_offset)).await?;
                     timing.phase(RecoveryPhase::Allocate);
-                    let mut buf = vec![0; piece_size as usize];
+                    let mut buf =
+                        recovery_pipeline::PieceBuffer::allocate(piece_size as usize, hooks);
                     timing.phase(RecoveryPhase::Read);
                     timing.read_attempts += 1;
                     let read = file.read_exact(&mut buf).await;
@@ -1915,7 +1992,8 @@ impl FileManager {
                 let mut piece_offset = 0u64;
                 let piece_size = chunks.iter().map(PieceFileChunk::length).sum::<u64>();
                 timing.phase(RecoveryPhase::Allocate);
-                let mut piece = vec![0; usize::try_from(piece_size)?];
+                let mut piece =
+                    recovery_pipeline::PieceBuffer::allocate(usize::try_from(piece_size)?, hooks);
                 for chunk in chunks {
                     timing.phase(RecoveryPhase::Path);
                     if chunk.file_index >= inner.files.len() {
@@ -1952,9 +2030,21 @@ impl FileManager {
                     }
                 }
                 timing.phase(RecoveryPhase::Allocate);
-                let result = piece[0..piece_offset as usize].to_vec();
-                timing.phase(RecoveryPhase::State);
-                Ok(result)
+                if recovery_buffer {
+                    // Successful chunks fill the entire logical piece, including
+                    // padding. Transfer its allocation rather than creating a third
+                    // full buffer while the previous piece is being hashed.
+                    piece.truncate(piece_offset as usize);
+                    timing.phase(RecoveryPhase::State);
+                    Ok(piece)
+                } else {
+                    let result = recovery_pipeline::PieceBuffer::from_vec(
+                        piece[..piece_offset as usize].to_vec(),
+                        hooks,
+                    );
+                    timing.phase(RecoveryPhase::State);
+                    Ok(result)
+                }
             }
         }
     }
@@ -2382,18 +2472,96 @@ impl FileManager {
         .await
     }
 
+    async fn read_v2_recovery_piece(
+        metainfo: &MetainfoV2,
+        directory: &Path,
+        index: usize,
+        enabled: bool,
+        hooks: &recovery_pipeline::Hooks,
+    ) -> recovery_pipeline::ReadWork {
+        hooks.read_started(index).await;
+        let mut timing = RecoveryTiming::read_work(enabled);
+        timing.pieces_considered = 1;
+        let result = {
+            let result: Result<recovery_pipeline::PieceBuffer, Box<dyn std::error::Error>> =
+                async {
+                    timing.phase(RecoveryPhase::Path);
+                    let location = metainfo
+                        .piece_location(index)
+                        .expect("piece indices below piece_count always have a location");
+                    let path = v2_file_path(directory, &location.path)?;
+                    timing.phase(RecoveryPhase::Open);
+                    timing.open_attempts += 1;
+                    let mut file = tokio::fs::File::open(path).await?;
+                    timing.opens += 1;
+                    timing.phase(RecoveryPhase::Seek);
+                    file.seek(SeekFrom::Start(location.offset)).await?;
+                    timing.phase(RecoveryPhase::Allocate);
+                    let mut piece = recovery_pipeline::PieceBuffer::allocate(
+                        usize::try_from(location.length)?,
+                        hooks,
+                    );
+                    timing.phase(RecoveryPhase::Read);
+                    timing.read_attempts += 1;
+                    let result = file.read_exact(&mut piece).await;
+                    timing.read_errors += u64::from(result.is_err());
+                    result?;
+                    timing.bytes_read += piece.len() as u64;
+                    Ok(piece)
+                }
+                .await;
+            result.map_err(recovery_pipeline::ReadError::from_box)
+        };
+        timing.pieces_read = u64::from(result.is_ok());
+        timing.seal();
+        hooks.read_finished(index).await;
+        recovery_pipeline::ReadWork { result, timing }
+    }
+
     async fn verify_existing_v2_pieces_with_shutdown(
         metainfo: &MetainfoV2,
         download_directory: &Path,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
         timing: &mut RecoveryTiming,
     ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        let hooks = recovery_pipeline::Hooks::for_path(download_directory);
+        if metainfo.info.piece_length > 0
+            && metainfo.info.piece_length <= recovery_pipeline::MAX_PIECE_LENGTH
+        {
+            timing.pipeline = true;
+            timing.phase(RecoveryPhase::Pipeline);
+            let enabled = timing.enabled();
+            // A single immutable metadata copy per scan; piece layers are never
+            // copied for each hash worker. The original verifier remains authoritative.
+            let metadata = std::sync::Arc::new(metainfo.clone());
+            let result = recovery_pipeline::scan(
+                0..metainfo.piece_count(),
+                |index| {
+                    Self::read_v2_recovery_piece(
+                        metainfo,
+                        download_directory,
+                        index,
+                        enabled,
+                        &hooks,
+                    )
+                },
+                |index| recovery_pipeline::HashJob::V2(metadata.clone(), index),
+                download_directory,
+                shutdown,
+                timing,
+                &hooks,
+            )
+            .await;
+            timing.phase(RecoveryPhase::State);
+            return result;
+        }
         timing.phase(RecoveryPhase::Allocate);
         let mut verified = Vec::with_capacity(metainfo.piece_count());
         for piece_index in 0..metainfo.piece_count() {
             check_preparation_shutdown(shutdown)?;
             timing.pieces_considered += 1;
             timing.phase(RecoveryPhase::Path);
+            hooks.read_started(piece_index).await;
             let location = metainfo
                 .piece_location(piece_index)
                 .expect("piece indices below piece_count always have a location");
@@ -2413,15 +2581,19 @@ impl FileManager {
             timing.phase(RecoveryPhase::Seek);
             file.seek(SeekFrom::Start(location.offset)).await?;
             timing.phase(RecoveryPhase::Allocate);
-            let mut piece = vec![0; usize::try_from(location.length)?];
+            let mut piece =
+                recovery_pipeline::PieceBuffer::allocate(usize::try_from(location.length)?, &hooks);
             timing.phase(RecoveryPhase::Read);
             timing.read_attempts += 1;
             match file.read_exact(&mut piece).await {
                 Ok(_) => {
+                    hooks.read_finished(piece_index).await;
                     timing.bytes_read += piece.len() as u64;
                     timing.pieces_read += 1;
                     timing.phase(RecoveryPhase::Hash);
+                    hooks.hash_started(piece_index);
                     let valid = metainfo.verify_piece(piece_index, &piece)?;
+                    hooks.hash_finished(piece_index);
                     timing.pieces_verified += u64::from(valid);
                     timing.pieces_invalid += u64::from(!valid);
                     verified.push(valid);

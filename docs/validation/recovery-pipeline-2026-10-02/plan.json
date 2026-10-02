@@ -1,0 +1,150 @@
+{
+  "created_utc": "2026-10-02T05:43:41.563783+00:00",
+  "baseline_commit": "b404bb941e1f8070f63b07abe9b5e75afe2fc3c3",
+  "scope": "one hash worker plus one async piece reader, two payload buffers <=4MiB; full rehash/cancellation drain/exact ACK preserved",
+  "cache": "warm after deterministic fresh prepare; no cache flushing or remote production claim",
+  "freeze": "same example/fixture bytes in both snapshots; production source and binaries frozen; no builds/tests during performance sampling",
+  "storage": "explicit discard of own payload files only after entire pair passes independent verify, source checks and geometry matching; failed pairs retained; prior turn fixtures untouched",
+  "experiments": [
+    {
+      "name": "main",
+      "comparison": "baseline",
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "mib": 64,
+      "piece_kib": 256,
+      "warmup_pairs": 1,
+      "formal_pairs": 6,
+      "runs": 168
+    },
+    {
+      "name": "small",
+      "comparison": "baseline",
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "conditions": [
+        "complete"
+      ],
+      "mib": 64,
+      "piece_kib": 16,
+      "warmup_pairs": 1,
+      "formal_pairs": 4,
+      "runs": 60
+    },
+    {
+      "name": "cap",
+      "comparison": "baseline",
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "conditions": [
+        "complete"
+      ],
+      "mib": 64,
+      "piece_kib": 2048,
+      "warmup_pairs": 1,
+      "formal_pairs": 4,
+      "runs": 60
+    },
+    {
+      "name": "fallback",
+      "comparison": "baseline",
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "conditions": [
+        "complete"
+      ],
+      "mib": 64,
+      "piece_kib": 4096,
+      "warmup_pairs": 1,
+      "formal_pairs": 2,
+      "runs": 36
+    },
+    {
+      "name": "diagnostics",
+      "comparison": "timing",
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "mib": 64,
+      "piece_kib": 256,
+      "warmup_pairs": 1,
+      "formal_pairs": 2,
+      "runs": 72
+    }
+  ],
+  "acceptance": {
+    "correctness": "all samples verify identities/layout/full payload hashes/bitmaps/counters; true overlap and actual buffer ownership bound tested; read/hash drain tests and live cancellation pass",
+    "performance": "main complete cases: at least 4 of 6 paired elapsed medians improve >=5%; no case default-off median regression >5%; CPU median increase <=15% in every default-off case. Apply no-regression/CPU bounds also to small/cap/fallback. Timing on overhead reported separately. RSS reported; actual two-buffer bound comes from ownership tests, not RSS.",
+    "review": "one prespecified confirmation allowed if a wall-only threshold failure has CPU <=5% increase: same dimensions/case set for that entire experiment, warm1/formal6; retain originals, compute pooled and separate medians. Persistent violations or insufficient benefit reject/narrow candidate; any changed candidate requires a new frozen plan and independent comparison. Never drop tails or silently tune size/order."
+  },
+  "smoke": {
+    "mib": 4,
+    "conditions": [
+      "complete",
+      "corrupt",
+      "missing"
+    ],
+    "pairs": 1,
+    "warmup_pairs": 0,
+    "formats_and_layouts": "all; off/on plus baseline off",
+    "fallback_smoke": "4MiB payload/p4096, on/off"
+  },
+  "cancellation": {
+    "mib": 256,
+    "piece_kib": 256,
+    "delay_ms": 50,
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "modes": [
+      "stop",
+      "sigterm"
+    ],
+    "samples_each": 1,
+    "criterion": "partial active scan, no checkpoint attempt; full payload/checkpoint preserved; observed latency report only"
+  }
+}
