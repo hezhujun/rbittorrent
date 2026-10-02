@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-03 Tracker并行测试稳定性修复完成：固定全局同hash16permit注入复现两处测试缺陷，虚拟时钟fixture共享配额及Started首轮错误未通知；原故障输入红→绿。15个模拟/虚拟时钟fixture显式cfg(test)独立预算，真实64/16与控制16限制和释放保持；正常cleanup真实HTTP/global准入、错误通知和有限收尾，生产行为未改。三轮默认库各1707/4忽略，Tracker线程1/4各319，完整默认Rust1925/10忽略、双配置严格Clippy通过；fmt仅原两处。新基线未自然复现，不能追认旧缺失panic或502唯一根因。见docs/tracker-test-stability-2026-10-03.md，未推送、未部署。
+
 2026-10-02 小片恢复串行阈值评估完成，候选未采纳：固定16/32/64/128/256KiB五档300次对照及24烟雾，独立审计972阶段/5508证据SHA。16KiB CPU中位−9.36%～−14.26%，但hybrid单文件耗时+4.16%超预设3%，其余档也失败，最差配对+192.10%完整保留。生产Rust/harness逐字节恢复0790e07；仅保留预期阈值校验及取消前后checkpoint SHA归档工具，Python43和原策略6次真实取消通过。未运行候选独立确认或最终完整Rust，fmt仍仅既有两处。小片CPU与Tracker并行测试问题未解决；见docs/recovery-small-piece-threshold-2026-10-02.md，未推送、未部署。
 
 2026-10-02 有界恢复读取→哈希流水线完成：一个hash worker与一个预读，scanner最多两个payload Vec/4MiB，2MiB以上及异常v1几何串行回退；完整重验、协作取消排空与exact checkpoint ACK保持。schema2主阶段守恒、重叠worker计时分列。396次固定release对照及84烟雾、6次真实取消通过；256KiB完整恢复中位−21.58%～−29.45%，16KiB小片CPU+9.47%～+13.96%，主矩阵仍保留+79.22%单对慢尾。Rust1922/10忽略、example5、Python38、双配置严格Clippy通过；首轮并行Tracker一失败一挂起，原样单项及完整四线程复验通过，根因未确认；fmt仅既有两处。详见docs/recovery-pipeline-2026-10-02.md及独立审计，未推送、未部署。

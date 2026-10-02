@@ -3261,32 +3261,35 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn udp_tracker_request_has_total_budget_including_client_lock() {
-        let tracker = "udp://127.0.0.1:6969/private/passkey?token=secret";
-        let manager = TrackerManager::new();
-        let client = manager.udp_client_for_tracker(tracker).await;
-        let _held = client.lock().await;
-        let request = TrackerRequestParam {
-            info_hash: [1; 20],
-            peer_id: [2; 20],
-            ip: None,
-            port: 6881,
-            uploaded: 0,
-            downloaded: 0,
-            left: 1,
-            event: Some(TrackerAnnouncementEvent::Started),
-        };
-        let started = tokio::time::Instant::now();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let tracker = "udp://127.0.0.1:6969/private/passkey?token=secret";
+            let manager = TrackerManager::new();
+            let client = manager.udp_client_for_tracker(tracker).await;
+            let _held = client.lock().await;
+            let request = TrackerRequestParam {
+                info_hash: [1; 20],
+                peer_id: [2; 20],
+                ip: None,
+                port: 6881,
+                uploaded: 0,
+                downloaded: 0,
+                left: 1,
+                event: Some(TrackerAnnouncementEvent::Started),
+            };
+            let started = tokio::time::Instant::now();
 
-        let error = manager
-            .request(tracker, &request)
-            .await
-            .unwrap_err()
-            .to_string();
+            let error = manager
+                .request(tracker, &request)
+                .await
+                .unwrap_err()
+                .to_string();
 
-        assert_eq!(started.elapsed(), UDP_TRACKER_TOTAL_TIMEOUT);
-        assert!(error.contains("timed out after 30 seconds"));
-        assert!(!error.contains("passkey"));
-        assert!(!error.contains("secret"));
+            assert_eq!(started.elapsed(), UDP_TRACKER_TOTAL_TIMEOUT);
+            assert!(error.contains("timed out after 30 seconds"));
+            assert!(!error.contains("passkey"));
+            assert!(!error.contains("secret"));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3749,165 +3752,302 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn magnet_bootstrap_attempts_tracker_58_with_at_most_16_in_flight() {
-        let started_calls = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let manager = TrackerManager::with_client(LateWinnerTrackerHttpClient {
-            winner_index: 58,
-            pending_before_winner: true,
-            started_calls: Arc::clone(&started_calls),
-            stopped_calls: Arc::new(Mutex::new(Vec::new())),
-            active: Arc::clone(&active),
-            max_active: Arc::clone(&max_active),
-        });
-        let mut tiers = indexed_tracker_tiers(64);
-        let mut started = HashSet::new();
-        let request = magnet_started_request();
-        let began = tokio::time::Instant::now();
+        exercise_tracker_58_window().await;
+    }
 
-        let (selected, response) = tokio::time::timeout(
-            Duration::from_secs(20),
-            manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started),
-        )
-        .await
-        .expect("tracker 58 must be reached within the magnet budget")
-        .unwrap();
+    #[tokio::test]
+    async fn magnet_bootstrap_window_is_independent_of_unrelated_process_admission() {
+        const MARKER: &str = "RBITTORRENT_TRACKER_WINDOW_ADMISSION_CHILD";
+        let full_name = concat!(
+            module_path!(),
+            "::magnet_bootstrap_window_is_independent_of_unrelated_process_admission"
+        );
+        let (_, test_name) = full_name.split_once("::").unwrap();
+        if std::env::var(MARKER).ok().as_deref() == Some(test_name) {
+            // Keep every same-key process slot occupied throughout the fixture.
+            // This deterministically models unrelated tests sharing its wire hash.
+            let mut held = Vec::new();
+            for _ in 0..16 {
+                held.push(
+                    crate::network_budget::process()
+                        .tracker
+                        .acquire(magnet_started_request().info_hash)
+                        .await,
+                );
+            }
+            tokio::time::pause();
+            exercise_tracker_58_window().await;
+            drop(held);
+            return;
+        }
 
-        assert_eq!(selected, "http://tracker-58.example/announce");
-        assert!(matches!(response, TrackerResponse::Success(_)));
-        assert!(started.contains(&selected));
-        assert!(started_calls.lock().unwrap().contains(&58));
-        assert!(began.elapsed() >= Duration::from_secs(9));
-        assert!(began.elapsed() < Duration::from_secs(12));
-        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 16);
-        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Only the child pauses time. The parent enforces a real process deadline
+        // and never consumes global permits belonging to neighboring libtests.
+        use tokio::io::AsyncReadExt;
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(MARKER, test_name)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        async fn capture<R: tokio::io::AsyncRead + Unpin>(
+            mut reader: R,
+            bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        ) -> std::io::Result<()> {
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let length = reader.read(&mut buffer).await?;
+                if length == 0 {
+                    return Ok(());
+                }
+                bytes.lock().unwrap().extend_from_slice(&buffer[..length]);
+            }
+        }
+        async fn finish_capture(mut task: tokio::task::JoinHandle<std::io::Result<()>>) -> String {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await {
+                Ok(result) => format!("{result:?}"),
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    "capture deadline exceeded; partial output retained".to_owned()
+                }
+            }
+        }
+        let stdout_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stderr_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stdout_task = tokio::spawn(capture(
+            child.stdout.take().unwrap(),
+            Arc::clone(&stdout_bytes),
+        ));
+        let stderr_task = tokio::spawn(capture(
+            child.stderr.take().unwrap(),
+            Arc::clone(&stderr_bytes),
+        ));
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait()).await;
+        let reap = if waited.is_err() {
+            let killed = child.start_kill();
+            let reaped =
+                tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+            Some(format!("kill={killed:?}, reap={reaped:?}"))
+        } else {
+            None
+        };
+        let (stdout_read, stderr_read) =
+            tokio::join!(finish_capture(stdout_task), finish_capture(stderr_task),);
+        let stdout = String::from_utf8_lossy(&stdout_bytes.lock().unwrap()).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes.lock().unwrap()).into_owned();
+        let status = waited
+            .unwrap_or_else(|_| {
+                panic!(
+                    "isolated tracker window regression exceeded its process deadline; {reap:?}; \
+                     stdout read={stdout_read:?}, stderr read={stderr_read:?}: {stdout}\n{stderr}"
+                )
+            })
+            .unwrap_or_else(|error| panic!("child wait failed: {error}: {stdout}\n{stderr}"));
+        assert!(
+            status.success(),
+            "child failed; stdout read={stdout_read:?}, stderr read={stderr_read:?}: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "exact child filter did not run its regression: {stdout}\n{stderr}"
+        );
+    }
+
+    async fn exercise_tracker_58_window() {
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let started_calls = Arc::new(Mutex::new(Vec::new()));
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let manager = TrackerManager::with_client(LateWinnerTrackerHttpClient {
+                winner_index: 58,
+                pending_before_winner: true,
+                started_calls: Arc::clone(&started_calls),
+                stopped_calls: Arc::new(Mutex::new(Vec::new())),
+                active: Arc::clone(&active),
+                max_active: Arc::clone(&max_active),
+            });
+            let mut tiers = indexed_tracker_tiers(64);
+            let mut started = HashSet::new();
+            let request = magnet_started_request();
+            let began = tokio::time::Instant::now();
+
+            let (selected, response) = tokio::time::timeout(
+                Duration::from_secs(20),
+                manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started),
+            )
+            .await
+            .expect("tracker 58 must be reached within the magnet budget")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "tracker 58 failed: {error}; started={:?}, max_active={}, active={}, elapsed={:?}",
+                    started_calls.lock().unwrap(),
+                    max_active.load(std::sync::atomic::Ordering::SeqCst),
+                    active.load(std::sync::atomic::Ordering::SeqCst),
+                    began.elapsed(),
+                )
+            });
+
+            assert_eq!(selected, "http://tracker-58.example/announce");
+            assert!(matches!(response, TrackerResponse::Success(_)));
+            assert!(started.contains(&selected));
+            assert!(started_calls.lock().unwrap().contains(&58));
+            assert!(began.elapsed() >= Duration::from_secs(9));
+            assert!(began.elapsed() < Duration::from_secs(12));
+            assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 16);
+            assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn magnet_bootstrap_refills_window_after_three_second_endpoint_timeout() {
-        let started_calls = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let manager = TrackerManager::with_client(LateWinnerTrackerHttpClient {
-            winner_index: 17,
-            pending_before_winner: true,
-            started_calls: Arc::clone(&started_calls),
-            stopped_calls: Arc::new(Mutex::new(Vec::new())),
-            active,
-            max_active,
-        });
-        let mut tiers = indexed_tracker_tiers(17);
-        let request = magnet_started_request();
-        let began = tokio::time::Instant::now();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let started_calls = Arc::new(Mutex::new(Vec::new()));
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let manager = TrackerManager::with_client(LateWinnerTrackerHttpClient {
+                winner_index: 17,
+                pending_before_winner: true,
+                started_calls: Arc::clone(&started_calls),
+                stopped_calls: Arc::new(Mutex::new(Vec::new())),
+                active,
+                max_active,
+            });
+            let mut tiers = indexed_tracker_tiers(17);
+            let request = magnet_started_request();
+            let began = tokio::time::Instant::now();
 
-        let (selected, _) = manager
-            .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut HashSet::new())
-            .await
-            .unwrap();
+            let (selected, _) = manager
+                .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut HashSet::new())
+                .await
+                .unwrap();
 
-        assert_eq!(selected, "http://tracker-17.example/announce");
-        assert_eq!(began.elapsed(), Duration::from_secs(3));
-        assert!(started_calls.lock().unwrap().contains(&17));
+            assert_eq!(selected, "http://tracker-17.example/announce");
+            assert_eq!(began.elapsed(), Duration::from_secs(3));
+            assert!(started_calls.lock().unwrap().contains(&17));
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn magnet_bootstrap_uses_earliest_ordered_empty_success_as_fallback() {
-        let manager = TrackerManager::with_client(OutOfOrderEmptyTrackerHttpClient);
-        let first = "http://first-empty.example/announce".to_owned();
-        let second = "http://second-empty.example/announce".to_owned();
-        let mut tiers = vec![vec![first.clone()], vec![second]];
-        let request = magnet_started_request();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(OutOfOrderEmptyTrackerHttpClient);
+            let first = "http://first-empty.example/announce".to_owned();
+            let second = "http://second-empty.example/announce".to_owned();
+            let mut tiers = vec![vec![first.clone()], vec![second]];
+            let request = magnet_started_request();
 
-        let (selected, response) = manager
-            .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut HashSet::new())
-            .await
-            .unwrap();
+            let (selected, response) = manager
+                .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut HashSet::new())
+                .await
+                .unwrap();
 
-        assert_eq!(selected, first);
-        let TrackerResponse::Success(success) = response else {
-            panic!("expected empty tracker success")
-        };
-        assert_eq!(success.interval, 111);
-        assert!(success.peers.is_empty());
+            assert_eq!(selected, first);
+            let TrackerResponse::Success(success) = response else {
+                panic!("expected empty tracker success")
+            };
+            assert_eq!(success.interval, 111);
+            assert!(success.peers.is_empty());
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_magnet_round_accepts_real_empty_success_without_waiting_for_pending_peers() {
-        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
-        let mut tiers = indexed_tracker_tiers(64);
-        let request = magnet_started_request();
-        let began = tokio::time::Instant::now();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+            let mut tiers = indexed_tracker_tiers(64);
+            let request = magnet_started_request();
+            let began = tokio::time::Instant::now();
 
-        let (_, response) = tokio::time::timeout(
-            Duration::from_secs(1),
-            manager.request_periodic_tiers_with_mode(
-                &mut tiers,
-                &[],
-                &request,
-                &mut HashSet::new(),
-                true,
-            ),
-        )
-        .await
-        .expect("a real empty success is sufficient for a periodic announce")
-        .unwrap();
+            let (_, response) = tokio::time::timeout(
+                Duration::from_secs(1),
+                manager.request_periodic_tiers_with_mode(
+                    &mut tiers,
+                    &[],
+                    &request,
+                    &mut HashSet::new(),
+                    true,
+                ),
+            )
+            .await
+            .expect("a real empty success is sufficient for a periodic announce")
+            .unwrap();
 
-        let TrackerResponse::Success(success) = response else {
-            panic!("expected periodic tracker success")
-        };
-        assert_eq!(success.interval, 45);
-        assert!(success.peers.is_empty());
-        assert!(began.elapsed() < Duration::from_secs(1));
+            let TrackerResponse::Success(success) = response else {
+                panic!("expected periodic tracker success")
+            };
+            assert_eq!(success.interval, 45);
+            assert!(success.peers.is_empty());
+            assert!(began.elapsed() < Duration::from_secs(1));
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn non_magnet_periodic_round_preserves_sequential_tier_order() {
-        let manager = TrackerManager::with_client(OutOfOrderEmptyTrackerHttpClient);
-        let first = "http://first-empty.example/announce".to_owned();
-        let mut tiers = vec![
-            vec![first.clone()],
-            vec!["http://second-empty.example/announce".to_owned()],
-        ];
-        let request = magnet_started_request();
-        let began = tokio::time::Instant::now();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(OutOfOrderEmptyTrackerHttpClient);
+            let first = "http://first-empty.example/announce".to_owned();
+            let mut tiers = vec![
+                vec![first.clone()],
+                vec!["http://second-empty.example/announce".to_owned()],
+            ];
+            let request = magnet_started_request();
+            let began = tokio::time::Instant::now();
 
-        let (selected, _) = manager
-            .request_periodic_tiers_with_mode(&mut tiers, &[], &request, &mut HashSet::new(), false)
-            .await
-            .unwrap();
+            let (selected, _) = manager
+                .request_periodic_tiers_with_mode(
+                    &mut tiers,
+                    &[],
+                    &request,
+                    &mut HashSet::new(),
+                    false,
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(selected, first);
-        assert_eq!(began.elapsed(), Duration::from_secs(2));
+            assert_eq!(selected, first);
+            assert_eq!(began.elapsed(), Duration::from_secs(2));
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn magnet_replenishment_falls_back_within_budget_after_previous_winner_stalls() {
-        let manager = TrackerManager::with_client(WinnerThenBoundedFallbackTrackerHttpClient {
-            first_winner_returned: std::sync::atomic::AtomicBool::new(false),
-        });
-        let mut tiers = indexed_tracker_tiers(64);
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(WinnerThenBoundedFallbackTrackerHttpClient {
+                first_winner_returned: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut tiers = indexed_tracker_tiers(64);
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
 
-        let (first, _) = manager
-            .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started)
+            let (first, _) = manager
+                .request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started)
+                .await
+                .unwrap();
+            assert_eq!(first, "http://tracker-1.example/announce");
+
+            let began = tokio::time::Instant::now();
+            let (fallback, response) = tokio::time::timeout(
+                MAGNET_TRACKER_ROUND_BUDGET,
+                manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started),
+            )
             .await
+            .expect("magnet replenishment must retain a bounded fallback")
             .unwrap();
-        assert_eq!(first, "http://tracker-1.example/announce");
 
-        let began = tokio::time::Instant::now();
-        let (fallback, response) = tokio::time::timeout(
-            MAGNET_TRACKER_ROUND_BUDGET,
-            manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started),
-        )
-        .await
-        .expect("magnet replenishment must retain a bounded fallback")
-        .unwrap();
-
-        assert_eq!(fallback, "http://tracker-58.example/announce");
-        assert!(matches!(response, TrackerResponse::Success(_)));
-        assert!(began.elapsed() >= Duration::from_secs(9));
-        assert!(began.elapsed() < Duration::from_secs(12));
+            assert_eq!(fallback, "http://tracker-58.example/announce");
+            assert!(matches!(response, TrackerResponse::Success(_)));
+            assert!(began.elapsed() >= Duration::from_secs(9));
+            assert!(began.elapsed() < Duration::from_secs(12));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -4111,38 +4251,41 @@ mod tests {
 
     #[tokio::test]
     async fn public_tracker_discovery_skips_empty_success_and_bounds_parallelism() {
-        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let manager = TrackerManager::with_client(DelayedPublicTrackerHttpClient {
-            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            max_active: Arc::clone(&max_active),
-        });
-        let mut tiers = vec![
-            (1..=32)
-                .map(|index| format!("http://tracker-{index}.example/announce"))
-                .collect(),
-        ];
-        let mut started = HashSet::new();
-        let began = tokio::time::Instant::now();
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let manager = TrackerManager::with_client(DelayedPublicTrackerHttpClient {
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_active: Arc::clone(&max_active),
+            });
+            let mut tiers = vec![
+                (1..=32)
+                    .map(|index| format!("http://tracker-{index}.example/announce"))
+                    .collect(),
+            ];
+            let mut started = HashSet::new();
+            let began = tokio::time::Instant::now();
 
-        let (selected, response) = tokio::time::timeout(
-            Duration::from_secs(1),
-            manager.request_public_tiers_for_peers(
-                &mut tiers,
-                &magnet_started_request(),
-                &mut started,
-            ),
-        )
-        .await
-        .expect("public tracker discovery should not wait serially for empty responses")
-        .unwrap();
+            let (selected, response) = tokio::time::timeout(
+                Duration::from_secs(1),
+                manager.request_public_tiers_for_peers(
+                    &mut tiers,
+                    &magnet_started_request(),
+                    &mut started,
+                ),
+            )
+            .await
+            .expect("public tracker discovery should not wait serially for empty responses")
+            .unwrap();
 
-        assert_eq!(selected, "http://tracker-18.example/announce");
-        assert!(matches!(
-            response,
-            TrackerResponse::Success(TrackerResponseSuccessInfo { peers, .. }) if !peers.is_empty()
-        ));
-        assert!(began.elapsed() < Duration::from_secs(1));
-        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 16);
+            assert_eq!(selected, "http://tracker-18.example/announce");
+            assert!(matches!(
+                response,
+                TrackerResponse::Success(TrackerResponseSuccessInfo { peers, .. }) if !peers.is_empty()
+            ));
+            assert!(began.elapsed() < Duration::from_secs(1));
+            assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 16);
+        })
+        .await;
     }
 
     fn streaming_response(endpoints: &[[u8; 6]]) -> Vec<u8> {
@@ -4184,117 +4327,126 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn public_streaming_delivers_before_slow_tracker_finishes() {
-        let manager = TrackerManager::with_client(StreamingSlowTrackerClient {
-            slow_started: Arc::new(tokio::sync::Notify::new()),
-        });
-        let mut tiers = vec![vec![
-            "http://slow.example/announce".to_owned(),
-            "http://fast.example/announce".to_owned(),
-        ]];
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let (shutdown, cancellation) = tokio::sync::watch::channel(false);
-        let round = manager.request_public_tiers_for_peers_streaming(
-            &mut tiers,
-            &request,
-            &mut started,
-            None,
-            &sender,
-            cancellation,
-        );
-        tokio::pin!(round);
-        let first = tokio::select! {
-            batch = receiver.recv() => batch.unwrap(),
-            result = &mut round => panic!("round finished before delivery: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => panic!("fast peer waited for slow tracker"),
-        };
-        assert_eq!(first[0].ip, "192.0.2.1");
-        assert!(futures_util::poll!(round.as_mut()).is_pending());
-        shutdown.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(1), round)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.delivery, PublicTrackerPeerDelivery::Shutdown);
-        assert_eq!(result.delivered_peers, 1);
-        assert_eq!(streaming_summary(&result).peers, first);
-        assert!(
-            manager
-                .telemetry
-                .snapshot()
-                .iter()
-                .all(|item| item.status != TrackerTelemetryStatus::Updating)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn public_streaming_full_queue_deadline_retains_unsent_tail() {
-        let manager = TrackerManager::with_client(MockTrackerHttpClient {
-            response: streaming_response(
-                &(1..=255)
-                    .map(|last| [192, 0, 2, last, 0x1a, 0xe1])
-                    .collect::<Vec<_>>(),
-            ),
-        });
-        let mut tiers = vec![vec!["http://tracker.example/announce".to_owned()]];
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let (_shutdown, cancellation) = tokio::sync::watch::channel(false);
-        let now = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            manager.request_public_tiers_for_peers_streaming(
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(StreamingSlowTrackerClient {
+                slow_started: Arc::new(tokio::sync::Notify::new()),
+            });
+            let mut tiers = vec![vec![
+                "http://slow.example/announce".to_owned(),
+                "http://fast.example/announce".to_owned(),
+            ]];
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let (shutdown, cancellation) = tokio::sync::watch::channel(false);
+            let round = manager.request_public_tiers_for_peers_streaming(
                 &mut tiers,
                 &request,
                 &mut started,
                 None,
                 &sender,
                 cancellation,
-            ),
-        )
-        .await
-        .expect("send shares round deadline")
-        .unwrap();
-        assert_eq!(result.delivery, PublicTrackerPeerDelivery::Deadline);
-        assert_eq!(now.elapsed(), Duration::from_secs(19));
-        assert_eq!(result.delivered_peers, 128);
-        let first = receiver.recv().await.unwrap();
-        assert_eq!(first, streaming_summary(&result).peers[..128]);
-        assert_eq!(streaming_summary(&result).peers.len(), 255);
-        assert_eq!(started.len(), 1);
+            );
+            tokio::pin!(round);
+            let first = tokio::select! {
+                batch = receiver.recv() => batch.unwrap(),
+                result = &mut round => panic!("round finished before delivery: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => panic!("fast peer waited for slow tracker"),
+            };
+            assert_eq!(first[0].ip, "192.0.2.1");
+            assert!(futures_util::poll!(round.as_mut()).is_pending());
+            shutdown.send(true).unwrap();
+            let result = tokio::time::timeout(Duration::from_millis(1), round)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.delivery, PublicTrackerPeerDelivery::Shutdown);
+            assert_eq!(result.delivered_peers, 1);
+            assert_eq!(streaming_summary(&result).peers, first);
+            assert!(
+                manager
+                    .telemetry
+                    .snapshot()
+                    .iter()
+                    .all(|item| item.status != TrackerTelemetryStatus::Updating)
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_streaming_full_queue_deadline_retains_unsent_tail() {
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(MockTrackerHttpClient {
+                response: streaming_response(
+                    &(1..=255)
+                        .map(|last| [192, 0, 2, last, 0x1a, 0xe1])
+                        .collect::<Vec<_>>(),
+                ),
+            });
+            let mut tiers = vec![vec!["http://tracker.example/announce".to_owned()]];
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let (_shutdown, cancellation) = tokio::sync::watch::channel(false);
+            let now = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                manager.request_public_tiers_for_peers_streaming(
+                    &mut tiers,
+                    &request,
+                    &mut started,
+                    None,
+                    &sender,
+                    cancellation,
+                ),
+            )
+            .await
+            .expect("send shares round deadline")
+            .unwrap();
+            assert_eq!(result.delivery, PublicTrackerPeerDelivery::Deadline);
+            assert_eq!(now.elapsed(), Duration::from_secs(19));
+            assert_eq!(result.delivered_peers, 128);
+            let first = receiver.recv().await.unwrap();
+            assert_eq!(first, streaming_summary(&result).peers[..128]);
+            assert_eq!(streaming_summary(&result).peers.len(), 255);
+            assert_eq!(started.len(), 1);
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn public_streaming_full_queue_shutdown_retains_observed_candidates() {
-        let manager = TrackerManager::with_client(MockTrackerHttpClient {
-            response: streaming_response(&[[192, 0, 2, 1, 0x1a, 0xe1]]),
-        });
-        let mut tiers = vec![vec!["http://tracker.example/announce".to_owned()]];
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
-        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-        sender.send(Vec::new()).await.unwrap();
-        let (shutdown, cancellation) = tokio::sync::watch::channel(false);
-        let round = manager.request_public_tiers_for_peers_streaming(
-            &mut tiers,
-            &request,
-            &mut started,
-            None,
-            &sender,
-            cancellation,
-        );
-        tokio::pin!(round);
-        assert!(futures_util::poll!(round.as_mut()).is_pending());
-        shutdown.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(1), round)
-            .await
-            .expect("backpressure is cancellable")
-            .unwrap();
-        assert_eq!(result.delivery, PublicTrackerPeerDelivery::Shutdown);
-        assert_eq!(result.delivered_peers, 0);
-        assert_eq!(streaming_summary(&result).peers.len(), 1);
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(MockTrackerHttpClient {
+                response: streaming_response(&[[192, 0, 2, 1, 0x1a, 0xe1]]),
+            });
+            let mut tiers = vec![vec!["http://tracker.example/announce".to_owned()]];
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            sender.send(Vec::new()).await.unwrap();
+            let (shutdown, cancellation) = tokio::sync::watch::channel(false);
+            let round = manager.request_public_tiers_for_peers_streaming(
+                &mut tiers,
+                &request,
+                &mut started,
+                None,
+                &sender,
+                cancellation,
+            );
+            tokio::pin!(round);
+            assert!(futures_util::poll!(round.as_mut()).is_pending());
+            shutdown.send(true).unwrap();
+            let result = tokio::time::timeout(Duration::from_millis(1), round)
+                .await
+                .expect("backpressure is cancellable")
+                .unwrap();
+            assert_eq!(result.delivery, PublicTrackerPeerDelivery::Shutdown);
+            assert_eq!(result.delivered_peers, 0);
+            assert_eq!(streaming_summary(&result).peers.len(), 1);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -4327,37 +4479,40 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn public_streaming_closed_receiver_cancels_pending_empty_round() {
-        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        let (_shutdown, cancellation) = tokio::sync::watch::channel(false);
-        let mut tiers = indexed_tracker_tiers(256);
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
-        let round = manager.request_public_tiers_for_peers_streaming(
-            &mut tiers,
-            &request,
-            &mut started,
-            None,
-            &sender,
-            cancellation,
-        );
-        tokio::pin!(round);
-        assert!(futures_util::poll!(round.as_mut()).is_pending());
-        drop(receiver);
-        let result = tokio::time::timeout(Duration::from_millis(1), round)
-            .await
-            .expect("receiver close cancels slow requests")
-            .unwrap();
-        assert_eq!(result.delivery, PublicTrackerPeerDelivery::ReceiverClosed);
-        assert_eq!(result.delivered_peers, 0);
-        assert!(streaming_summary(&result).peers.is_empty());
-        assert!(
-            manager
-                .telemetry
-                .snapshot()
-                .iter()
-                .all(|item| item.status != TrackerTelemetryStatus::Updating)
-        );
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            let (_shutdown, cancellation) = tokio::sync::watch::channel(false);
+            let mut tiers = indexed_tracker_tiers(256);
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
+            let round = manager.request_public_tiers_for_peers_streaming(
+                &mut tiers,
+                &request,
+                &mut started,
+                None,
+                &sender,
+                cancellation,
+            );
+            tokio::pin!(round);
+            assert!(futures_util::poll!(round.as_mut()).is_pending());
+            drop(receiver);
+            let result = tokio::time::timeout(Duration::from_millis(1), round)
+                .await
+                .expect("receiver close cancels slow requests")
+                .unwrap();
+            assert_eq!(result.delivery, PublicTrackerPeerDelivery::ReceiverClosed);
+            assert_eq!(result.delivered_peers, 0);
+            assert!(streaming_summary(&result).peers.is_empty());
+            assert!(
+                manager
+                    .telemetry
+                    .snapshot()
+                    .iter()
+                    .all(|item| item.status != TrackerTelemetryStatus::Updating)
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -4544,45 +4699,51 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_tracker_round_clears_updating_state() {
-        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
-        let mut tiers = vec![vec!["http://tracker-2.example/announce".into()]];
-        let request = magnet_started_request();
-        let mut started = HashSet::new();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started)
-            )
-            .await
-            .is_err()
-        );
-        let entries = manager.telemetry.snapshot();
-        assert_eq!(entries[0].status, TrackerTelemetryStatus::NotContacted);
-        assert!(entries[0].message.as_ref().unwrap().contains("cancelled"));
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+            let mut tiers = vec![vec!["http://tracker-2.example/announce".into()]];
+            let request = magnet_started_request();
+            let mut started = HashSet::new();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    manager.request_magnet_bootstrap_tiers(&mut tiers, &request, &mut started)
+                )
+                .await
+                .is_err()
+            );
+            let entries = manager.telemetry.snapshot();
+            assert_eq!(entries[0].status, TrackerTelemetryStatus::NotContacted);
+            assert!(entries[0].message.as_ref().unwrap().contains("cancelled"));
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn public_discovery_budget_keeps_completed_response_and_cancels_pending() {
-        let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
-        let mut tiers = indexed_tracker_tiers(256);
-        let began = tokio::time::Instant::now();
-        let (_, response) = manager
-            .request_public_tiers_for_peers(
-                &mut tiers,
-                &magnet_started_request(),
-                &mut HashSet::new(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(response, TrackerResponse::Success(_)));
-        assert_eq!(began.elapsed(), Duration::from_secs(19));
-        assert!(
-            manager
-                .telemetry
-                .snapshot()
-                .iter()
-                .all(|entry| entry.status != TrackerTelemetryStatus::Updating)
-        );
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let manager = TrackerManager::with_client(FirstEmptyThenPendingTrackerHttpClient);
+            let mut tiers = indexed_tracker_tiers(256);
+            let began = tokio::time::Instant::now();
+            let (_, response) = manager
+                .request_public_tiers_for_peers(
+                    &mut tiers,
+                    &magnet_started_request(),
+                    &mut HashSet::new(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(response, TrackerResponse::Success(_)));
+            assert_eq!(began.elapsed(), Duration::from_secs(19));
+            assert!(
+                manager
+                    .telemetry
+                    .snapshot()
+                    .iter()
+                    .all(|entry| entry.status != TrackerTelemetryStatus::Updating)
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -6308,90 +6469,93 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn periodic_announce_transport_failure_retries_and_later_recovers() {
-        let urls = Arc::new(Mutex::new(Vec::new()));
-        let manager = TrackerManager::with_client(TieredTrackerHttpClient {
-            responses: Mutex::new(VecDeque::from([
-                Err("temporary transport outage"),
-                Ok(b"d8:intervali20e5:peerslee".to_vec()),
-                Ok(b"d8:intervali20e5:peerslee".to_vec()),
-            ])),
-            urls: Arc::clone(&urls),
-        });
-        let request = TrackerRequestParam {
-            info_hash: [0; 20],
-            peer_id: [0; 20],
-            ip: None,
-            port: 6881,
-            uploaded: 0,
-            downloaded: 0,
-            left: 1,
-            event: Some(TrackerAnnouncementEvent::Started),
-        };
-        let initial_response = TrackerResponse::Success(TrackerResponseSuccessInfo {
-            interval: 10,
-            external_ip: None,
-            peers: Vec::new(),
-            ..Default::default()
-        });
-        let durations = Arc::new(Mutex::new(Vec::new()));
-        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
-        struct AdvancingSleeper(StoppingTrackerSleeper);
-        impl TrackerSleeper for AdvancingSleeper {
-            async fn sleep(&self, duration: Duration) {
-                tokio::time::sleep(duration).await;
-                self.0.sleep(duration).await;
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let urls = Arc::new(Mutex::new(Vec::new()));
+            let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+                responses: Mutex::new(VecDeque::from([
+                    Err("temporary transport outage"),
+                    Ok(b"d8:intervali20e5:peerslee".to_vec()),
+                    Ok(b"d8:intervali20e5:peerslee".to_vec()),
+                ])),
+                urls: Arc::clone(&urls),
+            });
+            let request = TrackerRequestParam {
+                info_hash: [0; 20],
+                peer_id: [0; 20],
+                ip: None,
+                port: 6881,
+                uploaded: 0,
+                downloaded: 0,
+                left: 1,
+                event: Some(TrackerAnnouncementEvent::Started),
+            };
+            let initial_response = TrackerResponse::Success(TrackerResponseSuccessInfo {
+                interval: 10,
+                external_ip: None,
+                peers: Vec::new(),
+                ..Default::default()
+            });
+            let durations = Arc::new(Mutex::new(Vec::new()));
+            let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+            struct AdvancingSleeper(StoppingTrackerSleeper);
+            impl TrackerSleeper for AdvancingSleeper {
+                async fn sleep(&self, duration: Duration) {
+                    tokio::time::sleep(duration).await;
+                    self.0.sleep(duration).await;
+                }
             }
-        }
-        let sleeper = AdvancingSleeper(StoppingTrackerSleeper {
-            durations: Arc::clone(&durations),
-            stop_after: 8,
-            shutdown: shutdown_sender,
-        });
+            let sleeper = AdvancingSleeper(StoppingTrackerSleeper {
+                durations: Arc::clone(&durations),
+                stop_after: 8,
+                shutdown: shutdown_sender,
+            });
 
-        let latest = manager
-            .run_periodic_announces(
-                vec![vec!["http://tracker.example/announce".to_string()]],
-                HashSet::from(["http://tracker.example/announce".to_string()]),
-                Vec::new(),
-                &request,
-                initial_response,
-                &sleeper,
-                tokio::sync::watch::channel(TrackerTransferStats {
-                    downloaded: 0,
-                    uploaded: 0,
-                    left: 1,
-                })
-                .1,
-                None,
-                shutdown_receiver,
-            )
-            .await
-            .unwrap();
+            let latest = manager
+                .run_periodic_announces(
+                    vec![vec!["http://tracker.example/announce".to_string()]],
+                    HashSet::from(["http://tracker.example/announce".to_string()]),
+                    Vec::new(),
+                    &request,
+                    initial_response,
+                    &sleeper,
+                    tokio::sync::watch::channel(TrackerTransferStats {
+                        downloaded: 0,
+                        uploaded: 0,
+                        left: 1,
+                    })
+                    .1,
+                    None,
+                    shutdown_receiver,
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(
-            *durations.lock().unwrap(),
-            [
-                vec![Duration::from_secs(10); 7],
-                vec![Duration::from_secs(20)]
-            ]
-            .concat()
-        );
-        let urls = urls.lock().unwrap();
-        assert_eq!(urls.len(), 3);
-        assert_eq!(
-            urls.iter()
-                .map(|url| {
-                    url.query_pairs()
-                        .find(|(key, _)| key == "event")
-                        .map(|(_, value)| value.into_owned())
-                })
-                .collect::<Vec<_>>(),
-            vec![None, None, Some("stopped".to_string())]
-        );
-        assert!(matches!(
-            latest,
-            TrackerResponse::Success(TrackerResponseSuccessInfo { interval: 20, .. })
-        ));
+            assert_eq!(
+                *durations.lock().unwrap(),
+                [
+                    vec![Duration::from_secs(10); 7],
+                    vec![Duration::from_secs(20)]
+                ]
+                .concat()
+            );
+            let urls = urls.lock().unwrap();
+            assert_eq!(urls.len(), 3);
+            assert_eq!(
+                urls.iter()
+                    .map(|url| {
+                        url.query_pairs()
+                            .find(|(key, _)| key == "event")
+                            .map(|(_, value)| value.into_owned())
+                    })
+                    .collect::<Vec<_>>(),
+                vec![None, None, Some("stopped".to_string())]
+            );
+            assert!(matches!(
+                latest,
+                TrackerResponse::Success(TrackerResponseSuccessInfo { interval: 20, .. })
+            ));
+        })
+        .await;
     }
 
     #[tokio::test]

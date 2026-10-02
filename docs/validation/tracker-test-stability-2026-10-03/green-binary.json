@@ -1,0 +1,35 @@
+{
+  "artifact": {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///home/user/rbittorrent#0.1.0",
+    "manifest_path": "/home/user/rbittorrent/Cargo.toml",
+    "target": {
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "name": "rbittorrent",
+      "src_path": "/home/user/rbittorrent/src/lib.rs",
+      "edition": "2024",
+      "doc": true,
+      "doctest": true,
+      "test": true
+    },
+    "profile": {
+      "opt_level": "0",
+      "debuginfo": 2,
+      "debug_assertions": true,
+      "overflow_checks": true,
+      "test": true
+    },
+    "features": [],
+    "filenames": [
+      "/home/user/rbittorrent/target/debug/deps/rbittorrent-dbe4da08b6cd2e76"
+    ],
+    "executable": "/home/user/rbittorrent/target/debug/deps/rbittorrent-dbe4da08b6cd2e76",
+    "fresh": false
+  },
+  "sha256": "eba0dd578f438326054f1529ef9f52b71c215338503cbee9db3876674e04f1bf"
+}

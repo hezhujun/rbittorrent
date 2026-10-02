@@ -158,6 +158,46 @@ pub(crate) fn process() -> &'static NetworkBudgets {
     })
 }
 
+// Explicit fixture scope only: ordinary constructors and unscoped tests still
+// use the process-wide budgets. The scope is not inherited by spawned tasks.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestTrackerBudgets {
+    tracker: FairBudget,
+    tracker_control: FairBudget,
+}
+
+#[cfg(test)]
+impl Default for TestTrackerBudgets {
+    fn default() -> Self {
+        let configured = process();
+        Self {
+            tracker: FairBudget::new(configured.tracker.0.limit, configured.tracker.0.per_key),
+            tracker_control: FairBudget::new(
+                configured.tracker_control.0.limit,
+                configured.tracker_control.0.per_key,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_TRACKER_BUDGETS: TestTrackerBudgets;
+}
+
+#[cfg(test)]
+impl TestTrackerBudgets {
+    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        TEST_TRACKER_BUDGETS.scope(self.clone(), future).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn with_isolated_tracker_budget<F: std::future::Future>(future: F) -> F::Output {
+    TestTrackerBudgets::default().scope(future).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +274,61 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn explicit_tracker_scope_routes_shared_limits_and_releases_cancelled_tickets() {
+        use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
+        let request = |hash, event| TrackerRequestParam {
+            info_hash: [hash; 20],
+            peer_id: [8; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: Some(event),
+        };
+        let fixture = TestTrackerBudgets::default();
+        fixture
+            .scope(async {
+                assert_eq!(fixture.tracker.0.limit, 64);
+                assert_eq!(fixture.tracker.0.per_key, 16);
+                assert_eq!(fixture.tracker_control.0.limit, 16);
+                assert_eq!(fixture.tracker_control.0.per_key, 16);
+                let ordinary = request(1, TrackerAnnouncementEvent::Started);
+                let mut held = Vec::new();
+                for _ in 0..16 {
+                    held.push(tracker_permit(&ordinary).await.unwrap());
+                }
+                let mut same_key = Box::pin(tracker_permit(&ordinary));
+                assert!(poll!(same_key.as_mut()).is_pending());
+                for hash in 2..=4 {
+                    let request = request(hash, TrackerAnnouncementEvent::Started);
+                    for _ in 0..16 {
+                        held.push(tracker_permit(&request).await.unwrap());
+                    }
+                }
+                let another_key = request(5, TrackerAnnouncementEvent::Started);
+                let mut global = Box::pin(tracker_permit(&another_key));
+                assert!(poll!(global.as_mut()).is_pending());
+                let stopped = request(1, TrackerAnnouncementEvent::Stopped);
+                let mut controls = Vec::new();
+                for _ in 0..16 {
+                    controls.push(tracker_permit(&stopped).await.unwrap());
+                }
+                let completed = request(2, TrackerAnnouncementEvent::Completed);
+                let mut control_wait = Box::pin(tracker_permit(&completed));
+                assert!(poll!(control_wait.as_mut()).is_pending());
+                assert_eq!(fixture.tracker.0.state.lock().unwrap().active, 64);
+                assert_eq!(fixture.tracker_control.0.state.lock().unwrap().active, 16);
+                drop((same_key, global, control_wait));
+                drop((held, controls));
+                empty(&fixture.tracker);
+                empty(&fixture.tracker_control);
+            })
+            .await;
+        assert!(TEST_TRACKER_BUDGETS.try_with(|_| ()).is_err());
+    }
+
+    #[tokio::test]
     async fn control_capacity_is_independent_of_saturated_discovery() {
         let regular = FairBudget::new(1, 1);
         let control = FairBudget::new(1, 1);
@@ -299,6 +394,18 @@ pub(crate) async fn tracker_permit(
     } else {
         &process().tracker
     };
+    #[cfg(test)]
+    let fixture_budget = TEST_TRACKER_BUDGETS
+        .try_with(|budgets| {
+            if control {
+                budgets.tracker_control.clone()
+            } else {
+                budgets.tracker.clone()
+            }
+        })
+        .ok();
+    #[cfg(test)]
+    let budget = fixture_budget.as_ref().unwrap_or(budget);
     let timer = crate::pipeline_timing::StageTimer::start(
         request.info_hash,
         if control {

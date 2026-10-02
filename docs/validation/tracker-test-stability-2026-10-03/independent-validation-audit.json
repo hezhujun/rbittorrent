@@ -1,0 +1,1332 @@
+{
+  "valid": true,
+  "acceptance_satisfied": true,
+  "base_commit": "842e2edc81d8c89d76c530c0273f0524eea5b861",
+  "green_source_sha256": {
+    "src/network_budget.rs": "befc32cdc971adaeac2d4b94766a0e3c557a427112b06a2c433dbf2112d1aacf",
+    "src/task_manager.rs": "4317a2269d591251968298bc279560d868c03016fe2029141d28a56a87935f26",
+    "src/tracker/tracker_manager.rs": "d7d3c077c97ed63bce4e171202d5e993600e278369e757a5614faa045fc00e3b"
+  },
+  "binary_sha256": {
+    "baseline": "df1b8f61a4c9f497c3a3a6f9d5e775bb39652562d6b2c2b83df40ea1ece38cd0",
+    "red": "0bf92d51c38e38cdcc58eed32e52b4d579ffaaf479f693a6c83dc5c58be13f53",
+    "green": "eba0dd578f438326054f1529ef9f52b71c215338503cbee9db3876674e04f1bf"
+  },
+  "full_target_binary_matches_green": true,
+  "reconstructed_sources": {
+    "red": {
+      "patch_sha256": "8e3fe639c64c86641adf1213d9ae2375c68751325eec1ac180c1234d3fe66f0f",
+      "source_matches_manifest": true
+    },
+    "green": {
+      "patch_sha256": "200384b95c72153c18e236e9b8acc70dba44878aa5e74f4420565dee02f90e55",
+      "source_matches_manifest": true
+    }
+  },
+  "baseline_test_count": 1708,
+  "green_test_count": 1711,
+  "added_tests": [
+    "network_budget::tests::explicit_tracker_scope_routes_shared_limits_and_releases_cancelled_tickets",
+    "task_manager::tests::pending_tracker_first_failure_is_observed_and_drained_in_isolated_process",
+    "tracker::tracker_manager::tests::magnet_bootstrap_window_is_independent_of_unrelated_process_admission"
+  ],
+  "baseline_guard_patch_after_build_seconds": 68.95116186141968,
+  "baseline_natural_reproduction": false,
+  "controlled_red_failures": 2,
+  "green_exact_regressions_passed": 4,
+  "default_library_runs": 3,
+  "tracker_thread_counts": [
+    1,
+    4
+  ],
+  "full_suite_totals": {
+    "passed": 1925,
+    "failed": 0,
+    "ignored": 10,
+    "measured": 0,
+    "filtered": 0
+  },
+  "timeline_lines_verified": 15243,
+  "commands": {
+    "baseline-build": {
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 121.034414768219,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "ed239d6eaa9512cd1ee3b0eb8f3ee8dc56a4f704b0d1a266b1280d2cc4c1797f",
+      "command_sha256": "0fa0f951ac375b039565d72b33dfaf7ecdfcd17e84397ce204428a4ba2f34df8"
+    },
+    "baseline-default": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/baseline-libtest",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 17.02370023727417,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1704,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 16.95
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1704,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 16.95
+        }
+      ],
+      "log_sha256": "0ee83139de1bdf9d4d8836506b62835ec227e45b79691b56d13c0b36007af571",
+      "command_sha256": "4912466de16db2d6fe515777f3f08dc3abd12a60fcda5d3dfba72efb9e69cba2"
+    },
+    "red-build": {
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 142.8440351486206,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "492e795cef7b0939aca018a87420d5e56dad3685d3caa3f1da03f893574d1810",
+      "command_sha256": "3b616b040042321bdc0428ee0799da9fb868c8adc24c659a901988446703d9a2"
+    },
+    "red-window": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/red-libtest",
+        "--exact",
+        "tracker::tracker_manager::tests::magnet_bootstrap_window_is_independent_of_unrelated_process_admission",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 101,
+      "timed_out": false,
+      "timeout_seconds": 40,
+      "elapsed_seconds": 3.998749017715454,
+      "raw_result_lines": [
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 0.8
+        },
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 1.11
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 1.11
+        }
+      ],
+      "log_sha256": "aefc9a6533e95e8f24aaf7759803530ab7de2114e0a7f46d477e0f18a5d45acc",
+      "command_sha256": "ef11ac7d84a0b16da9b853a90f033b4bd22ea802c872a492606c0e8ac29d2d2b"
+    },
+    "red-cleanup": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/red-libtest",
+        "--exact",
+        "task_manager::tests::pending_tracker_first_failure_is_observed_and_drained_in_isolated_process",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 101,
+      "timed_out": false,
+      "timeout_seconds": 40,
+      "elapsed_seconds": 3.586862802505493,
+      "raw_result_lines": [
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 3.22
+        },
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 3.52
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "FAILED",
+          "passed": 0,
+          "failed": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 3.52
+        }
+      ],
+      "log_sha256": "9c318ba742b46e9ab7edbcbd68bbfcaa0909474f1df295c6ef765d89c4ddc438",
+      "command_sha256": "a87e7c7ef57740e289b9b7a9a2afa41dd2f7b1b8afaba9ef44b9c0389c798877"
+    },
+    "green-build": {
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 128.34098482131958,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "dd1d8f833a994dea9a0e54ea811ce9813ea623e00792a5ece97946d183d16cfe",
+      "command_sha256": "097814653141d23ed4d7d0f8eb19eadc2b07ddf7a48b4a815e76888bf7a5d171"
+    },
+    "green-window": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--exact",
+        "tracker::tracker_manager::tests::magnet_bootstrap_window_is_independent_of_unrelated_process_admission",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 45,
+      "elapsed_seconds": 0.05037117004394531,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.02
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.02
+        }
+      ],
+      "log_sha256": "da784f5ebd60a57d9b67a0a86a02fc855e8032a9aa099078a90ce149ac7acf30",
+      "command_sha256": "65bc4bf2f15834120b080ce36b25c4fd2aea35193b98907fd61e07bc966bd5f0"
+    },
+    "green-first-failure": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--exact",
+        "task_manager::tests::pending_tracker_first_failure_is_observed_and_drained_in_isolated_process",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 45,
+      "elapsed_seconds": 3.103053092956543,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 3.04
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 3.04
+        }
+      ],
+      "log_sha256": "b06c7f5ebafd5d796b18ebb5cf9a46bbb39aee51999328094de9a6a29490ec2e",
+      "command_sha256": "f79f72f82f2c28f425729edf03ec3da7792dce1485e9668649e70c1cfeba381c"
+    },
+    "green-scope": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--exact",
+        "network_budget::tests::explicit_tracker_scope_routes_shared_limits_and_releases_cancelled_tickets",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 45,
+      "elapsed_seconds": 0.017647743225097656,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.0
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.0
+        }
+      ],
+      "log_sha256": "4f629522f7cc4a989e672897bbbbf8404dc33b795f699c3e6045109a34ef4070",
+      "command_sha256": "b6717534058bddcb5982f43863078b638c6060092c9fa11e7b664221dc77f64e"
+    },
+    "green-cleanup": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--exact",
+        "task_manager::tests::stopping_pending_magnet_cleans_up_started_tracker_before_dropping_worker",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 45,
+      "elapsed_seconds": 0.01716303825378418,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.0
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1710,
+          "seconds": 0.0
+        }
+      ],
+      "log_sha256": "25a5a3139f8472b5ccdf661b964c703281dceddf1bf27555ecd20afaaedb7607",
+      "command_sha256": "e653a35a69e300094df3274ed9351fb5255b1aa4713fc83836bac05caaa5ea0a"
+    },
+    "green-production-routing": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "network_budget::routing_tests::",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 60,
+      "elapsed_seconds": 6.185948848724365,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 6.15
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1709,
+          "seconds": 6.15
+        }
+      ],
+      "log_sha256": "6805e41211a9bd4c662037e2afcf5904c34764cb35838d4e975040cfb5f05eb6",
+      "command_sha256": "8532c647ed3d6ddada07498ba28fc48b3e2a710526b915506538c25d6eae8f1b"
+    },
+    "green-tracker-threads-1": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "tracker",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 43.68435621261597,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 319,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1392,
+          "seconds": 43.66
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 319,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1392,
+          "seconds": 43.66
+        }
+      ],
+      "log_sha256": "a8fc79b0759070788ce9356b585a68cc4a88386a18eca0105386021f018ddf55",
+      "command_sha256": "635cbf8c7cfdd6ab5758bc86d248d2940e6fcf14758cbf9f5976d42a7b96b058"
+    },
+    "green-tracker-threads-4": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "tracker",
+        "--nocapture",
+        "--test-threads=4"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 12.365288972854614,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 319,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1392,
+          "seconds": 12.34
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 319,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 1392,
+          "seconds": 12.34
+        }
+      ],
+      "log_sha256": "d931e59843ede583792cb3d7e14b36826a04699651cae4725ac5d7cfca558d07",
+      "command_sha256": "b36f1c658a09cee716b8fea223428d57f7875e11c0b6ec0b5588032fb90b21f3"
+    },
+    "green-default-1": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 16.01078701019287,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.97
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.97
+        }
+      ],
+      "log_sha256": "69cdaad7c0c225ac95a9e8ffa9dc3a076550793df8065257bca45b3bd93b6084",
+      "command_sha256": "17c67a034e21bd09b00b5881a886acf17e0e3108b8ee930b3e42fdac2bcd5403"
+    },
+    "green-default-2": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 15.337822914123535,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.3
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.3
+        }
+      ],
+      "log_sha256": "b825833978fd30aac6a3171bfde85ff8f0545d6c1693ba4041fc9b6a2dee0534",
+      "command_sha256": "78b9e74c29d9f5969346ae116a371ccf0d7b8de337637108a39b33300091ceda"
+    },
+    "green-default-3": {
+      "argv": [
+        "/tmp/rb-tracker-stability-20261003/green-libtest",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 180,
+      "elapsed_seconds": 15.411263942718506,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.38
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 15.38
+        }
+      ],
+      "log_sha256": "d5386ad92cf74baf447e4c8dc5fe6c46ef1264640d0bae42ad055f7bce4df618",
+      "command_sha256": "59336df6607da481e6ce03e1318d994816d46b67aaa1e6656ab16f8f2de6a6de"
+    },
+    "full-default": {
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--nocapture"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 151.32739400863647,
+      "raw_result_lines": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 16.84
+        },
+        {
+          "outcome": "ok",
+          "passed": 26,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.17
+        },
+        {
+          "outcome": "ok",
+          "passed": 120,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 3.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.09
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.7
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.45
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.45
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.62
+        },
+        {
+          "outcome": "ok",
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.04
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.03
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.64
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.03
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 6.88
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.74
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.05
+        },
+        {
+          "outcome": "ok",
+          "passed": 8,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.5
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.7
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 7.39
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.16
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.48
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.6
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        }
+      ],
+      "top_level_results": [
+        {
+          "outcome": "ok",
+          "passed": 1707,
+          "failed": 0,
+          "ignored": 4,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 16.84
+        },
+        {
+          "outcome": "ok",
+          "passed": 26,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.17
+        },
+        {
+          "outcome": "ok",
+          "passed": 120,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 3.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.09
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.7
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.45
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.45
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.62
+        },
+        {
+          "outcome": "ok",
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.04
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.03
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.64
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.03
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 6.88
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.74
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.05
+        },
+        {
+          "outcome": "ok",
+          "passed": 8,
+          "failed": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.5
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.7
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 7.39
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.16
+        },
+        {
+          "outcome": "ok",
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.48
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.01
+        },
+        {
+          "outcome": "ok",
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.02
+        },
+        {
+          "outcome": "ok",
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.6
+        },
+        {
+          "outcome": "ok",
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0.0
+        }
+      ],
+      "log_sha256": "4cd231076fdd399e42596c22eca2fc88e00a616539049bba26a951607f9ed755",
+      "command_sha256": "95f98923ccc7477e5e4dfc7f1b555777828ec80f0718327952080bae3e1fcb23"
+    },
+    "clippy-default": {
+      "argv": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 30.204052925109863,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "2c0e4df6c13eb560d1640d2e11006789f88f7efa50d78ecf01ca99242bc54d3c",
+      "command_sha256": "a562b01050aea7081c509a26c4f969c5267e93562b0ae110de938bfc1ccdfa65"
+    },
+    "clippy-diagnostic": {
+      "argv": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "elapsed_seconds": 30.345861196517944,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "92027f9a9dd4d230439fe31df6ed6ff29abda4133d0b1a6b08fc8fe01816f294",
+      "command_sha256": "912a23772e6a67b202d53c8262e1c310122bf50b7182b11275526e92695ff2c0"
+    },
+    "changed-rustfmt": {
+      "argv": [
+        "rustfmt",
+        "--check",
+        "--edition",
+        "2024",
+        "--config",
+        "skip_children=true",
+        "src/network_budget.rs",
+        "src/task_manager.rs",
+        "src/tracker/tracker_manager.rs"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 60,
+      "elapsed_seconds": 0.193070650100708,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "command_sha256": "19ea5cd956c2207af63906e235058695f717074c07d145e9a1b33212a98c5ac2"
+    },
+    "diff-check": {
+      "argv": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "returncode": 0,
+      "timed_out": false,
+      "timeout_seconds": 60,
+      "elapsed_seconds": 0.04859590530395508,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "command_sha256": "be1d76f2487a35faf952f2225545b1b6682e92d813e6284953ec23f8f83bcf19"
+    },
+    "global-rustfmt": {
+      "argv": [
+        "cargo",
+        "fmt",
+        "--check"
+      ],
+      "returncode": 1,
+      "timed_out": false,
+      "timeout_seconds": 60,
+      "elapsed_seconds": 1.25748610496521,
+      "raw_result_lines": [],
+      "top_level_results": [],
+      "log_sha256": "0b6016b7d3b74c637c027aca56ff9b80013cb4482fccca973b43c12fe73cdf4d",
+      "command_sha256": "5908a7d7fd673e1f3f898ab3f7c00f392b0d0e3e5330be9bd11c801cc3949a0e"
+    }
+  },
+  "formatting": {
+    "changed_files_pass": true,
+    "diff_check_pass": true,
+    "global_pass": false,
+    "known_unchanged_differences": [
+      "/home/user/rbittorrent/src/discovery/store.rs:342",
+      "/home/user/rbittorrent/src/discovery/store.rs:485"
+    ]
+  },
+  "limitations": [
+    "The unchanged baseline passed and the historical failed assertion remains absent; controlled red/green tests establish the two repaired fixture weaknesses, not the historical incident cause.",
+    "Red logs contain one child and one parent failure result; each red invocation counts as one intentionally failing regression, not two separate failures.",
+    "No production-network throughput claim, deployment, or guarantee across all scheduler loads follows from finite repeated default-parallel tests.",
+    "The larger initial proposed matrix was not executed; this audit checks root plan.json and acceptance-supplement.json only."
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "initial_reproduction": "Build unchanged HEAD libtest, then one complete default-parallel --nocapture run bounded180s; preserve immediate panic text and timeout. If unsuccessful reproduce specific candidate interference with deterministic held permits and tracker fixture failures, do not label historic cause proved without historic assertion.",
+  "fix_scope": "Tracker test isolation, finite observable fixture waits; production behavior changes only if evidence demonstrates implementation defect",
+  "acceptance": "deterministic before-fix red/after-fix green where feasible, retained real HTTP/UDP/global fair-budget coverage, three fixed default-parallel libtest runs at180s each and complete default-parallel Cargo suite at600s, strict default and diagnostic Clippy, changed-file rustfmt and global known fmt debt reported; no tests/measurements concurrent with builds",
+  "failure_policy": "Preserve every failure and adapt only to explain new failure; no relaxed protocol limits/serialization or increased timeout used as substitute for root cause; no push/deploy"
+}

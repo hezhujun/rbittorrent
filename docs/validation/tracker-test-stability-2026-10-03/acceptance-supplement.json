@@ -1,0 +1,4 @@
+{
+  "scope": "Run tracker-filter libtests once each at threads=1 and threads=4; default/8 is covered by three complete default library runs. No weaker retry replaces any failure.",
+  "created_before_green_build": true
+}

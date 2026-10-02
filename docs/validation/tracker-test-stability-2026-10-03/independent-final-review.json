@@ -1,0 +1,62 @@
+{
+  "review_kind": "independent static final review; no Cargo/test execution by reviewer",
+  "base_commit": "842e2ed",
+  "status": "no blocking static finding; dynamic acceptance pending root runs",
+  "source_sha256": {
+    "src/network_budget.rs": "befc32cdc971adaeac2d4b94766a0e3c557a427112b06a2c433dbf2112d1aacf",
+    "src/task_manager.rs": "4317a2269d591251968298bc279560d868c03016fe2029141d28a56a87935f26",
+    "src/tracker/tracker_manager.rs": "d7d3c077c97ed63bce4e171202d5e993600e278369e757a5614faa045fc00e3b"
+  },
+  "acceptance_plan": [
+    "preserved deterministic red/green",
+    "tracker filter once at threads1 and once at threads4",
+    "three default-parallel complete libtest runs,180s each",
+    "complete default-parallel cargo suite,600s",
+    "strict default+diagnostic Clippy and formatting checks"
+  ],
+  "findings": [
+    {
+      "item": "test-only budget routing",
+      "result": "pass",
+      "detail": "all override API and branch additions cfg(test); process capacities and unscoped constructors unchanged"
+    },
+    {
+      "item": "task-local spawn boundary",
+      "result": "pass",
+      "detail": "15 isolated Tracker fixtures directly poll requests; task-manager helpers deliberately retain global budget, including actually spawned worker and Stop cleanup"
+    },
+    {
+      "item": "fault and protocol assertions",
+      "result": "pass",
+      "detail": "same 16 global permits held in red/green; Tracker58 input64/winner58/20s/[9,12)s/max16/active0 unchanged; cleanup red deadline2s, admission error, empty requests,20ms notification check and Stop/drain checks unchanged"
+    },
+    {
+      "item": "loopback transport scope",
+      "result": "pass",
+      "detail": "only test helper selects existing request_tiers_from_sources with localhost; existing source-bound no_proxy path and registered source-bound Stopped cleanup used; production proxy builder unchanged"
+    },
+    {
+      "item": "finite fixture ownership",
+      "result": "pass",
+      "detail": "first outcome sent on success/error before return; owner20s workflow monitors server join, always attempts8s drain and abort/joins server before assert; server20s whole-lifecycle deadline bounds accept/header/write/gate"
+    },
+    {
+      "item": "child failure evidence",
+      "result": "resolved",
+      "detail": "Both new wrappers use explicit spawn,20s child wait,start_kill+5s reap,shared partial-log buffers,2s pipe capture completion,abort+join readers and contextual failure output."
+    }
+  ],
+  "limitations": [
+    "The unchanged baseline passed1704/4ignored and did not naturally reproduce the historical incident. Controlled regressions prove test weaknesses, not historical root cause.",
+    "Normal fixture deadline changed from2s per accept to20s across its whole lifecycle; deterministic adverse regression retains explicit2s. This is test infrastructure alignment, not a production timeout change.",
+    "Successful Stop/drain paths are explicitly awaited; unexpected drain/abort/reap failures are test failures, not silently treated as successful cleanup. Full runtime behavior remains pending root acceptance.",
+    "The original broad reproduction matrix was a proposal only, superseded by root plan.json and acceptance-supplement.json."
+  ],
+  "frozen_source_manifest": "green-source-sha256.json",
+  "binding_update": {
+    "reason": "window child wrapper aligned to finite capture/reap implementation after prior static review",
+    "previous_tracker_sha256": "5d2ad59076ca471f68d984c7ca1c953478007f4f1d9d2ef6a79fd77293536452",
+    "reviewed_new_tracker_sha256": "d7d3c077c97ed63bce4e171202d5e993600e278369e757a5614faa045fc00e3b",
+    "other_two_files_unchanged": true
+  }
+}

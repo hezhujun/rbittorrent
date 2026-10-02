@@ -1,0 +1,30 @@
+{
+  "commit": "842e2ed",
+  "read_only": true,
+  "tests_run": false,
+  "old_run": {
+    "start_utc": "2026-10-02T12:09:34.994906Z",
+    "interrupt_utc": "2026-10-02T12:51:34.375512Z",
+    "elapsed_seconds": 2519.4188227653503,
+    "build_reported_seconds": 204,
+    "failure_assertion_available": false,
+    "hang_poll_location_available": false,
+    "last_timestamped_log_utc": "2026-10-02T12:14:38.044288Z",
+    "last_log_to_interrupt_seconds": 2216.3312241
+  },
+  "current_environment": {
+    "os_cpu_count": 8,
+    "RUST_TEST_THREADS": null,
+    "TOKIO_WORKER_THREADS": null,
+    "common_proxy_variables": "unset; historical environment unrecorded"
+  },
+  "concrete_candidates": [
+    "process-wide 64/16 Tracker budget shared across separate paused runtimes and reused [91;20] hashes",
+    "unbounded Started oneshot held by reusable retry factory; 2s fixture accept deadline below 3s admission and 15s HTTP deadlines"
+  ],
+  "excluded_static_assumptions": [
+    "deliberate budget saturation tests isolate child process or independent budget",
+    "cleanup fixture does not select cooperative recovery worker path"
+  ],
+  "root_cause_confirmed": false
+}

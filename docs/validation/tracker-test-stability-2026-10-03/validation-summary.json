@@ -1,0 +1,480 @@
+{
+  "baseline-build": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 121.034414768219,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "baseline-default": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 17.02370023727417,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1704,
+        "failed": 0,
+        "ignored": 4
+      }
+    ],
+    "total_passed": 1704,
+    "total_ignored": 4
+  },
+  "changed-rustfmt": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 0.193070650100708,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "clippy-default": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 30.204052925109863,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "clippy-diagnostic": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 30.345861196517944,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "diff-check": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 0.04859590530395508,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "full-default": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 151.32739400863647,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1707,
+        "failed": 0,
+        "ignored": 4
+      },
+      {
+        "status": "ok",
+        "passed": 26,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 120,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 8,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "status": "ok",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 1925,
+    "total_ignored": 10
+  },
+  "global-rustfmt": {
+    "returncode": 1,
+    "timed_out": false,
+    "elapsed_seconds": 1.25748610496521,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "green-build": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 128.34098482131958,
+    "test_results": [],
+    "total_passed": 0,
+    "total_ignored": 0
+  },
+  "green-cleanup": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 0.01716303825378418,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 1,
+    "total_ignored": 0
+  },
+  "green-default-1": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 16.01078701019287,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1707,
+        "failed": 0,
+        "ignored": 4
+      }
+    ],
+    "total_passed": 1707,
+    "total_ignored": 4
+  },
+  "green-default-2": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 15.337822914123535,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1707,
+        "failed": 0,
+        "ignored": 4
+      }
+    ],
+    "total_passed": 1707,
+    "total_ignored": 4
+  },
+  "green-default-3": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 15.411263942718506,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1707,
+        "failed": 0,
+        "ignored": 4
+      }
+    ],
+    "total_passed": 1707,
+    "total_ignored": 4
+  },
+  "green-first-failure": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 3.103053092956543,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 1,
+    "total_ignored": 0
+  },
+  "green-production-routing": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 6.185948848724365,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 2,
+    "total_ignored": 0
+  },
+  "green-scope": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 0.017647743225097656,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 1,
+    "total_ignored": 0
+  },
+  "green-tracker-threads-1": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 43.68435621261597,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 319,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 319,
+    "total_ignored": 0
+  },
+  "green-tracker-threads-4": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 12.365288972854614,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 319,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 319,
+    "total_ignored": 0
+  },
+  "green-window": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 0.05037117004394531,
+    "test_results": [
+      {
+        "status": "ok",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      }
+    ],
+    "total_passed": 1,
+    "total_ignored": 0
+  },
+  "red-build": {
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 142.8440351486206,
+    "test_results": []
+  },
+  "red-cleanup": {
+    "returncode": 101,
+    "timed_out": false,
+    "elapsed_seconds": 3.586862802505493,
+    "test_results": [
+      {
+        "status": "FAILED",
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0
+      },
+      {
+        "status": "FAILED",
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0
+      }
+    ]
+  },
+  "red-window": {
+    "returncode": 101,
+    "timed_out": false,
+    "elapsed_seconds": 3.998749017715454,
+    "test_results": [
+      {
+        "status": "FAILED",
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0
+      },
+      {
+        "status": "FAILED",
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0
+      }
+    ]
+  }
+}

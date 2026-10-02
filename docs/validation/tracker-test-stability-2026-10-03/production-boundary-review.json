@@ -1,0 +1,13 @@
+{
+  "src/task_manager.rs": {
+    "production_prefix_unchanged": true,
+    "prefix_sha256": "e0aa5df0f987313987ab89ea07bf16c307eaa3ef97ff69ca5d3f66c6fbcb2eae"
+  },
+  "src/tracker/tracker_manager.rs": {
+    "production_prefix_unchanged": true,
+    "prefix_sha256": "9118d5a7a25bdcfbfa28effe7e43fd62a6e0962388bf649df4899723edf008dc"
+  },
+  "src/network_budget.rs": {
+    "review": "all helper and budget-selection additions cfg(test); process limits/production tracker_permit path unchanged; strict non-test compilation included in all-targets Clippy"
+  }
+}

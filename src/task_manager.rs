@@ -3819,6 +3819,23 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_recording_tracker_with_deadline(
+            expected_requests,
+            stop_gate,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn spawn_recording_tracker_with_deadline(
+        expected_requests: usize,
+        stop_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        deadline: std::time::Duration,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -3826,41 +3843,43 @@ mod tests {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         let task = tokio::spawn(async move {
-            for _ in 0..expected_requests {
-                let (mut stream, _) =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
-                        .await
-                        .expect("tracker request should arrive")
-                        .unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let length = stream.read(&mut buffer).await.unwrap();
-                    if length == 0 {
-                        break;
+            // One fixture deadline owns accept, headers, response writes and the
+            // optional Stop gate. The caller separately bounds its whole workflow.
+            tokio::time::timeout(deadline, async move {
+                for _ in 0..expected_requests {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let length = stream.read(&mut buffer).await.unwrap();
+                        if length == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..length]);
                     }
-                    request.extend_from_slice(&buffer[..length]);
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&request).into_owned());
+                    if request
+                        .windows(b"event=stopped".len())
+                        .any(|part| part == b"event=stopped")
+                        && let Some((entered, release)) = &stop_gate
+                    {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let body = b"d8:intervali60e5:peers0:e";
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(headers.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
                 }
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&request).into_owned());
-                if request
-                    .windows(b"event=stopped".len())
-                    .any(|part| part == b"event=stopped")
-                    && let Some((entered, release)) = &stop_gate
-                {
-                    entered.notify_one();
-                    release.notified().await;
-                }
-                let body = b"d8:intervali60e5:peers0:e";
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(headers.as_bytes()).await.unwrap();
-                stream.write_all(body).await.unwrap();
-            }
+            })
+            .await
+            .expect("recording tracker fixture deadline exceeded");
         });
         (format!("http://{address}/announce"), requests, task)
     }
@@ -7753,20 +7772,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stopping_pending_magnet_cleans_up_started_tracker_before_dropping_worker() {
-        let manager = TorrentTaskManager::new();
-        let info_hash = [0x41; 20];
+    async fn add_recorded_pending_tracker(
+        manager: &TorrentTaskManager,
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        tracker_url: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<Result<(), String>>) {
         let source = format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash));
         let (id, name, source_type) = pending_source_identity(&source).unwrap();
-        let (tracker_url, tracker_requests, tracker_task) = spawn_recording_tracker(2).await;
-        let tracker = Arc::new(TrackerManager::new());
-        let peer_id = [0x42; 20];
-        let cleanup = TrackerPreparationCleanup::new(tracker, info_hash, peer_id);
+        let cleanup =
+            TrackerPreparationCleanup::new(Arc::new(TrackerManager::new()), info_hash, peer_id);
         let worker_cleanup = cleanup.clone();
         let (started, started_receiver) = tokio::sync::oneshot::channel();
         let started = Arc::new(std::sync::Mutex::new(Some(started)));
-
         manager
             .add_pending_with(
                 id.clone(),
@@ -7780,12 +7798,11 @@ mod tests {
                     let tracker_url = tracker_url.clone();
                     let started = Arc::clone(&started);
                     async move {
-                        let mut tiers = vec![vec![tracker_url]];
-                        let mut started_trackers = std::collections::HashSet::new();
-                        cleanup
+                        let outcome = cleanup
                             .tracker()
-                            .request_tiers(
-                                &mut tiers,
+                            .request_tiers_from_sources(
+                                &mut [vec![tracker_url]],
+                                &[std::net::Ipv4Addr::LOCALHOST.into()],
                                 &TrackerRequestParam {
                                     info_hash,
                                     peer_id,
@@ -7796,21 +7813,248 @@ mod tests {
                                     left: 1,
                                     event: Some(TrackerAnnouncementEvent::Started),
                                 },
-                                &mut started_trackers,
+                                &mut std::collections::HashSet::new(),
                             )
                             .await
-                            .map_err(|error| error.to_string())?;
-                        started.lock().unwrap().take().unwrap().send(()).unwrap();
+                            .map(|_| ())
+                            .map_err(|error| error.to_string());
+                        // The first attempt has an outcome even on failure. The
+                        // retryable worker factory must not retain an unanswered
+                        // sender while the owner waits to initiate Stop.
+                        if let Some(sender) = started.lock().unwrap().take() {
+                            let _ = sender.send(outcome.clone());
+                        }
+                        outcome?;
                         std::future::pending::<Result<String, String>>().await
                     }
                 },
             )
             .await
             .unwrap();
-        started_receiver.await.unwrap();
+        (id, started_receiver)
+    }
 
-        manager.stop(&id).await.unwrap();
-        tracker_task.await.unwrap();
+    #[tokio::test]
+    async fn pending_tracker_first_failure_is_observed_and_drained_in_isolated_process() {
+        const MARKER: &str = "RBITTORRENT_PENDING_TRACKER_FAILURE_CHILD";
+        let full_name = concat!(
+            module_path!(),
+            "::pending_tracker_first_failure_is_observed_and_drained_in_isolated_process"
+        );
+        let (_, test_name) = full_name.split_once("::").unwrap();
+        if std::env::var(MARKER).ok().as_deref() != Some(test_name) {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+                .env(MARKER, test_name)
+                .kill_on_drop(true)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            async fn capture<R: tokio::io::AsyncRead + Unpin>(
+                mut reader: R,
+                bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+            ) -> std::io::Result<()> {
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let length = reader.read(&mut buffer).await?;
+                    if length == 0 {
+                        return Ok(());
+                    }
+                    bytes.lock().unwrap().extend_from_slice(&buffer[..length]);
+                }
+            }
+            async fn finish_capture(
+                mut task: tokio::task::JoinHandle<std::io::Result<()>>,
+            ) -> String {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await {
+                    Ok(result) => format!("{result:?}"),
+                    Err(_) => {
+                        task.abort();
+                        let _ = task.await;
+                        "capture deadline exceeded; partial output retained".to_owned()
+                    }
+                }
+            }
+            let stdout_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stderr_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stdout_task = tokio::spawn(capture(
+                child.stdout.take().unwrap(),
+                Arc::clone(&stdout_bytes),
+            ));
+            let stderr_task = tokio::spawn(capture(
+                child.stderr.take().unwrap(),
+                Arc::clone(&stderr_bytes),
+            ));
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_secs(20), child.wait()).await;
+            let reap = if waited.is_err() {
+                let killed = child.start_kill();
+                let reaped =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+                Some(format!("kill={killed:?}, reap={reaped:?}"))
+            } else {
+                None
+            };
+            let (stdout_read, stderr_read) =
+                tokio::join!(finish_capture(stdout_task), finish_capture(stderr_task),);
+            let stdout = String::from_utf8_lossy(&stdout_bytes.lock().unwrap()).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr_bytes.lock().unwrap()).into_owned();
+            let status = waited
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "pending tracker fixture exceeded child deadline; {reap:?}; \
+                         stdout read={stdout_read:?}, stderr read={stderr_read:?}: \
+                         {stdout}\n{stderr}"
+                    )
+                })
+                .unwrap();
+            assert!(
+                status.success(),
+                "child failed; stdout read={stdout_read:?}, stderr read={stderr_read:?}: {stdout}\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "child filter missed test: {stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        // Use real time and the actual process-wide budget in an isolated child.
+        // All sixteen slots for this key stay held: no network request can start.
+        let info_hash = [0x41; 20];
+        let mut permits = Vec::new();
+        for _ in 0..16 {
+            permits.push(
+                crate::network_budget::process()
+                    .tracker
+                    .acquire(info_hash)
+                    .await,
+            );
+        }
+        let manager = TorrentTaskManager::new();
+        let (tracker_url, requests, tracker_task) =
+            spawn_recording_tracker_with_deadline(2, None, std::time::Duration::from_secs(2)).await;
+        let (id, mut first_attempt) =
+            add_recorded_pending_tracker(&manager, info_hash, [0x42; 20], tracker_url).await;
+        let first_error = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if let Some(snapshot) = manager.get(&id).await
+                    && let TorrentTaskStatus::WaitingForRetry {
+                        attempt: 1,
+                        last_error,
+                        ..
+                    } = snapshot.status
+                {
+                    break last_error;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saturated real admission must publish the first retry error");
+        assert!(
+            first_error.contains("tracker admission timed out"),
+            "{first_error}"
+        );
+        let fixture_failure = tokio::time::timeout(std::time::Duration::from_secs(1), tracker_task)
+            .await
+            .expect("the two-second listener deadline must already have completed")
+            .expect_err("the recording listener must fail before admission releases");
+        assert!(fixture_failure.is_panic());
+        assert!(requests.lock().unwrap().is_empty());
+        let notification =
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut first_attempt).await;
+
+        // Complete the real owner lifecycle before asserting the notification.
+        tokio::time::timeout(std::time::Duration::from_secs(3), manager.stop(&id))
+            .await
+            .expect("Stop must cancel the retry delay")
+            .unwrap();
+        let failures = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            manager.stop_all_for_service_shutdown(),
+        )
+        .await
+        .expect("failed Started fixture must not retain a metadata worker");
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            manager.get(&id).await.unwrap().status,
+            TorrentTaskStatus::Stopped
+        );
+        drop(permits);
+
+        let reported = notification
+            .expect(
+                "first Started failure must reach its fixture owner instead of waiting through retries",
+            )
+            .expect("first attempt sender must report an outcome before closing")
+            .expect_err("saturated admission cannot report successful Started");
+        assert!(
+            reported.contains("tracker admission timed out"),
+            "{reported}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_pending_magnet_cleans_up_started_tracker_before_dropping_worker() {
+        let manager = TorrentTaskManager::new();
+        let (tracker_url, tracker_requests, mut tracker_task) = spawn_recording_tracker(2).await;
+        let (id, mut started_receiver) =
+            add_recorded_pending_tracker(&manager, [0x41; 20], [0x42; 20], tracker_url).await;
+        let mut tracker_joined = false;
+        let workflow = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let first_attempt = tokio::select! {
+                outcome = &mut started_receiver => outcome
+                    .map_err(|error| format!("Started outcome sender closed: {error}"))?,
+                outcome = &mut tracker_task => {
+                    tracker_joined = true;
+                    return Err(match outcome {
+                        Ok(()) => "tracker fixture ended before Started was observed".to_owned(),
+                        Err(error) => format!("tracker fixture failed before Started: {error}"),
+                    });
+                }
+            };
+            first_attempt.map_err(|error| format!("Started failed: {error}"))?;
+            manager
+                .stop(&id)
+                .await
+                .map_err(|error| format!("Stop failed: {error}"))?;
+            let outcome = (&mut tracker_task).await;
+            tracker_joined = true;
+            outcome.map_err(|error| format!("tracker fixture failed during Stop: {error}"))
+        })
+        .await
+        .unwrap_or_else(|_| Err("Started/Stopped workflow exceeded its deadline".to_owned()));
+
+        // Always drain the production owner before assertions, including a failed
+        // Started request or a fixture error. Stop cleanup has its own real budget.
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            manager.stop_all_for_service_shutdown(),
+        )
+        .await;
+        let mut errors = Vec::new();
+        if let Err(error) = workflow {
+            errors.push(error);
+        }
+        match drained {
+            Ok(failures) if failures.is_empty() => {}
+            Ok(failures) => errors.push(format!("metadata worker drain failed: {failures:?}")),
+            Err(_) => errors.push("metadata worker drain exceeded its deadline".to_owned()),
+        }
+        if !tracker_joined {
+            if !tracker_task.is_finished() {
+                tracker_task.abort();
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(1), &mut tracker_task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if error.is_cancelled() && !errors.is_empty() => {}
+                Ok(Err(error)) => errors.push(format!("tracker fixture cleanup failed: {error}")),
+                Err(_) => errors.push("tracker fixture did not terminate after abort".to_owned()),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("; "));
 
         let requests = tracker_requests.lock().unwrap();
         assert_eq!(requests.len(), 2);

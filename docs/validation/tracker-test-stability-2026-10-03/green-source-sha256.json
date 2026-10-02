@@ -1,0 +1,5 @@
+{
+  "src/network_budget.rs": "befc32cdc971adaeac2d4b94766a0e3c557a427112b06a2c433dbf2112d1aacf",
+  "src/task_manager.rs": "4317a2269d591251968298bc279560d868c03016fe2029141d28a56a87935f26",
+  "src/tracker/tracker_manager.rs": "d7d3c077c97ed63bce4e171202d5e993600e278369e757a5614faa045fc00e3b"
+}
