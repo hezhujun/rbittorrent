@@ -1,0 +1,196 @@
+{
+  "created_utc": "2026-10-02T16:55:04.211818+00:00",
+  "baseline_head": "22262b2bde12d705e286c9cd0fbd755672b4362e",
+  "scope": "diagnostics only; unchanged complete rehash, algorithm, one blocking hash plus one pre-read, two scanner payload Vec / 4MiB bound, cooperative drain and exact checkpoint ACK",
+  "historical": {
+    "commit": "b404bb941e1f8070f63b07abe9b5e75afe2fc3c3",
+    "binary_sha256": "c87dad8af2799a8dc76bacd6f6924604df2df85e278f1292163af5ca7a8fb22f",
+    "source_root": "/tmp/rb-recovery-pipeline-20261002/baseline-source",
+    "comparison": "original serial vs current pre-instrumentation pipeline; off only; cannot retrospectively attribute old +79.22% tail"
+  },
+  "experiments": [
+    {
+      "name": "historical-retest",
+      "comparison": "historical",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 44
+    },
+    {
+      "name": "baseline-256",
+      "comparison": "baseline",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 88
+    },
+    {
+      "name": "baseline-16",
+      "comparison": "baseline",
+      "piece_kib": 16,
+      "pairs": 6,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 32
+    },
+    {
+      "name": "timing-256",
+      "comparison": "timing",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 88
+    },
+    {
+      "name": "timing-16",
+      "comparison": "timing",
+      "piece_kib": 16,
+      "pairs": 6,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 32
+    },
+    {
+      "name": "smoke-256",
+      "comparison": "timing",
+      "piece_kib": 256,
+      "pairs": 1,
+      "warmup_pairs": 0,
+      "conditions": [
+        "complete",
+        "corrupt",
+        "missing"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 4,
+      "runs": 36
+    },
+    {
+      "name": "smoke-4096",
+      "comparison": "timing",
+      "piece_kib": 4096,
+      "pairs": 1,
+      "warmup_pairs": 0,
+      "conditions": [
+        "complete",
+        "corrupt",
+        "missing"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 4,
+      "runs": 36
+    }
+  ],
+  "formal_runs": 248,
+  "smoke_runs": 72,
+  "fixed_order": [
+    "smoke-256",
+    "smoke-4096",
+    "historical-retest",
+    "baseline-256",
+    "timing-256",
+    "baseline-16",
+    "timing-16"
+  ],
+  "execution": "root alone runs release samples; no builds or tests concurrent; fresh prepare/run/independent verify per sample, alternating AB/BA and rotating cases; never drop tails or rerun to replace; own payload discard only after complete successful verified pair",
+  "schema3": {
+    "fields": [
+      "hash_jobs",
+      "hash_queue_ns",
+      "hash_queue_max_ns",
+      "hash_observe_ns",
+      "hash_observe_max_ns",
+      "hash_run_max_ns",
+      "hash_lifecycle_ns"
+    ],
+    "boundaries": "t0 before spawn_blocking, t1 worker entry, t2 verify return, t3 inside hash future immediately after handle.await; queue/run/observe form lifecycle; join! may still wait for pre-read afterwards",
+    "scope": "aggregates fixed memory and no per-piece events; disabled takes no extra clock readings/counters; only successfully joined complete clocks count; join failure retains error outcome"
+  },
+  "acceptance": {
+    "correctness": "all complete/corrupt/missing content and bitmaps verify, schema1/2 compatibility schema3 strict conservation/max bounds, disabled no clocks, hash ready/pre-read pending ordering, drain/buffer regression, six live Stop/SIGTERM probes with checkpoint SHA invariant",
+    "default_off": "before/after paired median elapsed and whole-process CPU <=1.05 in each declared baseline case. If failure retain and diagnose without claiming no regression; no silent confirmation or threshold change. Diagnostic enabled overhead reported separately, not a speedup claim.",
+    "slow_label": "within each timing experiment/case, formal on elapsed >= 1.5 * its formal on median AND >= median+10ms. Report all labels and slowest 3 on samples regardless. Also report every pair and worst off/on pair; off tails remain unattributable.",
+    "interpretation": "main11 mutually exclusive phases sum to event elapsed. Worker reads and hash lifecycle overlap inside pipeline; never sum or call their sum wall percentages. Queue/observe are observed intervals including runtime/OS scheduling, not proof of a specific Tokio or disk cause."
+  },
+  "cancellation": {
+    "cases": "v1/hybrid/v2 x Stop/SIGTERM",
+    "runs": 6,
+    "mib": 256,
+    "piece_kib": 16,
+    "delay_ms": 50,
+    "acceptance": "partial scan, issued work drained, zero checkpoint attempts, unchanged checkpoint SHA, persistent paused reason and independent full payload verify"
+  },
+  "validation": "targeted recovery tests, default full Rust, example tests, default+checkpoint-diagnostics strict Clippy, Python tools tests, rustfmt touched sources; repository fmt historical store.rs hunks reported",
+  "cache": "local macOS warm-after-prepare only; no cold disk, remote deployment or public network claim",
+  "comparison_runs": 284,
+  "warmup_runs": 36
+}

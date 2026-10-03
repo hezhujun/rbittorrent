@@ -92,6 +92,36 @@ Stop latency is request-to-observed-terminal, including HTTP work, 5ms polling a
 
 `cancel.py --piece-kib N` selects the real fixture piece size; default 16KiB preserves previous commands, and 256KiB exercises the normal pipeline matrix. Only powers of two in 16..16384 are accepted. Each result records `piece_kib`.
 
-The service trace parser accepts historical schema 1 and explicit schema 2 only. For a complete-payload schema-2 pipeline cancellation, let C=considered, R=read, K=verified+invalid: require `0 < R < total`, `K <= R <= C <= total`, `R-K <= 1`, and `C-R <= 1`. The one unclassified read is bounded prefetch, not a verified/persisted piece. Serial schema-1 and schema-2 fallback keep the stronger `K=R` rule. No checkpoint attempt or successful ACK is allowed in these deliberately mid-scan cancellation samples; disk checkpoint SHA and independent payload verification remain mandatory.
+The service trace parser accepts historical schemas 1/2 and schema 3. For a complete-payload schema-2 pipeline cancellation, let C=considered, R=read, K=verified+invalid: require `0 < R < total`, `K <= R <= C <= total`, `R-K <= 1`, and `C-R <= 1`. The one unclassified read is bounded prefetch, not a verified/persisted piece. Serial schema-1 and schema-2 fallback keep the stronger `K=R` rule. No checkpoint attempt or successful ACK is allowed in these deliberately mid-scan cancellation samples; disk checkpoint SHA and independent payload verification remain mandatory.
 
 Trace counters are not a memory proof. At-most-two full-piece buffer ownership and zero retained buffers/workers after Stop/error must be verified with deterministic Rust buffer-lifetime tests. RSS includes runtime, metadata and hash implementation allocations; it cannot prove the two-buffer invariant. on/off diagnostics do not switch to different algorithms.
+
+
+## Hash lifecycle diagnostics (schema 3)
+
+Schema 3 preserves the schema-2 exclusive main phases and overlapping read/hash work, adding seven required u64 aggregates: `hash_jobs`, `hash_queue_ns`, `hash_queue_max_ns`, `hash_observe_ns`, `hash_observe_max_ns`, `hash_run_max_ns`, and `hash_lifecycle_ns`. Historical schemas 1/2 remain accepted with their original rules and must not carry these new fields; unavailable summary fields are null.
+
+For each fully observed hash worker: t0 is before submission, t1 is worker verification start, t2 is verification completion, and t3 is captured immediately when that worker's `handle.await` returns, before the combined read/hash join finishes. Queue is t1−t0, run is t2−t1 (the existing `work_hash_ns`), observe is t3−t2, and lifecycle is t3−t0. Queue includes submission overhead; observe includes worker cleanup/payload drop and waiting for the async task to poll. Run is a worker wall-clock interval, not CPU time. None of these fields alone proves an OS scheduling or storage root cause.
+
+The parser requires `hash_lifecycle_ns = hash_queue_ns + work_hash_ns + hash_observe_ns <= pipeline_ns`. Maxima must agree with their aggregates/job counts; zero jobs imply zero hash durations. Non-hash read-work intervals sum to at most `pipeline_ns`. Read work and hash lifecycle overlap each other: their sum can exceed the pipeline interval and is never added to main wall time. Maxima may belong to different pieces and cannot be added as a single job's lifecycle.
+
+`hash_jobs` counts successful joins with all four observations, including a verifier returning an error; a JoinError has no complete observation and is excluded while the overall operation reports error. Performance samples still require outcome `ok`, not an error subset. Successful pipeline scans require jobs = pieces read; missing/incomplete pieces do not spawn jobs. A pipeline cancellation allows jobs ≤ pieces read ≤ jobs + 1, accounting for the one possible unsubmitted prefetch. Serial fallback requires all seven new fields and all pipeline/work fields to be zero. Full partial-scan/checkpoint/payload checks remain required.
+
+## Same-run tail analysis
+
+After a matrix finishes and its binaries and declared source roots remain available and frozen:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/recovery-baseline/tail.py \
+  --input /absolute/recovery-timing-matrix \
+  --output /tmp/recovery-tail-report-new
+```
+
+The new output directory contains `report.json` and `report.md`; an existing output is rejected. This analysis does not start a process, mutate fixtures, delete payload, or rerun a sample. It reparses each scheduled prepare/run/verify result, command, resource record and raw timing event; checks identities, paired geometry, AB/BA order, missing/duplicate samples, cached results and append-only records; and verifies source, binary, metainfo and retained-evidence SHA256. Retained payload is rehashed; explicitly discarded payload must remain missing with a complete matching retention manifest. Analysis belongs after all performance measurement so retained-payload hashing does not contend with a measured run. Original absolute fixture/source/binary paths must remain available. SHA association does not replace the archived build log.
+
+Slow labels are fixed: a formal on sample's outer recovery time must be **at least 1.5 times its same-condition formal on median and at least 10ms above that median**. Regardless of labels, Markdown includes the three slowest on samples per condition and the worst paired elapsed ratio. JSON keeps every formal/warmup sample, every pair, raw event, source provenance and SHA256 of consumed evidence plus analyzer/parser. Paired elapsed/CPU/RSS statistics are recomputed, not copied from a summary.
+
+Each selected on sample displays its own exclusive main phases, overlapping read work and overlapping hash lifecycle in separate groups. Schema-1/2 histories have no schema-3 breakdown; baseline/off rows remain null. Off results and historical baseline comparisons can identify a slow pair but cannot attribute that pair using diagnostics from another run. Twenty paired samples are a bounded observation, not a tail-latency distribution guarantee. Preserve all slow tails and report the controlled scope even when no sample meets the label.
+
+
+The analyzer checks the matrix's internal recorded schedule. An independent audit must also compare case dimensions and sample counts with the separately frozen experiment plan; internally consistent removal of a whole case or final iteration cannot be detected from the remaining matrix alone. Retention validation requires the currently retained non-payload fixture file inventory to match the manifest's fixture SHA entries exactly, including checkpoint files. If both a file and its original SHA entry were removed, the raw independent verify logs and separately frozen evidence manifest remain necessary to establish historical completeness.

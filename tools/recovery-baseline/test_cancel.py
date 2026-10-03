@@ -163,5 +163,46 @@ class CancellationTraceTests(unittest.TestCase):
             module.wait_for_exit(Process(), 1)
 
 
+
+
+
+class SchemaThreeCancellationTests(unittest.TestCase):
+    event = CancellationTraceTests.event
+    pipeline_event = CancellationTraceTests.pipeline_event
+    def schema3(self, **changes):
+        fields = dict(schema=3, pipeline=1, pipeline_ns=100, elapsed_ns=110,
+                      **dict.fromkeys(module.WORK_PHASES, 0))
+        fields.update(work_read_ns=70, work_hash_ns=40, hash_jobs=2,
+                      hash_queue_ns=8, hash_queue_max_ns=5,
+                      hash_observe_ns=12, hash_observe_max_ns=7,
+                      hash_run_max_ns=25, hash_lifecycle_ns=60)
+        fields.update(changes)
+        return self.event(**fields)
+
+    def test_schema3_completed_jobs_or_one_unhashed_prefetch(self):
+        for reads, considered in ((2, 3), (3, 4)):
+            row = module.cancellation_event(self.schema3(pieces_read=reads, pieces_considered=considered,
+                          read_attempts=4, opens=4, open_attempts=4), 'fixture', 'v1', 100, 1638400)
+            self.assertEqual(row['hash_jobs'], 2)
+        for change in (dict(hash_jobs=0), dict(hash_jobs=3), dict(hash_lifecycle_ns=61),
+                       dict(hash_queue_max_ns=9), dict(hash_queue_max_ns=1), dict(work_read_ns=101)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                module.cancellation_event(self.schema3(**change), 'fixture', 'v1', 100, 1638400)
+
+    def test_schema3_serial_and_mandatory_fields(self):
+        for key in module.HASH_FIELDS:
+            valid = self.schema3()
+            missing = ' '.join(word for word in valid.split() if not word.startswith(key + '='))
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                module.cancellation_event(missing, 'fixture', 'v1', 100, 1638400)
+        serial = self.schema3(pipeline=0, pipeline_ns=0, elapsed_ns=10,
+                             **dict.fromkeys(module.WORK_PHASES, 0), **dict.fromkeys(module.HASH_FIELDS, 0))
+        self.assertEqual(module.cancellation_event(serial, 'fixture', 'v1', 100, 1638400, 4096)['schema'], 3)
+        for schema in (1, 2):
+            log = self.event() if schema == 1 else self.pipeline_event()
+            with self.assertRaises(ValueError):
+                module.cancellation_event(log + ' hash_jobs=0', 'fixture', 'v1', 100, 1638400)
+
+
 if __name__ == '__main__':
     unittest.main()

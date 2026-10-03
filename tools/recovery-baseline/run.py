@@ -285,7 +285,7 @@ def summarize(rows, pairs, planned_count):
                     'schema': observed[0]['schema'], 'pipeline': observed[0].get('pipeline'),
                     **{field: distribution([value[field] for value in observed])
                        if all(field in value for value in observed) else None
-                       for field in ('elapsed_ns', *PHASES, 'pipeline_ns', *WORK_PHASES, *COUNTS)},
+                       for field in ('elapsed_ns', *PHASES, 'pipeline_ns', *WORK_PHASES, *HASH_FIELDS, *COUNTS)},
                 }
             else:
                 item['variants'][variant]['recovery_event'] = None
@@ -306,6 +306,34 @@ COUNTS = ('pieces_considered', 'pieces_read', 'pieces_verified', 'pieces_invalid
           'bytes_read', 'open_attempts', 'opens', 'read_attempts', 'read_errors',
           'checkpoint_attempts', 'checkpoint_writes')
 WORK_PHASES = tuple('work_' + name for name in ('path_ns', 'open_ns', 'seek_ns', 'allocate_ns', 'read_ns', 'state_ns', 'other_ns', 'hash_ns'))
+HASH_FIELDS = ('hash_jobs', 'hash_queue_ns', 'hash_queue_max_ns',
+               'hash_observe_ns', 'hash_observe_max_ns', 'hash_run_max_ns', 'hash_lifecycle_ns')
+
+
+def validate_hash_lifecycle(event, cancelled=False):
+    if not event['pipeline']:
+        if any(event[key] for key in HASH_FIELDS):
+            raise ValueError('serial fallback must report zero hash lifecycle fields')
+        return
+    jobs = event['hash_jobs']
+    reads = event['pieces_read']
+    if not jobs <= reads <= jobs + int(cancelled):
+        raise ValueError('hash jobs do not conserve completed reads')
+    if not jobs and any(event[key] for key in (*HASH_FIELDS[1:], 'work_hash_ns')):
+        raise ValueError('zero hash jobs cannot contain hash durations')
+    for total, maximum in (('hash_queue_ns', 'hash_queue_max_ns'),
+                           ('hash_observe_ns', 'hash_observe_max_ns'),
+                           ('work_hash_ns', 'hash_run_max_ns')):
+        if not event[maximum] <= event[total] <= jobs * event[maximum]:
+            raise ValueError('hash maximum and aggregate do not conserve jobs: ' + total)
+    if event['hash_lifecycle_ns'] != event['hash_queue_ns'] + event['work_hash_ns'] + event['hash_observe_ns']:
+        raise ValueError('hash lifecycle does not conserve queue/run/observe intervals')
+    if event['hash_lifecycle_ns'] > event['pipeline_ns']:
+        raise ValueError('hash lifecycle exceeds containing pipeline interval')
+    if sum(event[key] for key in WORK_PHASES if key != 'work_hash_ns') > event['pipeline_ns']:
+        raise ValueError('read work exceeds containing pipeline interval')
+
+
 PIPELINE_PIECE_KIB_LIMIT = 2048
 TARGET = 'rbittorrent::recovery_timing'
 
@@ -332,7 +360,7 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
         raise ValueError('timing on requires exactly one recovery event')
     event = events[0]
     schema = integer(event.get('schema'), 'schema', 1)
-    if schema not in (1, 2):
+    if schema not in (1, 2, 3):
         raise ValueError('unsupported recovery event schema')
     expected = {'backend': 'v2' if fixture['kind'] == 'v2' else 'v1',
                 'task_id': fixture['identity'], 'operation': 'resume_v2' if fixture['kind'] == 'v2' else 'add_file',
@@ -343,7 +371,7 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
     for key in ('elapsed_ns', *PHASES, *COUNTS):
         integer(event.get(key), key, 1 if key == 'elapsed_ns' else 0)
     exclusive = PHASES
-    if schema == 2:
+    if schema >= 2:
         if type(event.get('pipeline')) is not int or event['pipeline'] not in (0, 1) or event['pipeline'] != int(pipeline_min_kib <= fixture['piece_kib'] <= PIPELINE_PIECE_KIB_LIMIT):
             raise ValueError('pipeline mode differs from declared piece-size bound')
         for key in ('pipeline_ns', *WORK_PHASES):
@@ -353,6 +381,12 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
         exclusive = (*PHASES, 'pipeline_ns')
     elif any(key in event for key in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
         raise ValueError('schema 1 must not silently carry pipeline timing fields')
+    if schema == 3:
+        for key in HASH_FIELDS:
+            integer(event.get(key), key)
+        validate_hash_lifecycle(event)
+    elif any(key in event for key in HASH_FIELDS):
+        raise ValueError('historical schema cannot contain hash lifecycle fields')
     if sum(event[key] for key in exclusive) != event['elapsed_ns']:
         raise ValueError('exclusive phase times do not sum to elapsed_ns')
     if event['elapsed_ns'] > fixture['elapsed_ns']:

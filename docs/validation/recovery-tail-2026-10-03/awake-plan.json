@@ -1,0 +1,120 @@
+{
+  "created_utc": "2026-10-03T04:44:54.882394+00:00",
+  "reason": "System power log confirms repeated sleep during initial experiment window. Original measurements retained with all raw samples and tails. Independently repeat the entire comparison set at fixed original dimensions/counts under bounded caffeinate -i; no algorithm, sources, binaries, runner, thresholds or per-case selection changes. This is an explicit environment confirmation amendment, not a replacement of prior samples.",
+  "base_plan_sha256": "bdd07cece10b44b9bf92491a77a991e716adb6e9e2f1ba2b78ec33a93f08670d",
+  "experiments": [
+    {
+      "name": "awake-historical-retest",
+      "comparison": "historical",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 44
+    },
+    {
+      "name": "awake-baseline-256",
+      "comparison": "baseline",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 88
+    },
+    {
+      "name": "awake-timing-256",
+      "comparison": "timing",
+      "piece_kib": 256,
+      "pairs": 20,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 88
+    },
+    {
+      "name": "awake-baseline-16",
+      "comparison": "baseline",
+      "piece_kib": 16,
+      "pairs": 6,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 32
+    },
+    {
+      "name": "awake-timing-16",
+      "comparison": "timing",
+      "piece_kib": 16,
+      "pairs": 6,
+      "warmup_pairs": 2,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 32
+    }
+  ],
+  "comparison_runs": 284,
+  "formal_runs": 248,
+  "warmup_runs": 36,
+  "acceptance": {
+    "correctness": "all complete/corrupt/missing content and bitmaps verify, schema1/2 compatibility schema3 strict conservation/max bounds, disabled no clocks, hash ready/pre-read pending ordering, drain/buffer regression, six live Stop/SIGTERM probes with checkpoint SHA invariant",
+    "default_off": "before/after paired median elapsed and whole-process CPU <=1.05 in each declared baseline case. If failure retain and diagnose without claiming no regression; no silent confirmation or threshold change. Diagnostic enabled overhead reported separately, not a speedup claim.",
+    "slow_label": "within each timing experiment/case, formal on elapsed >= 1.5 * its formal on median AND >= median+10ms. Report all labels and slowest 3 on samples regardless. Also report every pair and worst off/on pair; off tails remain unattributable.",
+    "interpretation": "main11 mutually exclusive phases sum to event elapsed. Worker reads and hash lifecycle overlap inside pipeline; never sum or call their sum wall percentages. Queue/observe are observed intervals including runtime/OS scheduling, not proof of a specific Tokio or disk cause."
+  },
+  "power": "temporary caffeinate -i -t 1800; record system power events for confirmation start/end, report any sleep as environmental failure, do not silently repeat again",
+  "cancellation": {
+    "cases": "v1/hybrid/v2 x Stop/SIGTERM",
+    "runs": 6,
+    "mib": 256,
+    "piece_kib": 16,
+    "delay_ms": 50,
+    "acceptance": "partial scan, issued work drained, zero checkpoint attempts, unchanged checkpoint SHA, persistent paused reason and independent full payload verify"
+  },
+  "no_smoke_repeat": "72 unchanged binary/source functional smokes already verify geometry/schema; performance conclusions excluded from smoke. Full comparison set repeated, no sample deletion."
+}

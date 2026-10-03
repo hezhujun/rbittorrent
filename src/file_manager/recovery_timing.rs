@@ -19,6 +19,16 @@ pub(super) enum Phase {
     Other,
     Pipeline,
 }
+#[derive(Default)]
+struct HashDiagnostics {
+    jobs: u64,
+    queue_ns: u64,
+    queue_max_ns: u64,
+    observe_ns: u64,
+    observe_max_ns: u64,
+    run_max_ns: u64,
+    lifecycle_ns: u64,
+}
 struct Active {
     start: Instant,
     last: Instant,
@@ -30,6 +40,7 @@ struct Active {
     outcome: &'static str,
     emit: bool,
     sealed: bool,
+    hash: HashDiagnostics,
 }
 #[derive(Default)]
 pub(super) struct RecoveryTiming {
@@ -67,6 +78,7 @@ impl RecoveryTiming {
                 outcome: "dropped",
                 emit: true,
                 sealed: false,
+                hash: HashDiagnostics::default(),
             })),
             ..Self::default()
         }
@@ -91,10 +103,40 @@ impl RecoveryTiming {
                 outcome: "dropped",
                 emit: false,
                 sealed: false,
+                hash: HashDiagnostics::default(),
             })),
             ..Self::default()
         }
     }
+    /// Only joined workers with all four clock boundaries contribute. A worker
+    /// verification error still has a complete lifecycle; a JoinError does not.
+    /// Queue time includes spawn submission overhead; observation time includes
+    /// worker epilogue/payload drop and dispatch/polling after verify returned.
+    /// Neither interval isolates the runtime scheduler from those other costs.
+    pub fn record_hash(
+        &mut self,
+        submitted: Instant,
+        started: Instant,
+        finished: Instant,
+        observed: Instant,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let queue = nanos(started.duration_since(submitted));
+        let run = nanos(finished.duration_since(started));
+        let observe = nanos(observed.duration_since(finished));
+        let lifecycle = nanos(observed.duration_since(submitted));
+        active.hash.jobs += 1;
+        active.hash.queue_ns += queue;
+        active.hash.queue_max_ns = active.hash.queue_max_ns.max(queue);
+        active.hash.observe_ns += observe;
+        active.hash.observe_max_ns = active.hash.observe_max_ns.max(observe);
+        active.hash.run_max_ns = active.hash.run_max_ns.max(run);
+        active.hash.lifecycle_ns += lifecycle;
+        self.work_hash_ns += run;
+    }
+
     pub fn merge_read_work(&mut self, work: &mut Self) {
         // Taking/resetting prevents a prefetched result being counted twice when
         // it becomes the current piece in the next iteration.
@@ -159,7 +201,7 @@ impl Drop for RecoveryTiming {
         // Use the same final timestamp as the phase accumulator: exact conservation.
         let elapsed_ns = nanos(active.last.duration_since(active.start));
         tracing::debug!(target: "rbittorrent::recovery_timing",
-            schema = 2, pipeline = u64::from(self.pipeline), backend = active.backend, task_id = active.task_id,
+            schema = 3, pipeline = u64::from(self.pipeline), backend = active.backend, task_id = active.task_id,
             operation = active.operation, outcome = active.outcome, elapsed_ns,
             path_ns = active.ns[0], open_ns = active.ns[1], seek_ns = active.ns[2],
             allocate_ns = active.ns[3], read_ns = active.ns[4], hash_ns = active.ns[5],
@@ -168,6 +210,10 @@ impl Drop for RecoveryTiming {
             work_path_ns = self.work[0], work_open_ns = self.work[1], work_seek_ns = self.work[2],
             work_allocate_ns = self.work[3], work_read_ns = self.work[4], work_state_ns = self.work[8],
             work_other_ns = self.work[9], work_hash_ns = self.work_hash_ns,
+            hash_jobs = active.hash.jobs,
+            hash_queue_ns = active.hash.queue_ns, hash_queue_max_ns = active.hash.queue_max_ns,
+            hash_observe_ns = active.hash.observe_ns, hash_observe_max_ns = active.hash.observe_max_ns,
+            hash_run_max_ns = active.hash.run_max_ns, hash_lifecycle_ns = active.hash.lifecycle_ns,
             pieces_considered = self.pieces_considered, pieces_read = self.pieces_read,
             pieces_verified = self.pieces_verified, pieces_invalid = self.pieces_invalid,
             bytes_read = self.bytes_read, open_attempts = self.open_attempts, opens = self.opens,
@@ -252,7 +298,21 @@ mod tests {
         .map(|key| number(row, key))
         .sum();
         assert_eq!(sum, number(row, "elapsed_ns"));
-        assert_eq!(row["schema"], "2");
+        assert_eq!(row["schema"], "3");
+        assert_eq!(
+            number(row, "hash_queue_ns")
+                + number(row, "work_hash_ns")
+                + number(row, "hash_observe_ns"),
+            number(row, "hash_lifecycle_ns")
+        );
+        assert!(number(row, "hash_lifecycle_ns") <= number(row, "pipeline_ns"));
+        for (maximum, total) in [
+            ("hash_queue_max_ns", "hash_queue_ns"),
+            ("hash_run_max_ns", "work_hash_ns"),
+            ("hash_observe_max_ns", "hash_observe_ns"),
+        ] {
+            assert!(number(row, maximum) <= number(row, total));
+        }
         assert!(number(row, "opens") <= number(row, "open_attempts"));
         assert!(number(row, "read_errors") <= number(row, "read_attempts"));
         assert!(number(row, "checkpoint_writes") <= number(row, "checkpoint_attempts"));

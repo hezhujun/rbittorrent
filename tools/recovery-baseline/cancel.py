@@ -27,6 +27,34 @@ def sha(path):
 
 WORK_PHASES = tuple('work_' + name + '_ns' for name in ('path', 'open', 'seek', 'allocate', 'read', 'state', 'other', 'hash'))
 
+HASH_FIELDS = ('hash_jobs', 'hash_queue_ns', 'hash_queue_max_ns',
+               'hash_observe_ns', 'hash_observe_max_ns', 'hash_run_max_ns', 'hash_lifecycle_ns')
+
+
+def validate_hash_lifecycle(event, cancelled=False):
+    if not event['pipeline']:
+        if any(event[key] for key in HASH_FIELDS):
+            raise ValueError('serial fallback must report zero hash lifecycle fields')
+        return
+    jobs = event['hash_jobs']
+    reads = event['pieces_read']
+    if not jobs <= reads <= jobs + int(cancelled):
+        raise ValueError('hash jobs do not conserve completed reads')
+    if not jobs and any(event[key] for key in (*HASH_FIELDS[1:], 'work_hash_ns')):
+        raise ValueError('zero hash jobs cannot contain hash durations')
+    for total, maximum in (('hash_queue_ns', 'hash_queue_max_ns'),
+                           ('hash_observe_ns', 'hash_observe_max_ns'),
+                           ('work_hash_ns', 'hash_run_max_ns')):
+        if not event[maximum] <= event[total] <= jobs * event[maximum]:
+            raise ValueError('hash maximum and aggregate do not conserve jobs: ' + total)
+    if event['hash_lifecycle_ns'] != event['hash_queue_ns'] + event['work_hash_ns'] + event['hash_observe_ns']:
+        raise ValueError('hash lifecycle does not conserve queue/run/observe intervals')
+    if event['hash_lifecycle_ns'] > event['pipeline_ns']:
+        raise ValueError('hash lifecycle exceeds containing pipeline interval')
+    if sum(event[key] for key in WORK_PHASES if key != 'work_hash_ns') > event['pipeline_ns']:
+        raise ValueError('read work exceeds containing pipeline interval')
+
+
 def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16, pipeline_min_kib=1):
     lines = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in log.splitlines()
              if 'rbittorrent::recovery_timing:' in line]
@@ -51,11 +79,11 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16,
         fields[name] = int(fields[name])
         if fields[name] > 2**64 - 1:
             raise ValueError('numeric field exceeds u64: ' + name)
-    if fields['schema'] not in (1, 2) or fields['elapsed_ns'] <= 0:
+    if fields['schema'] not in (1, 2, 3) or fields['elapsed_ns'] <= 0:
         raise ValueError('unsupported schema or empty duration')
     exclusive = PHASES
     pipeline = False
-    if fields['schema'] == 2:
+    if fields['schema'] >= 2:
         if fields.get('pipeline') not in ('0', '1'):
             raise ValueError('missing or invalid pipeline 0/1 flag')
         fields['pipeline'] = int(fields['pipeline'])
@@ -73,6 +101,16 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16,
         exclusive = (*PHASES, 'pipeline_ns')
     elif any(name in fields for name in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
         raise ValueError('schema 1 cannot contain pipeline timing')
+    if fields['schema'] == 3:
+        for name in HASH_FIELDS:
+            if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
+                raise ValueError('missing or invalid hash lifecycle field: ' + name)
+            fields[name] = int(fields[name])
+            if fields[name] > 2**64 - 1:
+                raise ValueError('hash lifecycle field exceeds u64: ' + name)
+        validate_hash_lifecycle(fields, cancelled=True)
+    elif any(name in fields for name in HASH_FIELDS):
+        raise ValueError('historical schema cannot contain hash lifecycle fields')
     if sum(fields[name] for name in exclusive) != fields['elapsed_ns']:
         raise ValueError('exclusive phase durations do not conserve elapsed time')
     if not 0 < fields['pieces_read'] < pieces:

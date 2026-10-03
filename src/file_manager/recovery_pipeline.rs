@@ -184,6 +184,33 @@ impl HashJob {
     }
 }
 
+type HashWork = (Result<bool, String>, Option<[Instant; 3]>);
+type ObservedHashWork = (Result<bool, String>, Option<[Instant; 4]>);
+
+async fn observe_hash(
+    handle: tokio::task::JoinHandle<HashWork>,
+    enabled: bool,
+) -> Result<ObservedHashWork, tokio::task::JoinError> {
+    let result = handle.await;
+    // Capture inside this branch, before join! also waits for the next read.
+    // The interval since verify returned includes worker epilogue/payload drop
+    // and result dispatch/polling; it is not a pure scheduler measurement.
+    let observed = enabled.then(Instant::now);
+    result.map(|(result, timestamps)| {
+        (
+            result,
+            timestamps.map(|[submitted, started, finished]| {
+                [
+                    submitted,
+                    started,
+                    finished,
+                    observed.expect("a timed hash has observation enabled"),
+                ]
+            }),
+        )
+    })
+}
+
 pub(super) async fn scan<I, R, F, H>(
     mut indices: I,
     mut read: R,
@@ -212,15 +239,21 @@ where
             Ok(piece) => {
                 let job = hash_job(index);
                 let hooks = hooks.clone();
+                let submitted = enabled.then(Instant::now);
                 Some(tokio::task::spawn_blocking(move || {
+                    let started = enabled.then(Instant::now);
                     hooks.hash_started(index);
-                    let start = enabled.then(Instant::now);
                     let result = job.verify(&piece);
-                    let ns = start.map_or(0, |start| {
-                        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                    });
+                    let finished = enabled.then(Instant::now);
                     hooks.hash_finished(index);
-                    (result, ns)
+                    let timestamps = submitted.map(|submitted| {
+                        [
+                            submitted,
+                            started.expect("a timed hash records its worker start"),
+                            finished.expect("a timed hash records its worker finish"),
+                        ]
+                    });
+                    (result, timestamps)
                 }))
             }
             Err(error) if error.incomplete() => None,
@@ -230,8 +263,8 @@ where
         let (hashed, next) = tokio::join!(
             async {
                 match handle {
-                    Some(handle) => handle.await,
-                    None => Ok((Ok(false), 0)),
+                    Some(handle) => observe_hash(handle, enabled).await,
+                    None => Ok((Ok(false), None)),
                 }
             },
             async {
@@ -249,8 +282,10 @@ where
         if let Some(work) = &mut next {
             timing.merge_read_work(&mut work.timing);
         }
-        let (result, ns) = hashed.map_err(std::io::Error::other)?;
-        timing.work_hash_ns += ns;
+        let (result, timestamps) = hashed.map_err(std::io::Error::other)?;
+        if let Some([submitted, started, finished, observed]) = timestamps {
+            timing.record_hash(submitted, started, finished, observed);
+        }
         let valid = result.map_err(std::io::Error::other)?;
         timing.pieces_verified += u64::from(valid);
         timing.pieces_invalid += u64::from(!valid);
@@ -349,3 +384,7 @@ mod tests {
         assert!(!admits_v1(&file));
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_pipeline/timing_tests.rs"]
+mod timing_tests;

@@ -479,5 +479,66 @@ class ProcessTests(unittest.TestCase):
             self.assertTrue(result['independent_verification_passed'])
 
 
+
+
+
+class SchemaThreeTests(unittest.TestCase):
+    def fields(self, **changes):
+        value = event()['fields']
+        value.update(schema=3, pipeline=1, pipeline_ns=100, elapsed_ns=600,
+                     **dict.fromkeys(runner.WORK_PHASES, 0))
+        value.update(work_read_ns=70, work_hash_ns=40, hash_jobs=4,
+                     hash_queue_ns=8, hash_queue_max_ns=3,
+                     hash_observe_ns=12, hash_observe_max_ns=4,
+                     hash_run_max_ns=15, hash_lifecycle_ns=60)
+        value.update(changes)
+        return value
+
+    def parse(self, fields, proof=None):
+        return runner.recovery_event(json.dumps({'target': runner.TARGET, 'level': 'DEBUG', 'fields': fields}), proof or fixture(), True)
+
+    def test_valid_lifecycle_is_nested_and_not_added_to_wall(self):
+        row = self.parse(self.fields())
+        self.assertEqual(row['hash_lifecycle_ns'], 60)
+        self.assertGreater(row['work_read_ns'] + row['hash_lifecycle_ns'], row['pipeline_ns'])
+        for old_schema in (1, 2):
+            value = event()['fields']
+            if old_schema == 2:
+                value.update(schema=2, pipeline=1, pipeline_ns=100, elapsed_ns=600,
+                             **dict.fromkeys(runner.WORK_PHASES, 0))
+            self.parse(value)
+            value['hash_jobs'] = 0
+            with self.assertRaises(ValueError):
+                self.parse(value)
+
+    def test_missing_jobs_and_serial_zero(self):
+        missing = {**fixture(), 'condition': 'missing', 'expected_valid': [False] * 4}
+        self.parse(self.fields(pieces_read=0, pieces_verified=0, pieces_invalid=4,
+                   work_hash_ns=0, hash_jobs=0, hash_queue_ns=0, hash_queue_max_ns=0,
+                   hash_observe_ns=0, hash_observe_max_ns=0, hash_run_max_ns=0, hash_lifecycle_ns=0), missing)
+        serial = self.fields(pipeline=0, pipeline_ns=0, elapsed_ns=500,
+                            **dict.fromkeys(runner.WORK_PHASES, 0), **dict.fromkeys(runner.HASH_FIELDS, 0))
+        self.parse(serial, {**fixture(), 'piece_kib': 4096})
+        serial['hash_jobs'] = 1
+        with self.assertRaises(ValueError):
+            self.parse(serial, {**fixture(), 'piece_kib': 4096})
+
+    def test_rejects_each_missing_bad_numeric_and_inconsistent_new_field(self):
+        for key in runner.HASH_FIELDS:
+            for value in (None, True, -1, 2**64, 1.5):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.parse(self.fields(**{key: value}))
+            value = self.fields(); del value[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                self.parse(value)
+        for change in (dict(hash_jobs=3), dict(hash_lifecycle_ns=61),
+                       dict(hash_queue_max_ns=9), dict(hash_queue_max_ns=1),
+                       dict(hash_observe_max_ns=13), dict(hash_run_max_ns=41),
+                       dict(work_read_ns=101), dict(hash_lifecycle_ns=101, hash_observe_ns=53, hash_observe_max_ns=20),
+                       dict(hash_jobs=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse(self.fields(**change))
+
+
 if __name__ == '__main__':
     unittest.main()
