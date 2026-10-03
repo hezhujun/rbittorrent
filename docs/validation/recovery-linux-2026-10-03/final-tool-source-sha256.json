@@ -1,0 +1,82 @@
+{
+  "tools": {
+    "README.md": "849b92e04eba553054794dc8fad1b74eebd1ce6ead38de5bd84d4fe2d270c4c3",
+    "cancel.py": "0f045b71c1197ca932349976dcc85cbff47d9361d1c26c8fad03333583b0a65f",
+    "run.py": "e920f7e0d2249d762939ea7048b902b051b6bcc09baec6f738b481b41e0421b8",
+    "service.py": "8b29d400a6eaf709b7399475adeb779b99d1ede0c456cd025550547df9e4dce0",
+    "tail.py": "e276072d7b004132b5410b704800fcec2199ae30043896d26b8cc008a1f84598",
+    "test_cancel.py": "936de5c3165f2d95d7db651aa53855e6d6d2e203b61f86abacbc08a292cc6c4d",
+    "test_run.py": "57507c383114de14f86f3204ec422234e4687fabf14b8a9a5c5be4aebc5e68f7",
+    "test_service.py": "af7e2646a098123ea622f304bdb9ce332e7f9fbdcf8e216fb5195154704ac34e",
+    "test_tail.py": "ef9e0a1afbdd372fcb3bab5208143067f6053436d67e596a2e6291655ec77b1d"
+  },
+  "changed_since_execution": [
+    "README.md",
+    "service.py",
+    "test_service.py"
+  ],
+  "execution_source_lock_sha256": "da1d91a19a0ff302f5c6244129ae8b427a53a73fe1bab4f5e7a9e46d5d8caf68",
+  "measured_tools_bundle": {
+    "path": "/tmp/rb-recovery-linux-20261003/tools.tar.gz",
+    "sha256": "632e4c0111c16791df2f6c02488e9e9497fa48cc65a1ed0f888be8f7b602f016",
+    "unchanged": true
+  },
+  "final_bundle": {
+    "path": "/tmp/rb-recovery-linux-20261003/tools.final.tar.gz",
+    "sha256": "489db3f5fedae7f2393dc4050476cfb54887c3433833be595d3af6c24feeee3d",
+    "bytes": 68385,
+    "prefix": "tools-final/",
+    "source_files": 9,
+    "verified_members": {
+      "tools-final/README.md": "849b92e04eba553054794dc8fad1b74eebd1ce6ead38de5bd84d4fe2d270c4c3",
+      "tools-final/cancel.py": "0f045b71c1197ca932349976dcc85cbff47d9361d1c26c8fad03333583b0a65f",
+      "tools-final/run.py": "e920f7e0d2249d762939ea7048b902b051b6bcc09baec6f738b481b41e0421b8",
+      "tools-final/service.py": "8b29d400a6eaf709b7399475adeb779b99d1ede0c456cd025550547df9e4dce0",
+      "tools-final/tail.py": "e276072d7b004132b5410b704800fcec2199ae30043896d26b8cc008a1f84598",
+      "tools-final/test_cancel.py": "936de5c3165f2d95d7db651aa53855e6d6d2e203b61f86abacbc08a292cc6c4d",
+      "tools-final/test_run.py": "57507c383114de14f86f3204ec422234e4687fabf14b8a9a5c5be4aebc5e68f7",
+      "tools-final/test_service.py": "af7e2646a098123ea622f304bdb9ce332e7f9fbdcf8e216fb5195154704ac34e",
+      "tools-final/test_tail.py": "ef9e0a1afbdd372fcb3bab5208143067f6053436d67e596a2e6291655ec77b1d"
+    }
+  },
+  "tests": {
+    "passed": 116,
+    "exit_code": 0,
+    "log": "/tmp/rb-recovery-linux-20261003/python-tests.final.log",
+    "log_sha256": "6c25e4df647569301d9756c46d0e16fc11268699218a0440065e8d8dcfada142",
+    "execution": {
+      "command": [
+        "/opt/homebrew/opt/python@3.14/bin/python3.14",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tools/recovery-baseline",
+        "-p",
+        "test_*.py",
+        "-v"
+      ],
+      "workdir": "/home/user/rbittorrent",
+      "started_utc": "2026-10-03T07:41:03.746292+00:00",
+      "elapsed_ns": 2299749917,
+      "exit_code": 0,
+      "log": "/tmp/rb-recovery-linux-20261003/python-tests.final.log"
+    },
+    "python38_ast": "pass"
+  },
+  "cache_cleanup": {
+    "directory": "/home/user/rbittorrent/tools/recovery-baseline/__pycache__",
+    "removed_generated_pyc_sha256": {
+      "cancel.cpython-314.pyc": "91db8075ecea6bb51e8b7dd945c79e23cffd82866afc174f329bb45a8158ee4a",
+      "service.cpython-314.pyc": "03db12ab6c8db28bce819766c7d02dff76b999de045c9dbdb3b0dcc7885b7114",
+      "test_service.cpython-314.pyc": "7a6c4d50ea6318f04cbf6b006b486be5fa2fd60c8b1769a02f24773055975caa",
+      "run.cpython-314.pyc": "d759a126a18d1660048b0a7305795de2a25c6c9ab2fde921746e3a263633dbc2"
+    },
+    "removed_directory": true,
+    "scope": "only four prior generated service-tool import caches"
+  },
+  "rust_changed": false,
+  "committed": false,
+  "remote_tools_changed": false
+}

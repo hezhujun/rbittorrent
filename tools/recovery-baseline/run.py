@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Paired warm-cache recovery benchmark; prepare/run/verify are separate processes."""
+"""Paired recovery benchmark with explicit cache preparation; prepare/run/verify are separate processes."""
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import itertools
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 import platform
 import signal
 import statistics
+import stat
 import subprocess
 import sys
 import threading
@@ -19,8 +21,11 @@ import time
 
 
 def digest(path):
+    sha = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            sha.update(block)
+    return sha.hexdigest()
 
 
 def strict_json(text):
@@ -68,6 +73,17 @@ def peak_rss_bytes(value, system):
     return int(finite(value, 'maxrss')) * (1 if system == 'Darwin' else 1024)
 
 
+def decode_wait_status(status):
+    """Convert a terminal wait4 status without the Python 3.9-only helper."""
+    if type(status) is not int or not 0 <= status <= 0xffff:
+        raise ValueError('invalid wait4 status')
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    raise ValueError('wait4 did not return a terminal status')
+
+
 def run_child(command, directory, timeout):
     """Wait in a helper thread, not polling (which would quantize short wall times)."""
     system = platform.system()
@@ -89,7 +105,7 @@ def run_child(command, directory, timeout):
         def reap():
             try:
                 _, status, usage = os.wait4(child.pid, 0)
-                result.update(exit_code=os.waitstatus_to_exitcode(status), usage=usage,
+                result.update(exit_code=decode_wait_status(status), usage=usage,
                               ended_ns=time.monotonic_ns())
                 child.returncode = result['exit_code']
             except BaseException as error:
@@ -443,7 +459,167 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1, blocking_read_max_
     return event
 
 
-def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
+CACHE_CONDITIONS = {'warm': 'warm_after_fresh_prepare',
+                    'cold': 'cold_client_page_cache_after_fadvise'}
+CACHE_METHOD = 'fsync+posix_fadvise_dontneed+mincore'
+
+
+def cache_payloads(fixture, manifest):
+    """Only deterministic harness paths, never arbitrary manifest paths."""
+    import re
+    for key in ('root', 'kind', 'layout', 'condition', 'mib', 'piece_kib', 'identity', 'source_sha256', 'expected_valid'):
+        if manifest.get(key) != fixture[key]:
+            raise ValueError('cache manifest differs from prepared fixture')
+    count = 1 if fixture['layout'] == 'single' else 2
+    payloads = manifest.get('payloads')
+    if not isinstance(payloads, list) or len(payloads) != count:
+        raise ValueError('cache payload count differs')
+    lengths = [fixture['payload_bytes']] if count == 1 else [fixture['payload_bytes'] // 2 + 123, fixture['payload_bytes'] - (fixture['payload_bytes'] // 2 + 123)]
+    expected = []
+    for index, payload in enumerate(payloads):
+        base = 'download' if fixture['kind'] == 'v2' or fixture['kind'] == 'v1' and fixture['layout'] == 'single' else 'download/bundle'
+        relative = f'{base}/file-{index}.bin'
+        missing = fixture['condition'] == 'missing' and index == 0
+        if payload.get('relative_path') != relative or type(payload.get('length')) is not int or payload['length'] != lengths[index]:
+            raise ValueError('cache payload path/length outside fixed whitelist')
+        sha = payload.get('sha256')
+        valid_sha = sha is None if missing else isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha) is not None
+        if not valid_sha:
+            raise ValueError('cache payload SHA declaration differs')
+        expected.append(dict(relative_path=relative, length=lengths[index], sha256=sha, missing=missing))
+    return expected
+
+
+class LinuxCacheProbe:
+    """Non-faulting mincore observations; no reads/writes through the mapping."""
+    def __init__(self):
+        if platform.system() != 'Linux' or ctypes.sizeof(ctypes.c_void_p) != 8 or ctypes.sizeof(ctypes.c_long) != 8:
+            raise ValueError('cold cache requires 64-bit Linux')
+        if not hasattr(os, 'posix_fadvise') or not hasattr(os, 'POSIX_FADV_DONTNEED'):
+            raise ValueError('cold cache requires posix_fadvise DONTNEED')
+        self.page_size = os.sysconf('SC_PAGE_SIZE')
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+        self.libc.mincore.restype = ctypes.c_int
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def snapshot(self, fd, length):
+        pages = (length + self.page_size - 1) // self.page_size
+        # PROT_NONE, MAP_SHARED: mapping and mincore never fault payload pages in.
+        address = self.libc.mmap(None, length, 0, 1, fd, 0)
+        if address == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno(), 'payload mmap failed')
+        try:
+            vector = (ctypes.c_ubyte * pages)()
+            if self.libc.mincore(address, length, vector) != 0:
+                raise OSError(ctypes.get_errno(), 'payload mincore failed')
+            observed = time.monotonic_ns()
+            return dict(total_pages=pages, resident_pages=sum(value & 1 for value in vector),
+                        observed_monotonic_ns=observed)
+        finally:
+            if self.libc.munmap(address, length) != 0:
+                raise OSError(ctypes.get_errno(), 'payload munmap failed')
+
+    def evict(self, fd, length):
+        os.posix_fadvise(fd, 0, length, os.POSIX_FADV_DONTNEED)
+
+
+def payload_stat(info):
+    return dict(dev=info.st_dev, ino=info.st_ino, size=info.st_size, nlink=info.st_nlink,
+                uid=info.st_uid, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+
+
+def open_cache_payload(root, relative, length):
+    # Walk directory descriptors without following any intermediate symlink.
+    parent = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = Path(relative).parts
+        for part in parts[:-1]:
+            next_parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = next_parent
+        fd = os.open(parts[-1], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != length or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise ValueError('cold cache requires owned, unshared regular payload of declared length')
+        if (root / relative).resolve(strict=True) != root / relative or payload_stat((root / relative).lstat()) != payload_stat(info):
+            raise ValueError('payload changed while opening cold cache descriptor')
+        return fd, payload_stat(info)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def prepare_cold_cache(directory, fixture):
+    """Called only after a fresh successful prepare; failure never starts run."""
+    root = directory / 'fixture'
+    output = directory / 'cache-preparation.json'
+    receipt = dict(schema_version=1, mode='cold', method=CACHE_METHOD, status='preparing',
+                   fixture_root=str(root), source_sha256=fixture['source_sha256'],
+                   started_monotonic_ns=time.monotonic_ns(), completed_monotonic_ns=None,
+                   fixture_manifest_sha256=None, page_size=None, payloads=[])
+    descriptors = []
+    try:
+        if not directory.is_absolute() or directory.resolve(strict=True) != directory or root.resolve(strict=True) != root:
+            raise ValueError('cold cache requires canonical fresh fixture directories')
+        probe = LinuxCacheProbe()
+        receipt['page_size'] = probe.page_size
+        manifest_path = root / 'fixture.json'
+        if manifest_path.resolve(strict=True) != manifest_path or not stat.S_ISREG(manifest_path.lstat().st_mode):
+            raise ValueError('cold cache requires canonical fixture manifest')
+        manifest = strict_json(manifest_path.read_text())
+        receipt['fixture_manifest_sha256'] = digest(manifest_path)
+        if (root / 'source.torrent').resolve(strict=True) != root / 'source.torrent' or digest(root / 'source.torrent') != fixture['source_sha256']:
+            raise ValueError('cold cache metainfo differs')
+        for payload in cache_payloads(fixture, manifest):
+            item = dict(payload, stat=None, before=None, after=None, advice_length=None,
+                        fsync_completed_monotonic_ns=None, advice_completed_monotonic_ns=None)
+            receipt['payloads'].append(item)
+            path = root / payload['relative_path']
+            if payload['missing']:
+                if path.exists() or path.is_symlink() or path.parent.resolve(strict=True) != path.parent:
+                    raise ValueError('missing cache payload unexpectedly exists or has unsafe parent')
+                continue
+            fd, info = open_cache_payload(root, payload['relative_path'], payload['length'])
+            descriptors.append((fd, item))
+            item['stat'] = info
+        # Validate/open the whole set before flushing anything; snapshot without reads.
+        for fd, item in descriptors:
+            item['before'] = probe.snapshot(fd, item['length'])
+            os.fsync(fd)
+            item['fsync_completed_monotonic_ns'] = time.monotonic_ns()
+            item['advice_length'] = ((item['length'] + probe.page_size - 1) // probe.page_size) * probe.page_size
+            probe.evict(fd, item['advice_length'])
+            item['advice_completed_monotonic_ns'] = time.monotonic_ns()
+        # Check every file after all evictions, close descriptors, then launch run.
+        for fd, item in descriptors:
+            item['after'] = probe.snapshot(fd, item['length'])
+            if payload_stat(os.fstat(fd)) != item['stat'] or payload_stat((root / item['relative_path']).lstat()) != item['stat']:
+                raise ValueError('payload changed during cold cache preparation')
+        if any(item['after']['resident_pages'] != 0 for _, item in descriptors):
+            raise ValueError('cold cache rejected: payload pages remain resident')
+        receipt['status'] = 'complete'
+    except BaseException as error:
+        receipt['status'] = 'failed'
+        receipt['error'] = str(error)
+        raise
+    finally:
+        for fd, _ in descriptors:
+            os.close(fd)
+        receipt['completed_monotonic_ns'] = time.monotonic_ns()
+        write_json(output, receipt)
+    return digest(output)
+
+
+def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16, cache_mode="warm"):
+    if cache_mode not in CACHE_CONDITIONS:
+        raise ValueError('unsupported cache mode')
     root = directory / 'fixture'
     prepare = [str(binary), 'prepare', '--root', str(root)]
     for name in ('kind', 'layout', 'condition', 'mib', 'piece_kib'):
@@ -451,6 +627,10 @@ def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1, blocki
     successful(run_child(prepare, directory / 'prepare', timeout))
     fixture = load_result(directory / 'prepare/stdout.jsonl', 'prepare', case, root)
     recovery_event((directory / 'prepare/stderr.log').read_text(), fixture, False)
+    cache = {'cache_mode': cache_mode, 'cache_preparation_sha256': None, 'cache_run_requested_monotonic_ns': None}
+    if cache_mode == 'cold':
+        cache['cache_preparation_sha256'] = prepare_cold_cache(directory, fixture)
+        cache['cache_run_requested_monotonic_ns'] = time.monotonic_ns()
     resources = run_child([str(binary), 'run', '--root', str(root), '--timing', timing],
                           directory / 'run', timeout)
     successful(resources)
@@ -459,7 +639,7 @@ def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1, blocki
     successful(run_child([str(binary), 'verify', '--root', str(root)], directory / 'verify', timeout))
     verified = load_result(directory / 'verify/stdout.jsonl', 'verify', case, root, fixture)
     recovery_event((directory / 'verify/stderr.log').read_text(), verified, False)
-    return {**resources, 'elapsed_ns': result['elapsed_ns'],
+    return {**resources, **cache, 'elapsed_ns': result['elapsed_ns'],
             'cpu_seconds': resources['cpu_user_seconds'] + resources['cpu_system_seconds'],
             'fixture': result, 'recovery_event': event, 'independent_verification_passed': True}
 
@@ -523,6 +703,11 @@ def payload_discard_plan(row):
         for path in sorted((directory / command).iterdir()):
             if path.is_file():
                 evidence[str(path.relative_to(directory))] = digest(path)
+    if row.get('cache_mode') == 'cold':
+        cache_path = directory / 'cache-preparation.json'
+        if cache_path.resolve(strict=True) != cache_path or digest(cache_path) != row['cache_preparation_sha256']:
+            raise ValueError('cache preparation evidence changed before cleanup')
+        evidence['cache-preparation.json'] = digest(cache_path)
     return {'schema_version': 1, 'sample_directory': str(directory), 'fixture_root': str(root),
             'payload_sha_source': 'fixture declaration confirmed by successful independent verify process; not rehashed during deletion',
             'status': 'planned', 'payloads': planned, 'retained_evidence_sha256': evidence}
@@ -556,6 +741,7 @@ def parse_args(argv=None):
     parser.add_argument('--source-root', required=True, type=Path)
     parser.add_argument('--baseline-binary', type=Path)
     parser.add_argument('--baseline-source-root', type=Path)
+    parser.add_argument('--cache-mode', choices=('warm', 'cold'), default='warm', help='cold: Linux owned-payload fsync/fadvise and zero-resident mincore before run; not server/device cache')
     parser.add_argument('--comparison', choices=('timing', 'baseline'), default='timing')
     parser.add_argument('--output', required=True, type=Path, help='new directory; every sample prepares a fresh fixture')
     parser.add_argument('--discard-verified-payload', action='store_true', help='after a successful complete pair, unlink only verified fixture payload files; retain both fixtures on measurement or verification failure')
@@ -572,6 +758,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if platform.system() not in ('Darwin', 'Linux') or not hasattr(os, 'wait4'):
         parser.error('only Darwin/Linux os.wait4 resource accounting is supported')
+    if args.cache_mode == 'cold' and platform.system() != 'Linux':
+        parser.error('cold cache requires Linux')
     if not 1 <= args.mib <= 4096 or not 16 <= args.piece_kib <= 16384 or args.piece_kib & (args.piece_kib - 1):
         parser.error('mib must be 1..4096; piece-kib a power of two in 16..16384')
     if not 1 <= args.pipeline_min_kib <= PIPELINE_PIECE_KIB_LIMIT or args.pipeline_min_kib & (args.pipeline_min_kib - 1):
@@ -616,7 +804,7 @@ def main(argv=None):
         write_json(output / 'failure.json', {'reason': 'fixture harness differs between variants', 'provenance': provenance})
         raise ValueError('fixture harness differs between variants')
     runner_hash = digest(__file__)
-    metadata = {'schema_version': 1, 'comparison': args.comparison, 'cache_condition': 'warm_after_fresh_prepare',
+    metadata = {'schema_version': 1, 'comparison': args.comparison, 'cache_mode': args.cache_mode, 'cache_condition': CACHE_CONDITIONS[args.cache_mode],
                 'platform': platform.platform(), 'system': platform.system(), 'machine': platform.machine(),
                 'python': sys.version, 'runner_sha256': runner_hash, 'provenance': provenance,
                 'variants': {key: value['timing'] for key, value in variants.items()},
@@ -639,7 +827,7 @@ def main(argv=None):
                        'directory': str(directory), 'status': 'failed'}
                 try:
                     verify_fingerprint(variant)
-                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout, args.pipeline_min_kib, args.blocking_read_max_kib))
+                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout, args.pipeline_min_kib, args.blocking_read_max_kib, args.cache_mode))
                     row['status'] = 'success'
                 except Exception as error:
                     row['error'] = str(error)
@@ -680,6 +868,7 @@ def main(argv=None):
 if __name__ == '__main__':
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, terminate)
     try:
         sys.exit(main())

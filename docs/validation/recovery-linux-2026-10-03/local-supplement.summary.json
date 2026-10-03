@@ -1,0 +1,45 @@
+{
+  "archive": "/tmp/rb-recovery-linux-20261003/archives/local-supplement.tar.xz",
+  "integrity": "/tmp/rb-recovery-linux-20261003/archives/local-supplement.tar.xz.integrity.json",
+  "archive_bytes": 6570268,
+  "archive_sha256": "9d702a49b00a628f6f1ada4fd06160a6c103d3d226f266f487686f4da228299f",
+  "retained_input_files": 163,
+  "retained_input_bytes": 24914705,
+  "verified_tar_members": 164,
+  "internal_manifest": "EVIDENCE-MANIFEST.json",
+  "internal_manifest_sha256": "103be4dcb08facf0348f98220cb6e917c03494a27665e52bd099547e1f3d21a0",
+  "archiver_sha256": "8ae89de0ba82c120605c82c7a2c4dc901f72b202e4299455aa73a551c46e82f7",
+  "source_bundle_object_counts": {
+    "baseline": 553,
+    "current": 558
+  },
+  "scope": {
+    "kind": "curated local supplemental evidence; remote raw host archives are separate",
+    "initial_original_files_preserved": 128,
+    "final_selected_original_files": 149,
+    "final_selected_original_bytes": 24703738,
+    "historical_initial_versions": 5,
+    "historical_initial_bytes": 39682,
+    "scope": [
+      "all selected local orchestration/audit scripts and historical versions",
+      "frozen plan, qualification amendment, source/tool/source-lock manifests and bundles",
+      "local Oracle build logs/bindings including initial sandbox failure and compiler/sysroot receipt",
+      "local tests, reviews, fault injection, proposed patches and previous archiver tests",
+      "Debian locally downloaded original audit summary and host postflight/versions",
+      "final 116-test and 17-archiver-test host logs, final six-start service qualification audit and helper, final postflight",
+      "initial local run/tail/cancel regression and SIGINT proof helper evidence"
+    ],
+    "excluded": [
+      "extracted baseline-source/current-source directories",
+      "all compiled binary directories",
+      "oracle-build-artifacts.tar.gz compiled transfer bundle",
+      "all host fixture/payload trees",
+      "__pycache__",
+      "archives/ and all newly generated archives",
+      "mutable final human report; report-final-draft.md omitted"
+    ],
+    "drafts": "report-outline.md and service-readme-addition.md are historical/proposed snapshots, not the final human report",
+    "raw_bytes": "copied and SHA checked; no path rewriting or evidence redaction by staging",
+    "final_tool_qualification_scope": "six service starts only, not a new performance matrix or cancellation rerun"
+  }
+}

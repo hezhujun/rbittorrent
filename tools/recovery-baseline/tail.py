@@ -85,7 +85,7 @@ def check_provenance(metadata, evidence):
         require(proofs['before'] == proofs['after'], 'timing comparison must use identical source/binary provenance')
 
 
-def check_retention(evidence, sample, fixture, discarded):
+def check_retention(evidence, sample, fixture, discarded, cache_mode="warm"):
     manifest = evidence.json(sample + '/fixture/fixture.json')
     for name in ('root', 'kind', 'layout', 'condition', 'mib', 'piece_kib', 'identity', 'source_sha256', 'expected_valid'):
         require(manifest[name] == fixture[name], 'fixture manifest differs from verified raw stages: ' + name)
@@ -126,9 +126,66 @@ def check_retention(evidence, sample, fixture, discarded):
         hashes = retention['retained_evidence_sha256']
         require({name for name in hashes if name.startswith('fixture/')} == fixture_evidence, 'retention fixture evidence inventory differs')
         required = {'fixture/fixture.json', 'fixture/source.torrent'} | {f'{stage}/{name}' for stage in ('prepare','run','verify') for name in ('command.json','resources.json','stdout.jsonl','stderr.log')}
+        if cache_mode == 'cold':
+            required.add('cache-preparation.json')
         require(required <= hashes.keys(), 'retention missing required evidence SHA')
         for name, sha in hashes.items():
             require(runner.digest(evidence.path(sample + '/' + name)) == sha, 'retention evidence SHA differs: ' + name)
+
+
+def check_cache(evidence, sample, metadata, fixture, cached):
+    mode = metadata.get('cache_mode', 'warm')
+    require(mode in runner.CACHE_CONDITIONS and metadata.get('cache_condition') == runner.CACHE_CONDITIONS[mode], 'unknown or mixed cache condition')
+    cache_path = sample + '/cache-preparation.json'
+    if mode == 'warm':
+        require(not (evidence.directory / cache_path).exists(), 'warm sample carries cold preparation evidence')
+        return {} if 'cache_mode' not in metadata else dict(cache_mode='warm', cache_preparation_sha256=None, cache_run_requested_monotonic_ns=None)
+    require(metadata.get('system') == 'Linux', 'cold metadata must declare Linux')
+    receipt = evidence.json(cache_path)
+    sha = evidence.hashes[cache_path]
+    require(cached.get('cache_preparation_sha256') == sha, 'cache receipt SHA differs from recorded sample')
+    require(receipt['schema_version'] == 1 and type(receipt['schema_version']) is int and receipt['mode'] == 'cold' and receipt['method'] == runner.CACHE_METHOD and receipt['status'] == 'complete' and 'error' not in receipt, 'cold preparation was not successful')
+    require(receipt['fixture_root'] == fixture['root'] and receipt['source_sha256'] == fixture['source_sha256'], 'cache fixture/source binding differs')
+    manifest_path = sample + '/fixture/fixture.json'
+    manifest = evidence.json(manifest_path)
+    require(receipt['fixture_manifest_sha256'] == evidence.hashes[manifest_path], 'cache manifest SHA differs')
+    expected = runner.cache_payloads(fixture, manifest)
+    require(isinstance(receipt['payloads'], list) and len(receipt['payloads']) == len(expected), 'cache payload inventory differs')
+    page_size = runner.integer(receipt['page_size'], 'page_size', 1)
+    require(page_size & (page_size - 1) == 0, 'cache page size is not a power of two')
+    started = runner.integer(receipt['started_monotonic_ns'], 'cache start', 1)
+    completed = runner.integer(receipt['completed_monotonic_ns'], 'cache completion', started)
+    requested = runner.integer(cached['cache_run_requested_monotonic_ns'], 'run request', completed)
+    observations = []; advices = []
+    nullable = ('stat', 'before', 'after', 'advice_length', 'fsync_completed_monotonic_ns', 'advice_completed_monotonic_ns')
+    for item, payload in zip(receipt['payloads'], expected):
+        require({name: item[name] for name in payload} == payload and type(item['missing']) is bool, 'cache payload declaration differs')
+        if payload['missing']:
+            require(all(item[name] is None for name in nullable), 'missing payload has cache operations')
+            continue
+        info = item['stat']
+        require(set(info) == {'dev','ino','size','nlink','uid','mtime_ns','ctime_ns'}, 'cache stat fields differ')
+        for name, value in info.items():
+            runner.integer(value, 'cache stat ' + name)
+        require(info['size'] == payload['length'] and info['nlink'] == 1, 'cache file size/link count differs')
+        pages = (payload['length'] + page_size - 1) // page_size
+        require(type(item['advice_length']) is int and item['advice_length'] == pages * page_size, 'cache advice range differs')
+        for phase in ('before', 'after'):
+            snapshot = item[phase]
+            require(type(snapshot['total_pages']) is int and snapshot['total_pages'] == pages, 'cache page coverage differs')
+            resident = runner.integer(snapshot['resident_pages'], 'resident pages')
+            require(resident <= pages and (phase != 'after' or resident == 0), 'cold payload still resident')
+            observed = runner.integer(snapshot['observed_monotonic_ns'], 'cache observation', started)
+            require(observed <= completed, 'cache observation after completion')
+        flushed = runner.integer(item['fsync_completed_monotonic_ns'], 'cache fsync', item['before']['observed_monotonic_ns'])
+        advised = runner.integer(item['advice_completed_monotonic_ns'], 'cache advice', flushed)
+        require(advised <= item['after']['observed_monotonic_ns'], 'cache observation preceded eviction')
+        observations.append(item['after']['observed_monotonic_ns']); advices.append(advised)
+        path = evidence.directory / sample / 'fixture' / payload['relative_path']
+        if not metadata.get('discard_verified_payload', False):
+            require(path.is_file() and runner.payload_stat(path.stat()) == info, 'retained cache payload identity changed')
+    require(not observations or min(observations) >= max(advices), 'cache final observations preceded another eviction')
+    return dict(cache_mode='cold', cache_preparation_sha256=sha, cache_run_requested_monotonic_ns=requested)
 
 
 def read_sample(evidence, metadata, plan, ordinal, variant):
@@ -160,8 +217,10 @@ def read_sample(evidence, metadata, plan, ordinal, variant):
             row = dict(plan, variant=variant, timing=timing, directory=str(directory), status='success',
                        **resource, elapsed_ns=value['elapsed_ns'], cpu_seconds=resource['cpu_user_seconds'] + resource['cpu_system_seconds'],
                        fixture=value, recovery_event=event, independent_verification_passed=True)
-    require(row == evidence.json(sample + '/result.json'), 'cached result differs from reparsed raw evidence')
-    check_retention(evidence, sample, row['fixture'], metadata.get('discard_verified_payload', False))
+    cached = evidence.json(sample + '/result.json')
+    row.update(check_cache(evidence, sample, metadata, prepared, cached))
+    require(row == cached, 'cached result differs from reparsed raw evidence')
+    check_retention(evidence, sample, row['fixture'], metadata.get('discard_verified_payload', False), metadata.get('cache_mode', 'warm'))
     return row
 
 
@@ -213,13 +272,13 @@ def analyze(directory):
                      paired_ratios={name:runner.distribution([pair['ratios'][name] for pair in matched])
                                     if all(pair['ratios'][name] is not None for pair in matched) else None for name in matched[0]['ratios']})
         groups.append(group)
-    return dict(schema_version=1,data_valid=True,matrix=str(directory),comparison=metadata['comparison'],
+    return dict(schema_version=1,data_valid=True,matrix=str(directory),comparison=metadata['comparison'],cache_mode=metadata.get('cache_mode', 'warm'),cache_condition=metadata['cache_condition'],
                 formal_samples=sum(not row['warmup'] for row in rows),warmup_samples=sum(row['warmup'] for row in rows),
                 slow_rule=dict(ratio_at_least=1.5,extra_ns_at_least=10_000_000,reference='same condition formal on outer recovery median'),
                 provenance=metadata['provenance'],recorded_runner_sha256=metadata['runner_sha256'],
                 analyzer_sha256=runner.digest(__file__),parser_sha256=runner.digest(runner.__file__),
                 evidence_sha256=evidence.hashes,groups=groups,rows=rows,pairs=pairs,
-                limits=['Warm cache, fresh fixture per sample; no cold-cache or network inference.',
+                limits=[('Cold client OS payload page cache: every existing payload had zero mincore residency after fsync/fadvise, before run request. Observations are snapshots, not a guarantee against later refaults; NFS server, device and metadata caches are not controlled.' if metadata.get('cache_mode') == 'cold' else 'Warm after fresh prepare; no verified residency guarantee or cold-cache inference.'),
                         'Internal matrix schedule is checked. Completeness against an external preregistered plan must be audited separately.',
                         'Retention binds all currently retained fixture metadata. If both a file and its original SHA entry disappeared, raw independent verify logs remain the evidence of prior verification.',
                         'Main phases partition event elapsed. Read work and hash lifecycle overlap each other; never add them to wall time.',
@@ -232,7 +291,7 @@ def analyze(directory):
 
 
 def markdown(report):
-    lines = ['# Recovery same-run tail analysis', '', f"Matrix: `{report['matrix']}`. Formal {report['formal_samples']}; warmup {report['warmup_samples']}. Raw evidence accepted.",
+    lines = ['# Recovery same-run tail analysis', '', f"Cache: `{report['cache_mode']}` (`{report['cache_condition']}`). Matrix: `{report['matrix']}`. Formal {report['formal_samples']}; warmup {report['warmup_samples']}. Raw evidence accepted.",
              '', 'Slow label: same-condition formal on recovery time ≥ 1.5× median **and** ≥ median + 10 ms. All samples remain in JSON; top three are reported even with no slow label.']
     for group in report['groups']:
         lines.extend(['', '## ' + json.dumps(group['case'],sort_keys=True), '',

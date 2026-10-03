@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('recovery_tail', Path(__file__).with_name('tail.py'))
 tail = importlib.util.module_from_spec(spec)
@@ -240,3 +241,89 @@ class TailTests(unittest.TestCase):
             metadata=json.loads((matrix/'metadata.json').read_text());metadata['blocking_read_max_kib']=16
             tail.runner.write_json(matrix/'metadata.json',metadata)
             with self.assertRaises(ValueError):tail.analyze(matrix)
+
+
+class ColdTailTests(unittest.TestCase):
+    def fixture(self, directory, discarded=False):
+        from test_run import FakeCacheProbe
+        matrix=TailTests().fixture(directory)
+        metadata=json.loads((matrix/'metadata.json').read_text())
+        metadata.update(cache_mode='cold',cache_condition=tail.runner.CACHE_CONDITIONS['cold'],system='Linux',discard_verified_payload=discarded)
+        tail.runner.write_json(matrix/'metadata.json',metadata)
+        rows=[]
+        for row in map(json.loads,(matrix/'results.jsonl').read_text().splitlines()):
+            sample=Path(row['directory'])
+            with patch.object(tail.runner,'LinuxCacheProbe',return_value=FakeCacheProbe()),patch.object(tail.runner.os,'fsync'):
+                sha=tail.runner.prepare_cold_cache(sample,row['fixture'])
+            row.update(cache_mode='cold',cache_preparation_sha256=sha,cache_run_requested_monotonic_ns=tail.runner.time.monotonic_ns())
+            tail.runner.write_json(sample/'result.json',row);rows.append(row)
+            if discarded:tail.runner.discard_verified_payload(tail.runner.payload_discard_plan(row))
+        (matrix/'results.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        return matrix
+
+    def test_cold_evidence_reparsed_and_retained_on_discard(self):
+        for discarded in (False,True):
+            with self.subTest(discarded=discarded),tempfile.TemporaryDirectory() as temporary:
+                matrix=self.fixture(Path(temporary),discarded)
+                report=tail.analyze(matrix)
+                self.assertEqual(report['cache_mode'],'cold')
+                self.assertIn('0000-0-before/cache-preparation.json',report['evidence_sha256'])
+                self.assertIn('NFS server',report['limits'][0])
+                self.assertIn('Cache: `cold`',tail.markdown(report))
+
+    def test_bad_cold_receipts_rejected_even_with_updated_cached_sha(self):
+        for corruption in ('residency','missing_file','inventory','total_pages','advice','timestamp','status','manifest_sha','source_sha','link','false_count'):
+            with self.subTest(corruption=corruption),tempfile.TemporaryDirectory() as temporary:
+                matrix=self.fixture(Path(temporary));sample=matrix/'0000-0-before';path=sample/'cache-preparation.json'
+                receipt=json.loads(path.read_text());item=receipt['payloads'][0]
+                if corruption=='residency':item['after']['resident_pages']=1
+                elif corruption=='inventory':receipt['payloads']=[]
+                elif corruption=='total_pages':item['after']['total_pages']-=1
+                elif corruption=='advice':item['advice_length']-=1
+                elif corruption=='timestamp':item['after']['observed_monotonic_ns']=item['advice_completed_monotonic_ns']-1
+                elif corruption=='status':receipt['status']='failed'
+                elif corruption=='manifest_sha':receipt['fixture_manifest_sha256']='a'*64
+                elif corruption=='source_sha':receipt['source_sha256']='a'*64
+                elif corruption=='link':item['stat']['nlink']=2
+                elif corruption=='false_count':item['after']['resident_pages']=False
+                tail.runner.write_json(path,receipt)
+                row=json.loads((sample/'result.json').read_text());row['cache_preparation_sha256']=tail.runner.digest(path)
+                tail.runner.write_json(sample/'result.json',row)
+                if corruption=='missing_file':path.unlink()
+                with self.assertRaises((ValueError,KeyError)):tail.analyze(matrix)
+
+    def test_cold_sha_and_retention_entry_cannot_be_omitted(self):
+        for corruption in ('sha','retention'):
+            with self.subTest(corruption=corruption),tempfile.TemporaryDirectory() as temporary:
+                matrix=self.fixture(Path(temporary),True);sample=matrix/'0000-0-before'
+                if corruption=='sha':
+                    path=sample/'result.json';value=json.loads(path.read_text());value['cache_preparation_sha256']='a'*64
+                else:
+                    path=sample/'payload-retention.json';value=json.loads(path.read_text());del value['retained_evidence_sha256']['cache-preparation.json']
+                tail.runner.write_json(path,value)
+                with self.assertRaises(ValueError):tail.analyze(matrix)
+
+    def test_cache_mode_and_legacy_warm_are_distinct(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=TailTests().fixture(Path(temporary));self.assertEqual(tail.analyze(matrix)['cache_mode'],'warm')
+            metadata=json.loads((matrix/'metadata.json').read_text());metadata['cache_condition']=tail.runner.CACHE_CONDITIONS['cold']
+            tail.runner.write_json(matrix/'metadata.json',metadata)
+            with self.assertRaises(ValueError):tail.analyze(matrix)
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary));metadata=json.loads((matrix/'metadata.json').read_text())
+            metadata.update(cache_mode='warm',cache_condition=tail.runner.CACHE_CONDITIONS['warm'])
+            tail.runner.write_json(matrix/'metadata.json',metadata)
+            with self.assertRaises(ValueError):tail.analyze(matrix)
+
+
+    def test_explicit_new_warm_rows_remain_readable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=TailTests().fixture(Path(temporary))
+            metadata=json.loads((matrix/'metadata.json').read_text());metadata['cache_mode']='warm'
+            tail.runner.write_json(matrix/'metadata.json',metadata)
+            rows=[]
+            for row in map(json.loads,(matrix/'results.jsonl').read_text().splitlines()):
+                row.update(cache_mode='warm',cache_preparation_sha256=None,cache_run_requested_monotonic_ns=None)
+                tail.runner.write_json(Path(row['directory'])/'result.json',row);rows.append(row)
+            (matrix/'results.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
+            self.assertEqual(tail.analyze(matrix)['cache_mode'],'warm')

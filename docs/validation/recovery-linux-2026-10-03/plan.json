@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "created_utc": "2026-10-03T06:21:55.541053+00:00",
+  "baseline_commit": "cef68672a3d167bc7d94bc16c52391bf01981c6b",
+  "candidate_commit": "5f12f276e36dda68b6889e531fabe5e4ed88a85a",
+  "production_rust_unchanged": true,
+  "hosts": {
+    "debian": {
+      "host_root": "/home/user/rbittorrent-recovery-linux-20261003",
+      "data_root": "/data/repository/user/rbittorrent-recovery-linux-20261003",
+      "build": "native x86_64 glibc 2.41",
+      "cancel_mib": 256,
+      "cancel_delay_ms": 50,
+      "preflight_sha256": "2597034987323f9a37a9c60700e4884ab456a212f90b9cdc9bc06601ec59cd0a"
+    },
+    "oracle": {
+      "host_root": "/home/ubuntu/rbittorrent-recovery-linux-20261003",
+      "data_root": "/home/ubuntu/rbittorrent-recovery-linux-20261003/data",
+      "build": "cross compiled same Zig 0.13.0/cargo-zigbuild 0.23.4 and Oracle OpenSSL; x86_64 glibc 2.31 target; execute on Oracle",
+      "cancel_mib": 128,
+      "cancel_delay_ms": 20,
+      "preflight_sha256": "0359c862046d70c71a399647aa522ee3790e23edfc1dbcf1d42a71a79ae78be2"
+    }
+  },
+  "primary": {
+    "cache_modes": [
+      "warm",
+      "cold"
+    ],
+    "piece_kib": [
+      16,
+      256
+    ],
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "layouts": [
+      "single",
+      "multi"
+    ],
+    "conditions": [
+      "complete",
+      "corrupt"
+    ],
+    "mib": 64,
+    "warmup_pairs": 1,
+    "formal_pairs": 6,
+    "runs_per_host": 672,
+    "paired_order": "balanced AB/BA; rotating cases",
+    "gates": {
+      "16": {
+        "at_least_one_elapsed_or_cpu_ratio_max": 0.9,
+        "both_ratios_max": 1.05
+      },
+      "256": {
+        "both_ratios_max": 1.05
+      }
+    },
+    "pooling": "none across host/cache/piece/case; use formal paired ratio median"
+  },
+  "missing_smoke": {
+    "cache_modes": [
+      "warm",
+      "cold"
+    ],
+    "piece_kib": [
+      16,
+      256
+    ],
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "layouts": [
+      "single",
+      "multi"
+    ],
+    "conditions": [
+      "missing"
+    ],
+    "mib": 8,
+    "warmup_pairs": 0,
+    "pairs": 1,
+    "runs_per_host": 48
+  },
+  "diagnostic_smoke": {
+    "cache_mode": "warm",
+    "piece_kib": [
+      16,
+      256,
+      2048,
+      4096
+    ],
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "layouts": [
+      "single",
+      "multi"
+    ],
+    "conditions": [
+      "complete",
+      "corrupt",
+      "missing"
+    ],
+    "mib": 8,
+    "comparison": "same candidate off/on",
+    "warmup_pairs": 0,
+    "pairs": 1,
+    "runs_per_host": 144
+  },
+  "service": {
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "conditions": [
+      "complete",
+      "corrupt",
+      "missing"
+    ],
+    "layouts": [
+      "single"
+    ],
+    "mib": 64,
+    "piece_kib": 16,
+    "generations_per_case": 2,
+    "cases_per_host": 9,
+    "starts_per_host": 18,
+    "network": "separate user/network namespace; loopback only; no default route; namespace != /proc/1/ns/net",
+    "requirements": [
+      "ready startup",
+      "API verified count/left agrees with fixture",
+      "separate persisted bitmap and payload verification",
+      "SIGTERM drains and exits",
+      "second startup preserves correctness",
+      "FD samples and owned process exit",
+      "raw redacted HTTP receipts"
+    ]
+  },
+  "cancellation": {
+    "kinds": [
+      "v1",
+      "hybrid",
+      "v2"
+    ],
+    "modes": [
+      "stop",
+      "sigterm"
+    ],
+    "samples": 1,
+    "piece_kib": 16,
+    "cases_per_host": 6,
+    "requirements": [
+      "partial scan already active",
+      "no checkpoint writes during cancelled scan",
+      "before/after checkpoint SHA equal",
+      "actual payload SHA reverified",
+      "durable stop reason",
+      "no owned process remains"
+    ]
+  },
+  "cache_boundary": "Cold means only test payload Linux client page cache evicted with per-file fsync/DONTNEED and all mincore pages nonresident. Not storage-device, NFS server or metadata cache cold. No global cache drops. Failed eviction is rejected, no performance subset acceptance.",
+  "environment": [
+    "production services kept active and before/after PID/start identity/binary fingerprints/health checked",
+    "host load/memory/PSI/cpu/IO snapshots preserved; no cache global purge; own data only",
+    "sequential measurements on each host; no build/audit concurrent on measured host",
+    "Debian first; Oracle measurement only after Debian acceptance reviewed"
+  ],
+  "sample_policy": [
+    "no automatic retries, removal of tails, or gate relaxation",
+    "all prepare/run/verify raw outputs and sources/binary/build binding kept",
+    "discard generated main payload only after independent pair verification; cancellation payload retained for independent audit",
+    "smoke is not performance acceptance; no p95 estimate from six pairs",
+    "isolated test only; no production deployment or remote push"
+  ]
+}

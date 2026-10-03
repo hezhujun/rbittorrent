@@ -1,0 +1,29 @@
+{
+  "debian": {
+    "fixed_fixture_runs": 864,
+    "matrix_tool_validation": true,
+    "service_starts": 18,
+    "service_tool_validation": true,
+    "cancellation": {
+      "successful": [
+        "v1-stop"
+      ],
+      "failed": [
+        "v1-sigterm-before-first-piece"
+      ],
+      "not_executed": [
+        "hybrid-stop",
+        "hybrid-sigterm",
+        "v2-stop",
+        "v2-sigterm"
+      ]
+    },
+    "full_execution_exit_code": 1,
+    "oracle_gate": "not_satisfied"
+  },
+  "oracle": {
+    "formal_measurement": "not_started",
+    "reason": "Debian cancellation acceptance incomplete"
+  },
+  "policy": "No failed sample replaced, no numeric gate changed, no production Rust or deployment change"
+}

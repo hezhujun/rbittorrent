@@ -22,7 +22,11 @@ PHASES = tuple(name + '_ns' for name in (
 
 
 def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    result = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            result.update(block)
+    return result.hexdigest()
 
 
 WORK_PHASES = tuple('work_' + name + '_ns' for name in ('path', 'open', 'seek', 'allocate', 'read', 'state', 'other', 'hash'))
@@ -376,4 +380,5 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     main()

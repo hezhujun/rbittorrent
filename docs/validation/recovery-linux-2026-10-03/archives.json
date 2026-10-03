@@ -1,0 +1,20 @@
+[
+  {
+    "file": "debian-evidence.tar.xz",
+    "bytes": 22449592,
+    "sha256": "00706d351d26ce63192e3bcf70e3a1579e5dfa4220960094be7bf9686f833d26",
+    "verified_members": 17829
+  },
+  {
+    "file": "oracle-preparation.tar.xz",
+    "bytes": 5644092,
+    "sha256": "ed226c439d8c955482d469e6857bbab89c8cafe186c79a807b24542805e84aa4",
+    "verified_members": 77
+  },
+  {
+    "file": "local-supplement.tar.xz",
+    "bytes": 6570268,
+    "sha256": "9d702a49b00a628f6f1ada4fd06160a6c103d3d226f266f487686f4da228299f",
+    "verified_members": 164
+  }
+]

@@ -1,0 +1,3611 @@
+{
+  "schema": 1,
+  "source_report_sha256": "7d491621c6725c63b9c506881fef7d9a23c955dd06985e5d9499c664cede0a52",
+  "host": "debian",
+  "build_mode": "native x86_64 glibc 2.41",
+  "data_valid": false,
+  "matrices_valid": true,
+  "service_valid": true,
+  "cancellation_valid": false,
+  "overall_accepted": false,
+  "performance_accepted": true,
+  "counts": {
+    "snapshot_source_files": 494,
+    "raw_stages": 2592,
+    "torrent_info_identities": 875,
+    "retained_evidence_hashes": 15048,
+    "samples": 864,
+    "cold_receipts": 360,
+    "diagnostic_events": 91,
+    "service_fixture_stages": 27,
+    "retained_payload_bytes_rehashed": 939524096,
+    "fd_lifecycle_events": 54,
+    "fd_samples": 974,
+    "raw_http_requests": 345,
+    "service_starts": 18,
+    "cancellation_cases": 1,
+    "failed_cancellation_attempts": 1,
+    "unexecuted_cancellation_cases": 4
+  },
+  "primary": [
+    {
+      "name": "primary-warm-16",
+      "cache_condition": "warm_after_fresh_prepare",
+      "piece_kib": 16,
+      "runs": 168,
+      "excluded_warmup_runs": 24,
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -41.41056088981485,
+              "min": -42.32425242928495,
+              "max": -38.27635224341479
+            },
+            "cpu": {
+              "median": -23.59023500184032,
+              "min": -24.131735800041277,
+              "max": -22.33122815623274
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.03912873353332236,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 79,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0079-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0079-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6172364775658521,
+              "process_seconds_after_over_before": 0.6364407857607242,
+              "cpu_seconds_after_over_before": 0.7766877184376726,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -30.06562025003311,
+              "min": -36.23467060472259,
+              "max": -3.7813571551034375
+            },
+            "cpu": {
+              "median": -22.453411417540757,
+              "min": -27.384575559787717,
+              "max": -21.134942937431887
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.12590934527140218,
+              "max": 0.04372540445998219
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 69,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0069-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0069-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9621864284489656,
+              "process_seconds_after_over_before": 0.9808853875371556,
+              "cpu_seconds_after_over_before": 0.7886505706256811,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -39.364324525907925,
+              "min": -40.57388833575557,
+              "max": -31.867742000796518
+            },
+            "cpu": {
+              "median": -22.655608584800333,
+              "min": -26.959924307428285,
+              "max": -15.625234720578462
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.10995052226497881,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 81,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0081-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0081-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6813225799920348,
+              "process_seconds_after_over_before": 0.7010366977474887,
+              "cpu_seconds_after_over_before": 0.8437476527942154,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -28.37643745816344,
+              "min": -28.662370178043815,
+              "max": -3.860279906297359
+            },
+            "cpu": {
+              "median": -21.24961064451454,
+              "min": -23.879827708073964,
+              "max": -20.53385583450751
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.04120313143799459,
+              "max": 0.04309725614135562
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 71,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0071-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0071-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9613972009370264,
+              "process_seconds_after_over_before": 0.9539772585981506,
+              "cpu_seconds_after_over_before": 0.7612017229192604,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -40.09943287083455,
+              "min": -44.07999857658497,
+              "max": -37.52946347341719
+            },
+            "cpu": {
+              "median": -21.883717498128895,
+              "min": -24.702975409852044,
+              "max": -20.845794668715644
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.028719126938536732
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 49,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0049-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0049-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6247053652658281,
+              "process_seconds_after_over_before": 0.6433182267011758,
+              "cpu_seconds_after_over_before": 0.7915420533128436,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -29.48153152753824,
+              "min": -32.45698788652175,
+              "max": -27.300184548256055
+            },
+            "cpu": {
+              "median": -21.492541056182347,
+              "min": -26.19621721232569,
+              "max": -20.591209523377728
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.04008016032064354,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 28,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0028-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0028-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.7269981545174394,
+              "process_seconds_after_over_before": 0.7301868079641715,
+              "cpu_seconds_after_over_before": 0.7910498237684809,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -41.07335365266272,
+              "min": -42.624957395737674,
+              "max": -38.35267636210043
+            },
+            "cpu": {
+              "median": -23.704184945645068,
+              "min": -25.264027900348186,
+              "max": -22.196963376991754
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.146510388918486,
+              "max": 0.014351320321459582
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 73,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0073-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0073-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6164732363789956,
+              "process_seconds_after_over_before": 0.6427862603976802,
+              "cpu_seconds_after_over_before": 0.7780303662300825,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -30.293524637565806,
+              "min": -32.5989797120816,
+              "max": -23.476479638605387
+            },
+            "cpu": {
+              "median": -22.67159289696057,
+              "min": -24.34494114455379,
+              "max": -19.85360247826522
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.02662052442432561,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 52,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0052-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0052-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.7652352036139461,
+              "process_seconds_after_over_before": 0.7817267987754206,
+              "cpu_seconds_after_over_before": 0.7790782033082093,
+              "peak_rss_bytes_after_over_before": 0.9997337947557567
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -6.453276017285936,
+              "min": -29.210492329186057,
+              "max": 9.19881531403892
+            },
+            "cpu": {
+              "median": -16.696560446150464,
+              "min": -18.346645221428183,
+              "max": -15.937870666486475
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.4245082779114284
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 75,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0075-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0075-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0919881531403892,
+              "process_seconds_after_over_before": 1.0874768247350854,
+              "cpu_seconds_after_over_before": 0.8386812487029398,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -6.108725474724275,
+              "min": -22.965710637115798,
+              "max": 2.187951373153374
+            },
+            "cpu": {
+              "median": -16.55080861493016,
+              "min": -17.377029344146678,
+              "max": -14.358735924446053
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.25225703664365495,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 32,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0032-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0032-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0218795137315337,
+              "process_seconds_after_over_before": 1.1322335488649145,
+              "cpu_seconds_after_over_before": 0.8374003050415512,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -8.876795087145828,
+              "min": -16.270771413615893,
+              "max": -5.038563085187409
+            },
+            "cpu": {
+              "median": -16.316578319909635,
+              "min": -19.62171341732628,
+              "max": -15.53727334282986
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.014086491055076422
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 44,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0044-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0044-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9496143691481259,
+              "process_seconds_after_over_before": 0.948548258146155,
+              "cpu_seconds_after_over_before": 0.8442720996841292,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -8.782494026877451,
+              "min": -13.52058966684665,
+              "max": -3.270281557247423
+            },
+            "cpu": {
+              "median": -16.235317774504498,
+              "min": -17.21716666788292,
+              "max": -15.386203687547251
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.026096033402922547,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 67,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0067-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0067-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9672971844275258,
+              "process_seconds_after_over_before": 0.969304888369625,
+              "cpu_seconds_after_over_before": 0.8461379631245275,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        }
+      ],
+      "gates_passed": 12,
+      "gates_total": 12,
+      "failed_cases": [],
+      "elapsed_paired_median_change_percent": {
+        "min": -41.41056088981485,
+        "max": -6.108725474724275
+      },
+      "cpu_paired_median_change_percent": {
+        "min": -23.704184945645068,
+        "max": -16.235317774504498
+      },
+      "rss_paired_median_change_percent": {
+        "min": 0.0,
+        "max": 0.0
+      },
+      "rss_cases_with_defined_ratios": 12,
+      "largest_formal_rss_ratio": 1.0042450827791143,
+      "worst_elapsed_pair": {
+        "record": {
+          "iteration": 5,
+          "warmup": false,
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "order": [
+            "after",
+            "before"
+          ],
+          "pair_index": 75,
+          "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0075-1-before",
+          "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-16/0075-0-after",
+          "ratios": {
+            "elapsed_ns_after_over_before": 1.0919881531403892,
+            "process_seconds_after_over_before": 1.0874768247350854,
+            "cpu_seconds_after_over_before": 0.8386812487029398,
+            "peak_rss_bytes_after_over_before": 1.0
+          }
+        },
+        "change_percent": {
+          "elapsed_ns_after_over_before": 9.19881531403892,
+          "process_seconds_after_over_before": 8.747682473508544,
+          "cpu_seconds_after_over_before": -16.131875129706017,
+          "peak_rss_bytes_after_over_before": 0.0
+        }
+      }
+    },
+    {
+      "name": "primary-warm-256",
+      "cache_condition": "warm_after_fresh_prepare",
+      "piece_kib": 256,
+      "runs": 168,
+      "excluded_warmup_runs": 24,
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 1.192854598055737,
+              "min": -0.26999746287237336,
+              "max": 3.4904954723552484
+            },
+            "cpu": {
+              "median": 2.0481382244740054,
+              "min": -0.9221034983665111,
+              "max": 4.810444009728854
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 35,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0035-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0035-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0349049547235525,
+              "process_seconds_after_over_before": 1.11520922655203,
+              "cpu_seconds_after_over_before": 1.0481044400972885,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.10686373223551815,
+              "min": -7.74813680215728,
+              "max": 5.993479849891314
+            },
+            "cpu": {
+              "median": 1.4310169834587327,
+              "min": -4.778981623068834,
+              "max": 5.957335957625398
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.12550988390335194,
+              "max": 0.15775358889413837
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 13,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0013-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0013-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0599347984989131,
+              "process_seconds_after_over_before": 1.0666934504248604,
+              "cpu_seconds_after_over_before": 1.059573359576254,
+              "peak_rss_bytes_after_over_before": 1.0015775358889414
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 2.236296343153832,
+              "min": -0.6068330538441691,
+              "max": 10.608781888739017
+            },
+            "cpu": {
+              "median": 3.450944851148341,
+              "min": -1.22073047495308,
+              "max": 6.778544800254016
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 25,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0025-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0025-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.1060878188873902,
+              "process_seconds_after_over_before": 1.1124625179611654,
+              "cpu_seconds_after_over_before": 1.0677854480025402,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -4.411040412159306,
+              "min": -44.698200653568854,
+              "max": 44.38689482965368
+            },
+            "cpu": {
+              "median": -0.17160187337699195,
+              "min": -8.651726380231873,
+              "max": 13.758344881518504
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.04703668861711918,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 15,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0015-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0015-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.4438689482965368,
+              "process_seconds_after_over_before": 1.428708781027804,
+              "cpu_seconds_after_over_before": 1.137583448815185,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.3242168815273949,
+              "min": -3.3079285727836583,
+              "max": 2.0825264147520395
+            },
+            "cpu": {
+              "median": -0.23000653013633965,
+              "min": -3.0546340186533016,
+              "max": 2.5176691485153224
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.031347962382444194,
+              "max": 0.18761726078799779
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 38,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0038-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0038-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0208252641475204,
+              "process_seconds_after_over_before": 1.0691139206247795,
+              "cpu_seconds_after_over_before": 1.0251766914851532,
+              "peak_rss_bytes_after_over_before": 1.00187617260788
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 3.8208978575576147,
+              "min": -2.9534561077785515,
+              "max": 9.05578501481019
+            },
+            "cpu": {
+              "median": 0.2319193934267716,
+              "min": -2.3959021810971537,
+              "max": 4.494472966097773
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.0783085356303892,
+              "max": 0.06292276230925875
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 28,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0028-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0028-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.090557850148102,
+              "process_seconds_after_over_before": 1.0896825873604195,
+              "cpu_seconds_after_over_before": 1.0408860964172693,
+              "peak_rss_bytes_after_over_before": 0.9992169146436961
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.992308378500395,
+              "min": -4.471347027815764,
+              "max": -0.1901660607338318
+            },
+            "cpu": {
+              "median": -0.47600008012935735,
+              "min": -3.8998193133908843,
+              "max": 5.469081726149239
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.03130870381966577,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 51,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0051-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0051-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9980983393926617,
+              "process_seconds_after_over_before": 1.0121158055641577,
+              "cpu_seconds_after_over_before": 0.9981278835230567,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 1.8582733760706516,
+              "min": -0.03869783226017054,
+              "max": 6.609809358614371
+            },
+            "cpu": {
+              "median": 0.8013075067117237,
+              "min": -2.1524275725369635,
+              "max": 6.915965084448117
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.03143171460002758
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 63,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0063-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0063-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0660980935861437,
+              "process_seconds_after_over_before": 1.0622958423534545,
+              "cpu_seconds_after_over_before": 1.0037158343236428,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.6850085264373917,
+              "min": -3.506741598377805,
+              "max": 18.047294680616677
+            },
+            "cpu": {
+              "median": -0.7089524371887146,
+              "min": -1.0018859345868547,
+              "max": 4.0116985031507735
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 20,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0020-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0020-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.1804729468061668,
+              "process_seconds_after_over_before": 1.171749309793123,
+              "cpu_seconds_after_over_before": 1.0401169850315077,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 0.7913502217654633,
+              "min": -2.0831637466819153,
+              "max": 2.9307670685551734
+            },
+            "cpu": {
+              "median": -0.5050182317690943,
+              "min": -2.1903619770799687,
+              "max": 1.8733685224680885
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.015649452269173025,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 65,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0065-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0065-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0293076706855517,
+              "process_seconds_after_over_before": 1.0272655667530473,
+              "cpu_seconds_after_over_before": 1.0187336852246809,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.8201447389430294,
+              "min": -4.366997429465536,
+              "max": 30.40626139194171
+            },
+            "cpu": {
+              "median": -0.5832875721601294,
+              "min": -1.3430316405908638,
+              "max": 0.37218804944980644
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 55,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0055-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0055-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.3040626139194171,
+              "process_seconds_after_over_before": 1.2950669807251498,
+              "cpu_seconds_after_over_before": 1.003721880494498,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 0.27200643378861855,
+              "min": -4.002267072416698,
+              "max": 34.89293669227804
+            },
+            "cpu": {
+              "median": 0.5249322509678356,
+              "min": -1.9079811081270992,
+              "max": 1.6374356130520296
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.015642108556235268,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 45,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0045-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0045-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.3489293669227804,
+              "process_seconds_after_over_before": 1.419680947342182,
+              "cpu_seconds_after_over_before": 1.0163743561305203,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        }
+      ],
+      "gates_passed": 12,
+      "gates_total": 12,
+      "failed_cases": [],
+      "elapsed_paired_median_change_percent": {
+        "min": -4.411040412159306,
+        "max": 3.8208978575576147
+      },
+      "cpu_paired_median_change_percent": {
+        "min": -0.7089524371887146,
+        "max": 3.450944851148341
+      },
+      "rss_paired_median_change_percent": {
+        "min": 0.0,
+        "max": 0.0
+      },
+      "rss_cases_with_defined_ratios": 12,
+      "largest_formal_rss_ratio": 1.00187617260788,
+      "worst_elapsed_pair": {
+        "record": {
+          "iteration": 0,
+          "warmup": false,
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "order": [
+            "before",
+            "after"
+          ],
+          "pair_index": 15,
+          "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0015-0-before",
+          "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-warm-256/0015-1-after",
+          "ratios": {
+            "elapsed_ns_after_over_before": 1.4438689482965368,
+            "process_seconds_after_over_before": 1.428708781027804,
+            "cpu_seconds_after_over_before": 1.137583448815185,
+            "peak_rss_bytes_after_over_before": 1.0
+          }
+        },
+        "change_percent": {
+          "elapsed_ns_after_over_before": 44.38689482965368,
+          "process_seconds_after_over_before": 42.87087810278041,
+          "cpu_seconds_after_over_before": 13.758344881518504,
+          "peak_rss_bytes_after_over_before": 0.0
+        }
+      }
+    },
+    {
+      "name": "primary-cold-16",
+      "cache_condition": "cold_client_page_cache_after_fadvise",
+      "piece_kib": 16,
+      "runs": 168,
+      "excluded_warmup_runs": 24,
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -37.96424059159986,
+              "min": -39.21774015376387,
+              "max": -36.31123574301577
+            },
+            "cpu": {
+              "median": -23.090363407401327,
+              "min": -24.430458808833176,
+              "max": -20.90446437844723
+            },
+            "rss": {
+              "median": -0.14232759484122948,
+              "min": -0.3990809045833821,
+              "max": 0.40071237756009737
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 57,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0057-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0057-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6368876425698423,
+              "process_seconds_after_over_before": 0.6615011051686694,
+              "cpu_seconds_after_over_before": 0.7909553562155277,
+              "peak_rss_bytes_after_over_before": 0.9960091909541662
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -25.067910283268148,
+              "min": -28.745020321662572,
+              "max": -21.3634019481565
+            },
+            "cpu": {
+              "median": -21.747295930144126,
+              "min": -23.63205975697428,
+              "max": -20.613751839636464
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.07390983000739038
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 13,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0013-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0013-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.786365980518435,
+              "process_seconds_after_over_before": 0.8150961894471445,
+              "cpu_seconds_after_over_before": 0.7816636521678053,
+              "peak_rss_bytes_after_over_before": 1.000739098300074
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -37.36920215687407,
+              "min": -40.58890433394221,
+              "max": -33.610437049216635
+            },
+            "cpu": {
+              "median": -22.65761491966465,
+              "min": -24.920525604409004,
+              "max": -21.896344554048362
+            },
+            "rss": {
+              "median": -0.05500550055005382,
+              "min": -1.1948858883976565,
+              "max": 0.04006410256409687
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 36,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0036-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0036-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6638956295078337,
+              "process_seconds_after_over_before": 0.6721423057992127,
+              "cpu_seconds_after_over_before": 0.7749262417653479,
+              "peak_rss_bytes_after_over_before": 1.000400641025641
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -26.626766882581677,
+              "min": -27.956021258584197,
+              "max": -9.901577554539799
+            },
+            "cpu": {
+              "median": -21.578199433646983,
+              "min": -22.687301353610057,
+              "max": -20.689782471881657
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.17717033662364434,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 15,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0015-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0015-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.900984224454602,
+              "process_seconds_after_over_before": 0.9298853224359478,
+              "cpu_seconds_after_over_before": 0.7931021752811834,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -36.54489563132582,
+              "min": -37.85220113921427,
+              "max": 14.555403234379337
+            },
+            "cpu": {
+              "median": -22.09446771301975,
+              "min": -24.12802980155768,
+              "max": -18.735346371402162
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -1.5081640284183018,
+              "max": 0.2001334222815121
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 49,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0049-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0049-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.1455540323437934,
+              "process_seconds_after_over_before": 1.1376998756259649,
+              "cpu_seconds_after_over_before": 0.8126465362859784,
+              "peak_rss_bytes_after_over_before": 0.984918359715817
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -27.85626370067543,
+              "min": -30.722838811212906,
+              "max": -25.794207739030394
+            },
+            "cpu": {
+              "median": -22.190377886670063,
+              "min": -23.662268895537043,
+              "max": -21.222184343456206
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.16007317630917228,
+              "max": 2.374320201618252
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 28,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0028-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0028-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.742057922609696,
+              "process_seconds_after_over_before": 0.7509302270844754,
+              "cpu_seconds_after_over_before": 0.7820057462552881,
+              "peak_rss_bytes_after_over_before": 0.9987431922915794
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -37.046304097450424,
+              "min": -38.565926455015266,
+              "max": -33.695165218196124
+            },
+            "cpu": {
+              "median": -22.448603494804498,
+              "min": -23.34520624109532,
+              "max": -21.82165824110367
+            },
+            "rss": {
+              "median": -0.006231306081749821,
+              "min": -1.5805387575591023,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 18,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0018-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0018-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.6630483478180388,
+              "process_seconds_after_over_before": 0.6939623401949029,
+              "cpu_seconds_after_over_before": 0.7665479375890468,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -25.81226584740588,
+              "min": -33.72337674280323,
+              "max": -21.23353294187926
+            },
+            "cpu": {
+              "median": -21.922474462817586,
+              "min": -23.27089814018135,
+              "max": -19.687109546854376
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.44943820224718767,
+              "max": 0.4750029687685453
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 74,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0074-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0074-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.7876646705812074,
+              "process_seconds_after_over_before": 0.8022148226086961,
+              "cpu_seconds_after_over_before": 0.7896944040672642,
+              "peak_rss_bytes_after_over_before": 0.9955056179775281
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -16.460147148107907,
+              "min": -18.7197489402681,
+              "max": -11.035664216319496
+            },
+            "cpu": {
+              "median": -16.921406002579076,
+              "min": -18.120565565821035,
+              "max": -15.244940934491968
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.8596325953838857
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 3,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 53,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0053-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0053-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.889643357836805,
+              "process_seconds_after_over_before": 0.8857920742165452,
+              "cpu_seconds_after_over_before": 0.8355999848166886,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -16.186593257605676,
+              "min": -35.955746532042895,
+              "max": -12.70166032501483
+            },
+            "cpu": {
+              "median": -17.887861362042567,
+              "min": -21.137612107259606,
+              "max": -17.070773618770296
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -1.7209813255217865,
+              "max": 0.45825576399827206
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 32,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0032-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0032-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.8729833967498517,
+              "process_seconds_after_over_before": 0.8741985784880725,
+              "cpu_seconds_after_over_before": 0.829292263812297,
+              "peak_rss_bytes_after_over_before": 0.9998632759092152
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -14.825216012665976,
+              "min": -24.45924575909011,
+              "max": -10.679706876904183
+            },
+            "cpu": {
+              "median": -17.18106495441951,
+              "min": -20.778453969317077,
+              "max": -15.564237774995481
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.4762552728262315,
+              "max": 1.4734393175649396
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 33,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0033-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0033-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.8932029312309582,
+              "process_seconds_after_over_before": 0.9022855282995361,
+              "cpu_seconds_after_over_before": 0.8443576222500452,
+              "peak_rss_bytes_after_over_before": 0.9952374472717377
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -14.353434939183396,
+              "min": -23.364771183372245,
+              "max": -7.0106084909868365
+            },
+            "cpu": {
+              "median": -17.424114782727564,
+              "min": -19.341773495766645,
+              "max": -14.896022005810094
+            },
+            "rss": {
+              "median": -0.012143290831811981,
+              "min": -1.3689437659374581,
+              "max": 0.05702066999286881
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 16
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 34,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0034-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0034-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 0.9298939150901316,
+              "process_seconds_after_over_before": 0.9308726542339961,
+              "cpu_seconds_after_over_before": 0.8201831701954155,
+              "peak_rss_bytes_after_over_before": 0.9863105623406254
+            }
+          }
+        }
+      ],
+      "gates_passed": 12,
+      "gates_total": 12,
+      "failed_cases": [],
+      "elapsed_paired_median_change_percent": {
+        "min": -37.96424059159986,
+        "max": -14.353434939183396
+      },
+      "cpu_paired_median_change_percent": {
+        "min": -23.090363407401327,
+        "max": -16.921406002579076
+      },
+      "rss_paired_median_change_percent": {
+        "min": -0.14232759484122948,
+        "max": 0.0
+      },
+      "rss_cases_with_defined_ratios": 12,
+      "largest_formal_rss_ratio": 1.0237432020161825,
+      "worst_elapsed_pair": {
+        "record": {
+          "iteration": 3,
+          "warmup": false,
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 16
+          },
+          "order": [
+            "after",
+            "before"
+          ],
+          "pair_index": 49,
+          "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0049-1-before",
+          "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-16/0049-0-after",
+          "ratios": {
+            "elapsed_ns_after_over_before": 1.1455540323437934,
+            "process_seconds_after_over_before": 1.1376998756259649,
+            "cpu_seconds_after_over_before": 0.8126465362859784,
+            "peak_rss_bytes_after_over_before": 0.984918359715817
+          }
+        },
+        "change_percent": {
+          "elapsed_ns_after_over_before": 14.555403234379337,
+          "process_seconds_after_over_before": 13.769987562596487,
+          "cpu_seconds_after_over_before": -18.735346371402162,
+          "peak_rss_bytes_after_over_before": -1.5081640284183018
+        }
+      }
+    },
+    {
+      "name": "primary-cold-256",
+      "cache_condition": "cold_client_page_cache_after_fadvise",
+      "piece_kib": 256,
+      "runs": 168,
+      "excluded_warmup_runs": 24,
+      "cases": [
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -6.360669234093008,
+              "min": -14.964143949146269,
+              "max": 4.875856614463503
+            },
+            "cpu": {
+              "median": 0.5424741416091727,
+              "min": -2.715393260567267,
+              "max": 1.6001793345543414
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.059826503140891774,
+              "max": 0.0
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 5,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 79,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0079-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0079-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.048758566144635,
+              "process_seconds_after_over_before": 1.0036307490907699,
+              "cpu_seconds_after_over_before": 1.0160017933455434,
+              "peak_rss_bytes_after_over_before": 0.9998516320474777
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -6.275227445740406,
+              "min": -19.73514036593469,
+              "max": 3.101935838825942
+            },
+            "cpu": {
+              "median": 0.6317573081073169,
+              "min": -3.923585054244616,
+              "max": 1.7080730301709757
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.059311981020171434,
+              "max": 0.12183978068840418
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 69,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0069-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0069-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0310193583882594,
+              "process_seconds_after_over_before": 1.0258360163574645,
+              "cpu_seconds_after_over_before": 1.015991807906901,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 3.1830401784196383,
+              "min": -6.822136799731549,
+              "max": 5.287679487983787
+            },
+            "cpu": {
+              "median": -0.05357823075429202,
+              "min": -1.5557399256582283,
+              "max": 3.277871435901192
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.04481625336122397,
+              "max": 0.06034092623321552
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 25,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0025-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0025-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0528767948798379,
+              "process_seconds_after_over_before": 1.0282200689919214,
+              "cpu_seconds_after_over_before": 1.0103828839730866,
+              "peak_rss_bytes_after_over_before": 0.999848828420257
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v1",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.1721414179009173,
+              "min": -16.46301595737154,
+              "max": 12.331272983479447
+            },
+            "cpu": {
+              "median": 0.02624087513107831,
+              "min": -2.687003465428228,
+              "max": 1.46811025303899
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.04533091568449388,
+              "max": 0.12165450121655041
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v1",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 15,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0015-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0015-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.1233127298347945,
+              "process_seconds_after_over_before": 1.1267387169900265,
+              "cpu_seconds_after_over_before": 0.9857391271476366,
+              "peak_rss_bytes_after_over_before": 1.0012165450121655
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 1.2312175421281824,
+              "min": -5.274298719359683,
+              "max": 8.962226554098084
+            },
+            "cpu": {
+              "median": 0.0993820461841377,
+              "min": -2.0983071124066166,
+              "max": 5.134194831013916
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.05993407252022909,
+              "max": 0.04476943739739614
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 1,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "after",
+              "before"
+            ],
+            "pair_index": 27,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0027-1-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0027-0-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0896222655409808,
+              "process_seconds_after_over_before": 1.0514623945100758,
+              "cpu_seconds_after_over_before": 1.0056759545923633,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 1.744761843689746,
+              "min": -0.9307770707776775,
+              "max": 13.865142050384694
+            },
+            "cpu": {
+              "median": -0.36982304196180316,
+              "min": -2.7547853078117024,
+              "max": 1.4280733427901593
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.045310376076124204,
+              "max": 0.13568521031208647
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 39,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0039-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0039-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.138651420503847,
+              "process_seconds_after_over_before": 1.1191927031193036,
+              "cpu_seconds_after_over_before": 1.0039996019353523,
+              "peak_rss_bytes_after_over_before": 1.0013568521031209
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 3.1449791986466913,
+              "min": -4.7970010345249054,
+              "max": 5.791727355712317
+            },
+            "cpu": {
+              "median": 0.48180962719244214,
+              "min": -1.5096046475468805,
+              "max": 1.9023998832883304
+            },
+            "rss": {
+              "median": 0.007451564828597768,
+              "min": -0.02995805871779389,
+              "max": 0.10538994278832536
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 62,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0062-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0062-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0579172735571232,
+              "process_seconds_after_over_before": 1.011810146160775,
+              "cpu_seconds_after_over_before": 1.009160730935971,
+              "peak_rss_bytes_after_over_before": 1.0001490312965722
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 0.7596164165023289,
+              "min": -7.680003611804387,
+              "max": 100.23712349149218
+            },
+            "cpu": {
+              "median": -0.8592647377500429,
+              "min": -2.1540797313151394,
+              "max": 1.1035267349260414
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.014838996883814737,
+              "max": 0.09023913370431735
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 4,
+            "warmup": false,
+            "case": {
+              "kind": "hybrid",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 63,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0063-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0063-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 2.002371234914922,
+              "process_seconds_after_over_before": 1.9992334350742442,
+              "cpu_seconds_after_over_before": 1.0030976667727727,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -1.1301792223243012,
+              "min": -4.107149740943827,
+              "max": 0.19977030349977998
+            },
+            "cpu": {
+              "median": -0.07333201774883946,
+              "min": -1.2706973462032756,
+              "max": 1.5904184698334989
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.014976785981724028,
+              "max": 0.2382370458606342
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 20,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0020-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0020-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0019977030349978,
+              "process_seconds_after_over_before": 1.008852319611217,
+              "cpu_seconds_after_over_before": 1.0003678018638678,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "single",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": -0.07348162687403903,
+              "min": -9.515105875004505,
+              "max": 30.1409947018493
+            },
+            "cpu": {
+              "median": -0.6466370126816945,
+              "min": -1.686407653658073,
+              "max": 1.9063424343692459
+            },
+            "rss": {
+              "median": 0.0,
+              "min": 0.0,
+              "max": 0.06006907944136053
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 0,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "single",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 21,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0021-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0021-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.301409947018493,
+              "process_seconds_after_over_before": 1.3535348907202602,
+              "cpu_seconds_after_over_before": 1.0190634243436925,
+              "peak_rss_bytes_after_over_before": 1.0
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "complete",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 0.03183354528242255,
+              "min": -24.911332471902437,
+              "max": 3.100360363808319
+            },
+            "cpu": {
+              "median": 0.13593722892393245,
+              "min": -1.5768804752794074,
+              "max": 0.924809721161246
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.014972301242699437,
+              "max": 0.015003750937725435
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "complete",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 44,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0044-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0044-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0310036036380832,
+              "process_seconds_after_over_before": 1.0289690502667248,
+              "cpu_seconds_after_over_before": 1.0088240366860783,
+              "peak_rss_bytes_after_over_before": 1.0001500375093773
+            }
+          }
+        },
+        {
+          "case": {
+            "kind": "v2",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "formal_pairs": 6,
+          "passed": true,
+          "failure_reasons": [],
+          "changes_percent": {
+            "elapsed": {
+              "median": 1.037545924616201,
+              "min": -4.166241001693793,
+              "max": 4.071642548985355
+            },
+            "cpu": {
+              "median": 0.2628346852212804,
+              "min": -1.345011965675036,
+              "max": 1.3715049964671433
+            },
+            "rss": {
+              "median": 0.0,
+              "min": -0.044896737503741235,
+              "max": 0.030003000300027338
+            }
+          },
+          "worst_elapsed_pair": {
+            "iteration": 2,
+            "warmup": false,
+            "case": {
+              "kind": "v2",
+              "layout": "multi",
+              "condition": "corrupt",
+              "mib": 64,
+              "piece_kib": 256
+            },
+            "order": [
+              "before",
+              "after"
+            ],
+            "pair_index": 45,
+            "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0045-0-before",
+            "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0045-1-after",
+            "ratios": {
+              "elapsed_ns_after_over_before": 1.0407164254898535,
+              "process_seconds_after_over_before": 1.0391411675381739,
+              "cpu_seconds_after_over_before": 1.004293651708192,
+              "peak_rss_bytes_after_over_before": 1.0003000300030003
+            }
+          }
+        }
+      ],
+      "gates_passed": 12,
+      "gates_total": 12,
+      "failed_cases": [],
+      "elapsed_paired_median_change_percent": {
+        "min": -6.360669234093008,
+        "max": 3.1830401784196383
+      },
+      "cpu_paired_median_change_percent": {
+        "min": -0.8592647377500429,
+        "max": 0.6317573081073169
+      },
+      "rss_paired_median_change_percent": {
+        "min": 0.0,
+        "max": 0.007451564828597768
+      },
+      "rss_cases_with_defined_ratios": 12,
+      "largest_formal_rss_ratio": 1.0023823704586063,
+      "worst_elapsed_pair": {
+        "record": {
+          "iteration": 4,
+          "warmup": false,
+          "case": {
+            "kind": "hybrid",
+            "layout": "multi",
+            "condition": "corrupt",
+            "mib": 64,
+            "piece_kib": 256
+          },
+          "order": [
+            "before",
+            "after"
+          ],
+          "pair_index": 63,
+          "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0063-0-before",
+          "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/primary-cold-256/0063-1-after",
+          "ratios": {
+            "elapsed_ns_after_over_before": 2.002371234914922,
+            "process_seconds_after_over_before": 1.9992334350742442,
+            "cpu_seconds_after_over_before": 1.0030976667727727,
+            "peak_rss_bytes_after_over_before": 1.0
+          }
+        },
+        "change_percent": {
+          "elapsed_ns_after_over_before": 100.23712349149218,
+          "process_seconds_after_over_before": 99.92334350742442,
+          "cpu_seconds_after_over_before": 0.3097666772772678,
+          "peak_rss_bytes_after_over_before": 0.0
+        }
+      }
+    }
+  ],
+  "total_gates_passed": 48,
+  "total_gates": 48,
+  "failed_gates": [],
+  "smoke_matrices": [
+    {
+      "name": "missing_smoke-warm-16",
+      "samples": 12,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 8,
+          "piece_kib": 16
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 4,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-warm-16/0004-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-warm-16/0004-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 2.5536347458479973,
+          "process_seconds_after_over_before": 2.2046518726084137,
+          "cpu_seconds_after_over_before": 1.3681938114655792,
+          "peak_rss_bytes_after_over_before": 1.00140099626401
+        }
+      }
+    },
+    {
+      "name": "missing_smoke-warm-256",
+      "samples": 12,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 8,
+          "piece_kib": 256
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 0,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-warm-256/0000-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-warm-256/0000-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 1.145422246102279,
+          "process_seconds_after_over_before": 1.143942232287948,
+          "cpu_seconds_after_over_before": 1.0027643400138218,
+          "peak_rss_bytes_after_over_before": 1.0196797865243497
+        }
+      }
+    },
+    {
+      "name": "missing_smoke-cold-16",
+      "samples": 12,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "hybrid",
+          "layout": "multi",
+          "condition": "missing",
+          "mib": 8,
+          "piece_kib": 16
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 3,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-cold-16/0003-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-cold-16/0003-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 0.9645470768978869,
+          "process_seconds_after_over_before": 0.9622282395651209,
+          "cpu_seconds_after_over_before": 0.8644796246278809,
+          "peak_rss_bytes_after_over_before": 1.0009581603321622
+        }
+      }
+    },
+    {
+      "name": "missing_smoke-cold-256",
+      "samples": 12,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "hybrid",
+          "layout": "multi",
+          "condition": "missing",
+          "mib": 8,
+          "piece_kib": 256
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 3,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-cold-256/0003-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/missing-cold-256/0003-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 1.6183511873898575,
+          "process_seconds_after_over_before": 1.5649961974677857,
+          "cpu_seconds_after_over_before": 1.0287339556592765,
+          "peak_rss_bytes_after_over_before": 1.000487567040468
+        }
+      }
+    },
+    {
+      "name": "diagnostic_smoke-warm-16",
+      "samples": 36,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 8,
+          "piece_kib": 16
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 12,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-16/0012-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-16/0012-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 2.0154226557566206,
+          "process_seconds_after_over_before": 1.8760860860977606,
+          "cpu_seconds_after_over_before": 1.0975411257721508,
+          "peak_rss_bytes_after_over_before": 1.0
+        }
+      }
+    },
+    {
+      "name": "diagnostic_smoke-warm-256",
+      "samples": 36,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 8,
+          "piece_kib": 256
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 14,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-256/0014-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-256/0014-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 3.0880044671352445,
+          "process_seconds_after_over_before": 3.502087756014683,
+          "cpu_seconds_after_over_before": 1.1771385314155942,
+          "peak_rss_bytes_after_over_before": 1.0
+        }
+      }
+    },
+    {
+      "name": "diagnostic_smoke-warm-2048",
+      "samples": 36,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v2",
+          "layout": "multi",
+          "condition": "corrupt",
+          "mib": 8,
+          "piece_kib": 2048
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 16,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-2048/0016-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-2048/0016-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 2.6671468852957414,
+          "process_seconds_after_over_before": 2.9789237944572275,
+          "cpu_seconds_after_over_before": 0.9975758034885702,
+          "peak_rss_bytes_after_over_before": 1.00029757476566
+        }
+      }
+    },
+    {
+      "name": "diagnostic_smoke-warm-4096",
+      "samples": 36,
+      "slow_count": 0,
+      "worst_elapsed_pair": {
+        "iteration": 0,
+        "warmup": false,
+        "case": {
+          "kind": "v1",
+          "layout": "multi",
+          "condition": "corrupt",
+          "mib": 8,
+          "piece_kib": 4096
+        },
+        "order": [
+          "before",
+          "after"
+        ],
+        "pair_index": 4,
+        "before_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-4096/0004-0-before",
+        "after_directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/diagnostic-warm-4096/0004-1-after",
+        "ratios": {
+          "elapsed_ns_after_over_before": 1.1367019995116243,
+          "process_seconds_after_over_before": 1.1925513199673747,
+          "cpu_seconds_after_over_before": 1.021229868228404,
+          "peak_rss_bytes_after_over_before": 1.0
+        }
+      }
+    }
+  ],
+  "service": {
+    "starts": 18,
+    "rows": [
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1677892559,
+        "start_to_ready_ms": 1677.892559,
+        "http_requests": 18,
+        "http_ms": {
+          "p50": 0.778881,
+          "p95": 1032.828849,
+          "max": 1032.828849
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 81,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 456079561,
+        "start_to_ready_ms": 456.079561,
+        "http_requests": 18,
+        "http_ms": {
+          "p50": 0.785231,
+          "p95": 1.085413,
+          "max": 1.085413
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 23,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1646533209,
+        "start_to_ready_ms": 1646.533209,
+        "http_requests": 23,
+        "http_ms": {
+          "p50": 0.783017,
+          "p95": 0.961572,
+          "max": 980.68112
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 82,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 367330464,
+        "start_to_ready_ms": 367.330464,
+        "http_requests": 16,
+        "http_ms": {
+          "p50": 0.761391,
+          "p95": 2.180322,
+          "max": 2.180322
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 19,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1603018681,
+        "start_to_ready_ms": 1603.018681,
+        "http_requests": 20,
+        "http_ms": {
+          "p50": 0.836114,
+          "p95": 1000.508417,
+          "max": 1000.508417
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 80,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v1",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 116825201,
+        "start_to_ready_ms": 116.825201,
+        "http_requests": 8,
+        "http_ms": {
+          "p50": 0.812125,
+          "p95": 1.006478,
+          "max": 1.006478
+        },
+        "fd_sampled_peak": 15,
+        "fd_samples": 7,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1541388170,
+        "start_to_ready_ms": 1541.38817,
+        "http_requests": 19,
+        "http_ms": {
+          "p50": 0.777554,
+          "p95": 1001.405146,
+          "max": 1001.405146
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 77,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 372945896,
+        "start_to_ready_ms": 372.945896,
+        "http_requests": 16,
+        "http_ms": {
+          "p50": 0.71089,
+          "p95": 0.89786,
+          "max": 0.89786
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 19,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1820853843,
+        "start_to_ready_ms": 1820.853843,
+        "http_requests": 25,
+        "http_ms": {
+          "p50": 0.787278,
+          "p95": 0.898975,
+          "max": 1001.401006
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 91,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 402801456,
+        "start_to_ready_ms": 402.801456,
+        "http_requests": 17,
+        "http_ms": {
+          "p50": 0.728913,
+          "p95": 1.05338,
+          "max": 1.05338
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 21,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 2065675119,
+        "start_to_ready_ms": 2065.675119,
+        "http_requests": 21,
+        "http_ms": {
+          "p50": 0.819901,
+          "p95": 476.662923,
+          "max": 1000.864993
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 104,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "hybrid",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 128626932,
+        "start_to_ready_ms": 128.626932,
+        "http_requests": 8,
+        "http_ms": {
+          "p50": 0.793736,
+          "p95": 1.104956,
+          "max": 1.104956
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 7,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 2134048292,
+        "start_to_ready_ms": 2134.048292,
+        "http_requests": 27,
+        "http_ms": {
+          "p50": 0.797209,
+          "p95": 363.411544,
+          "max": 1001.305421
+        },
+        "fd_sampled_peak": 18,
+        "fd_samples": 107,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "complete",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 683148471,
+        "start_to_ready_ms": 683.148471,
+        "http_requests": 25,
+        "http_ms": {
+          "p50": 0.761644,
+          "p95": 0.902727,
+          "max": 1.096474
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 34,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1762571765,
+        "start_to_ready_ms": 1762.571765,
+        "http_requests": 27,
+        "http_ms": {
+          "p50": 0.775655,
+          "p95": 1.004766,
+          "max": 1001.325465
+        },
+        "fd_sampled_peak": 18,
+        "fd_samples": 89,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "corrupt",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 666071461,
+        "start_to_ready_ms": 666.071461,
+        "http_requests": 25,
+        "http_ms": {
+          "p50": 0.787656,
+          "p95": 1.06333,
+          "max": 1.107231
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 34,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 1,
+        "start_to_ready_ns": 1562563459,
+        "start_to_ready_ms": 1562.563459,
+        "http_requests": 16,
+        "http_ms": {
+          "p50": 0.866612,
+          "p95": 1001.267547,
+          "max": 1001.267547
+        },
+        "fd_sampled_peak": 17,
+        "fd_samples": 79,
+        "clean_reap": true
+      },
+      {
+        "case": {
+          "kind": "v2",
+          "layout": "single",
+          "condition": "missing",
+          "mib": 64,
+          "piece_kib": 16
+        },
+        "generation": 2,
+        "start_to_ready_ns": 392016343,
+        "start_to_ready_ms": 392.016343,
+        "http_requests": 16,
+        "http_ms": {
+          "p50": 0.83485,
+          "p95": 1.065864,
+          "max": 1.065864
+        },
+        "fd_sampled_peak": 16,
+        "fd_samples": 20,
+        "clean_reap": true
+      }
+    ],
+    "http_requests": 345,
+    "start_to_ready_ms": {
+      "min": 116.825201,
+      "max": 2134.048292
+    },
+    "descriptive_median_ready_ms": 1112.2683204999998,
+    "per_start_http_p50_ms": {
+      "min": 0.71089,
+      "max": 0.866612
+    },
+    "per_start_http_p95_ms": {
+      "min": 0.89786,
+      "max": 1032.828849
+    },
+    "maximum_recorded_http_request_ms": 1032.828849,
+    "fd_sampled_peak": {
+      "min": 15,
+      "max": 18
+    },
+    "all_cleanly_reaped": true
+  },
+  "cancellation": {
+    "rows": [
+      {
+        "kind": "v1",
+        "mode": "stop",
+        "mib": 256,
+        "delay_ms": 50,
+        "cancellation_to_terminal_ns": 85999349,
+        "cancellation_to_terminal_ms": 85.999349,
+        "stop_ack_ns": 64654968,
+        "stop_ack_ms": 64.654968,
+        "checkpoint_unchanged": true,
+        "independent_verification": true
+      }
+    ],
+    "by_mode": {
+      "stop": {
+        "cases": 1,
+        "terminal_ms": {
+          "min": 85.999349,
+          "max": 85.999349
+        },
+        "stop_ack_ms": {
+          "min": 64.654968,
+          "max": 64.654968
+        }
+      },
+      "sigterm": {
+        "cases": 0,
+        "terminal_ms": null,
+        "stop_ack_ms": null
+      }
+    },
+    "valid": false,
+    "coverage": {
+      "successful": 1,
+      "failed": 1,
+      "not_executed": 4
+    },
+    "failed": [
+      {
+        "kind": "v1",
+        "mode": "sigterm",
+        "status": "failed",
+        "accepted": false,
+        "reason": "cancelled before any piece scan; required active incomplete scan was not exercised",
+        "event": {
+          "schema": 4,
+          "pipeline": 0,
+          "read_mode": "serial",
+          "backend": "v1",
+          "task_id": "83d3a5be3316cdc661d1727bdd1e532551f25f16",
+          "operation": "add_file",
+          "outcome": "cancelled",
+          "elapsed_ns": 3954,
+          "path_ns": 0,
+          "open_ns": 0,
+          "seek_ns": 0,
+          "allocate_ns": 0,
+          "read_ns": 0,
+          "hash_ns": 0,
+          "checkpoint_ns": 0,
+          "lock_wait_ns": 0,
+          "state_ns": 0,
+          "other_ns": 3954,
+          "pipeline_ns": 0,
+          "work_path_ns": 0,
+          "work_open_ns": 0,
+          "work_seek_ns": 0,
+          "work_allocate_ns": 0,
+          "work_read_ns": 0,
+          "work_state_ns": 0,
+          "work_other_ns": 0,
+          "work_hash_ns": 0,
+          "hash_jobs": 0,
+          "hash_queue_ns": 0,
+          "hash_queue_max_ns": 0,
+          "hash_observe_ns": 0,
+          "hash_observe_max_ns": 0,
+          "hash_run_max_ns": 0,
+          "hash_lifecycle_ns": 0,
+          "read_jobs": 0,
+          "read_prepare_ns": 0,
+          "read_queue_ns": 0,
+          "read_run_ns": 0,
+          "read_observe_ns": 0,
+          "read_lifecycle_ns": 0,
+          "pieces_considered": 0,
+          "pieces_read": 0,
+          "pieces_verified": 0,
+          "pieces_invalid": 0,
+          "bytes_read": 0,
+          "open_attempts": 0,
+          "opens": 0,
+          "read_attempts": 0,
+          "read_errors": 0,
+          "checkpoint_attempts": 0,
+          "checkpoint_writes": 0
+        },
+        "missing_original_receipts": [
+          "result.json",
+          "verify.stdout",
+          "verify.stderr"
+        ],
+        "post_run_checkpoint_matches_before": true,
+        "post_run_payload_hashes_match_manifest": true
+      }
+    ],
+    "not_executed": [
+      {
+        "kind": "hybrid",
+        "mode": "stop",
+        "sample_index": 0,
+        "directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/cancellation/hybrid-stop-0",
+        "status": "not_executed"
+      },
+      {
+        "kind": "hybrid",
+        "mode": "sigterm",
+        "sample_index": 0,
+        "directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/cancellation/hybrid-sigterm-0",
+        "status": "not_executed"
+      },
+      {
+        "kind": "v2",
+        "mode": "stop",
+        "sample_index": 0,
+        "directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/cancellation/v2-stop-0",
+        "status": "not_executed"
+      },
+      {
+        "kind": "v2",
+        "mode": "sigterm",
+        "sample_index": 0,
+        "directory": "/data/repository/user/rbittorrent-recovery-linux-20261003/cancellation/v2-sigterm-0",
+        "status": "not_executed"
+      }
+    ]
+  },
+  "qualification_counts": {
+    "raw_stages": 12,
+    "torrent_info_identities": 7,
+    "samples": 4,
+    "cold_receipts": 4,
+    "diagnostic_events": 8,
+    "service_fixture_stages": 9,
+    "retained_payload_bytes_rehashed": 7340032,
+    "fd_lifecycle_events": 18,
+    "fd_samples": 206,
+    "raw_http_requests": 59,
+    "service_starts": 6
+  },
+  "limits": [
+    "Each host/cache/piece/case is separate; no pooled performance acceptance.",
+    "Changes are (candidate/baseline - 1)*100 for baseline matrices; warmup runs are excluded.",
+    "Worst elapsed pair is an individual formal observation, not a tail percentile estimate.",
+    "RSS summaries are ratios only: the source report does not retain absolute RSS maxima for primary runs.",
+    "Service ready median is descriptive across 18 starts; HTTP p50/p95 ranges are per-start summaries, never a pooled percentile.",
+    "FD peaks are sampled every 20ms during startup/recovery/HTTP only; shutdown peaks are outside scope.",
+    "Qualification attempts are excluded from formal matrix/service/cancellation counts.",
+    "Failed or unexecuted cancellations have no accepted latency; audit-time hashes do not fill absent original after/verify receipts.",
+    "This summary reads one report only; it does not independently re-audit raw evidence."
+  ]
+}

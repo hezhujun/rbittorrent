@@ -272,7 +272,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16, cache_mode="warm"):
                 return {'elapsed_ns': 1000, 'process_seconds': .001, 'cpu_seconds': .001,
                         'peak_rss_bytes': 1024, 'fixture': fixture(root=path / 'fixture'), 'recovery_event': None}
             with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure), \
@@ -295,7 +295,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16, cache_mode="warm"):
                 self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 2:
@@ -317,7 +317,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16, cache_mode="warm"):
                 self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 1:
@@ -664,7 +664,7 @@ class NarrowBlockingReadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);binary=root/'bin';binary.write_bytes(b'fixture')
             proof={'source_files':{'examples/recovery_baseline.rs':'a'*64}}
-            def measure(binary,path,case,timing,timeout,pipeline_min_kib=1,blocking_read_max_kib=16):
+            def measure(binary,path,case,timing,timeout,pipeline_min_kib=1,blocking_read_max_kib=16, cache_mode="warm"):
                 self.assertEqual(blocking_read_max_kib,32)
                 return dict(elapsed_ns=1000,process_seconds=.001,cpu_seconds=.001,peak_rss_bytes=1024,
                             fixture=fixture(root=path/'fixture'),recovery_event=None)
@@ -674,6 +674,172 @@ class NarrowBlockingReadTests(unittest.TestCase):
                     '--blocking-read-max-kib','32'])
             self.assertEqual(code,0)
             self.assertEqual(json.loads((root/'out/metadata.json').read_text())['blocking_read_max_kib'],32)
+
+
+class WaitStatusTests(unittest.TestCase):
+    def test_python38_normal_exit_decoding(self):
+        with patch.object(runner.os, 'waitstatus_to_exitcode', side_effect=AssertionError('Python 3.9 API'), create=True):
+            for code in (0, 1, 37, 255):
+                self.assertEqual(runner.decode_wait_status(code << 8), code)
+
+    def test_signal_exit_and_core_dump_decoding(self):
+        for signum in (runner.signal.SIGTERM, runner.signal.SIGKILL, runner.signal.SIGINT):
+            for core_bit in (0, 0x80):
+                self.assertEqual(runner.decode_wait_status(int(signum) | core_bit), -int(signum))
+
+    def test_stopped_continued_and_invalid_status_rejected(self):
+        for status in (0x7f, (int(runner.signal.SIGSTOP) << 8) | 0x7f, 0xffff, -1, 0x10000, True, None, '0', 0.0):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                runner.decode_wait_status(status)
+
+
+class FakeCacheProbe:
+    page_size = 4096
+
+    def __init__(self, residual=False):
+        self.evicted = set()
+        self.residual = residual
+        self.advice = []
+
+    def snapshot(self, fd, length):
+        pages = (length + self.page_size - 1) // self.page_size
+        return dict(total_pages=pages, resident_pages=1 if self.residual else (0 if fd in self.evicted else pages),
+                    observed_monotonic_ns=runner.time.monotonic_ns())
+
+    def evict(self, fd, length):
+        self.advice.append((fd, length)); self.evicted.add(fd)
+
+
+class ColdCacheTests(unittest.TestCase):
+    def prepared(self, directory):
+        return PayloadRetentionTests().prepared(directory)['fixture']
+
+    def test_default_warm_cli_and_linux_only_cold(self):
+        base=['--binary','/tmp/bin','--source-root','/tmp/src','--output','/tmp/new']
+        self.assertEqual(runner.parse_args(base).cache_mode, 'warm')
+        with patch.object(runner.platform, 'system', return_value='Linux'):
+            self.assertEqual(runner.parse_args(base+['--cache-mode','cold']).cache_mode, 'cold')
+        with patch.object(runner.platform, 'system', return_value='Darwin'), self.assertRaises(SystemExit):
+            runner.parse_args(base+['--cache-mode','cold'])
+        with self.assertRaises(SystemExit): runner.parse_args(base+['--cache-mode','partial'])
+
+    def test_stream_digest_supports_python38_without_file_digest(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'bytes';path.write_bytes(b'x'*1048577)
+            with patch.object(runner.hashlib, 'file_digest', side_effect=AssertionError('3.11 API'), create=True):
+                self.assertEqual(runner.digest(path), hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_fsync_advice_and_zero_residency_receipt_bound_to_fixture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary).resolve();proof=self.prepared(directory);probe=FakeCacheProbe()
+            with patch.object(runner,'LinuxCacheProbe',return_value=probe), patch.object(runner.os,'fsync') as sync:
+                sha=runner.prepare_cold_cache(directory,proof)
+            receipt=json.loads((directory/'cache-preparation.json').read_text()); item=receipt['payloads'][0]
+            self.assertEqual(receipt['status'],'complete');self.assertEqual(sync.call_count,1)
+            self.assertEqual(sha,runner.digest(directory/'cache-preparation.json'))
+            self.assertEqual(receipt['fixture_manifest_sha256'],runner.digest(directory/'fixture/fixture.json'))
+            self.assertEqual(item['before']['resident_pages'],256);self.assertEqual(item['after']['resident_pages'],0)
+            self.assertLessEqual(item['advice_completed_monotonic_ns'],item['after']['observed_monotonic_ns'])
+            with self.assertRaises(OSError):os.fstat(probe.advice[0][0])
+            row=dict(status='success',independent_verification_passed=True,directory=str(directory),case=CASE,fixture=proof,
+                     cache_mode='cold',cache_preparation_sha256=sha)
+            self.assertEqual(runner.payload_discard_plan(row)['retained_evidence_sha256']['cache-preparation.json'],sha)
+
+    def test_partial_last_pages_are_covered_and_all_after_checks_follow_eviction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary).resolve();proof=self.prepared(directory)
+            proof.update(kind='v2',layout='multi')
+            root=directory/'fixture';lengths=[1048576//2+123,1048576-(1048576//2+123)]
+            payloads=[]
+            for index,length in enumerate(lengths):
+                path=root/f'download/file-{index}.bin';path.write_bytes(b'x'*length)
+                payloads.append(dict(relative_path=f'download/file-{index}.bin',length=length,sha256=runner.digest(path)))
+            runner.write_json(root/'fixture.json',dict(proof,payloads=payloads))
+            probe=FakeCacheProbe()
+            with patch.object(runner,'LinuxCacheProbe',return_value=probe),patch.object(runner.os,'fsync'):
+                runner.prepare_cold_cache(directory,proof)
+            rows=json.loads((directory/'cache-preparation.json').read_text())['payloads']
+            self.assertEqual([entry[1] for entry in probe.advice],[129*4096,128*4096])
+            self.assertGreaterEqual(min(row['after']['observed_monotonic_ns'] for row in rows),max(row['advice_completed_monotonic_ns'] for row in rows))
+
+    def test_missing_payload_is_never_opened_or_flushed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary).resolve();proof=self.prepared(directory);proof['condition']='missing'
+            root=directory/'fixture';(root/'download/file-0.bin').unlink()
+            manifest=json.loads((root/'fixture.json').read_text());manifest['condition']='missing';manifest['payloads'][0]['sha256']=None
+            runner.write_json(root/'fixture.json',manifest)
+            with patch.object(runner,'LinuxCacheProbe',return_value=FakeCacheProbe()),patch.object(runner,'open_cache_payload') as opened,patch.object(runner.os,'fsync') as sync:
+                runner.prepare_cold_cache(directory,proof)
+            opened.assert_not_called();sync.assert_not_called()
+            item=json.loads((directory/'cache-preparation.json').read_text())['payloads'][0]
+            self.assertTrue(item['missing']);self.assertIsNone(item['before']);self.assertIsNone(item['after'])
+
+    def test_residency_and_syscall_failures_retain_failed_receipts_and_close_fds(self):
+        for failure in ('resident','fsync','advice','mincore'):
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as temporary:
+                directory=Path(temporary).resolve();proof=self.prepared(directory);probe=FakeCacheProbe(residual=failure=='resident')
+                if failure=='advice':probe.evict=lambda *args: (_ for _ in ()).throw(OSError('advice rejected'))
+                if failure=='mincore':probe.snapshot=lambda *args: (_ for _ in ()).throw(OSError('mincore rejected'))
+                with patch.object(runner,'LinuxCacheProbe',return_value=probe),patch.object(runner.os,'fsync',side_effect=OSError('fsync rejected') if failure=='fsync' else None):
+                    with self.assertRaises((ValueError,OSError)):runner.prepare_cold_cache(directory,proof)
+                receipt=json.loads((directory/'cache-preparation.json').read_text())
+                self.assertEqual(receipt['status'],'failed');self.assertIn('error',receipt)
+                self.assertTrue((directory/'fixture/download/file-0.bin').exists())
+                for fd,_ in probe.advice:
+                    with self.assertRaises(OSError):os.fstat(fd)
+
+    def test_unsafe_or_shared_payloads_rejected_before_any_fsync(self):
+        for corruption in ('symlink','parent_symlink','hardlink','length','path','fifo'):
+            with self.subTest(corruption=corruption),tempfile.TemporaryDirectory() as temporary:
+                directory=Path(temporary).resolve();proof=self.prepared(directory);root=directory/'fixture'
+                path=root/'download/file-0.bin'
+                if corruption=='symlink':path.rename(directory/'outside');path.symlink_to(directory/'outside')
+                elif corruption=='parent_symlink':(root/'download').rename(directory/'outside');(root/'download').symlink_to(directory/'outside')
+                elif corruption=='hardlink':os.link(path,directory/'outside')
+                elif corruption=='length':path.write_bytes(b'bad')
+                elif corruption=='fifo':path.unlink();os.mkfifo(path)
+                else:
+                    manifest=json.loads((root/'fixture.json').read_text());manifest['payloads'][0]['relative_path']='../outside'
+                    runner.write_json(root/'fixture.json',manifest)
+                with patch.object(runner,'LinuxCacheProbe',return_value=FakeCacheProbe()),patch.object(runner.os,'fsync') as sync:
+                    with self.assertRaises((OSError,ValueError)):runner.prepare_cold_cache(directory,proof)
+                sync.assert_not_called()
+                self.assertEqual(json.loads((directory/'cache-preparation.json').read_text())['status'],'failed')
+
+    def test_cold_failure_prevents_run_but_warm_skips_preparation(self):
+        for mode in ('cold','warm'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temporary:
+                directory=Path(temporary).resolve();steps=[]
+                def child(command,path,timeout):
+                    stage=command[1];steps.append(stage);path.mkdir()
+                    (path/'stdout.jsonl').write_text(json.dumps(fixture(stage,directory/'fixture'))+'\n')
+                    (path/'stderr.log').write_text('')
+                    return dict(exit_code=0,timed_out=False,interrupted=False,process_seconds=.01,cpu_user_seconds=.001,cpu_system_seconds=.002,peak_rss_bytes=1000)
+                with patch.object(runner,'run_child',side_effect=child),patch.object(runner,'prepare_cold_cache',side_effect=ValueError('not cold')) as prepare:
+                    if mode=='cold':
+                        with self.assertRaisesRegex(ValueError,'not cold'):runner.measure(Path('/bin/fixture'),directory,CASE,'off',5,cache_mode=mode)
+                        self.assertEqual(steps,['prepare'])
+                    else:
+                        row=runner.measure(Path('/bin/fixture'),directory,CASE,'off',5)
+                        prepare.assert_not_called();self.assertEqual(steps,['prepare','run','verify'])
+                        self.assertEqual(row['cache_mode'],'warm');self.assertIsNone(row['cache_preparation_sha256'])
+
+    def test_mincore_mapping_never_faults_and_unmaps_on_failure(self):
+        from unittest.mock import Mock
+        probe=runner.LinuxCacheProbe.__new__(runner.LinuxCacheProbe);probe.page_size=4096;probe.libc=Mock()
+        probe.libc.mmap.return_value=4096;probe.libc.munmap.return_value=0
+        def minimum(address,length,vector):vector[0]=3;vector[1]=2;return 0
+        probe.libc.mincore.side_effect=minimum
+        self.assertEqual(probe.snapshot(7,5000)['resident_pages'],1)
+        probe.libc.mmap.assert_called_with(None,5000,0,1,7,0)
+        probe.libc.munmap.assert_called_with(4096,5000)
+        probe.libc.mincore.side_effect=lambda *args:-1
+        with self.assertRaises(OSError):probe.snapshot(7,5000)
+        self.assertEqual(probe.libc.munmap.call_count,2)
+        probe.libc.mmap.return_value=runner.ctypes.c_void_p(-1).value
+        with self.assertRaises(OSError):probe.snapshot(7,5000)
+        self.assertEqual(probe.libc.munmap.call_count,2)
 
 
 if __name__ == '__main__':
