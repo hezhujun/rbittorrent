@@ -204,5 +204,103 @@ class SchemaThreeCancellationTests(unittest.TestCase):
                 module.cancellation_event(log + ' hash_jobs=0', 'fixture', 'v1', 100, 1638400)
 
 
+
+
+class SchemaFourCancellationTests(unittest.TestCase):
+    event = CancellationTraceTests.event
+    schema3 = SchemaThreeCancellationTests.schema3
+
+    def schema4(self, **changes):
+        fields=dict(schema=4,read_mode='blocking_piece',read_jobs=3,read_prepare_ns=4,
+                    read_queue_ns=5,read_run_ns=72,read_observe_ns=3,read_lifecycle_ns=80,
+                    pieces_considered=3,pieces_read=3,pieces_verified=2)
+        fields.update(changes)
+        return self.schema3(**fields)
+
+    def test_cancel_counts_drained_read_and_one_prefetch(self):
+        event=module.cancellation_event(self.schema4(), 'fixture','v1',100,1638400)
+        self.assertEqual(event['read_jobs'],event['pieces_considered'])
+        self.assertEqual(event['read_jobs']-event['hash_jobs'],1)
+        for change in ({'read_jobs':2},{'read_jobs':4},{'read_lifecycle_ns':81},
+                       {'read_prepare_ns':21},{'read_run_ns':69,'read_lifecycle_ns':77},
+                       {'read_mode':'serial'},{'read_mode':'async'}):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                module.cancellation_event(self.schema4(**change),'fixture','v1',100,1638400)
+
+    def test_read_numeric_fields_and_schema_boundary(self):
+        for name in module.READ_FIELDS:
+            for bad in ('nan',True,-1,2**64,1.5):
+                with self.subTest(name=name,bad=bad),self.assertRaises(ValueError):
+                    module.cancellation_event(self.schema4(**{name:bad}),'fixture','v1',100,1638400)
+            missing=' '.join(word for word in self.schema4().split() if not word.startswith(name+'='))
+            with self.subTest(missing=name),self.assertRaises(ValueError):
+                module.cancellation_event(missing,'fixture','v1',100,1638400)
+        for log in (CancellationTraceTests().event(),CancellationTraceTests().pipeline_event(),self.schema3()):
+            for field in ('read_mode=blocking_piece', 'read_jobs=0'):
+                with self.assertRaises(ValueError):
+                    module.cancellation_event(log+' '+field,'fixture','v1',100,1638400)
+
+    def test_serial_cancel_uses_no_read_jobs_or_clocks(self):
+        serial=self.schema4(read_mode='serial',pipeline=0,pipeline_ns=0,elapsed_ns=10,
+                            pieces_verified=3,**dict.fromkeys(module.WORK_PHASES,0),
+                            **dict.fromkeys(module.HASH_FIELDS,0),**dict.fromkeys(module.READ_FIELDS,0))
+        self.assertEqual(module.cancellation_event(serial,'fixture','v1',100,1638400,4096)['read_mode'],'serial')
+        with self.assertRaises(ValueError):
+            module.cancellation_event(serial.replace('read_run_ns=0','read_run_ns=1'),'fixture','v1',100,1638400,4096)
+
+
+    def test_trace_accepts_quoted_mode_and_rejects_malformed_or_duplicate_mode(self):
+        quoted=self.schema4(read_mode='"blocking_piece"')
+        self.assertEqual(module.cancellation_event(quoted,'fixture','v1',100,1638400)['read_mode'],'blocking_piece')
+        for log in (self.schema4(read_mode='"blocking_piece'), quoted+' read_mode=blocking_piece'):
+            with self.assertRaises(ValueError):
+                module.cancellation_event(log,'fixture','v1',100,1638400)
+
+
+
+
+class NarrowReadCancellationTests(unittest.TestCase):
+    def test_async_probe_has_no_blocking_read_counters(self):
+        value=SchemaFourCancellationTests().schema4(read_mode='async_piece',**dict.fromkeys(module.READ_FIELDS,0))
+        for size in (32,256,2048):
+            row=module.cancellation_event(value,'fixture','v1',100,1638400,size)
+            self.assertEqual(row['read_mode'],'async_piece')
+            self.assertEqual(row['work_read_ns'],70)
+        with self.assertRaises(ValueError):module.cancellation_event(value,'fixture','v1',100,1638400,16)
+        for field in module.READ_FIELDS:
+            broken=value.replace(field+'=0',field+'=1')
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                module.cancellation_event(broken,'fixture','v1',100,1638400,256)
+        broad=SchemaFourCancellationTests().schema4()
+        with self.assertRaises(ValueError):module.cancellation_event(broad,'fixture','v1',100,1638400,256)
+        self.assertEqual(module.cancellation_event(broad,'fixture','v1',100,1638400,256,1,2048)['read_mode'],'blocking_piece')
+
+    def test_cancel_cli_records_default_and_validates_bound(self):
+        base=['--binary','/tmp/service','--fixture-binary','/tmp/fixture','--output','/tmp/out']
+        self.assertEqual(module.parse_args(base).blocking_read_max_kib,16)
+        self.assertEqual(module.parse_args(base).piece_kib,16)
+        for value in (1,16,32,2048):
+            self.assertEqual(module.parse_args(base+['--blocking-read-max-kib',str(value)]).blocking_read_max_kib,value)
+        for value in ('0','-1','3','4096','1.5'):
+            with self.subTest(value=value),self.assertRaises(SystemExit):
+                module.parse_args(base+['--blocking-read-max-kib',value])
+
+
+    def test_cancel_main_passes_and_archives_declared_bound(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);service=root/'service';fixture=root/'fixture'
+            service.write_bytes(b'service');fixture.write_bytes(b'fixture')
+            def sample(binary,fixture_binary,directory,kind,mode,mib,delay_ms,piece_kib=16,pipeline_min_kib=1,blocking_read_max_kib=16):
+                self.assertEqual(blocking_read_max_kib,32)
+                return dict(kind=kind,mode=mode,blocking_read_max_kib=blocking_read_max_kib)
+            with patch.object(module,'sample',side_effect=sample):
+                module.main(['--binary',str(service),'--fixture-binary',str(fixture),'--output',str(root/'out'),
+                             '--kinds','v1','--modes','stop','--blocking-read-max-kib','32'])
+            summary=json.loads((root/'out/summary.json').read_text())
+            self.assertEqual(summary['blocking_read_max_kib'],32)
+            self.assertEqual(summary['results'][0]['blocking_read_max_kib'],32)
+
+
 if __name__ == '__main__':
     unittest.main()

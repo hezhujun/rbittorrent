@@ -1,7 +1,7 @@
-//! One scan owner, one owned blocking hash and at most one following async read.
+//! One scan owner, one owned blocking hash and at most one following read job.
 //! Cooperative cancellation drains both issued jobs before returning. Dropping an
-//! arbitrary caller future cannot synchronously join Tokio blocking work; its hash
-//! owns only bytes/metadata and cannot publish state or mutate payload/checkpoints.
+//! arbitrary caller future cannot synchronously join Tokio blocking work; its jobs
+//! own only read paths/bytes/metadata and cannot publish state or write payload/checkpoints.
 use super::recovery_timing::RecoveryTiming;
 use crate::{metainfo::MetainfoV2, peer::block::verify_piece_hash};
 use std::{

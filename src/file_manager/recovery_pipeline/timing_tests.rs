@@ -40,13 +40,17 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for Collector {
 }
 fn capture(enabled: bool) -> (tracing::Dispatch, Rows) {
     let rows = Rows::default();
-    let layer = Collector(rows.clone()).with_filter(if enabled {
+    let level = if enabled {
         tracing_subscriber::filter::LevelFilter::DEBUG
     } else {
         tracing_subscriber::filter::LevelFilter::INFO
-    });
+    };
     (
-        tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+        tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(level)
+                .with(Collector(rows.clone())),
+        ),
         rows,
     )
 }
@@ -54,11 +58,27 @@ fn number(row: &HashMap<String, String>, name: &str) -> u64 {
     row[name].parse().unwrap()
 }
 fn closed(row: &HashMap<String, String>) {
-    assert_eq!(number(row, "schema"), 3);
+    assert_eq!(number(row, "schema"), 4);
     assert_eq!(
         number(row, "hash_queue_ns") + number(row, "work_hash_ns") + number(row, "hash_observe_ns"),
         number(row, "hash_lifecycle_ns"),
     );
+    assert_eq!(
+        number(row, "read_queue_ns") + number(row, "read_run_ns") + number(row, "read_observe_ns"),
+        number(row, "read_lifecycle_ns"),
+    );
+    if row["read_mode"] != "blocking_piece" {
+        for field in [
+            "read_jobs",
+            "read_prepare_ns",
+            "read_queue_ns",
+            "read_run_ns",
+            "read_observe_ns",
+            "read_lifecycle_ns",
+        ] {
+            assert_eq!(number(row, field), 0, "{field}");
+        }
+    }
     for (maximum, total) in [
         ("hash_queue_max_ns", "hash_queue_ns"),
         ("hash_run_max_ns", "work_hash_ns"),
@@ -159,6 +179,12 @@ fn recovery_hash_timing_without_pipeline_work_reports_zero_lifecycle() {
         "hash_observe_ns",
         "hash_observe_max_ns",
         "hash_lifecycle_ns",
+        "read_jobs",
+        "read_prepare_ns",
+        "read_queue_ns",
+        "read_run_ns",
+        "read_observe_ns",
+        "read_lifecycle_ns",
     ] {
         assert_eq!(number(row, field), 0, "{field}");
     }
@@ -268,6 +294,7 @@ async fn recovery_hash_timing_cancelled_scan_drains_issued_job_and_preserves_sum
         let mut timing = RecoveryTiming::new("v1", "test_cancel", "cancelled");
         assert!(timing.enabled());
         timing.pipeline = true;
+        timing.blocking_read = true;
         timing.phase(Phase::Pipeline);
         let enabled = timing.enabled();
         let (read_started, mut read_events) = mpsc::unbounded_channel();
@@ -279,6 +306,7 @@ async fn recovery_hash_timing_cancelled_scan_drains_issued_job_and_preserves_sum
             let read_started = read_started.clone();
             let mut read_release = read_release.clone();
             async move {
+                let started = Instant::now();
                 let mut work = RecoveryTiming::read_work(enabled);
                 work.pieces_considered = 1;
                 let piece = PieceBuffer::from_vec(b"good".to_vec(), &Hooks::default());
@@ -289,6 +317,8 @@ async fn recovery_hash_timing_cancelled_scan_drains_issued_job_and_preserves_sum
                     read_release.wait_for(|released| *released).await.unwrap();
                 }
                 work.seal();
+                let finished = Instant::now();
+                work.record_read(started, started, started, finished, finished);
                 ReadWork { result: Ok(piece), timing: work }
             }
         };

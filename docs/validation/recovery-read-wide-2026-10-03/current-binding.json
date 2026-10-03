@@ -1,0 +1,33 @@
+{
+  "build": {
+    "argv": [
+      "cargo",
+      "build",
+      "--release",
+      "--example",
+      "recovery_baseline",
+      "--bin",
+      "rbittorrent-service"
+    ],
+    "cwd": "/home/user/rbittorrent",
+    "timeout_seconds": 600,
+    "start_unix": 1791004807.659799,
+    "cpu_count": 8,
+    "env": {
+      "CARGO_INCREMENTAL": "0",
+      "RUST_BACKTRACE": null,
+      "RUST_TEST_THREADS": null,
+      "TOKIO_WORKER_THREADS": null
+    },
+    "pid": 77310,
+    "returncode": 0,
+    "timed_out": false,
+    "elapsed_seconds": 80.39665198326111
+  },
+  "binaries": {
+    "baseline": "4a6aa425f2d616a7c5ed5a6f04b6ea85b5106823cbb510f18d55c3f6e2419d3e",
+    "current": "7f9c822aaaa032200d51ed063852411e8be51bef50d268d8bcf1a9fafa803fec",
+    "current-service": "74f112a297cf24f490fbb4e6091fcc643fac1ccbec3689a357138b3202db76e7"
+  },
+  "source_files": 153
+}

@@ -92,7 +92,7 @@ Stop latency is request-to-observed-terminal, including HTTP work, 5ms polling a
 
 `cancel.py --piece-kib N` selects the real fixture piece size; default 16KiB preserves previous commands, and 256KiB exercises the normal pipeline matrix. Only powers of two in 16..16384 are accepted. Each result records `piece_kib`.
 
-The service trace parser accepts historical schemas 1/2 and schema 3. For a complete-payload schema-2 pipeline cancellation, let C=considered, R=read, K=verified+invalid: require `0 < R < total`, `K <= R <= C <= total`, `R-K <= 1`, and `C-R <= 1`. The one unclassified read is bounded prefetch, not a verified/persisted piece. Serial schema-1 and schema-2 fallback keep the stronger `K=R` rule. No checkpoint attempt or successful ACK is allowed in these deliberately mid-scan cancellation samples; disk checkpoint SHA and independent payload verification remain mandatory.
+The service trace parser accepts historical schemas 1/2/3 and schema 4. For a complete-payload schema-2/3/4 pipeline cancellation, let C=considered, R=read, K=verified+invalid: require `0 < R < total`, `K <= R <= C <= total`, `R-K <= 1`, and `C-R <= 1`. The one unclassified read is bounded prefetch, not a verified/persisted piece. Serial schema-1 and schema-2 fallback keep the stronger `K=R` rule. No checkpoint attempt or successful ACK is allowed in these deliberately mid-scan cancellation samples; disk checkpoint SHA and independent payload verification remain mandatory.
 
 Trace counters are not a memory proof. At-most-two full-piece buffer ownership and zero retained buffers/workers after Stop/error must be verified with deterministic Rust buffer-lifetime tests. RSS includes runtime, metadata and hash implementation allocations; it cannot prove the two-buffer invariant. on/off diagnostics do not switch to different algorithms.
 
@@ -125,3 +125,31 @@ Each selected on sample displays its own exclusive main phases, overlapping read
 
 
 The analyzer checks the matrix's internal recorded schedule. An independent audit must also compare case dimensions and sample counts with the separately frozen experiment plan; internally consistent removal of a whole case or final iteration cannot be detected from the remaining matrix alone. Retention validation requires the currently retained non-payload fixture file inventory to match the manifest's fixture SHA entries exactly, including checkpoint files. If both a file and its original SHA entry were removed, the raw independent verify logs and separately frozen evidence manifest remain necessary to establish historical completeness.
+
+
+## Blocking piece reads (schema 4)
+
+Schema 4 explicitly distinguishes the pipeline's per-piece blocking reader from historical async reads. It requires `read_mode="blocking_piece"` for admitted pipeline pieces at or below the declared blocking-read upper bound, `read_mode="async_piece"` for larger pipeline pieces, and `read_mode="serial"` for fallback, plus six u64 aggregates: `read_jobs`, `read_prepare_ns`, `read_queue_ns`, `read_run_ns`, `read_observe_ns`, and `read_lifecycle_ns`. Schemas 1/2/3 remain readable with their original contracts, must not carry these new fields, and report null for unavailable read lifecycle fields. Within a variant, different schema, pipeline flag or read mode cannot be pooled. No CLI flag selects the application read algorithm; the event and frozen binary/source establish the observed mode.
+
+The owner builds only the current piece's owned paths/chunks before submission. `read_prepare_ns` covers that planning interval up to t0, immediately before `spawn_blocking`; t1 is worker entry, t2 is completion of the worker's read result, and t3 is sampled immediately when the read handle await returns, before the outer combined read/hash join completes. Queue=t1−t0, run=t2−t1, observe=t3−t2, and lifecycle=t3−t0. These are observed wall intervals: queue includes submission overhead, run includes blocking worker preparation/I/O, and observe can include worker return/cleanup and async polling. They do not isolate syscall time, CPU usage or a specific scheduler cause.
+
+`work_path/open/seek/allocate/read/state/other_ns` in this mode partition the measured **worker-internal** work. Their sum may be smaller than `read_run_ns` because their timing starts after t1 and seals before t2. Schema-4 `async_piece` and historical schema-2/3 fields with the same names contain **async await** intervals, including scheduling between I/O operations. Do not interpret their numerical difference as a direct syscall improvement. Tail reports label `read_work_scope` as `blocking_worker_wall` or `async_await_wall` and display the new read lifecycle separately; serial fallback has no worker scope.
+
+Strict acceptance requires:
+
+- `read_jobs = pieces_considered` for successful or cooperatively cancelled **blocking-piece** pipeline scans, and `pieces_read <= read_jobs`. Jobs count fully observed joined read attempts, including missing/short payload reads and plans returning errors. A JoinError has no complete clock record and the overall error remains ineligible for a performance sample.
+- `read_lifecycle_ns = read_queue_ns + read_run_ns + read_observe_ns`.
+- `read_prepare_ns + read_lifecycle_ns <= pipeline_ns`, because only one read is active and preparation precedes its submission.
+- The sum of non-hash worker phases is at most `read_run_ns`. Hash lifecycle can overlap both read preparation and read lifecycle and is never added to main wall time.
+- `async_piece` reports all six blocking-read fields as zero; its existing await work and hash lifecycle can remain nonzero. Serial fallback also reports the six fields as zero, alongside existing zero pipeline/work/hash lifecycle fields. Zero blocking-read jobs cannot claim blocking-read durations.
+
+Existing piece validity, hash job, at-most-one unclassified prefetch, cancelled-checkpoint, payload retention and independent verification checks still apply. These aggregates have fixed storage; they are not per-piece traces and cannot prove the two-buffer ownership invariant or diagnose an individual OS wait by themselves. Ordinary read APIs and serial fallback keep their existing timing/algorithm contract.
+
+
+### Declared blocking-read bound
+
+`run.py` and `cancel.py` accept `--blocking-read-max-kib N`, default **16**, with powers of two in 1..2048. It is an acceptance declaration and does not configure the application. Within the existing admitted pipeline interval (`--pipeline-min-kib` through 2048KiB), schema 4 must report `blocking_piece` at or below N and `async_piece` above N. Outside the pipeline interval it must report `serial`. With the default declarations, 16KiB is blocking, 32..2048KiB is async, and larger pieces are serial. Mode follows the metainfo's declared piece length; a short final piece of a 256KiB torrent remains async.
+
+The declaration is stored in runner `metadata.json` and cancellation summary/results. On/off measurements retain the same binary algorithm; off diagnostics remain null and do not establish which mode executed. Wrong on/cancellation declarations are rejected. To validate a historical broad schema-4 binary explicitly, declare `--blocking-read-max-kib 2048`.
+
+For archived matrices, `tail.py` takes the bound from metadata. A missing `blocking_read_max_kib` means **2048**, preserving the original broad schema-4 runner contract; it must not silently use the new CLI default of 16. Historical schemas 1/2/3 still follow their original rules without fabricated new fields. The report chooses read-work scope from `read_mode`, not solely from schema version, and continues rejecting mixed schema/pipeline/read-mode samples in one group. This compatibility rule does not rewrite old metadata or replace archived evidence.

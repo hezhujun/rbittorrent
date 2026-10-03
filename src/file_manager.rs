@@ -1,6 +1,7 @@
 mod recovery_pipeline;
 #[cfg(test)]
 mod recovery_pipeline_tests;
+mod recovery_read;
 mod recovery_timing;
 use recovery_timing::{Phase as RecoveryPhase, RecoveryTiming};
 mod cache_store;
@@ -1749,6 +1750,8 @@ impl RuntimeDataManager {
         let hooks = recovery_pipeline::Hooks::for_path(directory);
         if recovery_pipeline::admits_v1(file) {
             timing.pipeline = true;
+            timing.blocking_read = u64::try_from(file.metainfo.info.piece_length)
+                .is_ok_and(recovery_read::uses_blocking_read);
             timing.phase(RecoveryPhase::Pipeline);
             let enabled = timing.enabled();
             let result = recovery_pipeline::scan(
@@ -1902,6 +1905,11 @@ impl FileManager {
         enabled: bool,
         hooks: &recovery_pipeline::Hooks,
     ) -> recovery_pipeline::ReadWork {
+        if u64::try_from(file.metainfo.info.piece_length)
+            .is_ok_and(recovery_read::uses_blocking_read)
+        {
+            return recovery_read::v1(file, index, enabled, hooks).await;
+        }
         hooks.read_started(index).await;
         let mut timing = RecoveryTiming::read_work(enabled);
         timing.pieces_considered = 1;
@@ -2479,6 +2487,9 @@ impl FileManager {
         enabled: bool,
         hooks: &recovery_pipeline::Hooks,
     ) -> recovery_pipeline::ReadWork {
+        if recovery_read::uses_blocking_read(metainfo.info.piece_length) {
+            return recovery_read::v2(metainfo, directory, index, enabled, hooks).await;
+        }
         hooks.read_started(index).await;
         let mut timing = RecoveryTiming::read_work(enabled);
         timing.pieces_considered = 1;
@@ -2529,6 +2540,7 @@ impl FileManager {
             && metainfo.info.piece_length <= recovery_pipeline::MAX_PIECE_LENGTH
         {
             timing.pipeline = true;
+            timing.blocking_read = recovery_read::uses_blocking_read(metainfo.info.piece_length);
             timing.phase(RecoveryPhase::Pipeline);
             let enabled = timing.enabled();
             // A single immutable metadata copy per scan; piece layers are never

@@ -32,11 +32,14 @@ def decomposition(row):
         main['pipeline_ns'] = event['pipeline_ns']
     return {
         'event_schema': event['schema'], 'event_elapsed_ns': event['elapsed_ns'],
+        'read_mode': event.get('read_mode'),
+        'read_work_scope': ('blocking_worker_wall' if event.get('read_mode') == 'blocking_piece' else 'async_await_wall') if event.get('pipeline') else None,
         'outer_minus_event_ns': row['elapsed_ns'] - event['elapsed_ns'],
         'exclusive_main_ns': main,
         'exclusive_main_fraction': {key: value / event['elapsed_ns'] for key, value in main.items()},
         'overlapping_read_work_ns': {key: event[key] for key in runner.WORK_PHASES if key != 'work_hash_ns'} if event['schema'] >= 2 else None,
-        'overlapping_hash_lifecycle': {key: event[key] for key in (*runner.HASH_FIELDS, 'work_hash_ns')} if event['schema'] == 3 else None,
+        'overlapping_read_lifecycle': {key: event[key] for key in runner.READ_FIELDS} if event['schema'] == 4 else None,
+        'overlapping_hash_lifecycle': {key: event[key] for key in (*runner.HASH_FIELDS, 'work_hash_ns')} if event['schema'] >= 3 else None,
     }
 
 
@@ -150,7 +153,7 @@ def read_sample(evidence, metadata, plan, ordinal, variant):
             runner.finite(resource[field], field)
         runner.integer(resource['peak_rss_bytes'], 'peak_rss_bytes')
         value = runner.load_result(evidence.path(prefix + 'stdout.jsonl'), stage, plan['case'], root, prepared)
-        event = runner.recovery_event(evidence.text(prefix + 'stderr.log'), value, stage == 'run' and timing == 'on', metadata.get('pipeline_min_kib', 1))
+        event = runner.recovery_event(evidence.text(prefix + 'stderr.log'), value, stage == 'run' and timing == 'on', metadata.get('pipeline_min_kib', 1), metadata.get('blocking_read_max_kib', 2048))
         if stage == 'prepare':
             prepared = value
         if stage == 'run':
@@ -198,7 +201,7 @@ def analyze(directory):
         formal = [row for row in rows if row['case'] == case and not row['warmup']]
         matched = [pair for pair in pairs if pair['case'] == case and not pair['warmup']]
         on = [row for row in formal if row['timing'] == 'on']
-        require(len({(row['recovery_event']['schema'], row['recovery_event'].get('pipeline')) for row in on}) <= 1, 'cannot pool mixed diagnostic schemas/algorithms')
+        require(len({(row['recovery_event']['schema'], row['recovery_event'].get('pipeline'), row['recovery_event'].get('read_mode')) for row in on}) <= 1, 'cannot pool mixed diagnostic schemas/algorithms')
         median = statistics.median([row['elapsed_ns'] for row in on]) if on else None
         details = [dict(directory=row['directory'],pair_index=row['pair_index'],variant=row['variant'],elapsed_ns=row['elapsed_ns'],
                         cpu_seconds=row['cpu_seconds'],peak_rss_bytes=row['peak_rss_bytes'],
@@ -220,6 +223,8 @@ def analyze(directory):
                         'Internal matrix schedule is checked. Completeness against an external preregistered plan must be audited separately.',
                         'Retention binds all currently retained fixture metadata. If both a file and its original SHA entry disappeared, raw independent verify logs remain the evidence of prior verification.',
                         'Main phases partition event elapsed. Read work and hash lifecycle overlap each other; never add them to wall time.',
+                        'Blocking-piece read work measures worker-internal wall intervals; async_piece and historical schema 2/3 read work include async await scheduling. These are different scopes.',
+                        'Blocking-piece preparation occurs before submission. Its queue/run/observe conserve lifecycle, and preparation plus lifecycle fits inside pipeline; hash may overlap both. Async/serial modes report zero blocking-read fields.',
                         'Queue includes spawn overhead. Observe includes worker cleanup/payload drop and waiting for async poll; neither is a pure scheduler metric.',
                         'Only the same on sample supplies its diagnostic breakdown; off samples have null diagnostics and cannot borrow another run.',
                         'Per-job maxima may come from different jobs; aggregate fields do not identify piece indices or OS causes.',
@@ -237,7 +242,9 @@ def markdown(report):
         for row in group['slowest_on']:
             lines.extend(['', f"### Pair {row['pair_index']}: {row['elapsed_ns']} ns; slow={row['slow']}",
                           f"Raw sample: `{row['directory']}`.", '', 'Exclusive main ns: `' + json.dumps(row['same_sample']['exclusive_main_ns'],sort_keys=True) + '`.',
+                          'Read mode/scope: `' + json.dumps({key: row['same_sample'][key] for key in ('read_mode', 'read_work_scope')},sort_keys=True) + '`.',
                           'Overlapping read work ns: `' + json.dumps(row['same_sample']['overlapping_read_work_ns'],sort_keys=True) + '`.',
+                          'Overlapping read lifecycle: `' + json.dumps(row['same_sample']['overlapping_read_lifecycle'],sort_keys=True) + '`.',
                           'Overlapping hash lifecycle: `' + json.dumps(row['same_sample']['overlapping_hash_lifecycle'],sort_keys=True) + '`.'])
     lines.extend(['', '## Interpretation limits', '', *['- ' + limit for limit in report['limits']], ''])
     return '\n'.join(lines)

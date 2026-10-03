@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-03 小片恢复读取调度合并完成：声明片长≤16KiB恢复每片合并一次blocking读，较大准入片保留原async读，>2MiB/异常v1几何保留serial；schema4明确三种read_mode，完整重验/两payload缓冲4MiB/取消排空/checkpoint ACK保持。16 KiB 的 12 个场景配对中位数：elapsed -29.62%～-25.38%，CPU -20.93%～-18.32%；256 KiB 的 12 个保护场景：elapsed -2.21%～+1.90%，CPU -0.64%～+0.98%。广域400次因256KiB门槛失败未采纳，窄域592次独立通过；两轮992次/2976raw与各6cancel分别归档，未推送部署。详见[报告](docs/recovery-read-2026-10-03.md)。
+
 2026-10-03 恢复慢尾诊断完成：默认关闭schema3新增hash提交→worker→验证返回→await观察的守恒计时，t3在hash分支冻结，算法/两payload缓冲4MiB/完整重验/取消排空/可靠ACK保持。初轮356有系统休眠，全部保留；明确补充计划后无休眠独立284确认，四组off耗时中位−0.85%～+2.71%、CPU−0.77%～+2.25%均过5%门槛，on耗时+1.03%～+3.17%。仍保留off单对+36.54%；初轮323ms跨休眠且同时hash/checkpoint增大，不能只归因排队。总640/1920原始阶段及6真实取消验收通过；Rust1930/10忽略、存储151、example5、Python58、双严格Clippy通过，fmt仅原两处。下一项优先评估小片open/seek调度合并，未改恢复算法或证明旧慢尾消除；见docs/recovery-tail-2026-10-03.md，未推送、未部署。
 
 2026-10-03 Tracker并行测试稳定性修复完成：固定全局同hash16permit注入复现两处测试缺陷，虚拟时钟fixture共享配额及Started首轮错误未通知；原故障输入红→绿。15个模拟/虚拟时钟fixture显式cfg(test)独立预算，真实64/16与控制16限制和释放保持；正常cleanup真实HTTP/global准入、错误通知和有限收尾，生产行为未改。三轮默认库各1707/4忽略，Tracker线程1/4各319，完整默认Rust1925/10忽略、双配置严格Clippy通过；fmt仅原两处。新基线未自然复现，不能追认旧缺失panic或502唯一根因。见docs/tracker-test-stability-2026-10-03.md，未推送、未部署。

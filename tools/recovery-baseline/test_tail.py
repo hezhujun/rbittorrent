@@ -30,9 +30,9 @@ class TailTests(unittest.TestCase):
         self.assertEqual(result['overlapping_hash_lifecycle']['work_hash_ns'], 40)
         self.assertIsNone(tail.decomposition({'recovery_event': None, 'elapsed_ns': 110}))
 
-    def fixture(self, directory, comparison='timing', warmups=0):
+    def fixture(self, directory, comparison='timing', warmups=0, schema=3, blocking_read_max_kib=None):
         directory = directory.resolve()
-        from test_run import CASE, fixture, SchemaThreeTests
+        from test_run import CASE, fixture, SchemaThreeTests, SchemaFourTests
         write = tail.runner.write_json
         binary = directory/'binary'; binary.write_bytes(b'frozen binary')
         source = directory/'source'; (source/'examples').mkdir(parents=True)
@@ -48,6 +48,10 @@ class TailTests(unittest.TestCase):
               provenance=dict(before=proof,after=proof), runner_sha256=tail.runner.digest(Path(tail.runner.__file__)),
               variants=dict(before='off',after='on' if comparison == 'timing' else 'off'), pipeline_min_kib=1, formal_order_balanced_per_case=True,
               discard_verified_payload=False, schedule=plans))
+        if blocking_read_max_kib is not None:
+            metadata=json.loads((matrix/'metadata.json').read_text())
+            metadata['blocking_read_max_kib']=blocking_read_max_kib
+            write(matrix/'metadata.json',metadata)
         for variant in ('before','after'):
             (matrix/f'{variant}-source.diff').write_bytes(b'')
         rows=[]; pairs=[]
@@ -62,7 +66,9 @@ class TailTests(unittest.TestCase):
                 write(root/'fixture.json',dict(original,payloads=[dict(relative_path='download/file-0.bin',length=1048576,sha256=tail.runner.digest(payload))]))
                 resource=dict(exit_code=0,timed_out=False,interrupted=False,process_seconds=.01,cpu_user_seconds=.001,cpu_system_seconds=.002,peak_rss_bytes=1234)
                 timing='on' if variant=='after' and comparison == 'timing' else 'off'
-                event=SchemaThreeTests().fields() if timing=='on' else None
+                event=(SchemaFourTests() if schema==4 else SchemaThreeTests()).fields() if timing=='on' else None
+                if event and schema==4 and blocking_read_max_kib is not None and CASE['piece_kib'] > blocking_read_max_kib:
+                    event.update(read_mode='async_piece',**dict.fromkeys(tail.runner.READ_FIELDS,0))
                 result=fixture(root=root); result['source_sha256']=original['source_sha256']
                 for stage in ('prepare','run','verify'):
                     path=sample/stage;path.mkdir()
@@ -185,3 +191,52 @@ class TailTests(unittest.TestCase):
             tail.runner.write_json(path,retention)
             with self.assertRaisesRegex(ValueError,'retention fixture evidence inventory'):
                 tail.analyze(matrix)
+
+
+    def test_schema4_report_labels_worker_read_scope_and_preserves_hash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary),schema=4)
+            report=tail.analyze(matrix)
+            same=report['groups'][0]['slowest_on'][0]['same_sample']
+            self.assertEqual(same['read_mode'],'blocking_piece')
+            self.assertEqual(same['read_work_scope'],'blocking_worker_wall')
+            self.assertEqual(same['overlapping_read_lifecycle']['read_prepare_ns'],4)
+            self.assertEqual(same['overlapping_read_lifecycle']['read_run_ns'],72)
+            self.assertEqual(same['overlapping_hash_lifecycle']['hash_jobs'],4)
+            self.assertIn('blocking_worker_wall',tail.markdown(report))
+            self.assertIn('Overlapping read lifecycle',tail.markdown(report))
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary))
+            same=tail.analyze(matrix)['groups'][0]['slowest_on'][0]['same_sample']
+            self.assertIsNone(same['read_mode'])
+            self.assertEqual(same['read_work_scope'],'async_await_wall')
+            self.assertIsNone(same['overlapping_read_lifecycle'])
+
+    def test_schema4_missing_or_wrong_mode_raw_event_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary),schema=4)
+            path=matrix/'0000-1-after/run/stderr.log'
+            event=json.loads(path.read_text());del event['fields']['read_mode'];path.write_text(json.dumps(event)+'\n')
+            with self.assertRaises(ValueError):tail.analyze(matrix)
+
+
+    def test_narrow_mode_scope_and_old_missing_declaration_are_independent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary),schema=4,blocking_read_max_kib=16)
+            report=tail.analyze(matrix)
+            same=report['groups'][0]['slowest_on'][0]['same_sample']
+            self.assertEqual(same['read_mode'],'async_piece')
+            self.assertEqual(same['read_work_scope'],'async_await_wall')
+            self.assertTrue(all(value==0 for value in same['overlapping_read_lifecycle'].values()))
+            self.assertEqual(same['overlapping_hash_lifecycle']['hash_jobs'],4)
+            metadata=json.loads((matrix/'metadata.json').read_text());del metadata['blocking_read_max_kib']
+            tail.runner.write_json(matrix/'metadata.json',metadata)
+            with self.assertRaises(ValueError):tail.analyze(matrix)
+        with tempfile.TemporaryDirectory() as temporary:
+            matrix=self.fixture(Path(temporary),schema=4)
+            same=tail.analyze(matrix)['groups'][0]['slowest_on'][0]['same_sample']
+            self.assertEqual(same['read_mode'],'blocking_piece')
+            self.assertEqual(same['read_work_scope'],'blocking_worker_wall')
+            metadata=json.loads((matrix/'metadata.json').read_text());metadata['blocking_read_max_kib']=16
+            tail.runner.write_json(matrix/'metadata.json',metadata)
+            with self.assertRaises(ValueError):tail.analyze(matrix)

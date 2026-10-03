@@ -1,0 +1,224 @@
+{
+  "created_utc": "2026-10-03T05:29:24.877579+00:00",
+  "baseline_head": {
+    "head": "cef68672a3d167bc7d94bc16c52391bf01981c6b",
+    "source_files": 151,
+    "binary_sha256": "4a6aa425f2d616a7c5ed5a6f04b6ea85b5106823cbb510f18d55c3f6e2419d3e",
+    "origin": "previous final release build and every current tracked source byte verified; no baseline rebuild needed",
+    "prior_binding": {
+      "build": {
+        "argv": [
+          "cargo",
+          "build",
+          "--release",
+          "--example",
+          "recovery_baseline",
+          "--bin",
+          "rbittorrent-service"
+        ],
+        "cwd": "/home/user/rbittorrent",
+        "timeout_seconds": 600,
+        "start_unix": 1790960878.623219,
+        "cpu_count": 8,
+        "env": {
+          "CARGO_INCREMENTAL": null,
+          "RUST_BACKTRACE": null,
+          "RUST_TEST_THREADS": null,
+          "TOKIO_WORKER_THREADS": null
+        },
+        "pid": 55301,
+        "returncode": 0,
+        "timed_out": false,
+        "elapsed_seconds": 110.21757006645203
+      },
+      "binaries": {
+        "baseline": "1f0daf877dc5db8765590c6769c9589c5258d7ff7fa504d9f8da7abc0be5bffb",
+        "current": "4a6aa425f2d616a7c5ed5a6f04b6ea85b5106823cbb510f18d55c3f6e2419d3e",
+        "current-service": "c0387364391cceff47bd68ab19bd1b3419f20d183cd7e4a067e56c6faf81b0fb"
+      },
+      "source_files": 151
+    }
+  },
+  "scope": "Use one owned blocking read job only for torrents with declared piece length in 1..16KiB. Larger admitted pieces retain baseline asynchronous reads; >2MiB/unusual v1 retain serial. Full rehash, one read plus one hash, two payload buffers<=4MiB for admitted pipeline, cancellation and exact checkpoint ACK unchanged.",
+  "experiments": [
+    {
+      "name": "baseline-16",
+      "comparison": "baseline",
+      "piece_kib": 16,
+      "pairs": 6,
+      "warmup_pairs": 1,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 168
+    },
+    {
+      "name": "timing-16",
+      "comparison": "timing",
+      "piece_kib": 16,
+      "pairs": 4,
+      "warmup_pairs": 1,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 20
+    },
+    {
+      "name": "baseline-256",
+      "comparison": "baseline",
+      "piece_kib": 256,
+      "pairs": 12,
+      "warmup_pairs": 1,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 312
+    },
+    {
+      "name": "timing-256",
+      "comparison": "timing",
+      "piece_kib": 256,
+      "pairs": 4,
+      "warmup_pairs": 1,
+      "conditions": [
+        "complete",
+        "corrupt"
+      ],
+      "kinds": [
+        "hybrid"
+      ],
+      "layouts": [
+        "multi"
+      ],
+      "mib": 64,
+      "runs": 20
+    },
+    {
+      "name": "smoke-2048",
+      "comparison": "timing",
+      "piece_kib": 2048,
+      "pairs": 1,
+      "warmup_pairs": 0,
+      "conditions": [
+        "complete",
+        "corrupt",
+        "missing"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 8,
+      "runs": 36
+    },
+    {
+      "name": "smoke-4096",
+      "comparison": "timing",
+      "piece_kib": 4096,
+      "pairs": 1,
+      "warmup_pairs": 0,
+      "conditions": [
+        "complete",
+        "corrupt",
+        "missing"
+      ],
+      "kinds": [
+        "v1",
+        "hybrid",
+        "v2"
+      ],
+      "layouts": [
+        "single",
+        "multi"
+      ],
+      "mib": 8,
+      "runs": 36
+    }
+  ],
+  "fixed_order": [
+    "smoke-2048",
+    "smoke-4096",
+    "baseline-16",
+    "baseline-256",
+    "timing-16",
+    "timing-256"
+  ],
+  "runs": 592,
+  "acceptance": {
+    "correctness": "All raw stages and independent content/state verification pass. schema4 read-mode/count/conservation checks, old schema1/2/3 compatibility, default off no added clocks, real missing/short/multi/padding tests, all existing safety tests, six real Stop/SIGTERM probes pass.",
+    "primary_16": "Every baseline case paired median elapsed or CPU improves at least 10 percent; neither metric regresses more than 5 percent in any case.",
+    "guard_256": "Every baseline case paired median elapsed and CPU ratios <=1.05.",
+    "failure_policy": "Preserve all samples and failures. No replacement reruns, selection or gate movement. If a gate fails, report candidate as failing and investigate; code changes require a new explicit experiment binding, not replacement of prior evidence.",
+    "slow_label": "Each timing experiment/case on sample >=1.5*formal on median and >=median+10ms; report all labels and slowest three regardless. Preserve worst paired ratios for all groups.",
+    "interpretation": "Read worker phase semantics changed; do not directly compare old async phase durations to new worker-only phases. Read and hash overlap; do not sum as wall time. Local warm-after-prepare only; no public network, cold-disk or remote deployment claims."
+  },
+  "execution": "Root alone runs release samples, no concurrent builds/tests/audits. Fresh prepare/run/independent verify each sample. AB/BA balanced formal pairs and rotating cases. Discard own payload only after successfully verified pair. Capture wall/monotonic and sleep/wake, keep owned idle-sleep assertion; reject environment if sleep/wake or absolute delta >=1 second. New candidate is a separate complete experiment; larger balanced guard pair count is fixed before its measurements. Do not pool first wide candidate.",
+  "schema4": {
+    "read_mode": [
+      "blocking_piece",
+      "async_piece",
+      "serial"
+    ],
+    "fields": [
+      "read_jobs",
+      "read_prepare_ns",
+      "read_queue_ns",
+      "read_run_ns",
+      "read_observe_ns",
+      "read_lifecycle_ns"
+    ],
+    "invariants": "blocking_piece: original read lifecycle/count conservation; async_piece: new read fields all zero and worker phases retain async await scope; serial: pipeline work and new read fields zero. Select by declared torrent piece length, not actual short-tail bytes. No mixed read modes in aggregation."
+  },
+  "cancellation": {
+    "runs": 6,
+    "cases": "v1/hybrid/v2 x Stop/SIGTERM",
+    "mib": 256,
+    "piece_kib": 16,
+    "delay_ms": 50,
+    "acceptance": "active partial scan, issued read/hash drain, zero checkpoint attempts and identical before/after checkpoint SHA, persisted paused reason, independent entire payload verification"
+  },
+  "validation": "Targeted storage, full Rust, recovery example, strict Clippy default+checkpoint-blocking-diagnostics, Python tools, touched rustfmt; preserve two pre-existing store.rs diffs.",
+  "prior_candidate": {
+    "plan_sha256": "dd4a61a0f8cebd57a52db23fb8446fefcd3ce398d6ac311fda08ce3ecbf781a7",
+    "candidate_binary": "7f9c822aaaa032200d51ed063852411e8be51bef50d268d8bcf1a9fafa803fec",
+    "accepted": false,
+    "reason": "256KiB v1 single corrupt elapsed paired median +5.514968 exceeds predeclared 5 percent",
+    "evidence": "docs/validation/recovery-read-wide-2026-10-03"
+  },
+  "blocking_read_max_kib": 16
+}

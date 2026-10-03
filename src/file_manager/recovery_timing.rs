@@ -1,5 +1,6 @@
-//! Aggregate recovery diagnostics. Await phases include runtime scheduling and
-//! blocking-pool delay; these are not syscall/CPU-only timings. Checkpoints count
+//! Aggregate recovery diagnostics. Serial/async-piece awaits include runtime scheduling;
+//! blocking-piece work phases run inside one worker. Read preparation and the
+//! submit/worker/observe intervals are separate, not syscall/CPU-only timings. Checkpoints count
 //! logical exact-save acknowledgements. bytes_read counts successful read_exact
 //! buffers only (partial bytes on failed reads are unknown).
 use std::time::Instant;
@@ -29,6 +30,15 @@ struct HashDiagnostics {
     run_max_ns: u64,
     lifecycle_ns: u64,
 }
+#[derive(Default)]
+struct ReadDiagnostics {
+    jobs: u64,
+    prepare_ns: u64,
+    queue_ns: u64,
+    run_ns: u64,
+    observe_ns: u64,
+    lifecycle_ns: u64,
+}
 struct Active {
     start: Instant,
     last: Instant,
@@ -41,11 +51,13 @@ struct Active {
     emit: bool,
     sealed: bool,
     hash: HashDiagnostics,
+    read: ReadDiagnostics,
 }
 #[derive(Default)]
 pub(super) struct RecoveryTiming {
     active: Option<Box<Active>>,
     pub pipeline: bool,
+    pub blocking_read: bool,
     work: [u64; 11],
     pub work_hash_ns: u64,
     pub pieces_considered: u64,
@@ -79,6 +91,7 @@ impl RecoveryTiming {
                 emit: true,
                 sealed: false,
                 hash: HashDiagnostics::default(),
+                read: ReadDiagnostics::default(),
             })),
             ..Self::default()
         }
@@ -104,6 +117,7 @@ impl RecoveryTiming {
                 emit: false,
                 sealed: false,
                 hash: HashDiagnostics::default(),
+                read: ReadDiagnostics::default(),
             })),
             ..Self::default()
         }
@@ -137,12 +151,42 @@ impl RecoveryTiming {
         self.work_hash_ns += run;
     }
 
+    /// A completed read join, including missing/short/error results. Preparation
+    /// precedes submission; work phases are sealed inside the worker. JoinError
+    /// has no complete worker clock and contributes no fabricated read job.
+    pub fn record_read(
+        &mut self,
+        prepare_started: Instant,
+        submitted: Instant,
+        started: Instant,
+        finished: Instant,
+        observed: Instant,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.read.jobs += 1;
+        active.read.prepare_ns += nanos(submitted.duration_since(prepare_started));
+        active.read.queue_ns += nanos(started.duration_since(submitted));
+        active.read.run_ns += nanos(finished.duration_since(started));
+        active.read.observe_ns += nanos(observed.duration_since(finished));
+        active.read.lifecycle_ns += nanos(observed.duration_since(submitted));
+    }
+
     pub fn merge_read_work(&mut self, work: &mut Self) {
         // Taking/resetting prevents a prefetched result being counted twice when
         // it becomes the current piece in the next iteration.
         if let Some(active) = work.active.take() {
             for (total, ns) in self.work.iter_mut().zip(active.ns) {
                 *total += ns;
+            }
+            if let Some(parent) = &mut self.active {
+                parent.read.jobs += active.read.jobs;
+                parent.read.prepare_ns += active.read.prepare_ns;
+                parent.read.queue_ns += active.read.queue_ns;
+                parent.read.run_ns += active.read.run_ns;
+                parent.read.observe_ns += active.read.observe_ns;
+                parent.read.lifecycle_ns += active.read.lifecycle_ns;
             }
         }
         self.pieces_considered += std::mem::take(&mut work.pieces_considered);
@@ -201,7 +245,15 @@ impl Drop for RecoveryTiming {
         // Use the same final timestamp as the phase accumulator: exact conservation.
         let elapsed_ns = nanos(active.last.duration_since(active.start));
         tracing::debug!(target: "rbittorrent::recovery_timing",
-            schema = 3, pipeline = u64::from(self.pipeline), backend = active.backend, task_id = active.task_id,
+            schema = 4, pipeline = u64::from(self.pipeline),
+            read_mode = if !self.pipeline {
+                "serial"
+            } else if self.blocking_read {
+                "blocking_piece"
+            } else {
+                "async_piece"
+            },
+            backend = active.backend, task_id = active.task_id,
             operation = active.operation, outcome = active.outcome, elapsed_ns,
             path_ns = active.ns[0], open_ns = active.ns[1], seek_ns = active.ns[2],
             allocate_ns = active.ns[3], read_ns = active.ns[4], hash_ns = active.ns[5],
@@ -214,6 +266,9 @@ impl Drop for RecoveryTiming {
             hash_queue_ns = active.hash.queue_ns, hash_queue_max_ns = active.hash.queue_max_ns,
             hash_observe_ns = active.hash.observe_ns, hash_observe_max_ns = active.hash.observe_max_ns,
             hash_run_max_ns = active.hash.run_max_ns, hash_lifecycle_ns = active.hash.lifecycle_ns,
+            read_jobs = active.read.jobs, read_prepare_ns = active.read.prepare_ns,
+            read_queue_ns = active.read.queue_ns, read_run_ns = active.read.run_ns,
+            read_observe_ns = active.read.observe_ns, read_lifecycle_ns = active.read.lifecycle_ns,
             pieces_considered = self.pieces_considered, pieces_read = self.pieces_read,
             pieces_verified = self.pieces_verified, pieces_invalid = self.pieces_invalid,
             bytes_read = self.bytes_read, open_attempts = self.open_attempts, opens = self.opens,
@@ -267,13 +322,17 @@ mod tests {
     fn capture(enabled: bool) -> (tracing::Dispatch, Rows) {
         LazyLock::force(&SILENT);
         let rows = Rows::default();
-        let layer = Collector(rows.clone()).with_filter(if enabled {
+        let level = if enabled {
             tracing_subscriber::filter::LevelFilter::DEBUG
         } else {
             tracing_subscriber::filter::LevelFilter::INFO
-        });
+        };
         (
-            tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+            tracing::Dispatch::new(
+                tracing_subscriber::registry()
+                    .with(level)
+                    .with(Collector(rows.clone())),
+            ),
             rows,
         )
     }
@@ -298,7 +357,7 @@ mod tests {
         .map(|key| number(row, key))
         .sum();
         assert_eq!(sum, number(row, "elapsed_ns"));
-        assert_eq!(row["schema"], "3");
+        assert_eq!(row["schema"], "4");
         assert_eq!(
             number(row, "hash_queue_ns")
                 + number(row, "work_hash_ns")
@@ -312,6 +371,52 @@ mod tests {
             ("hash_observe_max_ns", "hash_observe_ns"),
         ] {
             assert!(number(row, maximum) <= number(row, total));
+        }
+        assert_eq!(
+            number(row, "read_queue_ns")
+                + number(row, "read_run_ns")
+                + number(row, "read_observe_ns"),
+            number(row, "read_lifecycle_ns"),
+        );
+        assert!(
+            number(row, "read_prepare_ns") + number(row, "read_lifecycle_ns")
+                <= number(row, "pipeline_ns")
+        );
+        let read_work: u64 = [
+            "work_path_ns",
+            "work_open_ns",
+            "work_seek_ns",
+            "work_allocate_ns",
+            "work_read_ns",
+            "work_state_ns",
+            "work_other_ns",
+        ]
+        .into_iter()
+        .map(|key| number(row, key))
+        .sum();
+        if row["read_mode"] == "blocking_piece" {
+            assert!(read_work <= number(row, "read_run_ns"));
+            assert_eq!(number(row, "read_jobs"), number(row, "pieces_considered"));
+        } else {
+            for field in [
+                "read_jobs",
+                "read_prepare_ns",
+                "read_queue_ns",
+                "read_run_ns",
+                "read_observe_ns",
+                "read_lifecycle_ns",
+            ] {
+                assert_eq!(number(row, field), 0);
+            }
+            assert!(read_work <= number(row, "pipeline_ns"));
+            assert_eq!(
+                row["read_mode"],
+                if number(row, "pipeline") == 1 {
+                    "async_piece"
+                } else {
+                    "serial"
+                },
+            );
         }
         assert!(number(row, "opens") <= number(row, "open_attempts"));
         assert!(number(row, "read_errors") <= number(row, "read_attempts"));

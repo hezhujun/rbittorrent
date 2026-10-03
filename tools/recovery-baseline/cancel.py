@@ -31,6 +31,33 @@ HASH_FIELDS = ('hash_jobs', 'hash_queue_ns', 'hash_queue_max_ns',
                'hash_observe_ns', 'hash_observe_max_ns', 'hash_run_max_ns', 'hash_lifecycle_ns')
 
 
+READ_FIELDS = ('read_jobs', 'read_prepare_ns', 'read_queue_ns', 'read_run_ns',
+               'read_observe_ns', 'read_lifecycle_ns')
+
+
+def validate_read_lifecycle(event, piece_kib, blocking_read_max_kib=16):
+    if type(blocking_read_max_kib) is not int or not 1 <= blocking_read_max_kib <= 2048 or blocking_read_max_kib & (blocking_read_max_kib - 1):
+        raise ValueError('blocking read bound must be a power of two in 1..2048')
+    expected_mode = ('blocking_piece' if piece_kib <= blocking_read_max_kib else 'async_piece') if event['pipeline'] else 'serial'
+    if event.get('read_mode') != expected_mode:
+        raise ValueError('read mode differs from pipeline algorithm')
+    if expected_mode != 'blocking_piece':
+        if any(event[key] for key in READ_FIELDS):
+            raise ValueError('async/serial read mode must report zero blocking read jobs and durations')
+        return
+    jobs = event['read_jobs']
+    if jobs != event['pieces_considered'] or event['pieces_read'] > jobs:
+        raise ValueError('read jobs do not conserve considered pieces')
+    if not jobs and any(event[key] for key in READ_FIELDS[1:]):
+        raise ValueError('zero read jobs cannot contain read durations')
+    if event['read_lifecycle_ns'] != event['read_queue_ns'] + event['read_run_ns'] + event['read_observe_ns']:
+        raise ValueError('read lifecycle does not conserve queue/run/observe intervals')
+    if event['read_prepare_ns'] + event['read_lifecycle_ns'] > event['pipeline_ns']:
+        raise ValueError('read preparation and lifecycle exceed containing pipeline interval')
+    if sum(event[key] for key in WORK_PHASES if key != 'work_hash_ns') > event['read_run_ns']:
+        raise ValueError('read work exceeds containing worker run interval')
+
+
 def validate_hash_lifecycle(event, cancelled=False):
     if not event['pipeline']:
         if any(event[key] for key in HASH_FIELDS):
@@ -55,7 +82,7 @@ def validate_hash_lifecycle(event, cancelled=False):
         raise ValueError('read work exceeds containing pipeline interval')
 
 
-def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16, pipeline_min_kib=1):
+def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16, pipeline_min_kib=1, blocking_read_max_kib=16):
     lines = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in log.splitlines()
              if 'rbittorrent::recovery_timing:' in line]
     if len(lines) != 1 or 'recovery timing' not in lines[0]:
@@ -79,7 +106,7 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16,
         fields[name] = int(fields[name])
         if fields[name] > 2**64 - 1:
             raise ValueError('numeric field exceeds u64: ' + name)
-    if fields['schema'] not in (1, 2, 3) or fields['elapsed_ns'] <= 0:
+    if fields['schema'] not in (1, 2, 3, 4) or fields['elapsed_ns'] <= 0:
         raise ValueError('unsupported schema or empty duration')
     exclusive = PHASES
     pipeline = False
@@ -101,7 +128,7 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16,
         exclusive = (*PHASES, 'pipeline_ns')
     elif any(name in fields for name in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
         raise ValueError('schema 1 cannot contain pipeline timing')
-    if fields['schema'] == 3:
+    if fields['schema'] >= 3:
         for name in HASH_FIELDS:
             if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
                 raise ValueError('missing or invalid hash lifecycle field: ' + name)
@@ -111,6 +138,18 @@ def cancellation_event(log, identity, kind, pieces, payload_bytes, piece_kib=16,
         validate_hash_lifecycle(fields, cancelled=True)
     elif any(name in fields for name in HASH_FIELDS):
         raise ValueError('historical schema cannot contain hash lifecycle fields')
+    if fields['schema'] == 4:
+        if 'read_mode' in fields and fields['read_mode'].startswith('"'):
+            fields['read_mode'] = json.loads(fields['read_mode'])
+        for name in READ_FIELDS:
+            if not re.fullmatch(r'[0-9]+', fields.get(name, '')):
+                raise ValueError('missing or invalid read lifecycle field: ' + name)
+            fields[name] = int(fields[name])
+            if fields[name] > 2**64 - 1:
+                raise ValueError('read lifecycle field exceeds u64: ' + name)
+        validate_read_lifecycle(fields, piece_kib, blocking_read_max_kib)
+    elif any(name in fields for name in ('read_mode', *READ_FIELDS)):
+        raise ValueError('historical schema cannot contain blocking read lifecycle fields')
     if sum(fields[name] for name in exclusive) != fields['elapsed_ns']:
         raise ValueError('exclusive phase durations do not conserve elapsed time')
     if not 0 < fields['pieces_read'] < pieces:
@@ -199,7 +238,7 @@ def record_checkpoint_evidence(directory, before, after=None):
     (directory / 'checkpoint-sha256.json').write_text(json.dumps(evidence, indent=2) + '\n')
 
 
-def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_kib=16, pipeline_min_kib=1):
+def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_kib=16, pipeline_min_kib=1, blocking_read_max_kib=16):
     directory.mkdir()
     fixture_root = directory / 'fixture'
     fixture = fixture_command(fixture_binary, ['prepare', '--root', str(fixture_root),
@@ -267,7 +306,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'], piece_kib, pipeline_min_kib)
+    event = cancellation_event(log_path.read_text(), identity, kind, fixture['pieces'], fixture['payload_bytes'], piece_kib, pipeline_min_kib, blocking_read_max_kib)
     after = {path: sha(download / path) for path in before}
     record_checkpoint_evidence(directory, before, after)
     if before != after:
@@ -278,7 +317,7 @@ def sample(binary, fixture_binary, directory, kind, mode, mib, delay_ms, piece_k
     verification = fixture_command(fixture_binary, ['verify', '--root', str(fixture_root)], directory / 'verify')
     if verification['verification_passed'] is not True:
         raise ValueError('independent verification failed')
-    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, piece_kib=piece_kib, pipeline_min_kib=pipeline_min_kib, delay_ms=delay_ms,
+    result = dict(schema_version=1, kind=kind, mode=mode, mib=mib, piece_kib=piece_kib, pipeline_min_kib=pipeline_min_kib, blocking_read_max_kib=blocking_read_max_kib, delay_ms=delay_ms,
                   stop_ack_ns=ack_ns, cancellation_to_terminal_ns=terminal_ns, event=event,
                   checkpoint_unchanged=True, independent_verification=True,
                   stop_poll_interval_ms=5 if mode == 'stop' else None,
@@ -299,6 +338,7 @@ def parse_args(argv=None):
     parser.add_argument('--mib', type=int, default=256)
     parser.add_argument('--piece-kib', type=int, default=16)
     parser.add_argument('--pipeline-min-kib', type=int, default=1, help='expected application pipeline lower bound, not an application setting; power of two in 1..2048')
+    parser.add_argument('--blocking-read-max-kib', type=int, default=16, help='expected blocking piece read upper bound, not an application setting; power of two in 1..2048')
     parser.add_argument('--delay-ms', type=int, default=50)
     parser.add_argument('--samples', type=int, default=1)
     args = parser.parse_args(argv)
@@ -308,6 +348,8 @@ def parse_args(argv=None):
         parser.error('piece-kib must be a power of two in 16..16384')
     if not 1 <= args.pipeline_min_kib <= 2048 or args.pipeline_min_kib & (args.pipeline_min_kib - 1):
         parser.error('pipeline-min-kib must be a power of two in 1..2048')
+    if not 1 <= args.blocking_read_max_kib <= 2048 or args.blocking_read_max_kib & (args.blocking_read_max_kib - 1):
+        parser.error('blocking-read-max-kib must be a power of two in 1..2048')
     return args
 
 
@@ -318,13 +360,13 @@ def main(argv=None):
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     results = []
-    metadata = dict(pipeline_min_kib=args.pipeline_min_kib, service_sha256=sha(args.binary), fixture_binary_sha256=sha(args.fixture_binary), results=results)
+    metadata = dict(pipeline_min_kib=args.pipeline_min_kib, blocking_read_max_kib=args.blocking_read_max_kib, service_sha256=sha(args.binary), fixture_binary_sha256=sha(args.fixture_binary), results=results)
     try:
         for kind in args.kinds:
             for mode in args.modes:
                 for number in range(args.samples):
                     results.append(sample(args.binary, args.fixture_binary, args.output / f'{kind}-{mode}-{number}',
-                                          kind, mode, args.mib, args.delay_ms, args.piece_kib, args.pipeline_min_kib))
+                                          kind, mode, args.mib, args.delay_ms, args.piece_kib, args.pipeline_min_kib, args.blocking_read_max_kib))
                     (args.output / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
     except Exception as error:
         metadata['failure'] = str(error)

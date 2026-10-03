@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "/opt/homebrew/opt/python@3.14/bin/python3.14",
+    "/tmp/rb-recovery-read-small-20261003/matrix.py"
+  ],
+  "started_unix": 1791006812.26219,
+  "started_utc": "2026-10-03T05:53:32.262190+00:00",
+  "returncode": 0,
+  "ended_unix": 1791007196.6146162,
+  "wall_seconds": 384.3524260520935,
+  "monotonic_seconds": 384.3576900420012,
+  "wall_minus_monotonic_seconds": -0.005263989907689393,
+  "sleep_wake_events": 0,
+  "environment_accepted": true
+}

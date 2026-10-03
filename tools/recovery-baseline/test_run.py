@@ -272,7 +272,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
                 return {'elapsed_ns': 1000, 'process_seconds': .001, 'cpu_seconds': .001,
                         'peak_rss_bytes': 1024, 'fixture': fixture(root=path / 'fixture'), 'recovery_event': None}
             with patch.object(runner, 'source_fingerprint', return_value=(proof, b'')), patch.object(runner, 'measure', side_effect=measure), \
@@ -295,7 +295,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             root = Path(temporary); binary = root / 'binary'; binary.write_bytes(b'fixture')
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
                 self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 2:
@@ -317,7 +317,7 @@ class ProvenanceAndOrchestrationTests(unittest.TestCase):
             output = root / 'results'
             proof = {'source_files': {'examples/recovery_baseline.rs': 'a' * 64}}
             calls = []
-            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1):
+            def measure(binary, path, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
                 self.assertEqual(pipeline_min_kib, 512)
                 calls.append(path)
                 if len(calls) == 1:
@@ -538,6 +538,142 @@ class SchemaThreeTests(unittest.TestCase):
                        dict(hash_jobs=0)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.parse(self.fields(**change))
+
+
+
+
+class SchemaFourTests(unittest.TestCase):
+    def parse(self, fields, proof=None):
+        return runner.recovery_event(json.dumps({'target': runner.TARGET, 'level': 'DEBUG', 'fields': fields}),
+                                     proof or fixture(), True, blocking_read_max_kib=2048)
+
+    def fields(self, **changes):
+        value = SchemaThreeTests().fields(schema=4, read_mode='blocking_piece',
+                    read_jobs=4, read_prepare_ns=4, read_queue_ns=5,
+                    read_run_ns=72, read_observe_ns=3, read_lifecycle_ns=80)
+        value.update(changes)
+        return value
+
+    def test_blocking_piece_read_lifecycle_and_overlapping_hash(self):
+        value = self.parse(self.fields())
+        self.assertEqual(value['read_jobs'], value['pieces_considered'])
+        self.assertEqual(value['read_lifecycle_ns'], value['read_queue_ns'] + value['read_run_ns'] + value['read_observe_ns'])
+        self.assertGreater(value['read_lifecycle_ns'] + value['hash_lifecycle_ns'], value['pipeline_ns'])
+        self.assertLess(value['work_read_ns'], value['read_run_ns'])
+
+    def test_missing_read_is_still_a_job_and_serial_is_zero(self):
+        missing = {**fixture(), 'condition': 'missing', 'expected_valid': [False] * 4}
+        value = self.fields(pieces_read=0, pieces_verified=0, pieces_invalid=4, bytes_read=0,
+                           work_hash_ns=0, **dict.fromkeys(runner.HASH_FIELDS, 0))
+        self.assertEqual(self.parse(value, missing)['read_jobs'], 4)
+        serial = self.fields(pipeline=0, pipeline_ns=0, elapsed_ns=500, read_mode='serial',
+                            **dict.fromkeys(runner.WORK_PHASES, 0), **dict.fromkeys(runner.HASH_FIELDS, 0),
+                            **dict.fromkeys(runner.READ_FIELDS, 0))
+        self.parse(serial, {**fixture(), 'piece_kib': 4096})
+        for change in ({'read_jobs': 1}, {'read_prepare_ns': 1}, {'read_mode': 'blocking_piece'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse({**serial, **change}, {**fixture(), 'piece_kib': 4096})
+
+    def test_read_fields_are_required_u64_and_consistent(self):
+        for key in runner.READ_FIELDS:
+            value=self.fields();del value[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):self.parse(value)
+            for bad in (None, True, -1, 2**64, 1.5, '5'):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    self.parse(self.fields(**{key:bad}))
+        for change in ({'read_mode': None}, {'read_mode': 'async'}, {'read_mode': 'serial'},
+                       {'read_mode': True}, {'read_jobs': 3}, {'read_jobs': 5},
+                       {'read_lifecycle_ns': 81}, {'read_prepare_ns': 21},
+                       {'read_run_ns': 69, 'read_lifecycle_ns': 77}, {'read_jobs': 0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse(self.fields(**change))
+        value=self.fields();del value['read_mode']
+        with self.assertRaises(ValueError):self.parse(value)
+
+    def test_historical_schemas_reject_all_new_read_fields(self):
+        for schema in (1,2,3):
+            value=event()['fields'] if schema==1 else SchemaThreeTests().fields(schema=schema)
+            if schema==2:
+                for name in runner.HASH_FIELDS:del value[name]
+            self.parse(value)
+            for name in ('read_mode', *runner.READ_FIELDS):
+                with self.subTest(schema=schema,field=name), self.assertRaises(ValueError):
+                    self.parse({**value,name:'blocking_piece' if name=='read_mode' else 0})
+
+    def test_summary_mode_null_history_and_mixed_mode_rejection(self):
+        plan=dict(case=CASE,iteration=0,warmup=False,order=['before','after'])
+        before=dict(plan,variant='before',status='success',directory='a',elapsed_ns=1000,
+                    process_seconds=.1,cpu_seconds=.01,peak_rss_bytes=100,recovery_event=None)
+        after=dict(before,variant='after',directory='b',recovery_event=self.fields())
+        pair=runner.pair_results(plan,[before,after])
+        result=runner.summarize([before,after],[pair],2)
+        self.assertIsNone(result['groups'][0]['variants']['before']['recovery_event'])
+        diagnostic=result['groups'][0]['variants']['after']['recovery_event']
+        self.assertEqual(diagnostic['read_mode'],'blocking_piece')
+        self.assertEqual(diagnostic['read_jobs']['median'],4)
+        historic=dict(after,recovery_event=SchemaThreeTests().fields())
+        old=runner.summarize([before,historic],[pair],2)['groups'][0]['variants']['after']['recovery_event']
+        self.assertIsNone(old['read_mode']);self.assertIsNone(old['read_jobs'])
+        for event in (self.fields(read_mode='serial'),SchemaThreeTests().fields()):
+            with self.assertRaises(ValueError):
+                runner.summarize([before,after,dict(after,recovery_event=event)],[pair],3)
+
+
+
+
+class NarrowBlockingReadTests(unittest.TestCase):
+    def parse(self, fields, piece_kib, maximum=16, minimum=1):
+        return runner.recovery_event(json.dumps({'target':runner.TARGET,'level':'DEBUG','fields':fields}),
+                    {**fixture(),'piece_kib':piece_kib},True,minimum,maximum)
+
+    def test_three_modes_follow_declared_piece_geometry(self):
+        blocking=SchemaFourTests().fields()
+        async_read={**blocking,'read_mode':'async_piece',**dict.fromkeys(runner.READ_FIELDS,0)}
+        self.assertEqual(self.parse(blocking,16)['read_mode'],'blocking_piece')
+        for size in (32,256,2048):
+            self.assertEqual(self.parse(async_read,size)['read_mode'],'async_piece')
+            with self.assertRaises(ValueError):self.parse(blocking,size)
+        with self.assertRaises(ValueError):self.parse(async_read,16)
+        serial={**blocking,'read_mode':'serial','pipeline':0,'pipeline_ns':0,'elapsed_ns':500,
+                **dict.fromkeys(runner.READ_FIELDS,0),**dict.fromkeys(runner.HASH_FIELDS,0),**dict.fromkeys(runner.WORK_PHASES,0)}
+        self.assertEqual(self.parse(serial,4096)['read_mode'],'serial')
+        self.assertEqual(self.parse(serial,16,minimum=512)['read_mode'],'serial')
+        # Historical broad schema 4 requires its explicitly declared upper bound.
+        self.assertEqual(self.parse(blocking,256,maximum=2048)['read_mode'],'blocking_piece')
+        with self.assertRaises(ValueError):self.parse(async_read,256,maximum=2048)
+
+    def test_async_requires_zero_read_fields_but_keeps_await_work_and_hash(self):
+        value={**SchemaFourTests().fields(),'read_mode':'async_piece',**dict.fromkeys(runner.READ_FIELDS,0)}
+        event=self.parse(value,256)
+        self.assertEqual(event['work_read_ns'],70)
+        self.assertEqual(event['hash_jobs'],4)
+        for field in runner.READ_FIELDS:
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                self.parse({**value,field:1},256)
+
+    def test_blocking_bound_cli_declaration_defaults_and_invalid_values(self):
+        base=['--binary','/tmp/bin','--source-root','/tmp/src','--output','/tmp/out']
+        self.assertEqual(runner.parse_args(base).blocking_read_max_kib,16)
+        for value in (1,16,32,2048):
+            self.assertEqual(runner.parse_args(base+['--blocking-read-max-kib',str(value)]).blocking_read_max_kib,value)
+        for value in ('0','-1','3','4096','1.5'):
+            with self.subTest(value=value),self.assertRaises(SystemExit):
+                runner.parse_args(base+['--blocking-read-max-kib',value])
+
+    def test_main_records_and_passes_declared_blocking_bound(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);binary=root/'bin';binary.write_bytes(b'fixture')
+            proof={'source_files':{'examples/recovery_baseline.rs':'a'*64}}
+            def measure(binary,path,case,timing,timeout,pipeline_min_kib=1,blocking_read_max_kib=16):
+                self.assertEqual(blocking_read_max_kib,32)
+                return dict(elapsed_ns=1000,process_seconds=.001,cpu_seconds=.001,peak_rss_bytes=1024,
+                            fixture=fixture(root=path/'fixture'),recovery_event=None)
+            with patch.object(runner,'source_fingerprint',return_value=(proof,b'')),patch.object(runner,'measure',side_effect=measure):
+                code=runner.main(['--binary',str(binary),'--source-root',str(root),'--output',str(root/'out'),
+                    '--kinds','v1','--layouts','single','--conditions','complete','--mib','1','--warmup-pairs','0','--pairs','1',
+                    '--blocking-read-max-kib','32'])
+            self.assertEqual(code,0)
+            self.assertEqual(json.loads((root/'out/metadata.json').read_text())['blocking_read_max_kib'],32)
 
 
 if __name__ == '__main__':

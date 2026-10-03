@@ -278,14 +278,16 @@ def summarize(rows, pairs, planned_count):
                 raise ValueError('cannot aggregate mixed measured and unmeasured recovery phases')
             if observed and all(value is not None for value in observed):
                 schemas = {value['schema'] for value in observed}
+                read_modes = {value.get('read_mode') for value in observed}
                 pipelines = {value.get('pipeline') for value in observed}
-                if len(schemas) != 1 or len(pipelines) != 1:
+                if len(schemas) != 1 or len(pipelines) != 1 or len(read_modes) != 1:
                     raise ValueError('cannot aggregate mixed recovery schemas or algorithms')
                 item['variants'][variant]['recovery_event'] = {
                     'schema': observed[0]['schema'], 'pipeline': observed[0].get('pipeline'),
+                    'read_mode': observed[0].get('read_mode'),
                     **{field: distribution([value[field] for value in observed])
                        if all(field in value for value in observed) else None
-                       for field in ('elapsed_ns', *PHASES, 'pipeline_ns', *WORK_PHASES, *HASH_FIELDS, *COUNTS)},
+                       for field in ('elapsed_ns', *PHASES, 'pipeline_ns', *WORK_PHASES, *HASH_FIELDS, *READ_FIELDS, *COUNTS)},
                 }
             else:
                 item['variants'][variant]['recovery_event'] = None
@@ -308,6 +310,33 @@ COUNTS = ('pieces_considered', 'pieces_read', 'pieces_verified', 'pieces_invalid
 WORK_PHASES = tuple('work_' + name for name in ('path_ns', 'open_ns', 'seek_ns', 'allocate_ns', 'read_ns', 'state_ns', 'other_ns', 'hash_ns'))
 HASH_FIELDS = ('hash_jobs', 'hash_queue_ns', 'hash_queue_max_ns',
                'hash_observe_ns', 'hash_observe_max_ns', 'hash_run_max_ns', 'hash_lifecycle_ns')
+
+
+READ_FIELDS = ('read_jobs', 'read_prepare_ns', 'read_queue_ns', 'read_run_ns',
+               'read_observe_ns', 'read_lifecycle_ns')
+
+
+def validate_read_lifecycle(event, piece_kib, blocking_read_max_kib=16):
+    if type(blocking_read_max_kib) is not int or not 1 <= blocking_read_max_kib <= 2048 or blocking_read_max_kib & (blocking_read_max_kib - 1):
+        raise ValueError('blocking read bound must be a power of two in 1..2048')
+    expected_mode = ('blocking_piece' if piece_kib <= blocking_read_max_kib else 'async_piece') if event['pipeline'] else 'serial'
+    if event.get('read_mode') != expected_mode:
+        raise ValueError('read mode differs from pipeline algorithm')
+    if expected_mode != 'blocking_piece':
+        if any(event[key] for key in READ_FIELDS):
+            raise ValueError('async/serial read mode must report zero blocking read jobs and durations')
+        return
+    jobs = event['read_jobs']
+    if jobs != event['pieces_considered'] or event['pieces_read'] > jobs:
+        raise ValueError('read jobs do not conserve considered pieces')
+    if not jobs and any(event[key] for key in READ_FIELDS[1:]):
+        raise ValueError('zero read jobs cannot contain read durations')
+    if event['read_lifecycle_ns'] != event['read_queue_ns'] + event['read_run_ns'] + event['read_observe_ns']:
+        raise ValueError('read lifecycle does not conserve queue/run/observe intervals')
+    if event['read_prepare_ns'] + event['read_lifecycle_ns'] > event['pipeline_ns']:
+        raise ValueError('read preparation and lifecycle exceed containing pipeline interval')
+    if sum(event[key] for key in WORK_PHASES if key != 'work_hash_ns') > event['read_run_ns']:
+        raise ValueError('read work exceeds containing worker run interval')
 
 
 def validate_hash_lifecycle(event, cancelled=False):
@@ -338,7 +367,7 @@ PIPELINE_PIECE_KIB_LIMIT = 2048
 TARGET = 'rbittorrent::recovery_timing'
 
 
-def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
+def recovery_event(log, fixture, enabled, pipeline_min_kib=1, blocking_read_max_kib=16):
     import re
     events = []
     for raw in log.splitlines():
@@ -360,7 +389,7 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
         raise ValueError('timing on requires exactly one recovery event')
     event = events[0]
     schema = integer(event.get('schema'), 'schema', 1)
-    if schema not in (1, 2, 3):
+    if schema not in (1, 2, 3, 4):
         raise ValueError('unsupported recovery event schema')
     expected = {'backend': 'v2' if fixture['kind'] == 'v2' else 'v1',
                 'task_id': fixture['identity'], 'operation': 'resume_v2' if fixture['kind'] == 'v2' else 'add_file',
@@ -381,12 +410,18 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
         exclusive = (*PHASES, 'pipeline_ns')
     elif any(key in event for key in ('pipeline', 'pipeline_ns', *WORK_PHASES)):
         raise ValueError('schema 1 must not silently carry pipeline timing fields')
-    if schema == 3:
+    if schema >= 3:
         for key in HASH_FIELDS:
             integer(event.get(key), key)
         validate_hash_lifecycle(event)
     elif any(key in event for key in HASH_FIELDS):
         raise ValueError('historical schema cannot contain hash lifecycle fields')
+    if schema == 4:
+        for key in READ_FIELDS:
+            integer(event.get(key), key)
+        validate_read_lifecycle(event, fixture['piece_kib'], blocking_read_max_kib)
+    elif any(key in event for key in ('read_mode', *READ_FIELDS)):
+        raise ValueError('historical schema cannot contain blocking read lifecycle fields')
     if sum(event[key] for key in exclusive) != event['elapsed_ns']:
         raise ValueError('exclusive phase times do not sum to elapsed_ns')
     if event['elapsed_ns'] > fixture['elapsed_ns']:
@@ -408,7 +443,7 @@ def recovery_event(log, fixture, enabled, pipeline_min_kib=1):
     return event
 
 
-def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1):
+def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1, blocking_read_max_kib=16):
     root = directory / 'fixture'
     prepare = [str(binary), 'prepare', '--root', str(root)]
     for name in ('kind', 'layout', 'condition', 'mib', 'piece_kib'):
@@ -420,7 +455,7 @@ def measure(binary, directory, case, timing, timeout, pipeline_min_kib=1):
                           directory / 'run', timeout)
     successful(resources)
     result = load_result(directory / 'run/stdout.jsonl', 'run', case, root, fixture)
-    event = recovery_event((directory / 'run/stderr.log').read_text(), result, timing == 'on', pipeline_min_kib)
+    event = recovery_event((directory / 'run/stderr.log').read_text(), result, timing == 'on', pipeline_min_kib, blocking_read_max_kib)
     successful(run_child([str(binary), 'verify', '--root', str(root)], directory / 'verify', timeout))
     verified = load_result(directory / 'verify/stdout.jsonl', 'verify', case, root, fixture)
     recovery_event((directory / 'verify/stderr.log').read_text(), verified, False)
@@ -530,6 +565,7 @@ def parse_args(argv=None):
     parser.add_argument('--mib', type=int, default=64)
     parser.add_argument('--piece-kib', type=int, default=256)
     parser.add_argument('--pipeline-min-kib', type=int, default=1, help='expected application pipeline lower bound, not an application setting; power of two in 1..2048')
+    parser.add_argument('--blocking-read-max-kib', type=int, default=16, help='expected blocking piece read upper bound, not an application setting; power of two in 1..2048')
     parser.add_argument('--pairs', type=int, default=4)
     parser.add_argument('--warmup-pairs', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=120)
@@ -540,6 +576,8 @@ def parse_args(argv=None):
         parser.error('mib must be 1..4096; piece-kib a power of two in 16..16384')
     if not 1 <= args.pipeline_min_kib <= PIPELINE_PIECE_KIB_LIMIT or args.pipeline_min_kib & (args.pipeline_min_kib - 1):
         parser.error('pipeline-min-kib must be a power of two in 1..2048')
+    if not 1 <= args.blocking_read_max_kib <= 2048 or args.blocking_read_max_kib & (args.blocking_read_max_kib - 1):
+        parser.error('blocking-read-max-kib must be a power of two in 1..2048')
     if args.pairs < 1 or args.warmup_pairs < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('pairs/timeout must be positive; warmup-pairs nonnegative')
     if any(len(values) != len(set(values)) for values in (args.kinds, args.layouts, args.conditions)):
@@ -583,7 +621,7 @@ def main(argv=None):
                 'python': sys.version, 'runner_sha256': runner_hash, 'provenance': provenance,
                 'variants': {key: value['timing'] for key, value in variants.items()},
                 'formal_order_balanced_per_case': args.pairs % 2 == 0,
-                'timeout_seconds': args.timeout, 'pipeline_min_kib': args.pipeline_min_kib, 'discard_verified_payload': args.discard_verified_payload, 'schedule': plans}
+                'timeout_seconds': args.timeout, 'pipeline_min_kib': args.pipeline_min_kib, 'blocking_read_max_kib': args.blocking_read_max_kib, 'discard_verified_payload': args.discard_verified_payload, 'schedule': plans}
     write_json(output / 'metadata.json', metadata)
     rows = []; pairs = []
     completed = False
@@ -601,7 +639,7 @@ def main(argv=None):
                        'directory': str(directory), 'status': 'failed'}
                 try:
                     verify_fingerprint(variant)
-                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout, args.pipeline_min_kib))
+                    row.update(measure(variants[variant]['binary'], directory, plan['case'], variants[variant]['timing'], args.timeout, args.pipeline_min_kib, args.blocking_read_max_kib))
                     row['status'] = 'success'
                 except Exception as error:
                     row['error'] = str(error)
