@@ -258,6 +258,7 @@ mod discovery_policy;
 pub use discovery_policy::{DiscoveryPolicy, DiscoveryPolicySnapshot};
 
 mod control;
+mod lifecycle;
 mod metadata_workers;
 mod recovery;
 mod registry;
@@ -1698,18 +1699,8 @@ impl TorrentTaskManager {
             if cooperative_recovery {
                 let mut tasks =
                     Self::lock_after_pending_source_write(&cleanup_tasks, &cleanup_id).await;
-                if let Some(entry) = tasks.get_mut(&cleanup_id)
-                    && entry.shutdown.same_channel(&cleanup_shutdown)
-                    && entry.recovery.is_some()
-                {
-                    entry.recovery = None;
-                    if outcome.is_err() {
-                        entry.status = TorrentTaskStatus::Failed {
-                            error: "recovery metadata worker panicked".into(),
-                        };
-                    } else if *cleanup_shutdown.borrow() {
-                        entry.status = TorrentTaskStatus::Stopped;
-                    }
+                if let Some(entry) = tasks.get_mut(&cleanup_id) {
+                    entry.publish_metadata_recovery_completion(&cleanup_shutdown, outcome.is_err());
                 }
             }
             if let Err(panic) = outcome {
@@ -1977,15 +1968,7 @@ impl TorrentTaskManager {
             let Some(entry) = entries.get_mut(id) else {
                 return entries;
             };
-            if entry
-                .stop_checkpoint
-                .as_ref()
-                .is_some_and(|current| current.same_channel(&checkpoint))
-            {
-                if let Err(error) = result {
-                    entry.terminal_failure_after_shutdown = Some(error);
-                }
-                entry.stop_checkpoint = None;
+            if entry.finish_stop_checkpoint(&checkpoint, result) {
                 return entries;
             }
         }
@@ -2090,45 +2073,11 @@ impl TorrentTaskManager {
             let mut ids = Vec::new();
             let mut checkpoints = Vec::new();
             for (id, entry) in tasks.iter_mut() {
-                if entry.recovery.is_none()
-                    && !matches!(
-                        entry.status,
-                        TorrentTaskStatus::Running
-                            | TorrentTaskStatus::ResolvingMetadata
-                            | TorrentTaskStatus::WaitingForRetry { .. }
-                    )
-                {
+                if !entry.is_stop_candidate() {
                     continue;
                 }
-                let state = if entry.recovery.is_some() {
-                    None
-                } else {
-                    match &entry.state {
-                        TorrentTaskState::PendingMetadata { .. } => None,
-                        TorrentTaskState::V1(shared) => {
-                            Some(TorrentTaskCheckpoint::V1(Arc::clone(shared)))
-                        }
-                        TorrentTaskState::V2(shared) => {
-                            Some(TorrentTaskCheckpoint::V2(Arc::clone(shared)))
-                        }
-                    }
-                };
-                if entry.stop_reason != Some(TorrentTaskStopReason::UserStopped) {
-                    entry.stop_reason = Some(TorrentTaskStopReason::ServiceShutdown);
-                }
-                if let Some(state) = state {
-                    let (finished, pending) = watch::channel(None);
-                    entry.stop_checkpoint = Some(pending);
-                    entry.status = TorrentTaskStatus::Stopping;
-                    checkpoints.push((id.clone(), PendingStopCheckpoint { state, finished }));
-                } else {
-                    // A preparing owner must finish before terminal/remove can proceed.
-                    entry.status = if entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing) {
-                        TorrentTaskStatus::Stopping
-                    } else {
-                        entry.recovery = None;
-                        TorrentTaskStatus::Stopped
-                    };
+                if let Some(checkpoint) = entry.publish_service_stop() {
+                    checkpoints.push((id.clone(), checkpoint));
                 }
                 // No disk I/O or per-task waits before cancellation reaches every worker.
                 entry.shutdown.send_replace(true);
@@ -2231,15 +2180,7 @@ impl TorrentTaskManager {
             let tasks = self.tasks.lock().await;
             tasks
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.recovery.is_some()
-                        || matches!(
-                            entry.status,
-                            TorrentTaskStatus::ResolvingMetadata
-                                | TorrentTaskStatus::WaitingForRetry { .. }
-                                | TorrentTaskStatus::Running
-                        )
-                })
+                .filter(|(_, entry)| entry.is_stop_candidate())
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>()
         };
@@ -4124,6 +4065,7 @@ mod tests {
                 .await
                 .unwrap();
             }
+            assert!(!*cancel.borrow(), "user Stop must wait for durable intent");
             drop(stop);
             let shutdown = manager.stop_all_for_service_shutdown();
             tokio::pin!(shutdown);

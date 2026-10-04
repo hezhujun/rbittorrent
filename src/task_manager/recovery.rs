@@ -251,32 +251,8 @@ impl TorrentTaskManager {
             // terminal status; otherwise Remove could race its final writes.
             let mut tasks = Self::lock_after_pending_source_write(&manager.tasks, &worker_id).await;
             let cancelled = *generation.borrow();
-            if let Some(entry) = tasks.get_mut(&worker_id)
-                && entry.shutdown.same_channel(&generation)
-                && entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing)
-                && !(ran_prepare
-                    && result.is_ok()
-                    && matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
-                    && matches!(
-                        entry.status,
-                        TorrentTaskStatus::ResolvingMetadata
-                            | TorrentTaskStatus::WaitingForRetry { .. }
-                            | TorrentTaskStatus::Stopping
-                    ))
-            {
-                entry.recovery = None;
-                entry.status = if cancelled {
-                    TorrentTaskStatus::Stopped
-                } else {
-                    match &result {
-                        Err(error) => TorrentTaskStatus::Failed {
-                            error: error.clone(),
-                        },
-                        // A successful production preparation replaces the entry;
-                        // this path also supports a no-runtime test preparation.
-                        Ok(()) => TorrentTaskStatus::Stopped,
-                    }
-                };
+            if let Some(entry) = tasks.get_mut(&worker_id) {
+                entry.publish_recovery_completion(&generation, ran_prepare, &result, cancelled);
             }
             finished.send_replace(Some(if cancelled {
                 Ok(false)

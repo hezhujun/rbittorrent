@@ -148,14 +148,8 @@ impl TorrentTaskManager {
         let (control, saved, checkpoint) = {
             let mut entries = Self::lock_after_pending_source_write(&self.tasks, id).await;
             let entry = entries.get_mut(id).ok_or(TorrentTaskStopError::NotFound)?;
-            let pending = matches!(
-                entry.status,
-                TorrentTaskStatus::ResolvingMetadata | TorrentTaskStatus::WaitingForRetry { .. }
-            );
-            if entry.recovery.is_none() && !pending && entry.status != TorrentTaskStatus::Running {
-                return Err(TorrentTaskStopError::NotRunning);
-            }
-            let saved = if pending && self.pending_store.is_some() {
+            let plan = entry.plan_user_stop()?;
+            let saved = if plan.pending_metadata && self.pending_store.is_some() {
                 Some(
                     saved_pending_task(entry, id, SavedPendingTaskStatus::Stopped).ok_or_else(
                         || {
@@ -168,18 +162,7 @@ impl TorrentTaskManager {
             } else {
                 None
             };
-            let checkpoint = if pending || entry.recovery.is_some() {
-                None
-            } else {
-                Some(match &entry.state {
-                    TorrentTaskState::V1(shared) => TorrentTaskCheckpoint::V1(Arc::clone(shared)),
-                    TorrentTaskState::V2(shared) => TorrentTaskCheckpoint::V2(Arc::clone(shared)),
-                    TorrentTaskState::PendingMetadata { .. } => {
-                        return Err(TorrentTaskStopError::NotRunning);
-                    }
-                })
-            };
-            (TaskControl::admit(entry), saved, checkpoint)
+            (TaskControl::admit(entry), saved, plan.checkpoint)
         };
         let manager = self.clone();
         let id = id.to_owned();
@@ -200,36 +183,15 @@ impl TorrentTaskManager {
                 if !control.owns(entry) {
                     return Err(TorrentTaskStopError::NotFound);
                 }
-                entry.stop_reason = Some(reason);
-                // Service shutdown may already own a checkpoint. Reuse it rather
-                // than replacing the receiver observed by the finishing worker.
-                let pending = if let Some(existing) = entry.stop_checkpoint.clone() {
-                    Some(existing)
-                } else if let Some(state) = checkpoint {
-                    let (finished, pending) = watch::channel(None);
-                    entry.stop_checkpoint = Some(pending.clone());
-                    if entry.status == TorrentTaskStatus::Running {
-                        entry.status = TorrentTaskStatus::Stopping;
-                    }
-                    tokio::spawn(Self::persist_stop_checkpoint(PendingStopCheckpoint {
-                        state,
-                        finished,
-                    }));
-                    Some(pending)
-                } else {
-                    entry.status = if entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing) {
-                        TorrentTaskStatus::Stopping
-                    } else {
-                        entry.recovery = None;
-                        TorrentTaskStatus::Stopped
-                    };
-                    None
-                };
+                let publication = entry.publish_user_stop(reason, checkpoint);
+                if let Some(checkpoint) = publication.checkpoint {
+                    tokio::spawn(Self::persist_stop_checkpoint(checkpoint));
+                }
                 entry
                     .shutdown
                     .send(true)
                     .map_err(|_| TorrentTaskStopError::ShutdownReceiverDropped)?;
-                Ok(pending)
+                Ok(publication.pending)
             }
             .await;
             let mut entries = manager.tasks.lock().await;

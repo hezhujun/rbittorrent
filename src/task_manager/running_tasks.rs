@@ -6,7 +6,9 @@ use futures_util::FutureExt;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
-use super::{TorrentTaskManager, TorrentTaskStatus};
+use super::TorrentTaskManager;
+#[cfg(test)]
+use super::TorrentTaskStatus;
 
 enum JoinState {
     Running(JoinHandle<()>),
@@ -101,31 +103,11 @@ impl TorrentTaskManager {
             let Some(entry) = entries.get_mut(&id) else {
                 return;
             };
-            if !entry.shutdown.same_channel(&shutdown) {
-                return;
-            }
-            let cancelled = entry.status == TorrentTaskStatus::Stopping || *shutdown.borrow();
-            if let Some(error) = partial_failure {
-                entry.terminal_failure_after_shutdown = Some(error);
-            }
-            let panicked = outcome.is_err();
-            let result = outcome.unwrap_or_else(|_| Err("download worker panicked".into()));
-            entry.status = if cancelled {
-                // Preserve durable checkpoint/partial failure priority. A panic
-                // must not masquerade as a successful user or service stop.
-                entry
-                    .terminal_failure_after_shutdown
-                    .take()
-                    .or_else(|| panicked.then(|| "download worker panicked".to_owned()))
-                    .map_or(TorrentTaskStatus::Stopped, |error| {
-                        TorrentTaskStatus::Failed { error }
-                    })
-            } else {
-                match result {
-                    Ok(()) => TorrentTaskStatus::Completed,
-                    Err(error) => TorrentTaskStatus::Failed { error },
-                }
+            let outcome = match outcome {
+                Ok(result) => super::lifecycle::RunningOutcome::Finished(result),
+                Err(_) => super::lifecycle::RunningOutcome::Panicked,
             };
+            entry.publish_running_completion(&shutdown, outcome, partial_failure);
         })
     }
 }
