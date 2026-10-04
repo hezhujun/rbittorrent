@@ -8,6 +8,7 @@ pub mod extension;
 pub mod fast;
 pub mod handshake;
 pub mod inbound;
+mod membership;
 pub mod message;
 pub mod metadata;
 mod partial_store;

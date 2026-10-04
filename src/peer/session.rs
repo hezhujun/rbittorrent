@@ -25,6 +25,7 @@ pub use crate::peer::inbound::{
     InboundPeerRouter, RoutedInboundPeer, SharedPeerListener, bind_peer_listener,
     route_inbound_peer_by_handshake,
 };
+use crate::peer::membership::{self, PeerMembership, PeerMembershipOwner};
 use crate::peer::message::{PeerHashRequest, PeerMessage, PeerMessageReadError};
 use crate::peer::metadata::{
     MetadataCollector, MetadataInfoHash, MetadataMessage, MetadataRequestPlan,
@@ -34,14 +35,11 @@ use crate::peer::partial_store::{PartialPieceStore, restore_partial};
 use crate::peer::pex::{
     PEX_FLAG_OUTGOING, PexEventQueue, PexMessage, PexPeerEvent, UT_PEX_EXTENSION_ID,
 };
-use crate::peer::piece_availability::{
-    PeerPieceAvailability, PieceAvailabilityCounts, PieceClaims, encode_bitfield,
-};
+use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::piece_commit::{self, PieceCommitLocks};
 use crate::peer::snub::PeerSnubTracker;
 use crate::peer::state::PeerState;
-use crate::peer::super_seed::SuperSeedRegistry;
-use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, TexTrackerState, tracker_list_hash};
+use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, tracker_list_hash};
 use crate::peer::transfer_rate::TransferRateSampler;
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 pub use crate::peer::upload::piece_response_for_request;
@@ -353,8 +351,7 @@ async fn persist_partial_cache(cache: PartialPieceCache) -> Result<(), String> {
 pub struct SharedDownloadState {
     pub file_manager: FileManager,
     pub claims: PieceClaims,
-    piece_availability: PieceAvailabilityCounts,
-    next_availability_id: u64,
+    membership: PeerMembership,
     completed_pieces: tokio::sync::broadcast::Sender<u32>,
     hybrid_v2_metainfo: Option<std::sync::Arc<MetainfoV2>>,
     hybrid_v2_wire_info_hash: Option<[u8; 20]>,
@@ -362,28 +359,19 @@ pub struct SharedDownloadState {
     runtime_data_manager: Option<std::sync::Arc<RuntimeDataManager>>,
     transfer_stats: Option<tokio::sync::watch::Sender<TrackerTransferStats>>,
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
-    active_peers: BTreeMap<u64, super::telemetry::ActivePeer>,
     transfer_rates: TransferRateSampler,
     pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
     partial_downloads: PartialPieceCache,
     pub(crate) last_download_block_at: tokio::time::Instant,
-    upload_slots: UploadSlotRegistry,
-    super_seed: Option<SuperSeedRegistry>,
-    tex_trackers: Option<TexTrackerState>,
 }
 
 pub struct SharedV2DownloadState {
     pub file_manager: V2FileManager,
     pub claims: PieceClaims,
-    piece_availability: PieceAvailabilityCounts,
-    next_availability_id: u64,
+    membership: PeerMembership,
     completed_pieces: tokio::sync::broadcast::Sender<u32>,
-    upload_slots: UploadSlotRegistry,
-    super_seed: Option<SuperSeedRegistry>,
-    tex_trackers: Option<TexTrackerState>,
     active_sessions: Option<tokio::sync::watch::Receiver<usize>>,
-    active_peers: BTreeMap<u64, super::telemetry::ActivePeer>,
     transfer_rates: TransferRateSampler,
     pub(crate) discovery_telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
     piece_commit_lock: std::sync::Arc<PieceCommitLocks>,
@@ -549,6 +537,12 @@ async fn report_download_progress(
     }
 }
 
+impl PeerMembershipOwner for SharedDownloadState {
+    fn membership_mut(&mut self) -> &mut PeerMembership {
+        &mut self.membership
+    }
+}
+
 impl SharedDownloadState {
     pub(crate) fn partial_persistence_error(&self) -> Option<String> {
         self.partial_downloads.persistence_error.clone()
@@ -567,13 +561,12 @@ impl SharedDownloadState {
         );
         let upload_slots = new_upload_slot_registry(file_manager.left);
         let claims = PieceClaims::new(&file_manager.finished_pieces);
-        let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
+        let membership = PeerMembership::new(file_manager.finished_pieces.len(), upload_slots);
         let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
         Self {
             file_manager,
             claims,
-            piece_availability,
-            next_availability_id: 0,
+            membership,
             completed_pieces,
             hybrid_v2_metainfo: None,
             hybrid_v2_wire_info_hash: None,
@@ -581,15 +574,11 @@ impl SharedDownloadState {
             runtime_data_manager: None,
             transfer_stats: None,
             active_sessions: None,
-            active_peers: BTreeMap::new(),
             transfer_rates,
             discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),
-            upload_slots,
-            super_seed: None,
-            tex_trackers: None,
         }
     }
 
@@ -607,17 +596,11 @@ impl SharedDownloadState {
     }
 
     pub fn active_peer_details(&self) -> Vec<super::telemetry::PeerConnectionSnapshot> {
-        self.active_peers
-            .iter()
-            .map(|(id, peer)| peer.snapshot(*id))
-            .collect()
+        self.membership.active_peer_details()
     }
 
     pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
-        self.active_peers
-            .values()
-            .map(|p| (p.address, p.peer_id))
-            .collect()
+        self.membership.active_peers()
     }
 
     pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
@@ -662,7 +645,7 @@ impl SharedDownloadState {
         private: bool,
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
-        self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
+        self.membership.configure_tex_trackers(private, trackers);
     }
 
     pub fn ensure_tex_trackers<'a>(
@@ -670,11 +653,7 @@ impl SharedDownloadState {
         private: bool,
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
-        if private {
-            self.tex_trackers = None;
-        } else if self.tex_trackers.is_none() {
-            self.tex_trackers = Some(TexTrackerState::new(trackers));
-        }
+        self.membership.ensure_tex_trackers(private, trackers);
     }
 
     /// Add verified announce results without replacing candidates received by
@@ -683,36 +662,23 @@ impl SharedDownloadState {
         &mut self,
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
-        if let Some(state) = &mut self.tex_trackers {
-            for tracker in trackers {
-                let _ = state.record_announce_success(tracker);
-            }
-        }
+        self.membership.merge_announced_trackers(trackers);
     }
 
     pub fn tex_verified_trackers(&self) -> Vec<String> {
-        self.tex_trackers
-            .as_ref()
-            .map_or_else(Vec::new, TexTrackerState::verified_trackers)
+        self.membership.tex_verified_trackers()
     }
 
     fn tex_snapshot(&self) -> Option<Vec<String>> {
-        self.tex_trackers
-            .as_ref()
-            .map(TexTrackerState::verified_trackers)
+        self.membership.tex_snapshot()
     }
 
     pub fn take_tex_candidates(&self) -> Vec<String> {
-        self.tex_trackers
-            .as_ref()
-            .map_or_else(Vec::new, TexTrackerState::candidate_trackers)
+        self.membership.tex_candidates()
     }
 
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
-        let promoted = self
-            .tex_trackers
-            .as_mut()
-            .map_or(Ok(false), |state| state.record_announce_success(tracker))?;
+        let promoted = self.membership.promote_tex_tracker(tracker)?;
         if promoted {
             self.discovery_telemetry.record_verified_tex();
         }
@@ -720,17 +686,15 @@ impl SharedDownloadState {
     }
 
     pub(crate) fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
-        if let Some(state) = &mut self.tex_trackers {
+        if self.membership.tex_enabled() {
             self.discovery_telemetry
                 .record_discovery("tex", message.added.len());
-            state.receive(session_id, message);
+            self.membership.receive_tex(session_id, message);
         }
     }
 
     fn remove_tex_session(&mut self, session_id: u64) {
-        if let Some(state) = &mut self.tex_trackers {
-            state.remove_session(session_id);
-        }
+        self.membership.remove_tex_session(session_id);
     }
 
     pub fn enable_super_seed(&mut self) -> Result<(), Box<dyn Error>> {
@@ -739,14 +703,13 @@ impl SharedDownloadState {
         }
         u32::try_from(self.file_manager.finished_pieces.len())
             .map_err(|_| "super-seed piece count exceeds the wire piece index range")?;
-        self.super_seed = Some(SuperSeedRegistry::new(
-            self.file_manager.finished_pieces.len(),
-        ));
+        self.membership
+            .enable_super_seed(self.file_manager.finished_pieces.len());
         Ok(())
     }
 
     pub(crate) fn advertised_pieces(&self) -> Vec<bool> {
-        if self.super_seed.is_some() {
+        if self.membership.is_super_seed() {
             vec![false; self.file_manager.verified_pieces.len()]
         } else {
             self.file_manager.verified_pieces.clone()
@@ -775,12 +738,8 @@ impl SharedDownloadState {
     }
 
     fn allocate_availability_id(&mut self) -> Result<u64, Box<dyn Error>> {
-        let id = self.next_availability_id;
-        self.next_availability_id = self
-            .next_availability_id
-            .checked_add(1)
-            .ok_or("peer availability id overflow")?;
-        Ok(id)
+        self.membership
+            .allocate_availability_id("peer availability id overflow")
     }
 
     fn register_super_seed_peer(
@@ -788,10 +747,8 @@ impl SharedDownloadState {
         peer_id: u64,
         availability: &PeerPieceAvailability,
     ) -> Result<Option<tokio::sync::watch::Receiver<Option<u32>>>, Box<dyn Error>> {
-        self.super_seed
-            .as_mut()
-            .map(|registry| registry.register(peer_id, availability.pieces()))
-            .transpose()
+        self.membership
+            .register_super_seed_peer(peer_id, availability)
     }
 
     fn update_super_seed_peer(
@@ -799,16 +756,8 @@ impl SharedDownloadState {
         peer_id: u64,
         availability: &PeerPieceAvailability,
     ) -> Result<(), Box<dyn Error>> {
-        if let Some(registry) = &mut self.super_seed {
-            registry.update_peer(peer_id, availability.pieces())?;
-        }
-        Ok(())
-    }
-
-    fn unregister_super_seed_peer(&mut self, peer_id: u64) {
-        if let Some(registry) = &mut self.super_seed {
-            registry.unregister(peer_id);
-        }
+        self.membership
+            .update_super_seed_peer(peer_id, availability)
     }
 
     fn new_with_transfer_stats(
@@ -825,24 +774,19 @@ impl SharedDownloadState {
         );
         let upload_slots = new_upload_slot_registry(file.left);
         let claims = PieceClaims::new(&file.finished_pieces);
-        let piece_availability = PieceAvailabilityCounts::new(file.finished_pieces.len());
+        let membership = PeerMembership::new(file.finished_pieces.len(), upload_slots);
         let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
         Self {
             file_manager: FileManager::new(file),
             claims,
-            piece_availability,
-            next_availability_id: 0,
+            membership,
             completed_pieces,
             hybrid_v2_metainfo: None,
             hybrid_v2_wire_info_hash: None,
             verified_metadata,
             runtime_data_manager,
             transfer_stats: Some(transfer_stats),
-            upload_slots,
-            super_seed: None,
-            tex_trackers: None,
             active_sessions: None,
-            active_peers: BTreeMap::new(),
             transfer_rates,
             discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
@@ -861,19 +805,14 @@ impl SharedV2DownloadState {
             TransferRateSampler::new(file_manager.downloaded, file_manager.uploaded, 0, 0);
         let upload_slots = new_upload_slot_registry(file_manager.left);
         let claims = PieceClaims::new(&file_manager.finished_pieces);
-        let piece_availability = PieceAvailabilityCounts::new(file_manager.finished_pieces.len());
+        let membership = PeerMembership::new(file_manager.finished_pieces.len(), upload_slots);
         let (completed_pieces, _) = tokio::sync::broadcast::channel(64);
         Self {
             file_manager,
             claims,
-            piece_availability,
-            next_availability_id: 0,
+            membership,
             completed_pieces,
-            upload_slots,
-            super_seed: None,
-            tex_trackers: None,
             active_sessions: None,
-            active_peers: BTreeMap::new(),
             tracker_generation: 0,
             candidate_batches: None,
             transfer_rates,
@@ -898,17 +837,11 @@ impl SharedV2DownloadState {
     }
 
     pub fn active_peer_details(&self) -> Vec<super::telemetry::PeerConnectionSnapshot> {
-        self.active_peers
-            .iter()
-            .map(|(id, peer)| peer.snapshot(*id))
-            .collect()
+        self.membership.active_peer_details()
     }
 
     pub fn active_peers(&self) -> Vec<(SocketAddr, [u8; 20])> {
-        self.active_peers
-            .values()
-            .map(|p| (p.address, p.peer_id))
-            .collect()
+        self.membership.active_peers()
     }
 
     pub fn sample_transfer_rates(&mut self) -> (u64, u64) {
@@ -921,7 +854,7 @@ impl SharedV2DownloadState {
         private: bool,
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
-        self.tex_trackers = (!private).then(|| TexTrackerState::new(trackers));
+        self.membership.configure_tex_trackers(private, trackers);
     }
 
     /// Add verified announce results without replacing candidates received by
@@ -930,36 +863,23 @@ impl SharedV2DownloadState {
         &mut self,
         trackers: impl IntoIterator<Item = &'a str>,
     ) {
-        if let Some(state) = &mut self.tex_trackers {
-            for tracker in trackers {
-                let _ = state.record_announce_success(tracker);
-            }
-        }
+        self.membership.merge_announced_trackers(trackers);
     }
 
     pub fn tex_verified_trackers(&self) -> Vec<String> {
-        self.tex_trackers
-            .as_ref()
-            .map_or_else(Vec::new, TexTrackerState::verified_trackers)
+        self.membership.tex_verified_trackers()
     }
 
     fn tex_snapshot(&self) -> Option<Vec<String>> {
-        self.tex_trackers
-            .as_ref()
-            .map(TexTrackerState::verified_trackers)
+        self.membership.tex_snapshot()
     }
 
     pub fn tex_candidates(&self) -> Vec<String> {
-        self.tex_trackers
-            .as_ref()
-            .map_or_else(Vec::new, TexTrackerState::candidate_trackers)
+        self.membership.tex_candidates()
     }
 
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
-        let promoted = self
-            .tex_trackers
-            .as_mut()
-            .map_or(Ok(false), |state| state.record_announce_success(tracker))?;
+        let promoted = self.membership.promote_tex_tracker(tracker)?;
         if promoted {
             self.discovery_telemetry.record_verified_tex();
         }
@@ -967,26 +887,20 @@ impl SharedV2DownloadState {
     }
 
     fn receive_tex(&mut self, session_id: u64, message: TexMessage) {
-        if let Some(state) = &mut self.tex_trackers {
+        if self.membership.tex_enabled() {
             self.discovery_telemetry
                 .record_discovery("tex", message.added.len());
-            state.receive(session_id, message);
+            self.membership.receive_tex(session_id, message);
         }
     }
 
     fn remove_tex_session(&mut self, session_id: u64) {
-        if let Some(state) = &mut self.tex_trackers {
-            state.remove_session(session_id);
-        }
+        self.membership.remove_tex_session(session_id);
     }
 
     pub fn allocate_availability_id(&mut self) -> Result<u64, Box<dyn Error>> {
-        let id = self.next_availability_id;
-        self.next_availability_id = self
-            .next_availability_id
-            .checked_add(1)
-            .ok_or("v2 peer availability id overflow")?;
-        Ok(id)
+        self.membership
+            .allocate_availability_id("v2 peer availability id overflow")
     }
 
     fn register_super_seed_peer(
@@ -994,10 +908,8 @@ impl SharedV2DownloadState {
         peer_id: u64,
         availability: &PeerPieceAvailability,
     ) -> Result<Option<tokio::sync::watch::Receiver<Option<u32>>>, Box<dyn Error>> {
-        self.super_seed
-            .as_mut()
-            .map(|registry| registry.register(peer_id, availability.pieces()))
-            .transpose()
+        self.membership
+            .register_super_seed_peer(peer_id, availability)
     }
 
     fn update_super_seed_peer(
@@ -1005,16 +917,12 @@ impl SharedV2DownloadState {
         peer_id: u64,
         availability: &PeerPieceAvailability,
     ) -> Result<(), Box<dyn Error>> {
-        if let Some(registry) = &mut self.super_seed {
-            registry.update_peer(peer_id, availability.pieces())?;
-        }
-        Ok(())
+        self.membership
+            .update_super_seed_peer(peer_id, availability)
     }
 
     fn unregister_super_seed_peer(&mut self, peer_id: u64) {
-        if let Some(registry) = &mut self.super_seed {
-            registry.unregister(peer_id);
-        }
+        self.membership.unregister_super_seed_peer(peer_id);
     }
 
     pub fn enable_super_seed(&mut self) -> Result<(), Box<dyn Error>> {
@@ -1023,14 +931,13 @@ impl SharedV2DownloadState {
         }
         u32::try_from(self.file_manager.finished_pieces.len())
             .map_err(|_| "super-seed piece count exceeds the wire piece index range")?;
-        self.super_seed = Some(SuperSeedRegistry::new(
-            self.file_manager.finished_pieces.len(),
-        ));
+        self.membership
+            .enable_super_seed(self.file_manager.finished_pieces.len());
         Ok(())
     }
 
     pub(crate) fn advertised_pieces(&self) -> Vec<bool> {
-        if self.super_seed.is_some() {
+        if self.membership.is_super_seed() {
             vec![false; self.file_manager.verified_pieces.len()]
         } else {
             self.file_manager.verified_pieces.clone()
@@ -1038,7 +945,7 @@ impl SharedV2DownloadState {
     }
 
     pub(crate) fn is_super_seed(&self) -> bool {
-        self.super_seed.is_some()
+        self.membership.is_super_seed()
     }
 
     pub fn update_peer_availability(
@@ -1046,15 +953,16 @@ impl SharedV2DownloadState {
         peer_id: u64,
         availability: &PeerPieceAvailability,
     ) -> Result<(), Box<dyn Error>> {
-        self.piece_availability.update_peer(peer_id, availability)
+        self.membership
+            .update_peer_availability(peer_id, availability)
     }
 
     pub fn remove_peer_availability(&mut self, peer_id: u64) {
-        self.piece_availability.remove_peer(peer_id);
+        self.membership.remove_peer_availability(peer_id);
     }
 
     pub fn piece_availability_counts(&self) -> &[usize] {
-        self.piece_availability.counts()
+        self.membership.piece_availability_counts()
     }
 
     pub fn subscribe_completed_pieces(&self) -> tokio::sync::broadcast::Receiver<u32> {
@@ -2790,7 +2698,7 @@ where
                 let SharedDownloadState {
                     file_manager,
                     claims,
-                    piece_availability,
+                    membership,
                     hybrid_v2_metainfo,
                     ..
                 } = &mut *state;
@@ -2799,13 +2707,13 @@ where
                         file_manager,
                         v2,
                         claims,
-                        Some(piece_availability.counts()),
+                        Some(membership.piece_availability_counts()),
                     )?
                 } else {
                     self.plan_next_claimed_piece_with_counts(
                         file_manager,
                         claims,
-                        Some(piece_availability.counts()),
+                        Some(membership.piece_availability_counts()),
                     )?
                 }
             };
@@ -2825,12 +2733,12 @@ where
             let plan = {
                 let mut state = shared.lock().await;
                 if self.can_prefetch(state.file_manager.metainfo.info.piece_length as u64)
-                    && (self.accepted_piece_block || state.piece_availability.peer_count() <= 1)
+                    && (self.accepted_piece_block || state.membership.peer_count() <= 1)
                 {
                     let SharedDownloadState {
                         file_manager,
                         claims,
-                        piece_availability,
+                        membership,
                         hybrid_v2_metainfo,
                         ..
                     } = &mut *state;
@@ -2839,13 +2747,13 @@ where
                             file_manager,
                             v2,
                             claims,
-                            Some(piece_availability.counts()),
+                            Some(membership.piece_availability_counts()),
                         )?
                     } else {
                         self.plan_next_claimed_piece_with_counts(
                             file_manager,
                             claims,
-                            Some(piece_availability.counts()),
+                            Some(membership.piece_availability_counts()),
                         )?
                     }
                 } else {
@@ -2884,13 +2792,13 @@ where
                 let SharedV2DownloadState {
                     file_manager,
                     claims,
-                    piece_availability,
+                    membership,
                     ..
                 } = &mut *state;
                 self.plan_next_v2_claimed_piece_with_counts(
                     file_manager,
                     claims,
-                    Some(piece_availability.counts()),
+                    Some(membership.piece_availability_counts()),
                 )?
             };
             if let Some(plan) = plan {
@@ -2909,18 +2817,18 @@ where
             let plan = {
                 let mut state = shared.lock().await;
                 if self.can_prefetch(state.file_manager.metainfo.info.piece_length)
-                    && (self.accepted_piece_block || state.piece_availability.peer_count() <= 1)
+                    && (self.accepted_piece_block || state.membership.peer_count() <= 1)
                 {
                     let SharedV2DownloadState {
                         file_manager,
                         claims,
-                        piece_availability,
+                        membership,
                         ..
                     } = &mut *state;
                     self.plan_next_v2_claimed_piece_with_counts(
                         file_manager,
                         claims,
-                        Some(piece_availability.counts()),
+                        Some(membership.piece_availability_counts()),
                     )?
                 } else {
                     None
@@ -3468,16 +3376,7 @@ where
                 availability_id,
             )
             .await;
-        shared
-            .lock()
-            .await
-            .piece_availability
-            .remove_peer(availability_id);
-        shared
-            .lock()
-            .await
-            .unregister_super_seed_peer(availability_id);
-        shared.lock().await.upload_slots.unregister(availability_id);
+        membership::unregister_download_peer(shared, availability_id).await;
         shared.lock().await.remove_tex_session(availability_id);
         self.cache_and_release_v1(&mut *shared.lock().await)?;
         result
@@ -3498,8 +3397,8 @@ where
         if let Some(availability) = &self.peer_piece_availability {
             let mut state = shared.lock().await;
             state
-                .piece_availability
-                .update_peer(availability_id, availability)?;
+                .membership
+                .update_peer_availability(availability_id, availability)?;
         }
         let mut super_seed_assignment = if let Some(availability) = &self.peer_piece_availability {
             shared
@@ -3515,7 +3414,11 @@ where
         }
         let inventory = shared.lock().await.advertised_pieces();
         self.announce_inventory(&inventory).await?;
-        let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
+        let mut upload_target = shared
+            .lock()
+            .await
+            .membership
+            .register_upload_peer(availability_id)?;
         let mut pex_queue = PexEventQueue::default();
         let mut registered_pex_address = None;
         let mut pex_events = pex_context
@@ -3582,7 +3485,7 @@ where
                         self.cache_and_release_v1(&mut shared)?;
                         return Err("peer download stalled; freeing connection slot".into());
                     }
-                    shared.upload_slots.update_snubbed(
+                    shared.membership.upload_slots.update_snubbed(
                         availability_id,
                         self.is_snubbed_at(tokio::time::Instant::now()),
                     )?;
@@ -3770,6 +3673,7 @@ where
                     PeerMessage::Interested | PeerMessage::NotInterested
                 ) {
                     shared
+                        .membership
                         .upload_slots
                         .update_interest(availability_id, self.state.peer_interested)?;
                 }
@@ -3777,12 +3681,16 @@ where
                     && let PeerMessage::Piece { block, .. } = &message
                 {
                     shared
+                        .membership
                         .upload_slots
                         .record_downloaded_bytes(availability_id, u64::try_from(block.len())?)?;
                 }
                 if self.accepted_piece_block {
                     shared.last_download_block_at = tokio::time::Instant::now();
-                    shared.upload_slots.update_snubbed(availability_id, false)?;
+                    shared
+                        .membership
+                        .upload_slots
+                        .update_snubbed(availability_id, false)?;
                 }
                 if matches!(
                     message,
@@ -3797,18 +3705,20 @@ where
                         .as_ref()
                         .ok_or("peer piece availability is not configured")?;
                     shared
-                        .piece_availability
-                        .update_peer(availability_id, availability)?;
+                        .membership
+                        .update_peer_availability(availability_id, availability)?;
                     shared.update_super_seed_peer(availability_id, availability)?;
                 }
                 let SharedDownloadState {
                     file_manager,
                     runtime_data_manager,
-                    upload_slots,
+                    membership,
                     ..
                 } = &mut *shared;
                 let downloaded = completed_index.is_some();
-                upload_slots.set_mode(upload_slot_mode(file_manager.left));
+                membership
+                    .upload_slots
+                    .set_mode(upload_slot_mode(file_manager.left));
                 let checkpoint = downloaded
                     .then(|| {
                         runtime_data_manager.as_ref().map(|manager| {
@@ -3946,7 +3856,11 @@ where
                 return Err(error.into());
             }
         }
-        let mut upload_target = shared.lock().await.upload_slots.register(availability_id)?;
+        let mut upload_target = shared
+            .lock()
+            .await
+            .membership
+            .register_upload_peer(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         let mut tex_interval = tokio::time::interval(Duration::from_secs(1));
         tex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4010,7 +3924,7 @@ where
                         if self.download_stalled_at(shared.file_manager.left, tokio::time::Instant::now()) {
                             break Err("peer download stalled; freeing connection slot".to_owned());
                         }
-                        shared.upload_slots.update_snubbed(
+                        shared.membership.upload_slots.update_snubbed(
                             availability_id,
                             self.is_snubbed_at(tokio::time::Instant::now()),
                         ).map_err(|error| error.to_string())?;
@@ -4136,7 +4050,7 @@ where
                     ) {
                         let interested = self.state.peer_interested;
                         shared
-                            .upload_slots
+                            .membership.upload_slots
                             .update_interest(availability_id, interested)
                             .map_err(|error| error.to_string())?;
                     }
@@ -4144,7 +4058,7 @@ where
                         && let PeerMessage::Piece { block, .. } = &message
                     {
                         shared
-                            .upload_slots
+                            .membership.upload_slots
                             .record_downloaded_bytes(
                                 availability_id,
                                 u64::try_from(block.len()).map_err(|error| error.to_string())?,
@@ -4154,7 +4068,7 @@ where
                     if self.accepted_piece_block {
                         shared.last_download_block_at = tokio::time::Instant::now();
                         shared
-                            .upload_slots
+                            .membership.upload_slots
                             .update_snubbed(availability_id, false)
                             .map_err(|error| error.to_string())?;
                     }
@@ -4179,7 +4093,7 @@ where
                     let checkpoint = downloaded_piece_index
                         .map(|_| shared.file_manager.checkpoint_copy());
                     let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.upload_slots.set_mode(mode);
+                    shared.membership.upload_slots.set_mode(mode);
                     (
                         downloaded_piece_index,
                         checkpoint,
@@ -4242,9 +4156,7 @@ where
 
         let mut shared = shared.lock().await;
         let release_result = self.cache_and_release_v2(&mut shared);
-        shared.remove_peer_availability(availability_id);
-        shared.unregister_super_seed_peer(availability_id);
-        shared.upload_slots.unregister(availability_id);
+        shared.membership.unregister_download_peer(availability_id);
         release_result?;
         result.map_err(Into::into)
     }
@@ -5889,8 +5801,8 @@ where
                 _ = upload_slot_interval.tick() => {
                     let mut shared = shared.lock().await;
                     let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.upload_slots.set_mode(mode);
-                    shared.upload_slots.tick();
+                    shared.membership.upload_slots.set_mode(mode);
+                    shared.membership.upload_slots.tick();
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
@@ -5908,8 +5820,8 @@ where
             _ = upload_slot_interval.tick() => {
                 let mut shared = shared.lock().await;
                 let mode = upload_slot_mode(shared.file_manager.left);
-                shared.upload_slots.set_mode(mode);
-                shared.upload_slots.tick();
+                shared.membership.upload_slots.set_mode(mode);
+                shared.membership.upload_slots.tick();
             }
             accepted = accepted_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = accepted else {
@@ -5925,8 +5837,7 @@ where
                 shared
                     .lock()
                     .await
-                    .active_peers
-                    .insert(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
+                    .membership.register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
                 let peer_batches = peer_batches.clone();
                 let dht_candidates = dht_candidates.clone();
@@ -5990,18 +5901,9 @@ where
                         || matches!(session.wait_stage, "payload_wait" | "payload_write" | "checkpoint");
                     let persistence = session.finish_peer_attempt(neutral).await;
                     let result = persistence.and(result);
-                    shared
-                        .lock()
-                        .await
-                        .piece_availability
-                        .remove_peer(availability_id);
-                    shared
-                        .lock()
-                        .await
-                        .unregister_super_seed_peer(availability_id);
-                    shared.lock().await.upload_slots.unregister(availability_id);
+                    membership::unregister_download_peer(&shared, availability_id).await;
                     shared.lock().await.remove_tex_session(availability_id);
-                    shared.lock().await.active_peers.remove(&availability_id);
+                    shared.lock().await.membership.remove_active_peer(availability_id);
                     let result = match session.cache_and_release_v1(&mut *shared.lock().await) {
                         Ok(()) => result,
                         Err(error) => Err(error.to_string()),
@@ -6110,8 +6012,8 @@ where
                 _ = upload_slot_interval.tick() => {
                     let mut shared = shared.lock().await;
                     let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.upload_slots.set_mode(mode);
-                    shared.upload_slots.tick();
+                    shared.membership.upload_slots.set_mode(mode);
+                    shared.membership.upload_slots.tick();
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
@@ -6128,8 +6030,8 @@ where
             _ = upload_slot_interval.tick() => {
                 let mut shared = shared.lock().await;
                 let mode = upload_slot_mode(shared.file_manager.left);
-                shared.upload_slots.set_mode(mode);
-                shared.upload_slots.tick();
+                shared.membership.upload_slots.set_mode(mode);
+                shared.membership.upload_slots.tick();
             }
             ready = ready_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = ready else {
@@ -6145,8 +6047,7 @@ where
                 shared
                     .lock()
                     .await
-                    .active_peers
-                    .insert(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
+                    .membership.register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
                 let span = tracing::info_span!("peer_session", task_id = %task_id,
                     wire_info_hash = %hex::encode(handshake.info_hash),
@@ -6167,7 +6068,7 @@ where
                     let result = persistence.and(result);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared.lock().await.remove_tex_session(availability_id);
-                    shared.lock().await.active_peers.remove(&availability_id);
+                    shared.lock().await.membership.remove_active_peer(availability_id);
                     (result_span, PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,
@@ -15313,8 +15214,10 @@ mod tests {
         ));
         let shared = tokio::sync::Mutex::new(SharedDownloadState {
             claims: PieceClaims::new(&file.finished_pieces),
-            piece_availability: PieceAvailabilityCounts::new(file.finished_pieces.len()),
-            next_availability_id: 0,
+            membership: PeerMembership::new(
+                file.finished_pieces.len(),
+                UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
+            ),
             completed_pieces: tokio::sync::broadcast::channel(64).0,
             file_manager: FileManager::new(file),
             hybrid_v2_metainfo: None,
@@ -15323,15 +15226,11 @@ mod tests {
             runtime_data_manager: Some(std::sync::Arc::clone(&file_manager)),
             transfer_stats: None,
             active_sessions: None,
-            active_peers: BTreeMap::new(),
             transfer_rates: TransferRateSampler::new(0, 0, 0, 0),
             discovery_telemetry: Default::default(),
             piece_commit_lock: std::sync::Arc::new(PieceCommitLocks::default()),
             partial_downloads: PartialPieceCache::default(),
             last_download_block_at: tokio::time::Instant::now(),
-            upload_slots: UploadSlotRegistry::new(REGULAR_UPLOAD_SLOT_COUNT).unwrap(),
-            super_seed: None,
-            tex_trackers: None,
         });
         let (client, mut mock_peer) = tokio::io::duplex(1024);
         let mut session = PeerSession::new(
@@ -16203,8 +16102,8 @@ mod tests {
             .unwrap()
             .apply_have_all();
         state
-            .piece_availability
-            .update_peer(0, first.peer_piece_availability.as_ref().unwrap())
+            .membership
+            .update_peer_availability(0, first.peer_piece_availability.as_ref().unwrap())
             .unwrap();
         let mut plan = first
             .plan_next_claimed_piece_with_counts(&state.file_manager, &mut state.claims, Some(&[1]))
@@ -16286,8 +16185,8 @@ mod tests {
         shared
             .lock()
             .await
-            .piece_availability
-            .update_peer(0, session.peer_piece_availability.as_ref().unwrap())
+            .membership
+            .update_peer_availability(0, session.peer_piece_availability.as_ref().unwrap())
             .unwrap();
         session.remote_request_limit = 1;
         session
@@ -16955,7 +16854,7 @@ mod tests {
         let peers = async {
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if shared.lock().await.piece_availability.counts() == [2, 1, 2] {
+                    if shared.lock().await.membership.piece_availability_counts() == [2, 1, 2] {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -16989,7 +16888,10 @@ mod tests {
 
         let (results, ()) = tokio::join!(scheduler, peers);
         assert_eq!(results.unwrap().len(), 2);
-        assert_eq!(shared.lock().await.piece_availability.counts(), &[0, 0, 0]);
+        assert_eq!(
+            shared.lock().await.membership.piece_availability_counts(),
+            &[0, 0, 0]
+        );
     }
 
     #[tokio::test]
@@ -17072,7 +16974,7 @@ mod tests {
         let peers = async {
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if shared.lock().await.piece_availability.counts() == [2] {
+                    if shared.lock().await.membership.piece_availability_counts() == [2] {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -17307,7 +17209,7 @@ mod tests {
         file.downloaded = 0;
         file.left = file.total_size;
         let mut state = SharedDownloadState::new(file);
-        state.upload_slots = UploadSlotRegistry::new(1).unwrap();
+        state.membership.upload_slots = UploadSlotRegistry::new(1).unwrap();
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
         let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(3);
         let mut peers = Vec::new();
@@ -17366,7 +17268,14 @@ mod tests {
             );
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if shared.lock().await.upload_slots.interested_count() == 3 {
+                    if shared
+                        .lock()
+                        .await
+                        .membership
+                        .upload_slots
+                        .interested_count()
+                        == 3
+                    {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -17381,11 +17290,16 @@ mod tests {
             );
 
             for _ in 0..3 {
-                shared.lock().await.upload_slots.tick();
+                shared.lock().await.membership.upload_slots.tick();
                 tokio::task::yield_now().await;
             }
             assert_eq!(
-                shared.lock().await.upload_slots.selected_session_ids(),
+                shared
+                    .lock()
+                    .await
+                    .membership
+                    .upload_slots
+                    .selected_session_ids(),
                 vec![0, 2]
             );
             assert_eq!(
@@ -17409,6 +17323,7 @@ mod tests {
             shared
                 .lock()
                 .await
+                .membership
                 .upload_slots
                 .selected_session_ids()
                 .is_empty()
@@ -17420,8 +17335,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let file = upload_file_item(temp_dir.path(), true);
         let mut state = SharedDownloadState::new(file);
-        state.upload_slots = UploadSlotRegistry::new(1).unwrap();
-        state.upload_slots.set_mode(UploadSlotMode::Seeding);
+        state.membership.upload_slots = UploadSlotRegistry::new(1).unwrap();
+        state
+            .membership
+            .upload_slots
+            .set_mode(UploadSlotMode::Seeding);
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(state));
         let (accepted_sender, accepted_receiver) = tokio::sync::mpsc::channel(3);
         let mut peers = Vec::new();
@@ -17485,7 +17403,14 @@ mod tests {
             );
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if shared.lock().await.upload_slots.interested_count() == 3 {
+                    if shared
+                        .lock()
+                        .await
+                        .membership
+                        .upload_slots
+                        .interested_count()
+                        == 3
+                    {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -17500,11 +17425,16 @@ mod tests {
             );
 
             for _ in 0..3 {
-                shared.lock().await.upload_slots.tick();
+                shared.lock().await.membership.upload_slots.tick();
                 tokio::task::yield_now().await;
             }
             assert_eq!(
-                shared.lock().await.upload_slots.selected_session_ids(),
+                shared
+                    .lock()
+                    .await
+                    .membership
+                    .upload_slots
+                    .selected_session_ids(),
                 vec![1, 2]
             );
             assert_eq!(
@@ -17529,6 +17459,7 @@ mod tests {
             shared
                 .lock()
                 .await
+                .membership
                 .upload_slots
                 .selected_session_ids()
                 .is_empty()
@@ -17922,7 +17853,10 @@ mod tests {
             sessions[0].result.as_ref().unwrap_err(),
             "private tracker switched; closing peer session"
         );
-        assert_eq!(shared.lock().await.piece_availability.counts(), &[0]);
+        assert_eq!(
+            shared.lock().await.membership.piece_availability_counts(),
+            &[0]
+        );
     }
 
     #[tokio::test]
@@ -18859,6 +18793,187 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MembershipExit {
+        Eof,
+        TruncatedFrame,
+        Shutdown,
+    }
+
+    // Reach an actual registered upload slot before triggering each exit; a
+    // completed super-seed stays in the session loop instead of finishing early.
+    async fn exit_registered_membership(
+        mut peer: tokio::io::DuplexStream,
+        stop: &tokio::sync::watch::Sender<bool>,
+        exit: MembershipExit,
+    ) -> Option<tokio::io::DuplexStream> {
+        PeerMessage::Interested.write_to(&mut peer).await.unwrap();
+        loop {
+            if PeerMessage::read_from(&mut peer, 256).await.unwrap() == PeerMessage::Unchoke {
+                break;
+            }
+        }
+        match exit {
+            MembershipExit::Eof => None,
+            MembershipExit::TruncatedFrame => {
+                use tokio::io::AsyncWriteExt;
+                peer.write_all(&[0, 0]).await.unwrap();
+                None
+            }
+            MembershipExit::Shutdown => {
+                stop.send_replace(true);
+                // Keep the stream open until the run has returned, so this case
+                // proves cooperative shutdown rather than a simultaneous EOF.
+                Some(peer)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_direct_membership_cleanup_preserves_other_peer_on_all_exits() {
+        for exit in [
+            MembershipExit::Eof,
+            MembershipExit::TruncatedFrame,
+            MembershipExit::Shutdown,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut state = SharedDownloadState::new(upload_file_item(directory.path(), true));
+            state.enable_super_seed().unwrap();
+            state.configure_tex_trackers(false, []);
+            let mut other = PeerPieceAvailability::new(1);
+            other.apply_have_all();
+            state
+                .membership
+                .update_peer_availability(99, &other)
+                .unwrap();
+            let other_upload = state.membership.register_upload_peer(99).unwrap();
+            let other_super = state.register_super_seed_peer(99, &other).unwrap().unwrap();
+            state.receive_tex(
+                0,
+                TexMessage {
+                    added: vec!["https://own.example/announce".into()],
+                },
+            );
+            state.receive_tex(
+                99,
+                TexMessage {
+                    added: vec!["https://other.example/announce".into()],
+                },
+            );
+            let shared = tokio::sync::Mutex::new(state);
+            let (stream, peer) = tokio::io::duplex(256);
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+            session.configure_piece_availability(1).unwrap();
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let (result, _open_peer) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    session.run_with_shared_state(&shared, None, shutdown),
+                    exit_registered_membership(peer, &stop, exit)
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.is_err(),
+                matches!(exit, MembershipExit::TruncatedFrame),
+                "{exit:?}"
+            );
+            let mut state = shared.lock().await;
+            assert_eq!(state.membership.piece_availability_counts(), &[1]);
+            assert!(other_upload.has_changed().is_ok());
+            assert!(other_super.has_changed().is_ok());
+            // Registration can be reused only after the prior watch sender was removed.
+            assert!(state.membership.register_upload_peer(0).is_ok());
+            assert!(
+                state
+                    .register_super_seed_peer(0, &PeerPieceAvailability::new(1))
+                    .is_ok()
+            );
+            assert_eq!(
+                state.take_tex_candidates(),
+                vec!["https://other.example/announce"]
+            );
+            assert_eq!(state.claims.claim_count(0), Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_direct_membership_cleanup_defers_discovery_on_all_exits() {
+        for exit in [
+            MembershipExit::Eof,
+            MembershipExit::TruncatedFrame,
+            MembershipExit::Shutdown,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let file = v2_upload_fixture(directory.path()).await;
+            let mut state = SharedV2DownloadState::new(V2FileManager::new(file));
+            state.enable_super_seed().unwrap();
+            state.configure_tex_trackers(false, []);
+            let mut other = PeerPieceAvailability::new(2);
+            other.apply_have_all();
+            state.update_peer_availability(99, &other).unwrap();
+            let other_upload = state.membership.register_upload_peer(99).unwrap();
+            let other_super = state.register_super_seed_peer(99, &other).unwrap().unwrap();
+            state.receive_tex(
+                0,
+                TexMessage {
+                    added: vec!["https://own.example/announce".into()],
+                },
+            );
+            state.receive_tex(
+                99,
+                TexMessage {
+                    added: vec!["https://other.example/announce".into()],
+                },
+            );
+            let shared = tokio::sync::Mutex::new(state);
+            let (stream, peer) = tokio::io::duplex(256);
+            let mut session =
+                PeerSession::new(stream, PeerState::default(), 256, Duration::from_secs(1));
+            session.configure_piece_availability(2).unwrap();
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let (result, _open_peer) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    session.run_with_shared_v2_state(&shared, shutdown, 0),
+                    exit_registered_membership(peer, &stop, exit)
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.is_err(),
+                !matches!(exit, MembershipExit::Shutdown),
+                "{exit:?}"
+            );
+            let mut state = shared.lock().await;
+            assert_eq!(state.piece_availability_counts(), &[1, 1]);
+            assert!(other_upload.has_changed().is_ok());
+            assert!(other_super.has_changed().is_ok());
+            assert!(state.membership.register_upload_peer(0).is_ok());
+            assert!(
+                state
+                    .register_super_seed_peer(0, &PeerPieceAvailability::new(2))
+                    .is_ok()
+            );
+            // v2 leaves TEX cleanup to the scheduler after finish/report.
+            assert_eq!(
+                state.tex_candidates(),
+                vec![
+                    "https://other.example/announce",
+                    "https://own.example/announce"
+                ]
+            );
+            state.remove_tex_session(0);
+            assert_eq!(
+                state.tex_candidates(),
+                vec!["https://other.example/announce"]
+            );
+            assert_eq!(state.claims.claim_count(0), Some(0));
+            assert_eq!(state.claims.claim_count(1), Some(0));
+        }
     }
 
     fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
