@@ -12,10 +12,11 @@ use crate::lifecycle::OutboundPeerFailure;
 use crate::magnet::MAGNET_TRACKER_BOOTSTRAP_BUDGET;
 use crate::magnet_bootstrap::MagnetDhtDiscovery;
 use crate::metainfo::TorrentIdentity;
+use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
-    PeerSessionStats, RoutedInboundPeer, SharedV2DownloadState, V2PeerDownloadConfig,
-    connect_v2_peer_session, establish_outbound_peer_session_with_policy,
-    prepare_routed_v2_peer_session, run_v2_peer_sessions,
+    PeerSessionStats, SharedV2DownloadState, V2PeerDownloadConfig, connect_v2_peer_session,
+    establish_outbound_peer_session_with_policy, prepare_routed_v2_peer_session,
+    run_v2_peer_sessions,
 };
 use crate::peer::transport::OutboundPeerConnector;
 use crate::tracker::request_param::{

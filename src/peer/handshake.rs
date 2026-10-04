@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const HANDSHAKE_LENGTH: usize = 68;
@@ -104,6 +105,23 @@ impl Handshake {
     {
         writer.write_all(&self.encode()).await?;
         Ok(())
+    }
+}
+
+pub(crate) async fn read_handshake_with_timeout<R>(
+    reader: &mut R,
+    handshake_timeout: Duration,
+) -> Result<Handshake, Box<dyn Error>>
+where
+    R: AsyncRead + Unpin,
+{
+    match tokio::time::timeout(handshake_timeout, Handshake::read_from(reader)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "peer handshake timed out",
+        )
+        .into()),
     }
 }
 

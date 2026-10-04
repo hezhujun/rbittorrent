@@ -551,7 +551,7 @@ impl TorrentTaskManager {
         }
     }
 
-    pub fn with_peer_listener(listener: crate::peer::session::SharedPeerListener) -> Self {
+    pub fn with_peer_listener(listener: crate::peer::inbound::SharedPeerListener) -> Self {
         Self {
             network: NetworkServices::with_peer_listener(listener),
             ..Self::default()
@@ -1761,13 +1761,13 @@ impl TorrentTaskManager {
         }
     }
 
-    async fn peer_listener(&self) -> Result<crate::peer::session::SharedPeerListener, String> {
+    async fn peer_listener(&self) -> Result<crate::peer::inbound::SharedPeerListener, String> {
         self.network.peer_listener().await
     }
 
     async fn lsd_service(
         &self,
-        listener: &crate::peer::session::SharedPeerListener,
+        listener: &crate::peer::inbound::SharedPeerListener,
     ) -> Result<SharedLsdService, String> {
         self.network.lsd_service(listener).await
     }
@@ -1781,7 +1781,7 @@ impl TorrentTaskManager {
 
     async fn utp_service(
         &self,
-        listener: &crate::peer::session::SharedPeerListener,
+        listener: &crate::peer::inbound::SharedPeerListener,
     ) -> Result<SharedUtpService, String> {
         self.network.utp_service(listener).await
     }

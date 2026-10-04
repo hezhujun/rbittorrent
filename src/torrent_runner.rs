@@ -37,11 +37,12 @@ use crate::metainfo::{
     Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, MetainfoV2,
     TokioMetainfoNodeResolver, TorrentIdentity, validate_hybrid_file_alignment,
 };
+use crate::peer::inbound::{RoutedInboundPeer, SharedPeerListener};
+use crate::peer::session::SharedDownloadState;
 use crate::peer::session::{
     PeerServiceResult, download_hybrid_piece_layers_from_candidates_with_connector,
     download_v2_metadata_and_piece_layers_from_candidates_with_connector,
 };
-use crate::peer::session::{RoutedInboundPeer, SharedDownloadState, SharedPeerListener};
 use crate::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use crate::tracker::request_param::{TrackerAnnouncementEvent, TrackerRequestParam};
 use crate::tracker::response::{PeerInfo, TrackerResponse, TrackerResponseSuccessInfo};

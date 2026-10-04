@@ -12,7 +12,7 @@ use crate::peer::transport::SharedUtpService;
 pub struct NetworkServices {
     dht_runtime: Option<DhtRuntimeHandle>,
     shared_dht: Arc<RwLock<Option<crate::dht::shared::SharedDhtPool>>>,
-    pub(crate) peer_listener: Arc<Mutex<Option<crate::peer::session::SharedPeerListener>>>,
+    pub(crate) peer_listener: Arc<Mutex<Option<crate::peer::inbound::SharedPeerListener>>>,
     // Keep a lazy pool generation alive for as long as its peer listeners exist.
     pub(crate) peer_dht_lease: Arc<Mutex<Option<DhtRuntimeHandle>>>,
     pub(crate) lsd_service: Arc<Mutex<[Option<crate::lsd::WeakLsdService>; 2]>>,
@@ -25,7 +25,7 @@ impl NetworkServices {
         self
     }
 
-    pub(crate) fn with_peer_listener(listener: crate::peer::session::SharedPeerListener) -> Self {
+    pub(crate) fn with_peer_listener(listener: crate::peer::inbound::SharedPeerListener) -> Self {
         Self {
             peer_listener: Arc::new(Mutex::new(Some(listener))),
             ..Self::default()
@@ -47,7 +47,7 @@ impl NetworkServices {
     }
     pub(crate) async fn peer_listener(
         &self,
-    ) -> Result<crate::peer::session::SharedPeerListener, String> {
+    ) -> Result<crate::peer::inbound::SharedPeerListener, String> {
         let mut peer_listener = self.peer_listener.lock().await;
         if let Some(listener) = peer_listener.as_ref() {
             return Ok(listener.clone());
@@ -69,7 +69,7 @@ impl NetworkServices {
         let address = runtime.local_address();
         let ip = (*address.ip()).into();
         let ports = [address.port()];
-        let listener = crate::peer::session::SharedPeerListener::bind(
+        let listener = crate::peer::inbound::SharedPeerListener::bind(
             ip,
             &ports,
             std::time::Duration::from_secs(15),
@@ -98,7 +98,7 @@ impl NetworkServices {
 
     pub(crate) async fn lsd_service(
         &self,
-        peer_listener: &crate::peer::session::SharedPeerListener,
+        peer_listener: &crate::peer::inbound::SharedPeerListener,
     ) -> Result<SharedLsdService, String> {
         self.acquire_lsd(peer_listener.local_addr().map_err(|e| e.to_string())?)
             .await
@@ -124,7 +124,7 @@ impl NetworkServices {
 
     pub(crate) async fn utp_service(
         &self,
-        peer_listener: &crate::peer::session::SharedPeerListener,
+        peer_listener: &crate::peer::inbound::SharedPeerListener,
     ) -> Result<SharedUtpService, String> {
         let mut utp_service = self.utp_service.lock().await;
         if let Some(service) = utp_service.as_ref() {

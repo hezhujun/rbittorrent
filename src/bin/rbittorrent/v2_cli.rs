@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rbittorrent::magnet::V2MagnetLink;
-use rbittorrent::peer::session::SharedPeerListener;
+use rbittorrent::peer::inbound::SharedPeerListener;
 use rbittorrent::peer::transport::{OutboundPeerConnector, SharedUtpService};
 use rbittorrent::torrent_runner::{
     PreparationContext, TrackerPreparationCleanup, create_peer_id,

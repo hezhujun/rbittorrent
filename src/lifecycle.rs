@@ -6,9 +6,10 @@ use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::handshake::Handshake;
+use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, RoutedInboundPeer, SharedDownloadState,
-    run_peer_service_with_routed_inbound, run_peer_service_with_shared_state,
+    PeerServiceResult, PeerSession, SharedDownloadState, run_peer_service_with_routed_inbound,
+    run_peer_service_with_shared_state,
 };
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 use crate::tracker::request_param::TrackerRequestParam;
