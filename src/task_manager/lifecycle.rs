@@ -8,6 +8,7 @@ use super::{
     TorrentTaskRecoveryPhase, TorrentTaskState, TorrentTaskStatus, TorrentTaskStopError,
     TorrentTaskStopReason,
 };
+#[cfg(test)]
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -117,11 +118,7 @@ impl TorrentTaskEntry {
     }
 
     fn checkpoint_state(&self) -> Option<TorrentTaskCheckpoint> {
-        match &self.state {
-            TorrentTaskState::PendingMetadata { .. } => None,
-            TorrentTaskState::V1(shared) => Some(TorrentTaskCheckpoint::V1(Arc::clone(shared))),
-            TorrentTaskState::V2(shared) => Some(TorrentTaskCheckpoint::V2(Arc::clone(shared))),
-        }
+        self.state.checkpoint()
     }
 
     fn install_stop_checkpoint(&mut self, state: TorrentTaskCheckpoint) -> PendingStopCheckpoint {

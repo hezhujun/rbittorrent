@@ -241,20 +241,7 @@ impl TorrentTaskManager {
         tokio::spawn(async move {
             let result = async {
                 if delete_files {
-                    let result = match &state {
-                        TorrentTaskState::V1(shared) => {
-                            let file = shared.lock().await.file_manager.file().clone();
-                            crate::file_manager::payload_delete::delete_v1(&file).await
-                        }
-                        TorrentTaskState::V2(shared) => {
-                            let file = shared.lock().await.file_manager.file().clone();
-                            crate::file_manager::payload_delete::delete_v2(&file).await
-                        }
-                        TorrentTaskState::PendingMetadata { .. } => Ok(()),
-                    };
-                    result.map_err(|error| {
-                        TorrentTaskRemoveError::PayloadDeletionFailed(error.to_string())
-                    })?;
+                    state.delete_payload().await?;
                 }
                 if let Some(store) = &manager.pending_store {
                     store.remove(&id).await.map_err(|error| {
@@ -266,17 +253,7 @@ impl TorrentTaskManager {
                         TorrentTaskRemoveError::StopReasonPersistenceFailed(error.to_string())
                     })?;
                 }
-                if let TorrentTaskState::V2(shared) = &state {
-                    let checkpoint = shared.lock().await.file_manager.checkpoint_copy();
-                    checkpoint
-                        .release_payload_reservations()
-                        .await
-                        .map_err(|error| {
-                            TorrentTaskRemoveError::PayloadReservationReleaseFailed(
-                                error.to_string(),
-                            )
-                        })?;
-                }
+                state.release_payload_reservations().await?;
                 Ok(())
             }
             .await;

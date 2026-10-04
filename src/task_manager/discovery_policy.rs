@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{TaskRegistry, TorrentTaskManager, TorrentTaskState};
+use super::{TaskRegistry, TorrentTaskManager};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryPolicySnapshot {
@@ -41,19 +41,10 @@ impl DiscoveryPolicy {
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let mut snapshot = DiscoveryPolicySnapshot::default();
         for (id, state) in entries {
-            let (private, public_v1, total_bytes) = match state {
-                TorrentTaskState::PendingMetadata { .. } => continue,
-                TorrentTaskState::V1(shared) => {
-                    let state = shared.lock().await;
-                    let file = state.file_manager.file();
-                    (file.metainfo.private, true, file.total_size)
-                }
-                TorrentTaskState::V2(shared) => {
-                    let state = shared.lock().await;
-                    let file = state.file_manager.file();
-                    (file.metainfo.private, false, file.total_size)
-                }
+            let Some((private, public_v1, total_bytes)) = state.discovery_identity().await else {
+                continue;
             };
+
             if private {
                 // Hybrid identity carries both hashes; v2 uses a 20-byte wire key.
                 for hash in id.split('-') {
