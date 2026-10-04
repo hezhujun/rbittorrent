@@ -6,8 +6,8 @@ use std::cell::RefCell;
 tokio::task_local! {
     static PREPARATIONS: RefCell<Vec<String>>;
 }
-pub(super) fn record_preparation(file: &FileItem) {
-    let _ = PREPARATIONS.try_with(|order| order.borrow_mut().push(file.id.clone()));
+pub(super) fn record_preparation(id: &str) {
+    let _ = PREPARATIONS.try_with(|order| order.borrow_mut().push(id.to_owned()));
 }
 
 fn file(id: &str) -> FileItem {
@@ -116,6 +116,13 @@ async fn checkpoint_codec_bytes_preserve_status_paths_numbers_and_bitmaps() {
             file.download_speed = u64::MAX - 2;
             file.upload_speed = 9007199254740993;
             let bytes = codec.encode_file(&path, &file).await.unwrap();
+            assert_eq!(
+                codec
+                    .encode_file(&path, &V1Checkpoint::from(&file))
+                    .await
+                    .unwrap(),
+                bytes
+            );
             assert_eq!(bytes, serde_json::to_vec(&old_value(&file)).unwrap());
             let cold = CheckpointCodec::default();
             assert_eq!(cold.decode_file(&path, &bytes).await.unwrap(), file);

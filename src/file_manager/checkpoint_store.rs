@@ -1,3 +1,4 @@
+use super::checkpoint_model::V1Checkpoint;
 use super::{Clock, Timing, TimingKind, measure, write_checkpoint_atomic};
 use super::{FileItem, checkpoint_codec, prepare_sensitive_file_for_read, write_owner_only_atomic};
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ pub(super) static TASK_STATE_WRITE_LOCK: resource_lock::GlobalWriteLock =
 // outlive the download lifecycle or acknowledge an uncommitted checkpoint.
 pub(super) const MAX_PENDING_CHECKPOINTS: usize = 64;
 pub(super) struct CheckpointRequest {
-    file: FileItem,
+    snapshot: V1Checkpoint,
     result: std::sync::Mutex<Option<Result<(), String>>>,
 }
 pub(super) struct CheckpointStore {
@@ -109,17 +110,17 @@ impl CheckpointAccess<'_> {
         let manifest_path = Path::new(self.data_path);
         prepare_sensitive_file_for_read(manifest_path, &manifest_path.with_extension("json.tmp"))
             .await?;
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(self.data_path).await {
+        let mut files: HashMap<String, V1Checkpoint> = match tokio::fs::read(self.data_path).await {
             Ok(data) => {
                 self.store
                     .checkpoint_codec
-                    .decode_manifest(manifest_path, &data)
+                    .decode_checkpoints(manifest_path, &data)
                     .await?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(error) => return Err(error.into()),
         };
-        files.insert(file.id.clone(), file.clone());
+        files.insert(file.id.clone(), V1Checkpoint::from(file));
 
         let state_directory = manifest_path
             .parent()
@@ -155,7 +156,7 @@ impl CheckpointAccess<'_> {
         )
         .await?;
         let request = std::sync::Arc::new(CheckpointRequest {
-            file: file.clone(),
+            snapshot: V1Checkpoint::from(file),
             result: std::sync::Mutex::new(None),
         });
         {
@@ -200,7 +201,7 @@ impl CheckpointAccess<'_> {
         let mut paths = vec![PathBuf::from(self.data_path)];
         for candidate in &candidates {
             if let Some(entry) = candidate.upgrade() {
-                let Some(directory) = entry.file.dir_path.as_deref() else {
+                let Some(directory) = entry.snapshot.dir_path.as_deref() else {
                     // Preserve per-request validation/errors in the old writer
                     // instead of rejecting the entire batch during planning.
                     paths.clear();
@@ -208,7 +209,7 @@ impl CheckpointAccess<'_> {
                 };
                 paths.push(
                     Path::new(directory)
-                        .join(format!("{}.rbittorrent", entry.file.metainfo.info.name)),
+                        .join(format!("{}.rbittorrent", entry.snapshot.metainfo.info.name)),
                 );
             }
         }
@@ -233,18 +234,18 @@ impl CheckpointAccess<'_> {
             batch.push(request.clone());
         }
         batch_timing.requests = batch.len();
-        let mut groups: HashMap<String, (FileItem, Vec<std::sync::Arc<CheckpointRequest>>)> =
+        let mut groups: HashMap<String, (V1Checkpoint, Vec<std::sync::Arc<CheckpointRequest>>)> =
             HashMap::new();
         for entry in batch {
-            let validation = Self::validate_completed_file_state(&entry.file);
+            let validation = entry.snapshot.validate_completed();
             if let Err(error) = validation {
                 batch_success = false;
                 *entry.result.lock().expect("checkpoint result poisoned") =
                     Some(Err(error.to_string()));
                 continue;
             }
-            if let Some((merged, callers)) = groups.get_mut(&entry.file.id) {
-                if let Err(error) = Self::merge_completed_file_state(merged, &entry.file) {
+            if let Some((merged, callers)) = groups.get_mut(&entry.snapshot.id) {
+                if let Err(error) = merged.merge_completed(&entry.snapshot) {
                     batch_success = false;
                     *entry.result.lock().expect("checkpoint result poisoned") =
                         Some(Err(error.to_string()));
@@ -252,7 +253,10 @@ impl CheckpointAccess<'_> {
                 }
                 callers.push(entry);
             } else {
-                groups.insert(entry.file.id.clone(), (entry.file.clone(), vec![entry]));
+                groups.insert(
+                    entry.snapshot.id.clone(),
+                    (entry.snapshot.clone(), vec![entry]),
+                );
             }
         }
         batch_timing.grouping_us = grouping_clock.elapsed_us();
@@ -291,43 +295,47 @@ impl CheckpointAccess<'_> {
             Path::new(directory).join(format!("{}.rbittorrent", file.metainfo.info.name)),
         ];
         let _guard = admission.lock(&paths).await?;
-        self.write_completed_file_state(file, 1).await
+        self.write_completed_file_state(&V1Checkpoint::from(file), 1)
+            .await
     }
 
     async fn write_completed_file_state(
         &self,
-        file: &FileItem,
+        file: &V1Checkpoint,
         requests: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut timing = Timing::new(TimingKind::Storage, "v1", &file.id);
         timing.requests = requests;
         let result = async {
             let manifest_path = Path::new(self.data_path);
-            let mut files: HashMap<String, FileItem> = measure(&mut timing.read_decode_us, async {
-                prepare_sensitive_file_for_read(
-                    manifest_path,
-                    &manifest_path.with_extension("json.tmp"),
-                )
+            let mut files: HashMap<String, V1Checkpoint> =
+                measure(&mut timing.read_decode_us, async {
+                    prepare_sensitive_file_for_read(
+                        manifest_path,
+                        &manifest_path.with_extension("json.tmp"),
+                    )
+                    .await?;
+                    let files = match tokio::fs::read(self.data_path).await {
+                        Ok(data) => {
+                            self.store
+                                .checkpoint_codec
+                                .decode_checkpoints(manifest_path, &data)
+                                .await?
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            HashMap::new()
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    Ok::<_, Box<dyn std::error::Error>>(files)
+                })
                 .await?;
-                let files = match tokio::fs::read(self.data_path).await {
-                    Ok(data) => {
-                        self.store
-                            .checkpoint_codec
-                            .decode_manifest(manifest_path, &data)
-                            .await?
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-                    Err(error) => return Err(error.into()),
-                };
-                Ok::<_, Box<dyn std::error::Error>>(files)
-            })
-            .await?;
             let merge_clock = Clock::start();
             let mut merged = file.clone();
             if let Some(persisted) = files.get(&file.id) {
-                Self::merge_completed_file_state(&mut merged, persisted)?;
+                merged.merge_completed(persisted)?;
             } else {
-                Self::validate_completed_file_state(&merged)?;
+                merged.validate_completed()?;
             }
             files.insert(merged.id.clone(), merged.clone());
             timing.merge_us = merge_clock.elapsed_us();
@@ -379,48 +387,6 @@ impl CheckpointAccess<'_> {
         result
     }
 
-    fn merge_completed_file_state(
-        snapshot: &mut FileItem,
-        persisted: &FileItem,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if snapshot.id != persisted.id
-            || snapshot.metainfo.info != persisted.metainfo.info
-            || snapshot.dir_path != persisted.dir_path
-            || snapshot.total_size != persisted.total_size
-        {
-            return Err("persisted file identity does not match completed snapshot".into());
-        }
-        if snapshot.selected_pieces != persisted.selected_pieces {
-            return Err("persisted piece selection does not match completed snapshot".into());
-        }
-        Self::validate_completed_file_state(snapshot)?;
-        Self::validate_completed_file_state(persisted)?;
-        for piece_index in 0..snapshot.verified_pieces.len() {
-            let completed =
-                snapshot.verified_pieces[piece_index] || persisted.verified_pieces[piece_index];
-            snapshot.finished_pieces[piece_index] = completed;
-            snapshot.verified_pieces[piece_index] = completed;
-        }
-        snapshot.downloaded = snapshot.downloaded.max(persisted.downloaded);
-        snapshot.uploaded = snapshot.uploaded.max(persisted.uploaded);
-        snapshot.refresh_selection_progress();
-        Ok(())
-    }
-
-    fn validate_completed_file_state(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        let piece_count = file.metainfo.info.pieces.len();
-        if file.selected_pieces.len() != piece_count
-            || file.finished_pieces.len() != piece_count
-            || file.verified_pieces.len() != piece_count
-        {
-            return Err("completed file piece state length does not match metadata".into());
-        }
-        if file.finished_pieces != file.verified_pieces {
-            return Err("completed file finished and verified piece states differ".into());
-        }
-        Ok(())
-    }
-
     pub(super) async fn remove_file(
         &self,
         file_id: &str,
@@ -428,11 +394,11 @@ impl CheckpointAccess<'_> {
         let _write_guard = TASK_STATE_WRITE_LOCK.lock().await;
         let path = Path::new(self.data_path);
         prepare_sensitive_file_for_read(path, &path.with_extension("json.tmp")).await?;
-        let mut files: HashMap<String, FileItem> = match tokio::fs::read(path).await {
+        let mut files: HashMap<String, V1Checkpoint> = match tokio::fs::read(path).await {
             Ok(data) => {
                 self.store
                     .checkpoint_codec
-                    .decode_manifest(path, &data)
+                    .decode_checkpoints(path, &data)
                     .await?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -451,7 +417,7 @@ impl CheckpointAccess<'_> {
                 .await?;
             write_owner_only_atomic(path, &encoded).await?;
         }
-        Ok(persisted_file)
+        Ok(persisted_file.map(Into::into))
     }
     pub(super) async fn decode_file(
         &self,

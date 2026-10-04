@@ -6,6 +6,8 @@ mod recovery_timing;
 use recovery_timing::{Phase as RecoveryPhase, RecoveryTiming};
 mod cache_store;
 mod checkpoint_codec;
+mod checkpoint_model;
+use checkpoint_model::{CheckpointSource, V2ResumeState};
 #[cfg(feature = "checkpoint-blocking-diagnostics")]
 mod checkpoint_diagnostic;
 #[cfg(all(test, unix))]
@@ -338,17 +340,6 @@ pub struct V2FileManager {
     restored_from_state: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-struct V2ResumeState {
-    info_hash: [u8; 32],
-    total_size: u64,
-    downloaded: u64,
-    uploaded: u64,
-    selected_pieces: Vec<bool>,
-    finished_pieces: Vec<bool>,
-    verified_pieces: Vec<bool>,
-}
-
 impl V2FileManager {
     pub fn new(file: V2FileItem) -> Self {
         Self {
@@ -465,15 +456,7 @@ impl V2FileManager {
             return Ok(());
         };
         let _write_guard = v2_checkpoint_lock::acquire(path).await?;
-        let state = V2ResumeState {
-            info_hash: self.file.info_hash,
-            total_size: self.file.total_size,
-            downloaded: self.file.downloaded,
-            uploaded: self.file.uploaded,
-            selected_pieces: self.file.selected_pieces.clone(),
-            finished_pieces: self.file.finished_pieces.clone(),
-            verified_pieces: self.file.verified_pieces.clone(),
-        };
+        let state = V2ResumeState::from(&self.file);
         write_owner_only_atomic(path, &serde_json::to_vec_pretty(&state)?).await?;
         Ok(())
     }
@@ -501,15 +484,7 @@ impl V2FileManager {
         timing.requests = 1;
         let result = async {
             let merge_clock = Clock::start();
-            let mut state = V2ResumeState {
-                info_hash: self.file.info_hash,
-                total_size: self.file.total_size,
-                downloaded: self.file.downloaded,
-                uploaded: self.file.uploaded,
-                selected_pieces: self.file.selected_pieces.clone(),
-                finished_pieces: self.file.finished_pieces.clone(),
-                verified_pieces: self.file.verified_pieces.clone(),
-            };
+            let mut state = V2ResumeState::from(&self.file);
             timing.merge_us = merge_clock.elapsed_us();
             let persisted = measure(&mut timing.read_decode_us, async {
                 match tokio::fs::read(path).await {
@@ -524,7 +499,7 @@ impl V2FileManager {
             .await?;
             let merge_clock = Clock::start();
             if let Some(persisted) = persisted {
-                Self::merge_completed_resume_state(&mut state, &persisted)?;
+                state.merge_completed(&persisted)?;
             }
             timing.merge_us = timing.merge_us.saturating_add(merge_clock.elapsed_us());
             let encoded = measure(&mut timing.encode_prepare_us, async {
@@ -546,43 +521,6 @@ impl V2FileManager {
         batch.finish(result.is_ok());
         caller.finish(result.is_ok());
         result
-    }
-
-    fn merge_completed_resume_state(
-        snapshot: &mut V2ResumeState,
-        persisted: &V2ResumeState,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if snapshot.info_hash != persisted.info_hash || snapshot.total_size != persisted.total_size
-        {
-            return Err(
-                "persisted v2 resume state identity does not match completed snapshot".into(),
-            );
-        }
-        if snapshot.selected_pieces != persisted.selected_pieces {
-            return Err("persisted v2 piece selection does not match completed snapshot".into());
-        }
-        let piece_count = snapshot.selected_pieces.len();
-        if snapshot.finished_pieces.len() != piece_count
-            || snapshot.verified_pieces.len() != piece_count
-            || persisted.finished_pieces.len() != piece_count
-            || persisted.verified_pieces.len() != piece_count
-        {
-            return Err("persisted v2 piece state length does not match completed snapshot".into());
-        }
-        if snapshot.finished_pieces != snapshot.verified_pieces
-            || persisted.finished_pieces != persisted.verified_pieces
-        {
-            return Err("persisted v2 finished and verified piece states differ".into());
-        }
-        for piece_index in 0..piece_count {
-            let completed =
-                snapshot.verified_pieces[piece_index] || persisted.verified_pieces[piece_index];
-            snapshot.finished_pieces[piece_index] = completed;
-            snapshot.verified_pieces[piece_index] = completed;
-        }
-        snapshot.downloaded = snapshot.downloaded.max(persisted.downloaded);
-        snapshot.uploaded = snapshot.uploaded.max(persisted.uploaded);
-        Ok(())
     }
 
     pub async fn resume_from_disk(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -805,31 +743,12 @@ impl FileItem {
         }
     }
 
-    fn piece_size(&self, piece_index: usize) -> u64 {
-        let piece_length = self.metainfo.info.piece_length as u64;
-        let piece_start = (piece_index as u64).saturating_mul(piece_length);
-        self.total_size
-            .saturating_sub(piece_start)
-            .min(piece_length)
-    }
-
     pub fn selected_total_bytes(&self) -> u64 {
-        self.selected_pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, selected)| **selected)
-            .map(|(index, _)| self.piece_size(index))
-            .sum()
+        self.checkpoint().selected_total_bytes()
     }
 
     pub fn selected_verified_bytes(&self) -> u64 {
-        self.selected_pieces
-            .iter()
-            .zip(&self.verified_pieces)
-            .enumerate()
-            .filter(|(_, (selected, verified))| **selected && **verified)
-            .map(|(index, _)| self.piece_size(index))
-            .sum()
+        self.checkpoint().selected_verified_bytes()
     }
 
     pub fn refresh_selection_progress(&mut self) {

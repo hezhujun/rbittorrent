@@ -1,4 +1,6 @@
+use super::checkpoint_model::{CheckpointSource, V1Checkpoint, V1CheckpointRef};
 use super::*;
+use serde::ser::SerializeMap;
 #[cfg(test)]
 #[path = "checkpoint_codec_tests.rs"]
 mod tests;
@@ -84,8 +86,8 @@ impl Progress {
             upload_speed: file.upload_speed,
         }
     }
-    fn into_file(self, metainfo: Metainfo) -> FileItem {
-        FileItem {
+    fn into_checkpoint(self, metainfo: Metainfo) -> V1Checkpoint {
+        V1Checkpoint {
             id: self.id,
             metainfo,
             metainfo_file_path: self.metainfo_file_path,
@@ -100,7 +102,6 @@ impl Progress {
             verified_pieces: self.verified_pieces,
             download_speed: self.download_speed,
             upload_speed: self.upload_speed,
-            piece_to_files_map: OnceCell::new(),
         }
     }
 }
@@ -155,10 +156,10 @@ impl CheckpointCodec {
     async fn prepare_split<'a>(
         &self,
         path: &Path,
-        file: &'a FileItem,
+        file: V1CheckpointRef<'a>,
     ) -> StateResult<SplitStateRef<'a>> {
         #[cfg(test)]
-        tests::record_preparation(file);
+        tests::record_preparation(file.id);
         let directory = Self::metadata_directory(path)?;
         Self::check_directory(&directory, true).await?;
         let cached = self
@@ -166,7 +167,7 @@ impl CheckpointCodec {
             .lock()
             .expect("checkpoint metadata cache poisoned")
             .iter()
-            .find(|(p, _, meta)| *p == directory && *meta == file.metainfo)
+            .find(|(p, _, meta)| *p == directory && meta == file.metainfo)
             .map(|(_, h, _)| h.clone());
         if let Some(hash) = &cached {
             let blob = directory.join(format!("{hash}.json"));
@@ -177,7 +178,7 @@ impl CheckpointCodec {
                 hash
             }
             _ => {
-                let bytes = serde_json::to_vec(&file.metainfo)?;
+                let bytes = serde_json::to_vec(file.metainfo)?;
                 let hash = hex::encode(Sha256::digest(&bytes));
                 let blob = directory.join(format!("{hash}.json"));
                 prepare_sensitive_file_for_read(&blob, &blob.with_extension("tmp")).await?;
@@ -205,23 +206,23 @@ impl CheckpointCodec {
         };
         Ok(SplitStateRef {
             checkpoint_version: 2,
-            dir_path: &file.dir_path,
+            dir_path: file.dir_path,
             download_speed: file.download_speed,
             downloaded: file.downloaded,
-            finished_pieces: &file.finished_pieces,
-            id: &file.id,
+            finished_pieces: file.finished_pieces,
+            id: file.id,
             left: file.left,
             metainfo_blob: hash,
-            metainfo_file_path: &file.metainfo_file_path,
-            selected_pieces: &file.selected_pieces,
-            status: &file.status,
+            metainfo_file_path: file.metainfo_file_path,
+            selected_pieces: file.selected_pieces,
+            status: file.status,
             total_size: file.total_size,
             upload_speed: file.upload_speed,
             uploaded: file.uploaded,
-            verified_pieces: &file.verified_pieces,
+            verified_pieces: file.verified_pieces,
         })
     }
-    async fn decode(&self, path: &Path, value: serde_json::Value) -> StateResult<FileItem> {
+    async fn decode(&self, path: &Path, value: serde_json::Value) -> StateResult<V1Checkpoint> {
         if value.get("checkpoint_version").is_none() {
             return Ok(serde_json::from_value(value)?);
         }
@@ -256,30 +257,37 @@ impl CheckpointCodec {
                 meta
             }
         };
-        Ok(state.progress.into_file(metainfo))
+        Ok(state.progress.into_checkpoint(metainfo))
     }
-    pub(super) async fn encode_file(&self, path: &Path, file: &FileItem) -> StateResult<Vec<u8>> {
+    pub(super) async fn encode_file<T: CheckpointSource>(
+        &self,
+        path: &Path,
+        file: &T,
+    ) -> StateResult<Vec<u8>> {
+        let file = file.checkpoint();
         if !self.split.load(Ordering::Relaxed) {
-            return Ok(serde_json::to_vec(file)?);
+            return Ok(serde_json::to_vec(&file)?);
         }
         Ok(serde_json::to_vec(&self.prepare_split(path, file).await?)?)
     }
     pub(super) async fn decode_file(&self, path: &Path, bytes: &[u8]) -> StateResult<FileItem> {
-        self.decode(path, serde_json::from_slice(bytes)?).await
+        self.decode(path, serde_json::from_slice(bytes)?)
+            .await
+            .map(Into::into)
     }
-    pub(super) async fn encode_manifest(
+    pub(super) async fn encode_manifest<T: CheckpointSource>(
         &self,
         path: &Path,
-        files: &HashMap<String, FileItem>,
+        files: &HashMap<String, T>,
     ) -> StateResult<Vec<u8>> {
         if !self.split.load(Ordering::Relaxed) {
-            return Ok(serde_json::to_vec(files)?);
+            return Ok(serde_json::to_vec(&InlineManifest(files))?);
         }
         let mut values = BTreeMap::new();
         // Prepare metadata in the original HashMap iteration order. Only the
         // final output is sorted, matching the old JSON Value map exactly.
         for (id, file) in files {
-            values.insert(id, self.prepare_split(path, file).await?);
+            values.insert(id, self.prepare_split(path, file.checkpoint()).await?);
         }
         Ok(serde_json::to_vec(&values)?)
     }
@@ -288,11 +296,38 @@ impl CheckpointCodec {
         path: &Path,
         bytes: &[u8],
     ) -> StateResult<HashMap<String, FileItem>> {
+        Ok(self
+            .decode_checkpoints(path, bytes)
+            .await?
+            .into_iter()
+            .map(|(id, checkpoint)| (id, checkpoint.into()))
+            .collect())
+    }
+
+    pub(super) async fn decode_checkpoints(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> StateResult<HashMap<String, V1Checkpoint>> {
         let values: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
         let mut files = HashMap::new();
         for (id, value) in values {
             files.insert(id, self.decode(path, value).await?);
         }
         Ok(files)
+    }
+}
+
+// Adapt each entry while traversing the original map. Rebuilding a HashMap of
+// snapshots here would change legacy byte order and split preparation order.
+struct InlineManifest<'a, T>(&'a HashMap<String, T>);
+
+impl<T: CheckpointSource> Serialize for InlineManifest<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (id, file) in self.0 {
+            map.serialize_entry(id, &file.checkpoint())?;
+        }
+        map.end()
     }
 }
