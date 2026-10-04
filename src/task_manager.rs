@@ -29,9 +29,7 @@ use crate::torrent_runner::{
 };
 use crate::tracker::response::PeerInfo;
 use crate::tracker::tracker_manager::TrackerManager;
-use crate::tracker::tracker_manager::{
-    TrackerTelemetry, TrackerTelemetrySource, TrackerTelemetryStatus,
-};
+use crate::tracker::tracker_manager::TrackerTelemetry;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -267,7 +265,11 @@ mod runtime;
 use control::TaskControlResult;
 pub use recovery::TorrentTaskRecoveryPhase;
 use registry::{TaskRegistry, TaskRegistryGuard};
-use runtime::{ManualPeerDelivery, TorrentTaskCheckpoint, TorrentTaskState, task_snapshot};
+use runtime::{ManualPeerDelivery, TorrentTaskCheckpoint, TorrentTaskState};
+mod query;
+use query::task_snapshot;
+#[cfg(test)]
+use query::{append_discovery_sources, apply_tracker_telemetry};
 
 type StopCheckpointResult = Option<Result<(), String>>;
 type PendingSourceWriteResult = Option<Result<(), TorrentTaskPeerError>>;
@@ -2664,72 +2666,6 @@ fn saved_pending_task(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn task_snapshot_from_parts(
-    id: String,
-    name: String,
-    status: TorrentTaskStatus,
-    total_bytes: u64,
-    downloaded_bytes: u64,
-    uploaded_bytes: u64,
-    left_bytes: u64,
-    download_bytes_per_second: u64,
-    upload_bytes_per_second: u64,
-    started_at: u64,
-    download_path: Option<String>,
-    source_type: TorrentTaskSourceType,
-    selected: &[bool],
-    verified: &[bool],
-    connected_peers: usize,
-    stop_reason: Option<TorrentTaskStopReason>,
-    piece_size: u64,
-    file_count: usize,
-    private: bool,
-    protocol: &'static str,
-    peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
-) -> TorrentTaskSnapshot {
-    let selected_pieces = selected.iter().filter(|selected| **selected).count();
-    let verified_pieces = selected
-        .iter()
-        .zip(verified)
-        .filter(|(selected, verified)| **selected && **verified)
-        .count();
-    let (download_bytes_per_second, upload_bytes_per_second) = if matches!(
-        status,
-        TorrentTaskStatus::Running | TorrentTaskStatus::Stopping
-    ) {
-        (download_bytes_per_second, upload_bytes_per_second)
-    } else {
-        (0, 0)
-    };
-    TorrentTaskSnapshot {
-        id,
-        name,
-        status,
-        total_bytes,
-        downloaded_bytes,
-        uploaded_bytes,
-        left_bytes,
-        download_bytes_per_second,
-        upload_bytes_per_second,
-        started_at,
-        download_path,
-        source_type,
-        verified_pieces,
-        selected_pieces,
-        connected_peers,
-        stop_reason,
-        piece_size,
-        file_count,
-        private,
-        protocol,
-        trackers: Vec::new(),
-        peers: Vec::new(),
-        peer_diagnostics,
-        files: Vec::new(),
-    }
-}
-
 fn prepend_public_tracker_tier(
     tracker_tiers: &mut Vec<Vec<String>>,
     public_trackers: &[String],
@@ -2755,141 +2691,6 @@ fn prepend_public_tracker_tier(
         tracker_tiers.insert(0, public_tier);
     }
     added
-}
-
-fn append_runtime_trackers(trackers: &mut Vec<TorrentTrackerSnapshot>, verified: &[String]) {
-    for tracker in verified {
-        let url = crate::tracker::tracker_manager::redact_tracker_url(tracker);
-        if !trackers.iter().any(|existing| existing.url == url) {
-            trackers.push(TorrentTrackerSnapshot {
-                url,
-                status: "working",
-                ..empty_tracker_snapshot_fields()
-            });
-        }
-    }
-}
-
-fn empty_tracker_snapshot_fields() -> TorrentTrackerSnapshot {
-    TorrentTrackerSnapshot {
-        url: String::new(),
-        status: "not_contacted",
-        source: "torrent",
-        tier: None,
-        seeders: None,
-        leechers: None,
-        downloaded: None,
-        returned_peers: None,
-        next_announce_at: None,
-        message: None,
-    }
-}
-
-fn apply_tracker_telemetry(
-    trackers: &mut Vec<TorrentTrackerSnapshot>,
-    telemetry: Option<&TrackerTelemetry>,
-) {
-    let Some(telemetry) = telemetry else {
-        return;
-    };
-    for observed in telemetry.snapshot() {
-        let url = crate::tracker::tracker_manager::redact_tracker_url(&observed.url);
-        let snapshot = TorrentTrackerSnapshot {
-            url: url.clone(),
-            status: match observed.status {
-                TrackerTelemetryStatus::NotContacted => "not_contacted",
-                TrackerTelemetryStatus::Updating => "updating",
-                TrackerTelemetryStatus::Working => "working",
-                TrackerTelemetryStatus::Empty => "empty",
-                TrackerTelemetryStatus::CoolingDown => "cooling_down",
-                TrackerTelemetryStatus::Rejected => "rejected",
-                TrackerTelemetryStatus::Failed => "failed",
-            },
-            source: match observed.source {
-                TrackerTelemetrySource::Torrent => "torrent",
-                TrackerTelemetrySource::Public => "public",
-                TrackerTelemetrySource::Tex => "tex",
-                TrackerTelemetrySource::Local => "local",
-            },
-            tier: observed.tier,
-            seeders: observed.seeders,
-            leechers: observed.leechers,
-            downloaded: observed.downloaded,
-            returned_peers: observed.returned_peers,
-            next_announce_at: observed.next_announce_at,
-            message: observed.message,
-        };
-        if let Some(existing) = trackers.iter_mut().find(|tracker| tracker.url == url) {
-            *existing = snapshot;
-        } else {
-            trackers.push(snapshot);
-        }
-    }
-}
-
-fn append_discovery_sources(
-    trackers: &mut Vec<TorrentTrackerSnapshot>,
-    telemetry: Option<&TrackerTelemetry>,
-    private: bool,
-) {
-    let fallback = TrackerTelemetry::default();
-    let telemetry = telemetry.unwrap_or(&fallback);
-    let configured_sources = telemetry.discovery_snapshot();
-    let mut sources = Vec::new();
-    for source in ["dht", "pex", "lsd", "tex"] {
-        let configured = configured_sources
-            .iter()
-            .any(|(name, enabled)| *name == source && *enabled);
-        let url = match source {
-            "dht" => "DHT",
-            "pex" => "PeX",
-            "lsd" => "LSD",
-            "tex" => "TEX",
-            _ => continue,
-        };
-        let enabled = configured && !private;
-        let result = telemetry.discovery_result(source);
-        let message = if private {
-            "Disabled for private torrents".to_owned()
-        } else if !configured {
-            "Unavailable in this task's runtime configuration".to_owned()
-        } else if result.status == Some("failed") {
-            "Last discovery attempt failed; existing peer connections continue".to_owned()
-        } else if source == "tex" && result.returned.is_some() {
-            format!(
-                "Received {} tracker candidates; verified {} during this task",
-                result.observations, result.verified
-            )
-        } else if let Some(count) = result.returned {
-            format!(
-                "Last result: {count} peer candidates; {} observations during this task (may repeat)",
-                result.observations
-            )
-        } else {
-            "Enabled; waiting for the first discovery result".to_owned()
-        };
-        sources.push(TorrentTrackerSnapshot {
-            url: url.to_owned(),
-            status: if enabled {
-                result.status.unwrap_or("enabled")
-            } else {
-                "disabled"
-            },
-            source,
-            returned_peers: (enabled && source != "tex")
-                .then_some(result.returned)
-                .flatten(),
-            message: Some(message),
-            ..empty_tracker_snapshot_fields()
-        });
-    }
-    sources.sort_by_key(|item| match item.source {
-        "dht" => 0,
-        "pex" => 1,
-        "lsd" => 2,
-        _ => 3,
-    });
-    trackers.splice(0..0, sources);
 }
 
 fn unix_timestamp_now() -> u64 {

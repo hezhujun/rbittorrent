@@ -160,199 +160,164 @@ impl ManualPeerDelivery {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn task_snapshot(
-    id: String,
-    status: TorrentTaskStatus,
-    state: TorrentTaskState,
-    started_at: u64,
-    source_type: TorrentTaskSourceType,
-    stop_reason: Option<TorrentTaskStopReason>,
-    peer_diagnostics: Vec<TorrentPeerDiagnosticSnapshot>,
-    tracker_telemetry: Option<TrackerTelemetry>,
-) -> TorrentTaskSnapshot {
-    match state {
-        TorrentTaskState::PendingMetadata { name, .. } => TorrentTaskSnapshot {
-            id,
-            name,
-            status,
-            total_bytes: 0,
-            downloaded_bytes: 0,
-            uploaded_bytes: 0,
-            left_bytes: 0,
-            download_bytes_per_second: 0,
-            upload_bytes_per_second: 0,
-            started_at,
-            download_path: None,
-            source_type,
-            verified_pieces: 0,
-            selected_pieces: 0,
-            connected_peers: 0,
-            stop_reason,
-            piece_size: 0,
-            file_count: 0,
-            private: false,
-            protocol: "unknown",
-            trackers: {
-                let mut rows = Vec::new();
-                apply_tracker_telemetry(&mut rows, tracker_telemetry.as_ref());
-                append_discovery_sources(&mut rows, tracker_telemetry.as_ref(), false);
-                rows
+/// Owned read model captured under one runtime lock. It carries no storage object,
+/// bitmap, live guard, or operation that can mutate a running download.
+pub(super) struct RuntimeQuerySnapshot {
+    pub(super) name: String,
+    pub(super) total_bytes: u64,
+    pub(super) downloaded_bytes: u64,
+    pub(super) uploaded_bytes: u64,
+    pub(super) left_bytes: u64,
+    pub(super) rates: (u64, u64),
+    pub(super) download_path: Option<String>,
+    pub(super) verified_pieces: usize,
+    pub(super) selected_pieces: usize,
+    pub(super) connected_peers: usize,
+    pub(super) piece_size: u64,
+    pub(super) private: bool,
+    pub(super) protocol: &'static str,
+    pub(super) trackers: Vec<String>,
+    pub(super) verified_trackers: Vec<String>,
+    pub(super) peers: Vec<TorrentPeerSnapshot>,
+    pub(super) files: Vec<TorrentFileSnapshot>,
+}
+
+fn piece_counts(selected: &[bool], verified: &[bool]) -> (usize, usize) {
+    (
+        selected.iter().filter(|selected| **selected).count(),
+        selected
+            .iter()
+            .zip(verified)
+            .filter(|(selected, verified)| **selected && **verified)
+            .count(),
+    )
+}
+
+impl TorrentTaskState {
+    pub(super) async fn query_snapshot(&self) -> RuntimeQuerySnapshot {
+        match self {
+            Self::PendingMetadata { name, .. } => RuntimeQuerySnapshot {
+                name: name.clone(),
+                total_bytes: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                left_bytes: 0,
+                rates: (0, 0),
+                download_path: None,
+                verified_pieces: 0,
+                selected_pieces: 0,
+                connected_peers: 0,
+                piece_size: 0,
+                private: false,
+                protocol: "unknown",
+                trackers: Vec::new(),
+                verified_trackers: Vec::new(),
+                peers: Vec::new(),
+                files: Vec::new(),
             },
-            peers: Vec::new(),
-            peer_diagnostics,
-            files: Vec::new(),
-        },
-        TorrentTaskState::V1(shared_state) => {
-            let mut shared_state = shared_state.lock().await;
-            let (download_rate, upload_rate) = shared_state.sample_transfer_rates();
-            let file = shared_state.file_manager.file();
-            let name = file.metainfo.info.name.clone();
-            let download_path = file.dir_path.as_deref().map(|directory| {
-                PathBuf::from(directory)
-                    .join(&name)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            let mut snapshot = task_snapshot_from_parts(
-                id,
-                name.clone(),
-                status,
-                file.total_size,
-                file.downloaded,
-                file.uploaded,
-                file.left,
-                download_rate,
-                upload_rate,
-                started_at,
-                download_path,
-                source_type,
-                &file.selected_pieces,
-                &file.verified_pieces,
-                shared_state.active_peer_count(),
-                stop_reason,
-                file.metainfo.info.piece_length as u64,
-                match &file.metainfo.info.file_info {
-                    crate::metainfo::MetainfoFile::File(_) => 1,
-                    crate::metainfo::MetainfoFile::Directory(directory) => directory.files.len(),
-                },
-                file.metainfo.private,
-                if shared_state.hybrid_v2_metainfo().is_some() {
-                    "hybrid"
-                } else {
-                    "v1"
-                },
-                peer_diagnostics,
-            );
-            let verified_trackers = shared_state.tex_verified_trackers();
-            snapshot.trackers = file
-                .metainfo
-                .tracker_tiers()
-                .into_iter()
-                .flatten()
-                .map(|url| TorrentTrackerSnapshot {
-                    status: if verified_trackers.contains(&url) {
-                        "working"
+            Self::V1(shared) => {
+                let mut state = shared.lock().await;
+                let rates = state.sample_transfer_rates();
+                let file = state.file_manager.file();
+                let name = file.metainfo.info.name.clone();
+                let download_path = file.dir_path.as_deref().map(|directory| {
+                    PathBuf::from(directory)
+                        .join(&name)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let (selected_pieces, verified_pieces) =
+                    piece_counts(&file.selected_pieces, &file.verified_pieces);
+                let files = match &file.metainfo.info.file_info {
+                    crate::metainfo::MetainfoFile::File(info) => vec![TorrentFileSnapshot {
+                        path: name.clone(),
+                        size: info.length,
+                    }],
+                    crate::metainfo::MetainfoFile::Directory(directory) => directory
+                        .files
+                        .iter()
+                        .map(|file| TorrentFileSnapshot {
+                            path: file.path.join("/"),
+                            size: file.length,
+                        })
+                        .collect(),
+                };
+                RuntimeQuerySnapshot {
+                    name,
+                    total_bytes: file.total_size,
+                    downloaded_bytes: file.downloaded,
+                    uploaded_bytes: file.uploaded,
+                    left_bytes: file.left,
+                    rates,
+                    download_path,
+                    verified_pieces,
+                    selected_pieces,
+                    connected_peers: state.active_peer_count(),
+                    piece_size: file.metainfo.info.piece_length as u64,
+                    private: file.metainfo.private,
+                    protocol: if state.hybrid_v2_metainfo().is_some() {
+                        "hybrid"
                     } else {
-                        "not_contacted"
+                        "v1"
                     },
-                    url: crate::tracker::tracker_manager::redact_tracker_url(&url),
-                    ..empty_tracker_snapshot_fields()
-                })
-                .collect();
-            append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
-            apply_tracker_telemetry(&mut snapshot.trackers, tracker_telemetry.as_ref());
-            append_discovery_sources(
-                &mut snapshot.trackers,
-                tracker_telemetry.as_ref(),
-                file.metainfo.private,
-            );
-            snapshot.peers = shared_state.active_peer_details();
-            snapshot.files = match &file.metainfo.info.file_info {
-                crate::metainfo::MetainfoFile::File(info) => vec![TorrentFileSnapshot {
-                    path: name,
-                    size: info.length,
-                }],
-                crate::metainfo::MetainfoFile::Directory(directory) => directory
-                    .files
-                    .iter()
-                    .map(|item| TorrentFileSnapshot {
-                        path: item.path.join("/"),
-                        size: item.length,
-                    })
-                    .collect(),
-            };
-            snapshot
-        }
-        TorrentTaskState::V2(shared_state) => {
-            let mut shared_state = shared_state.lock().await;
-            let (download_rate, upload_rate) = shared_state.sample_transfer_rates();
-            let file = shared_state.file_manager.file();
-            let name = file.metainfo.info.name.clone();
-            let download_path = Some(
-                file.download_directory
-                    .join(&name)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            let mut snapshot = task_snapshot_from_parts(
-                id,
-                name,
-                status,
-                file.total_size,
-                file.downloaded,
-                file.uploaded,
-                file.left,
-                download_rate,
-                upload_rate,
-                started_at,
-                download_path,
-                source_type,
-                &file.selected_pieces,
-                &file.verified_pieces,
-                shared_state.active_peer_count(),
-                stop_reason,
-                file.metainfo.info.piece_length,
-                file.metainfo.info.files.len(),
-                file.metainfo.private,
-                "v2",
-                peer_diagnostics,
-            );
-            let verified_trackers = shared_state.tex_verified_trackers();
-            snapshot.trackers = file
-                .metainfo
-                .tracker_tiers()
-                .into_iter()
-                .flatten()
-                .map(|url| TorrentTrackerSnapshot {
-                    status: if verified_trackers.contains(&url) {
-                        "working"
-                    } else {
-                        "not_contacted"
-                    },
-                    url: crate::tracker::tracker_manager::redact_tracker_url(&url),
-                    ..empty_tracker_snapshot_fields()
-                })
-                .collect();
-            append_runtime_trackers(&mut snapshot.trackers, &verified_trackers);
-            apply_tracker_telemetry(&mut snapshot.trackers, tracker_telemetry.as_ref());
-            append_discovery_sources(
-                &mut snapshot.trackers,
-                tracker_telemetry.as_ref(),
-                file.metainfo.private,
-            );
-            snapshot.peers = shared_state.active_peer_details();
-            snapshot.files = file
-                .metainfo
-                .info
-                .files
-                .iter()
-                .map(|item| TorrentFileSnapshot {
-                    path: item.path.join("/"),
-                    size: item.length,
-                })
-                .collect();
-            snapshot
+                    trackers: file
+                        .metainfo
+                        .tracker_tiers()
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    verified_trackers: state.tex_verified_trackers(),
+                    peers: state.active_peer_details(),
+                    files,
+                }
+            }
+            Self::V2(shared) => {
+                let mut state = shared.lock().await;
+                let rates = state.sample_transfer_rates();
+                let file = state.file_manager.file();
+                let name = file.metainfo.info.name.clone();
+                let download_path = Some(
+                    file.download_directory
+                        .join(&name)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                let (selected_pieces, verified_pieces) =
+                    piece_counts(&file.selected_pieces, &file.verified_pieces);
+                RuntimeQuerySnapshot {
+                    name,
+                    total_bytes: file.total_size,
+                    downloaded_bytes: file.downloaded,
+                    uploaded_bytes: file.uploaded,
+                    left_bytes: file.left,
+                    rates,
+                    download_path,
+                    verified_pieces,
+                    selected_pieces,
+                    connected_peers: state.active_peer_count(),
+                    piece_size: file.metainfo.info.piece_length,
+                    private: file.metainfo.private,
+                    protocol: "v2",
+                    trackers: file
+                        .metainfo
+                        .tracker_tiers()
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    verified_trackers: state.tex_verified_trackers(),
+                    peers: state.active_peer_details(),
+                    files: file
+                        .metainfo
+                        .info
+                        .files
+                        .iter()
+                        .map(|file| TorrentFileSnapshot {
+                            path: file.path.join("/"),
+                            size: file.length,
+                        })
+                        .collect(),
+                }
+            }
         }
     }
 }
