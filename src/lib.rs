@@ -1,3 +1,4 @@
+mod atomic_file;
 pub mod bencode;
 pub mod bittorrent_value;
 pub mod compact;

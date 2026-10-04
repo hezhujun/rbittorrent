@@ -1,12 +1,10 @@
 use super::{CachedPeer, PeerSource, cleanup_legacy_temporary, write_owner_only_atomic};
-use crate::dht::runtime::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
 use crate::tracker::response::PeerInfo;
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
-static DHT_ROUTING_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type PeerCacheLocks = HashMap<[u8; 20], std::sync::Weak<tokio::sync::Mutex<()>>>;
 static PEER_CACHE_WRITE_LOCKS: std::sync::LazyLock<std::sync::Mutex<PeerCacheLocks>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -42,119 +40,6 @@ impl<'a> CacheStore<'a> {
             .parent()
             .unwrap_or_else(|| Path::new(""));
         state_directory.join(format!("{}.peers.json", hex::encode(info_hash)))
-    }
-
-    pub(super) fn dht_routing_path(&self) -> PathBuf {
-        let state_directory = Path::new(self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join("dht-routing.json")
-    }
-
-    pub(super) fn dht_routing6_path(&self) -> PathBuf {
-        let state_directory = Path::new(self.data_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        state_directory.join("dht-routing6.json")
-    }
-
-    pub(super) async fn save_dht_routing_snapshot(
-        &self,
-        snapshot: &[RoutingNodeSnapshot],
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
-        let snapshot = Self::normalize_dht_routing_snapshot(snapshot.to_vec())?;
-        let path = self.dht_routing_path();
-        let state_directory = path
-            .parent()
-            .ok_or("DHT routing snapshot path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-
-        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
-        Ok(path)
-    }
-
-    pub(super) async fn load_dht_routing_snapshot(
-        &self,
-    ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        let path = self.dht_routing_path();
-        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
-        let encoded = match tokio::fs::read(path).await {
-            Ok(encoded) => encoded,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let snapshot: Vec<RoutingNodeSnapshot> = serde_json::from_slice(&encoded)?;
-        Self::normalize_dht_routing_snapshot(snapshot)
-    }
-
-    fn normalize_dht_routing_snapshot(
-        mut snapshot: Vec<RoutingNodeSnapshot>,
-    ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        let mut node_ids = HashSet::new();
-        let mut addresses = HashSet::new();
-        for node in &snapshot {
-            if node.address.port() == 0 {
-                return Err("DHT routing node port must be positive".into());
-            }
-            if !node_ids.insert(node.id) {
-                return Err("DHT routing snapshot contains duplicate node ID".into());
-            }
-            if !addresses.insert(node.address) {
-                return Err("DHT routing snapshot contains duplicate node address".into());
-            }
-        }
-        snapshot.sort_by_key(|node| (node.id, node.address));
-        Ok(snapshot)
-    }
-
-    pub(super) async fn save_dht_routing_snapshot6(
-        &self,
-        snapshot: &[RoutingNodeSnapshot6],
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let _write_guard = DHT_ROUTING_WRITE_LOCK.lock().await;
-        let snapshot = Self::normalize_dht_routing_snapshot6(snapshot.to_vec())?;
-        let path = self.dht_routing6_path();
-        let state_directory = path
-            .parent()
-            .ok_or("IPv6 DHT routing snapshot path has no parent directory")?;
-        tokio::fs::create_dir_all(state_directory).await?;
-        write_owner_only_atomic(&path, &serde_json::to_vec_pretty(&snapshot)?).await?;
-        Ok(path)
-    }
-
-    pub(super) async fn load_dht_routing_snapshot6(
-        &self,
-    ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        let path = self.dht_routing6_path();
-        cleanup_legacy_temporary(&path.with_extension("routing.tmp")).await?;
-        let encoded = match tokio::fs::read(path).await {
-            Ok(encoded) => encoded,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let snapshot: Vec<RoutingNodeSnapshot6> = serde_json::from_slice(&encoded)?;
-        Self::normalize_dht_routing_snapshot6(snapshot)
-    }
-
-    fn normalize_dht_routing_snapshot6(
-        mut snapshot: Vec<RoutingNodeSnapshot6>,
-    ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        let mut node_ids = HashSet::new();
-        let mut addresses = HashSet::new();
-        for node in &snapshot {
-            if node.address.port() == 0 {
-                return Err("IPv6 DHT routing node port must be positive".into());
-            }
-            if !node_ids.insert(node.id) {
-                return Err("IPv6 DHT routing snapshot contains duplicate node ID".into());
-            }
-            if !addresses.insert(node.address) {
-                return Err("IPv6 DHT routing snapshot contains duplicate node address".into());
-            }
-        }
-        snapshot.sort_by_key(|node| (node.id, node.address));
-        Ok(snapshot)
     }
 
     pub(super) async fn load_peers(

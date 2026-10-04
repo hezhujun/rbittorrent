@@ -36,7 +36,11 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-use crate::dht::runtime::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
+use crate::atomic_file::{AtomicStateFile, cleanup_legacy_temporary};
+use crate::dht::{
+    routing_cache::DhtRoutingCache,
+    snapshot::{RoutingNodeSnapshot, RoutingNodeSnapshot6},
+};
 use crate::metainfo::{Metainfo, MetainfoFile, MetainfoV2};
 use crate::peer::block::verify_piece_hash;
 use crate::tracker::response::PeerInfo;
@@ -105,64 +109,39 @@ async fn write_owner_only_atomic_inner(
     >,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut phase = timing.as_ref().map(|_| Clock::start());
-    let directory = path.parent().ok_or("atomic state path has no parent")?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let (temporary, mut file) = loop {
-        let temporary = directory.join(format!(".{file_name}.{:016x}.tmp", rand::random::<u64>()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        match options.open(&temporary).await {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let mut write = AtomicStateFile::create(path).await?;
     let error = {
         let result: Result<(), Box<dyn std::error::Error>> = async {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-
                 #[cfg(test)]
                 checkpoint_permission_tests::record(
                     checkpoint_permission_tests::Chmod::AtomicTemporary,
                 );
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .await?;
+                write.set_owner_only().await?;
             }
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.prepare_us = timing.prepare_us.saturating_add(clock.elapsed_us());
                 phase = Some(Clock::start());
             }
-            file.write_all(contents).await?;
-            file.flush().await?;
+            write.write_and_flush(contents).await?;
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.write_flush_us = timing.write_flush_us.saturating_add(clock.elapsed_us());
                 phase = Some(Clock::start());
             }
             #[cfg(feature = "checkpoint-blocking-diagnostics")]
-            checkpoint_diagnostic::phase(context.as_ref(), "sync_data", file.sync_data()).await?;
+            checkpoint_diagnostic::phase(context.as_ref(), "sync_data", write.sync_data()).await?;
             #[cfg(not(feature = "checkpoint-blocking-diagnostics"))]
-            file.sync_data().await?;
+            write.sync_data().await?;
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.sync_us = timing.sync_us.saturating_add(clock.elapsed_us());
                 phase = Some(Clock::start());
             }
-            drop(file);
+            write.close();
             #[cfg(feature = "checkpoint-blocking-diagnostics")]
-            checkpoint_diagnostic::phase(
-                context.as_ref(),
-                "rename",
-                tokio::fs::rename(&temporary, path),
-            )
-            .await?;
+            checkpoint_diagnostic::phase(context.as_ref(), "rename", write.replace()).await?;
             #[cfg(not(feature = "checkpoint-blocking-diagnostics"))]
-            tokio::fs::rename(&temporary, path).await?;
+            write.replace().await?;
             if let (Some(timing), Some(clock)) = (timing.as_deref_mut(), phase.take()) {
                 timing.rename_us = timing.rename_us.saturating_add(clock.elapsed_us());
             }
@@ -174,20 +153,8 @@ async fn write_owner_only_atomic_inner(
             Err(error) => error.to_string(),
         }
     };
-    let _ = tokio::fs::remove_file(&temporary).await;
+    write.discard().await;
     Err(std::io::Error::other(error).into())
-}
-
-async fn cleanup_legacy_temporary(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            tokio::fs::remove_file(path).await?;
-        }
-        Ok(_) => return Err("legacy temporary state path is not a regular file".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
 }
 
 async fn prepare_sensitive_file_for_read(
@@ -1072,18 +1039,18 @@ impl RuntimeDataManager {
     }
 
     pub fn dht_routing_path(&self) -> PathBuf {
-        CacheStore::new(&self.data_path).dht_routing_path()
+        DhtRoutingCache::new(&self.data_path).dht_routing_path()
     }
 
     pub fn dht_routing6_path(&self) -> PathBuf {
-        CacheStore::new(&self.data_path).dht_routing6_path()
+        DhtRoutingCache::new(&self.data_path).dht_routing6_path()
     }
 
     pub async fn save_dht_routing_snapshot(
         &self,
         snapshot: &[RoutingNodeSnapshot],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        CacheStore::new(&self.data_path)
+        DhtRoutingCache::new(&self.data_path)
             .save_dht_routing_snapshot(snapshot)
             .await
     }
@@ -1091,7 +1058,7 @@ impl RuntimeDataManager {
     pub async fn load_dht_routing_snapshot(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot>, Box<dyn std::error::Error>> {
-        CacheStore::new(&self.data_path)
+        DhtRoutingCache::new(&self.data_path)
             .load_dht_routing_snapshot()
             .await
     }
@@ -1100,7 +1067,7 @@ impl RuntimeDataManager {
         &self,
         snapshot: &[RoutingNodeSnapshot6],
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        CacheStore::new(&self.data_path)
+        DhtRoutingCache::new(&self.data_path)
             .save_dht_routing_snapshot6(snapshot)
             .await
     }
@@ -1108,7 +1075,7 @@ impl RuntimeDataManager {
     pub async fn load_dht_routing_snapshot6(
         &self,
     ) -> Result<Vec<RoutingNodeSnapshot6>, Box<dyn std::error::Error>> {
-        CacheStore::new(&self.data_path)
+        DhtRoutingCache::new(&self.data_path)
             .load_dht_routing_snapshot6()
             .await
     }
@@ -4848,6 +4815,48 @@ mod tests {
                 last_verified_at: None,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_data_manager_and_standalone_dht_cache_share_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("first/files.json");
+        let mut manager = RuntimeDataManager::new(path.to_string_lossy().into_owned());
+        let cache = DhtRoutingCache::new(&path);
+        let ipv4 = [RoutingNodeSnapshot {
+            id: [1; 20],
+            address: "192.0.2.1:6881".parse().unwrap(),
+        }];
+        let ipv6 = [RoutingNodeSnapshot6 {
+            id: [2; 20],
+            address: "[2001:db8::1]:6881".parse().unwrap(),
+        }];
+        manager.save_dht_routing_snapshot(&ipv4).await.unwrap();
+        assert_eq!(cache.load_dht_routing_snapshot().await.unwrap(), ipv4);
+        cache.save_dht_routing_snapshot6(&ipv6).await.unwrap();
+        assert_eq!(manager.load_dht_routing_snapshot6().await.unwrap(), ipv6);
+        assert_eq!(manager.dht_routing_path(), cache.dht_routing_path());
+        assert_eq!(manager.dht_routing6_path(), cache.dht_routing6_path());
+        // The compatibility facade has a mutable path; delegates must not cache it.
+        manager.data_path = directory
+            .path()
+            .join("second/files.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            manager
+                .load_dht_routing_snapshot()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        manager.save_dht_routing_snapshot(&ipv4).await.unwrap();
+        assert_eq!(
+            manager.dht_routing_path(),
+            directory.path().join("second/dht-routing.json")
+        );
+        assert_eq!(cache.load_dht_routing_snapshot().await.unwrap(), ipv4);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

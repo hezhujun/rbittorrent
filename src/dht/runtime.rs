@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::observation::{DhtObservation, observe};
+pub use super::snapshot::{RoutingNodeSnapshot, RoutingNodeSnapshot6};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -117,18 +117,6 @@ pub struct MaintenanceResult {
     pub responded: usize,
     pub failed: usize,
     pub expired_peers: usize,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RoutingNodeSnapshot {
-    pub id: NodeId,
-    pub address: SocketAddrV4,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RoutingNodeSnapshot6 {
-    pub id: NodeId,
-    pub address: std::net::SocketAddrV6,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
