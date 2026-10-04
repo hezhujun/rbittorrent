@@ -1,3 +1,6 @@
+use crate::peer::discovery_ingress::{
+    merge_discovered_peer_receivers, merge_peer_batch_receivers, retain_unique_usable_dht_peers,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -1133,11 +1136,6 @@ fn observe_lsd_peers(
     receiver
 }
 
-fn retain_unique_usable_dht_peers(peers: &mut Vec<PeerInfo>) {
-    let mut seen = HashSet::new();
-    peers.retain(|peer| is_usable_magnet_peer(peer) && seen.insert((peer.ip.clone(), peer.port)));
-}
-
 async fn persist_deferred_dht_peers(
     runtime_data_manager: &RuntimeDataManager,
     info_hash: [u8; 20],
@@ -1158,39 +1156,6 @@ async fn persist_deferred_dht_peers(
         )
         .await?;
     Ok(())
-}
-
-fn merge_discovered_peer_receivers(
-    receivers: impl IntoIterator<Item = Option<tokio::sync::mpsc::Receiver<PeerInfo>>>,
-) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
-    let mut receivers = receivers.into_iter().flatten().collect::<Vec<_>>();
-    if receivers.is_empty() {
-        return None;
-    }
-    if receivers.len() == 1 {
-        return receivers.pop();
-    }
-    let (peers, merged) = tokio::sync::mpsc::channel(256);
-    for mut receiver in receivers {
-        let peers = peers.clone();
-        tokio::spawn(async move {
-            loop {
-                let peer = tokio::select! {
-                    biased;
-                    _ = peers.closed() => return,
-                    peer = receiver.recv() => peer,
-                };
-                let Some(peer) = peer else {
-                    return;
-                };
-                if peers.send(peer).await.is_err() {
-                    return;
-                }
-            }
-        });
-    }
-    drop(peers);
-    Some(merged)
 }
 
 pub async fn spawn_v2_dht_runtime(
@@ -2170,33 +2135,6 @@ pub async fn run_prepared_torrent(
     let mut result = result.map_err(std::io::Error::other)?;
     result.listener_address = listener_address;
     Ok(result)
-}
-
-fn merge_peer_batch_receivers(
-    primary: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
-    secondary: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
-) -> tokio::sync::mpsc::Receiver<Vec<PeerInfo>> {
-    let Some(mut secondary) = secondary else {
-        return primary;
-    };
-    let (sender, receiver) = tokio::sync::mpsc::channel(1);
-    let mut primary = primary;
-    let primary_sender = sender.clone();
-    tokio::spawn(async move {
-        while let Some(batch) = primary.recv().await {
-            if primary_sender.send(batch).await.is_err() {
-                return;
-            }
-        }
-    });
-    tokio::spawn(async move {
-        while let Some(batch) = secondary.recv().await {
-            if sender.send(batch).await.is_err() {
-                return;
-            }
-        }
-    });
-    receiver
 }
 
 pub async fn run_torrent_task(

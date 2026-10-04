@@ -13,6 +13,7 @@ use crate::magnet::MAGNET_TRACKER_BOOTSTRAP_BUDGET;
 use crate::magnet_bootstrap::MagnetDhtDiscovery;
 use crate::metainfo::TorrentIdentity;
 use crate::peer::delivery::{self, DeliveryOutcome};
+use crate::peer::discovery_ingress::{DiscoveryBatchPolicy, discovery_candidates};
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
     PeerSessionStats, SharedV2DownloadState, V2PeerDownloadConfig, connect_v2_peer_session,
@@ -637,16 +638,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             .await?;
         candidates
             .insert_batch(
-                peers
-                    .iter()
-                    .cloned()
-                    .map(|peer| {
-                        let fixed = prepared
-                            .static_peer_endpoints
-                            .contains(&(peer.ip.clone(), peer.port));
-                        (peer, false, fixed)
-                    })
-                    .collect(),
+                discovery_candidates(
+                    peers.iter().cloned(),
+                    DiscoveryBatchPolicy::RuntimeDiscovery(&prepared.static_peer_endpoints),
+                ),
                 tokio::time::Instant::now(),
             )
             .await?;
@@ -1204,15 +1199,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         }
         candidates
             .insert_batch(
-                peers
-                    .into_iter()
-                    .map(|peer| {
-                        let fixed = prepared
-                            .static_peer_endpoints
-                            .contains(&(peer.ip.clone(), peer.port));
-                        (peer, false, fixed)
-                    })
-                    .collect(),
+                discovery_candidates(
+                    peers,
+                    DiscoveryBatchPolicy::RuntimeDiscovery(&prepared.static_peer_endpoints),
+                ),
                 tokio::time::Instant::now(),
             )
             .await?;
@@ -1316,10 +1306,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                 tokio::select! {
                     Some(batch) = discovery_receiver.recv(), if public_candidate_stream => {
                         if let Some(tracker) = batch.tracker { selected_tracker = Some(tracker); }
-                        candidates.insert_batch(batch.peers.into_iter().map(|peer| {
-                            let fixed = prepared.static_peer_endpoints.contains(&(peer.ip.clone(), peer.port));
-                            (peer, false, fixed)
-                        }).collect(), tokio::time::Instant::now()).await?;
+                        candidates.insert_batch(discovery_candidates(batch.peers, DiscoveryBatchPolicy::RuntimeDiscovery(&prepared.static_peer_endpoints)), tokio::time::Instant::now()).await?;
                     }
                     result = async { public_round.as_mut().expect("guarded round").as_mut().await }, if public_round.is_some() => {
                         public_round = None;
@@ -1353,7 +1340,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                     }
                     _ = wake.tick() => {}
                     Some(batch) = pex_receiver.recv(), if !private => {
-                        candidates.insert_batch(batch.into_iter().map(|p| (p,false,false)).collect(), tokio::time::Instant::now()).await?;
+                        candidates.insert_batch(discovery_candidates(batch, DiscoveryBatchPolicy::PeerExchange), tokio::time::Instant::now()).await?;
                     }
                     _ = active_session_count.changed() => {}
                     result = connections.join_next(), if !connections.is_empty() => {
@@ -1658,15 +1645,10 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             // erase retry candidates. Only a scope switch retires the old pool.
             candidates
                 .insert_batch(
-                    refill
-                        .into_iter()
-                        .map(|peer| {
-                            let fixed = prepared
-                                .static_peer_endpoints
-                                .contains(&(peer.ip.clone(), peer.port));
-                            (peer, false, fixed)
-                        })
-                        .collect(),
+                    discovery_candidates(
+                        refill,
+                        DiscoveryBatchPolicy::RuntimeDiscovery(&prepared.static_peer_endpoints),
+                    ),
                     tokio::time::Instant::now(),
                 )
                 .await?;
@@ -1703,11 +1685,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         while let Some(batch) = discovery_receiver.recv().await {
             candidates
                 .insert_batch(
-                    batch
-                        .peers
-                        .into_iter()
-                        .map(|peer| (peer, false, false))
-                        .collect(),
+                    discovery_candidates(batch.peers, DiscoveryBatchPolicy::ShutdownDrain),
                     tokio::time::Instant::now(),
                 )
                 .await?;
@@ -1717,7 +1695,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             if !private {
                 candidates
                     .insert_batch(
-                        batch.into_iter().map(|peer| (peer, false, false)).collect(),
+                        discovery_candidates(batch, DiscoveryBatchPolicy::ShutdownDrain),
                         tokio::time::Instant::now(),
                     )
                     .await?;

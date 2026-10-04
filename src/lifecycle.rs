@@ -5,7 +5,12 @@ use tokio::net::TcpListener;
 use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
-use crate::peer::delivery::{self, DeliveryOutcome};
+#[cfg(test)]
+use crate::peer::discovery_ingress::is_local_listener_peer;
+use crate::peer::discovery_ingress::{
+    CandidateAdmission, CandidateIngress, PeerBatchSendStatus, forward_discovered_peers,
+    forward_peer_batches, is_local_listener_address, send_peer_batch_until_shutdown,
+};
 use crate::peer::handshake::Handshake;
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
@@ -65,25 +70,6 @@ where
     replenishment?;
     tex?;
     periodic
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum PeerBatchSendStatus {
-    Sent,
-    Shutdown,
-}
-
-async fn send_peer_batch_until_shutdown(
-    peer_batches: &tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
-    batch: Vec<PeerInfo>,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    receiver_closed_error: &'static str,
-) -> Result<PeerBatchSendStatus, String> {
-    match delivery::send_with_shutdown(peer_batches, batch, shutdown).await {
-        DeliveryOutcome::Sent => Ok(PeerBatchSendStatus::Sent),
-        DeliveryOutcome::Shutdown => Ok(PeerBatchSendStatus::Shutdown),
-        DeliveryOutcome::Closed | DeliveryOutcome::Full => Err(receiver_closed_error.to_owned()),
-    }
 }
 
 fn tracker_replenishment_enabled(private: bool) -> bool {
@@ -171,39 +157,6 @@ where
     }
 }
 
-async fn forward_discovered_peers(
-    mut discovered: tokio::sync::mpsc::Receiver<PeerInfo>,
-    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), String> {
-    loop {
-        tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
-            peer = discovered.recv() => match peer {
-                Some(peer) => {
-                    if send_peer_batch_until_shutdown(
-                        &peer_batches,
-                        vec![peer],
-                        &mut shutdown,
-                        "peer batch receiver was dropped",
-                    )
-                    .await?
-                        == PeerBatchSendStatus::Shutdown
-                    {
-                        return Ok(());
-                    }
-                }
-                None => return Ok(()),
-            }
-        }
-    }
-}
-
 pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
     tracker_manager: &TrackerManager<C>,
     shared: std::sync::Arc<tokio::sync::Mutex<SharedDownloadState>>,
@@ -275,39 +228,6 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                     }
                     Err(error) => tracing::debug!(tracker = %tracker_label, %error, "TEX candidate announce failed; candidate remains unverified"),
                 }
-            }
-        }
-    }
-}
-
-async fn forward_peer_batches(
-    mut batches: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
-    peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), String> {
-    loop {
-        tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
-            batch = batches.recv() => match batch {
-                Some(batch) => {
-                    if send_peer_batch_until_shutdown(
-                        &peer_batches,
-                        batch,
-                        &mut shutdown,
-                        "peer batch receiver was dropped",
-                    )
-                    .await?
-                        == PeerBatchSendStatus::Shutdown
-                    {
-                        return Ok(());
-                    }
-                }
-                None => return Ok(()),
             }
         }
     }
@@ -1100,17 +1020,15 @@ async fn connect_peer_batches(
                 };
                 let allowed = sync_candidate_scope(&candidates, &mut private_tracker_scope, &mut queue_generation).await?;
                 let mut queued = Vec::new();
+                let mut ingress = CandidateIngress::new(&mut verified_suppliers, &retryable_endpoints);
                 for peer in batch {
-                    if allowed.as_ref().is_some_and(|scope| !scope.contains(&(peer.ip.clone(),peer.port)))
-                        || is_local_listener_peer(&peer, local_listener) { continue; }
-                    if let Some(failure) = invalid_outbound_peer(peer.clone()) {
-                        record_outbound_batch_failures(&mut failures, &mut failure_indices,
-                            vec![failure], *shutdown.borrow());
-                    } else {
-                        let endpoint = (peer.ip.clone(), peer.port);
-                        let high = verified_suppliers.remove(&endpoint);
-                        let fixed = retryable_endpoints.contains(&endpoint);
-                        queued.push((peer, high, fixed));
+                    match ingress.admit_live(peer, allowed.as_ref(), local_listener) {
+                        CandidateAdmission::Queued(candidate) => queued.push(candidate),
+                        CandidateAdmission::Ignored => {},
+                        CandidateAdmission::Rejected { peer, error } => {
+                            record_outbound_batch_failures(&mut failures, &mut failure_indices,
+                                vec![OutboundPeerFailure { peer, error: error.into() }], *shutdown.borrow());
+                        }
                     }
                 }
                 let count = queued.len() as u64;
@@ -1161,23 +1079,26 @@ async fn connect_peer_batches(
     candidates.cancel_connecting();
     while let Some(batch) = peer_batches.recv().await {
         let mut queued = Vec::new();
+        let mut ingress = CandidateIngress::new(&mut verified_suppliers, &retryable_endpoints);
         for peer in batch {
-            if let Some(failure) = invalid_outbound_peer(peer.clone()) {
-                record_outbound_batch_failures(
-                    &mut failures,
-                    &mut failure_indices,
-                    vec![failure],
-                    true,
-                );
-            } else if private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), &peer)
-                && !is_local_listener_peer(&peer, local_listener)
-            {
-                let endpoint = (peer.ip.clone(), peer.port);
-                queued.push((
-                    peer,
-                    verified_suppliers.remove(&endpoint),
-                    retryable_endpoints.contains(&endpoint),
-                ));
+            match ingress.admit_draining(
+                peer,
+                |peer| private_tracker_scope_allows_peer(private_tracker_scope.as_ref(), peer),
+                local_listener,
+            ) {
+                CandidateAdmission::Queued(candidate) => queued.push(candidate),
+                CandidateAdmission::Ignored => {}
+                CandidateAdmission::Rejected { peer, error } => {
+                    record_outbound_batch_failures(
+                        &mut failures,
+                        &mut failure_indices,
+                        vec![OutboundPeerFailure {
+                            peer,
+                            error: error.into(),
+                        }],
+                        true,
+                    );
+                }
             }
         }
         candidates
@@ -1213,20 +1134,6 @@ async fn sync_candidate_scope(
     // Called before admitting each batch as well as before dispatch: a new batch
     // must not be inserted and then revoked by a delayed generation update.
     Ok(Some(allowed))
-}
-
-fn invalid_outbound_peer(peer: PeerInfo) -> Option<OutboundPeerFailure> {
-    let error = if peer.ip.is_empty() || peer.ip.contains('\0') {
-        "invalid peer hostname: empty or contains NUL"
-    } else if !crate::magnet::is_usable_magnet_peer(&peer) {
-        "unusable peer endpoint"
-    } else {
-        return None;
-    };
-    Some(OutboundPeerFailure {
-        peer,
-        error: error.into(),
-    })
 }
 
 fn record_outbound_batch_failures(
@@ -1321,29 +1228,6 @@ async fn watch_static_peer_reconnect(
 
 fn static_peer_reconnect_is_ready(active_sessions: usize, connecting: bool) -> bool {
     active_sessions == 0 && !connecting
-}
-
-fn is_local_listener_peer(peer: &PeerInfo, listener: std::net::SocketAddr) -> bool {
-    let Ok(peer_ip) = peer.ip.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    is_local_listener_address(std::net::SocketAddr::new(peer_ip, peer.port), listener)
-}
-
-fn is_local_listener_address(peer: std::net::SocketAddr, listener: std::net::SocketAddr) -> bool {
-    if peer.port() != listener.port() {
-        return false;
-    }
-    if peer.ip() == listener.ip() {
-        return true;
-    }
-    listener.ip().is_unspecified()
-        && peer.ip().is_loopback()
-        && matches!(
-            (listener.ip(), peer.ip()),
-            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
-                | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
-        )
 }
 
 fn is_usable_peer_ip(ip: std::net::IpAddr) -> bool {
