@@ -37,6 +37,7 @@ use crate::peer::pex::{
 };
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::piece_commit::{self, PieceCommitLocks};
+use crate::peer::piece_selection::{self, PieceInventory, PieceSelection};
 use crate::peer::request_state::DownloadRequestState;
 use crate::peer::state::PeerState;
 use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, tracker_list_hash};
@@ -1134,19 +1135,18 @@ where
         Ok(())
     }
 
-    fn downloadable_availability(&self) -> Result<PeerPieceAvailability, Box<dyn Error>> {
-        let mut availability = self
-            .peer_piece_availability
-            .clone()
-            .ok_or("peer piece availability is not configured")?;
-        if self.state.peer_choking {
-            availability.retain_piece_indexes(&self.remote_allowed_fast);
+    fn piece_selection(&mut self) -> PieceSelection<'_> {
+        PieceSelection {
+            peer_piece_availability: self.peer_piece_availability.as_ref(),
+            choking: self.state.peer_choking,
+            remote_allowed_fast: &self.remote_allowed_fast,
+            suggested_pieces: &mut self.suggested_pieces,
+            held_claims: &mut self.held_claims,
         }
-        Ok(availability)
     }
 
     fn can_request_piece(&self) -> bool {
-        !self.state.peer_choking || !self.remote_allowed_fast.is_empty()
+        piece_selection::can_request_piece(self.state.peer_choking, &self.remote_allowed_fast)
     }
 
     async fn apply_super_seed_assignment(
@@ -1179,39 +1179,6 @@ where
             }
         }
         Ok(())
-    }
-
-    fn take_suggested_piece(
-        &mut self,
-        peer: &PeerPieceAvailability,
-        finished: &[bool],
-        selected: &[bool],
-    ) -> Result<Option<usize>, Box<dyn Error>> {
-        while let Some(piece_index) = self.suggested_pieces.pop_front() {
-            let piece_index = usize::try_from(piece_index)?;
-            if selected.get(piece_index) == Some(&true)
-                && finished.get(piece_index) == Some(&false)
-                && peer.has_piece(piece_index)
-            {
-                return Ok(Some(piece_index));
-            }
-        }
-        Ok(None)
-    }
-
-    fn claim_suggested_piece(
-        &mut self,
-        claims: &mut PieceClaims,
-        peer: &PeerPieceAvailability,
-        selected: &[bool],
-    ) -> Result<Option<usize>, Box<dyn Error>> {
-        while let Some(piece_index) = self.suggested_pieces.pop_front() {
-            let piece_index = usize::try_from(piece_index)?;
-            if claims.claim_piece_selected(piece_index, peer, selected)? {
-                return Ok(Some(piece_index));
-            }
-        }
-        Ok(None)
     }
 
     pub fn remote_extension_id(&self, name: &[u8]) -> Option<u8> {
@@ -2201,30 +2168,19 @@ where
         &mut self,
         file: &FileItem,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        if !self.can_request_piece() {
-            return Err("cannot request piece while peer is choking".into());
-        }
-        if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
-            return Err("finished piece count does not match metainfo".into());
-        }
-        if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
-            return Err("selected piece count does not match metainfo".into());
-        }
-        let peer = self.downloadable_availability()?;
-        let piece_index =
-            match self.take_suggested_piece(&peer, &file.finished_pieces, &file.selected_pieces)? {
-                Some(piece_index) => Some(piece_index),
-                None => {
-                    peer.select_next_selected_piece(&file.finished_pieces, &file.selected_pieces)?
-                }
-            };
-        let Some(piece_index) = piece_index else {
+        let Some(plan) = self.piece_selection().plan_unfinished_v1(
+            &file.metainfo.info,
+            PieceInventory {
+                finished: &file.finished_pieces,
+                selected: &file.selected_pieces,
+            },
+        )?
+        else {
             return Ok(None);
         };
-        let piece_index = u32::try_from(piece_index)?;
-        let plan = PieceDownloadPlan::from_metainfo(&file.metainfo.info, piece_index)?;
+        let index = plan.piece_index;
         self.start_piece_download(plan).await?;
-        Ok(Some(piece_index))
+        Ok(Some(index))
     }
 
     pub async fn start_next_claimed_piece(
@@ -2262,50 +2218,15 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<PieceDownloadPlan>, Box<dyn Error>> {
-        if !self.can_request_piece() {
-            return Err("cannot request piece while peer is choking".into());
-        }
-        if file.finished_pieces.len() != file.metainfo.info.pieces.len() {
-            return Err("finished piece count does not match metainfo".into());
-        }
-        if file.selected_pieces.len() != file.metainfo.info.pieces.len() {
-            return Err("selected piece count does not match metainfo".into());
-        }
-        let mut peer = self.downloadable_availability()?;
-        for index in &self.held_claims {
-            peer.mark_piece_unusable(*index)?;
-        }
-        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
-        let piece_index = match match suggested {
-            Some(piece_index) => Some(piece_index),
-            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
-        } {
-            Some(piece_index) => Some(piece_index),
-            None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
-                .transpose()?
-                .flatten(),
-        };
-        let Some(piece_index) = piece_index else {
-            return Ok(None);
-        };
-        let protocol_piece_index = match u32::try_from(piece_index) {
-            Ok(piece_index) => piece_index,
-            Err(error) => {
-                claims.release(piece_index)?;
-                return Err(error.into());
-            }
-        };
-        let plan = match PieceDownloadPlan::from_metainfo(&file.metainfo.info, protocol_piece_index)
-        {
-            Ok(plan) => plan,
-            Err(error) => {
-                claims.release(piece_index)?;
-                return Err(error);
-            }
-        };
-        self.held_claims.insert(protocol_piece_index);
-        Ok(Some(plan))
+        self.piece_selection().plan_v1(
+            &file.metainfo.info,
+            PieceInventory {
+                finished: &file.finished_pieces,
+                selected: &file.selected_pieces,
+            },
+            claims,
+            peer_copies,
+        )
     }
 
     pub async fn start_next_hybrid_claimed_piece(
@@ -2347,46 +2268,16 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<PieceDownloadPlan>, Box<dyn Error>> {
-        if !self.can_request_piece() {
-            return Err("cannot request piece while peer is choking".into());
-        }
-        if file.finished_pieces.len() != file.metainfo.info.pieces.len()
-            || file.finished_pieces.len() != v2.piece_count()
-        {
-            return Err("finished piece count does not match hybrid metainfo".into());
-        }
-        let mut peer = self.downloadable_availability()?;
-        for index in &self.held_claims {
-            peer.mark_piece_unusable(*index)?;
-        }
-        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
-        let piece_index = match match suggested {
-            Some(piece_index) => Some(piece_index),
-            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
-        } {
-            Some(piece_index) => Some(piece_index),
-            None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
-                .transpose()?
-                .flatten(),
-        };
-        let Some(piece_index) = piece_index else {
-            return Ok(None);
-        };
-        let protocol_piece_index = u32::try_from(piece_index)?;
-        let plan = match PieceDownloadPlan::from_hybrid_metainfo(
+        self.piece_selection().plan_hybrid(
             &file.metainfo.info,
             v2,
-            protocol_piece_index,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                claims.release(piece_index)?;
-                return Err(error);
-            }
-        };
-        self.held_claims.insert(protocol_piece_index);
-        Ok(Some(plan))
+            PieceInventory {
+                finished: &file.finished_pieces,
+                selected: &file.selected_pieces,
+            },
+            claims,
+            peer_copies,
+        )
     }
 
     pub async fn start_next_v2_claimed_piece(
@@ -2424,50 +2315,15 @@ where
         claims: &mut PieceClaims,
         peer_copies: Option<&[usize]>,
     ) -> Result<Option<PieceDownloadPlan>, Box<dyn Error>> {
-        if !self.can_request_piece() {
-            return Err("cannot request piece while peer is choking".into());
-        }
-        let piece_count = file.metainfo.piece_count();
-        if file.finished_pieces.len() != piece_count {
-            return Err("finished piece count does not match v2 metainfo".into());
-        }
-        if file.selected_pieces.len() != piece_count {
-            return Err("selected piece count does not match v2 metainfo".into());
-        }
-        let mut peer = self.downloadable_availability()?;
-        for index in &self.held_claims {
-            peer.mark_piece_unusable(*index)?;
-        }
-        let suggested = self.claim_suggested_piece(claims, &peer, &file.selected_pieces)?;
-        let piece_index = match match suggested {
-            Some(piece_index) => Some(piece_index),
-            None => claims.claim_selected(&peer, &file.selected_pieces, peer_copies)?,
-        } {
-            Some(piece_index) => Some(piece_index),
-            None => peer_copies
-                .map(|copies| claims.claim_endgame_selected(&peer, &file.selected_pieces, copies))
-                .transpose()?
-                .flatten(),
-        };
-        let Some(piece_index) = piece_index else {
-            return Ok(None);
-        };
-        let protocol_piece_index = match u32::try_from(piece_index) {
-            Ok(piece_index) => piece_index,
-            Err(error) => {
-                claims.release(piece_index)?;
-                return Err(error.into());
-            }
-        };
-        let plan = match PieceDownloadPlan::from_v2_metainfo(&file.metainfo, protocol_piece_index) {
-            Ok(plan) => plan,
-            Err(error) => {
-                claims.release(piece_index)?;
-                return Err(error);
-            }
-        };
-        self.held_claims.insert(protocol_piece_index);
-        Ok(Some(plan))
+        self.piece_selection().plan_v2(
+            &file.metainfo,
+            PieceInventory {
+                finished: &file.finished_pieces,
+                selected: &file.selected_pieces,
+            },
+            claims,
+            peer_copies,
+        )
     }
 
     async fn resume_active_download(&mut self) -> Result<bool, Box<dyn Error>> {
@@ -2545,11 +2401,14 @@ where
         Ok(true)
     }
 
-    fn can_prefetch(&self, next_piece_length: u64) -> bool {
-        self.prefetched_download.is_none()
-            && self.active_download.as_ref().is_some_and(|plan| {
-                u64::from(plan.piece_length).saturating_add(next_piece_length) <= 4 * 1024 * 1024
-            })
+    fn can_prefetch(&self, next_piece_length: u64, available_peer_count: usize) -> bool {
+        piece_selection::can_prefetch(
+            self.active_download.as_ref(),
+            self.prefetched_download.is_some(),
+            next_piece_length,
+            self.accepted_piece_block,
+            available_peer_count,
+        )
     }
 
     async fn start_prefetched_download(
@@ -2640,9 +2499,10 @@ where
         if self.can_request_piece() && interested {
             let plan = {
                 let mut state = shared.lock().await;
-                if self.can_prefetch(state.file_manager.metainfo.info.piece_length as u64)
-                    && (self.accepted_piece_block || state.membership.peer_count() <= 1)
-                {
+                if self.can_prefetch(
+                    state.file_manager.metainfo.info.piece_length as u64,
+                    state.membership.peer_count(),
+                ) {
                     let SharedDownloadState {
                         file_manager,
                         claims,
@@ -2724,9 +2584,10 @@ where
         if self.can_request_piece() {
             let plan = {
                 let mut state = shared.lock().await;
-                if self.can_prefetch(state.file_manager.metainfo.info.piece_length)
-                    && (self.accepted_piece_block || state.membership.peer_count() <= 1)
-                {
+                if self.can_prefetch(
+                    state.file_manager.metainfo.info.piece_length,
+                    state.membership.peer_count(),
+                ) {
                     let SharedV2DownloadState {
                         file_manager,
                         claims,
