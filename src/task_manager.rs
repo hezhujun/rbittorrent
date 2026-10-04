@@ -260,13 +260,17 @@ pub use discovery_policy::{DiscoveryPolicy, DiscoveryPolicySnapshot};
 mod control;
 mod metadata_workers;
 mod recovery;
+mod registry;
+mod running_tasks;
 use control::TaskControlResult;
 pub use recovery::TorrentTaskRecoveryPhase;
+use registry::{TaskRegistry, TaskRegistryGuard};
 
 type StopCheckpointResult = Option<Result<(), String>>;
 type PendingSourceWriteResult = Option<Result<(), TorrentTaskPeerError>>;
 
 struct TorrentTaskEntry {
+    running: Option<Arc<running_tasks::RunningTask>>,
     recovery: Option<TorrentTaskRecoveryPhase>,
     status: TorrentTaskStatus,
     terminal_failure_after_shutdown: Option<String>,
@@ -328,7 +332,8 @@ pub struct TorrentTaskManager {
     registration: Arc<Mutex<()>>,
     metadata_workers: Arc<metadata_workers::MetadataWorkers>,
     recovery_workers: Arc<metadata_workers::MetadataWorkers>,
-    tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
+    running_tasks: Arc<running_tasks::RunningTasks>,
+    tasks: Arc<TaskRegistry>,
     network: NetworkServices,
     pending_store: Option<PendingTaskStore>,
     stop_reason_store: Option<TaskStopReasonStore>,
@@ -445,21 +450,34 @@ impl TorrentTaskManager {
     }
 
     pub async fn wait_for_terminal(&self, id: &str) {
+        // Subscribe before inspecting state: a transition between inspection and
+        // changed().await is retained, including replacement/removal and handoff.
+        let mut changed = self.tasks.subscribe();
         loop {
-            let active = self.tasks.lock().await.get(id).is_some_and(|entry| {
-                entry.recovery.is_some()
-                    || matches!(
-                        entry.status,
-                        TorrentTaskStatus::ResolvingMetadata
-                            | TorrentTaskStatus::WaitingForRetry { .. }
-                            | TorrentTaskStatus::Running
-                            | TorrentTaskStatus::Stopping
-                    )
-            });
+            let (active, running) = {
+                let tasks = self.tasks.lock().await;
+                let Some(entry) = tasks.get(id) else { return };
+                (
+                    entry.recovery.is_some()
+                        || matches!(
+                            entry.status,
+                            TorrentTaskStatus::ResolvingMetadata
+                                | TorrentTaskStatus::WaitingForRetry { .. }
+                                | TorrentTaskStatus::Running
+                                | TorrentTaskStatus::Stopping
+                        ),
+                    entry.running.clone(),
+                )
+            };
             if !active {
+                if let Some(running) = running {
+                    running.wait().await;
+                }
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if changed.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -514,6 +532,7 @@ impl TorrentTaskManager {
             self.tasks.lock().await.insert(
                 saved.id.clone(),
                 TorrentTaskEntry {
+                    running: None,
                     recovery: None,
                     status,
                     terminal_failure_after_shutdown: None,
@@ -591,6 +610,7 @@ impl TorrentTaskManager {
         tasks.insert(
             id,
             TorrentTaskEntry {
+                running: None,
                 recovery: None,
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
@@ -638,6 +658,7 @@ impl TorrentTaskManager {
         tasks.insert(
             id,
             TorrentTaskEntry {
+                running: None,
                 recovery: None,
                 status: TorrentTaskStatus::Stopped,
                 terminal_failure_after_shutdown: None,
@@ -749,9 +770,19 @@ impl TorrentTaskManager {
             } else {
                 TorrentTaskStatus::Running
             };
+            let runtime_state = Arc::clone(&shared_state);
+            let runtime_shutdown = shutdown.clone();
+            let partial_state = Arc::clone(&shared_state);
+            let running = self.spawn_running_task(
+                id.clone(),
+                shutdown.clone(),
+                async move { task(runtime_state, runtime_shutdown).await },
+                async move { partial_state.lock().await.partial_persistence_error() },
+            );
             tasks.insert(
                 id.clone(),
                 TorrentTaskEntry {
+                    running: Some(running),
                     recovery: None,
                     status,
                     terminal_failure_after_shutdown: None,
@@ -771,34 +802,6 @@ impl TorrentTaskManager {
             );
         }
 
-        let tasks = Arc::clone(&self.tasks);
-        let task_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let result = task(Arc::clone(&shared_state), task_shutdown.clone()).await;
-            let partial_failure = shared_state.lock().await.partial_persistence_error();
-            let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
-            let Some(entry) = tasks.get_mut(&id) else {
-                return;
-            };
-            if !entry.shutdown.same_channel(&task_shutdown) {
-                return;
-            }
-            let cancellation_requested =
-                entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
-            if let Some(error) = partial_failure {
-                entry.terminal_failure_after_shutdown = Some(error);
-            }
-            entry.status = match result {
-                _ if cancellation_requested => entry
-                    .terminal_failure_after_shutdown
-                    .take()
-                    .map_or(TorrentTaskStatus::Stopped, |error| {
-                        TorrentTaskStatus::Failed { error }
-                    }),
-                Ok(()) => TorrentTaskStatus::Completed,
-                Err(error) => TorrentTaskStatus::Failed { error },
-            };
-        });
         Ok(())
     }
 
@@ -1430,6 +1433,7 @@ impl TorrentTaskManager {
             tasks.insert(
                 id.clone(),
                 TorrentTaskEntry {
+                    running: None,
                     recovery: recovery_generation
                         .as_ref()
                         .map(|_| TorrentTaskRecoveryPhase::Preparing),
@@ -1815,9 +1819,19 @@ impl TorrentTaskManager {
             } else {
                 TorrentTaskStatus::Running
             };
+            let runtime_state = Arc::clone(&shared_state);
+            let runtime_shutdown = shutdown.clone();
+            let partial_state = Arc::clone(&shared_state);
+            let running = self.spawn_running_task(
+                id.clone(),
+                shutdown.clone(),
+                async move { task(runtime_state, runtime_shutdown).await },
+                async move { partial_state.lock().await.partial_persistence_error() },
+            );
             tasks.insert(
                 id.clone(),
                 TorrentTaskEntry {
+                    running: Some(running),
                     recovery: None,
                     status,
                     terminal_failure_after_shutdown: None,
@@ -1851,34 +1865,6 @@ impl TorrentTaskManager {
             });
         }
 
-        let tasks = Arc::clone(&self.tasks);
-        let task_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let result = task(Arc::clone(&shared_state), task_shutdown.clone()).await;
-            let partial_failure = shared_state.lock().await.partial_persistence_error();
-            let mut tasks = Self::lock_after_stop_checkpoint(&tasks, &id).await;
-            let Some(entry) = tasks.get_mut(&id) else {
-                return;
-            };
-            if !entry.shutdown.same_channel(&task_shutdown) {
-                return;
-            }
-            let cancellation_requested =
-                entry.status == TorrentTaskStatus::Stopping || *entry.shutdown.borrow();
-            if let Some(error) = partial_failure {
-                entry.terminal_failure_after_shutdown = Some(error);
-            }
-            entry.status = match result {
-                _ if cancellation_requested => entry
-                    .terminal_failure_after_shutdown
-                    .take()
-                    .map_or(TorrentTaskStatus::Stopped, |error| {
-                        TorrentTaskStatus::Failed { error }
-                    }),
-                Ok(()) => TorrentTaskStatus::Completed,
-                Err(error) => TorrentTaskStatus::Failed { error },
-            };
-        });
         Ok(())
     }
 
@@ -1888,7 +1874,7 @@ impl TorrentTaskManager {
         &self,
         id: &str,
         shutdown: &watch::Sender<bool>,
-    ) -> Result<tokio::sync::MutexGuard<'_, HashMap<String, TorrentTaskEntry>>, String> {
+    ) -> Result<TaskRegistryGuard<'_>, String> {
         let validate = |tasks: &HashMap<String, TorrentTaskEntry>| {
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err("service is shutting down".to_owned());
@@ -1966,9 +1952,9 @@ impl TorrentTaskManager {
     }
 
     async fn lock_after_stop_checkpoint<'a>(
-        tasks: &'a Mutex<HashMap<String, TorrentTaskEntry>>,
+        tasks: &'a TaskRegistry,
         id: &str,
-    ) -> tokio::sync::MutexGuard<'a, HashMap<String, TorrentTaskEntry>> {
+    ) -> TaskRegistryGuard<'a> {
         loop {
             let entries = Self::lock_after_pending_source_write(tasks, id).await;
             let Some(entry) = entries.get(id) else {
@@ -2203,6 +2189,9 @@ impl TorrentTaskManager {
         drop(_registrations);
         errors.extend(self.recovery_workers.drain().await);
         errors.extend(self.metadata_workers.drain().await);
+        // Ordinary runtime owners publish only after accepted controls/checkpoints.
+        // The registration barrier is sealed; join without retaining that lock.
+        self.running_tasks.wait().await;
         // An already accepted explicit pause keeps its user intent. Its durable
         // operation must finish before shutdown reasons can be written.
         let reason_ids = {
@@ -2305,6 +2294,7 @@ impl TorrentTaskManager {
     }
 
     pub async fn wait_for_all_terminal(&self) {
+        let mut changed = self.tasks.subscribe();
         loop {
             let has_active = {
                 let tasks = self.tasks.lock().await;
@@ -2317,9 +2307,12 @@ impl TorrentTaskManager {
                 })
             };
             if !has_active {
+                self.running_tasks.wait().await;
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if changed.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -2452,9 +2445,9 @@ impl TorrentTaskManager {
     }
 
     async fn lock_after_pending_source_write<'a>(
-        tasks: &'a Mutex<HashMap<String, TorrentTaskEntry>>,
+        tasks: &'a TaskRegistry,
         id: &str,
-    ) -> tokio::sync::MutexGuard<'a, HashMap<String, TorrentTaskEntry>> {
+    ) -> TaskRegistryGuard<'a> {
         loop {
             let mut entries = tasks.lock().await;
             if let Some(mut control) = entries.get(id).and_then(|entry| entry.control.clone()) {

@@ -2,9 +2,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
-use super::{TorrentTaskEntry, TorrentTaskManager, TorrentTaskState};
+use super::{TaskRegistry, TorrentTaskManager, TorrentTaskState};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryPolicySnapshot {
@@ -17,7 +17,7 @@ pub struct DiscoveryPolicySnapshot {
 /// mutation methods and does not retain a Manager's network-service ownership.
 #[derive(Clone)]
 pub struct DiscoveryPolicy {
-    tasks: Arc<Mutex<HashMap<String, TorrentTaskEntry>>>,
+    tasks: Arc<TaskRegistry>,
     public_trackers: Arc<RwLock<Vec<String>>>,
 }
 
