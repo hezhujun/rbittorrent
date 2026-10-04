@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-04 peer 会话四项职责拆分完成：DownloadRequestState 集中请求账本/窗口/snub/retry，PieceSelection 集中同步选片/预取，session 内部 scheduler/metadata_fetch 分离编排；旧公开入口、写后记账、Fast迟到响应、claims与4MiB预算、退出顺序和日志target保持。新增12项测试，Peer 463、完整Rust 1993/10忽略、严格Clippy及改动格式通过；146个原函数声明保持。既有诊断改动保留，未推送部署。见[架构验收](docs/peer-session-architecture-2026-10-04.md)。
+
 2026-10-04 任务生命周期与 peer 登记边界完成：task_manager/lifecycle 集中停止/checkpoint及运行、恢复终态规则，用户停止先保存意图再取消、服务退出先全量通知再等待的顺序保持；PeerMembership 持有共同登记资源，旧公开API、v1逐锁/v2持锁与TEX/遥测后置阶段保持。新增11项边界测试，TaskManager138、Peer451、完整Rust1981/10忽略与严格Clippy通过；改动文件格式通过，全仓仅既有两处差异。旧诊断内容原样保留，未推送部署。见[架构与验收](docs/lifecycle-membership-architecture-2026-10-04.md)。
 
 2026-10-04 四项架构优化完成：普通 v1/v2 worker 由 RunningTasks 持有并统一发布终态，TaskRegistry 完成通知替代 10ms 轮询；有界 delivery 接口与 SessionAdmission 明确交付和资源归属；PeerWire 独立完整帧 I/O；DHT 路由缓存与快照脱离 FileManager，原子文件操作下沉。取消/代际/checkpoint 优先级、背压、缓存交付顺序、半帧 deadline 和旧 API/文件格式保持；普通运行任务 panic 新增 Failed 发布。新增27项边界测试，完整Rust1970/10忽略、诊断存储163/trace8、双配置严格Clippy通过；改动文件格式通过，全仓仅既有两处差异。旧性能诊断改动及证据保留、延后，未推送部署。见[架构与验收](docs/architecture-four-optimizations-2026-10-04.md)。
