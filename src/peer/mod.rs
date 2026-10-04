@@ -26,3 +26,4 @@ pub mod transport;
 mod upload;
 pub mod upload_slots;
 pub mod webtorrent_stream;
+mod wire;

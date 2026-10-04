@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::Instrument;
 
@@ -45,6 +45,7 @@ use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
 pub use crate::peer::upload::piece_response_for_request;
 use crate::peer::upload::{UploadAdmission, UploadFile, upload_admission};
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
+use crate::peer::wire::PeerWire;
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
 
@@ -182,7 +183,7 @@ impl PeerInventory<'_> {
 
 pub struct PeerSession<S> {
     pipeline_hash: Option<[u8; 20]>,
-    stream: S,
+    wire: PeerWire<S>,
     telemetry: std::sync::Arc<std::sync::Mutex<super::telemetry::PeerTelemetry>>,
     admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     endpoint_lease: Option<std::sync::Arc<crate::peer::candidates::PeerAttempt>>,
@@ -244,13 +245,8 @@ pub struct PeerSession<S> {
     local_upload_only: bool,
     received_peer_message: bool,
     sent_peer_message: bool,
-    receive_buffer: Vec<u8>,
-    receive_deadline: Option<tokio::time::Instant>,
-    max_message_length: usize,
-    message_timeout: Duration,
 }
 
-const STANDARD_PIECE_FRAME_LENGTH: usize = 4 + 9 + BLOCK_LENGTH as usize;
 const REGULAR_UPLOAD_SLOT_COUNT: usize = 4;
 const UPLOAD_SLOT_RESELECT_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_SNUB_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1100,7 +1096,7 @@ where
     ) -> Self {
         Self {
             pipeline_hash: None,
-            stream,
+            wire: PeerWire::new(stream, max_message_length, message_timeout),
             telemetry: std::sync::Arc::new(std::sync::Mutex::new(
                 super::telemetry::PeerTelemetry::new(state.clone()),
             )),
@@ -1167,14 +1163,6 @@ where
             local_upload_only: false,
             received_peer_message: false,
             sent_peer_message: false,
-            receive_buffer: Vec::with_capacity(
-                max_message_length
-                    .saturating_add(4)
-                    .min(STANDARD_PIECE_FRAME_LENGTH),
-            ),
-            receive_deadline: None,
-            max_message_length,
-            message_timeout,
         }
     }
 
@@ -1721,26 +1709,27 @@ where
         self.accepted_piece_block = false;
         let mut idle_probe_sent = false;
         let message = loop {
-            if self.receive_deadline.is_none() {
-                self.receive_deadline = Some(tokio::time::Instant::now() + self.message_timeout);
-            }
-            let frame_length = loop {
-                if self.receive_buffer.len() >= 4 {
-                    let message_length =
-                        usize::try_from(u32::from_be_bytes(self.receive_buffer[..4].try_into()?))?;
-                    if message_length > self.max_message_length {
-                        return Err("peer message exceeds configured maximum length".into());
+            let message = match self.wire.read_frame().await {
+                Ok(message) => Some(message),
+                Err(error) => {
+                    let should_probe = self.wire.receive_buffer_is_empty()
+                        && !idle_probe_sent
+                        && error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+                    if !should_probe {
+                        return Err(error);
                     }
-                    break 4 + message_length;
+                    None
                 }
-                self.read_more_or_probe_idle(&mut idle_probe_sent).await?;
             };
-            while self.receive_buffer.len() < frame_length {
-                self.read_more_or_probe_idle(&mut idle_probe_sent).await?;
-            }
-            let message = PeerMessage::decode(&self.receive_buffer[..frame_length])?;
-            self.receive_buffer.drain(..frame_length);
-            self.receive_deadline = None;
+            // End the non-Send error's scope before the probe performs I/O.
+            let Some(message) = message else {
+                self.send(&PeerMessage::KeepAlive).await?;
+                self.wire.restart_receive_timeout();
+                idle_probe_sent = true;
+                continue;
+            };
             idle_probe_sent = false;
             if message != PeerMessage::KeepAlive {
                 break message;
@@ -2187,98 +2176,9 @@ where
         Ok(message)
     }
 
-    async fn read_more_or_probe_idle(
-        &mut self,
-        idle_probe_sent: &mut bool,
-    ) -> Result<(), Box<dyn Error>> {
-        {
-            match self.read_more_of_current_frame().await {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let should_probe = self.receive_buffer.is_empty()
-                        && !*idle_probe_sent
-                        && error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
-                    if !should_probe {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-
-        self.send(&PeerMessage::KeepAlive).await?;
-        self.receive_deadline = Some(tokio::time::Instant::now() + self.message_timeout);
-        *idle_probe_sent = true;
-        Ok(())
-    }
-
-    async fn read_more_of_current_frame(&mut self) -> Result<(), Box<dyn Error>> {
-        let deadline = self
-            .receive_deadline
-            .ok_or("peer message read deadline is not initialized")?;
-        let read =
-            tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.receive_buffer))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "peer message timed out")
-                })??;
-        if read == 0 {
-            if !self.receive_buffer.is_empty() {
-                let declared_length = self
-                    .receive_buffer
-                    .get(..4)
-                    .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four-byte prefix")));
-                let message_id = self.receive_buffer.get(4).copied();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "peer message frame ended before its declared length: buffered_bytes={} declared_length={declared_length:?} message_id={message_id:?}",
-                        self.receive_buffer.len()
-                    ),
-                )
-                .into());
-            }
-            return Err(PeerMessageReadError::ConnectionClosed.into());
-        }
-        Ok(())
-    }
-
     async fn write_wire(&mut self, message: &PeerMessage) -> Result<(), Box<dyn Error>> {
         self.wait_stage = "wire_write";
-        let frame = message.encode();
-        let message_id = frame.get(4).copied();
-        let frame_bytes = frame.len();
-        let timeout = self.message_timeout.min(Duration::from_secs(10));
-        tokio::time::timeout(timeout, async {
-            // Drain the other direction while writing, but never decode/apply a
-            // later frame before this send finishes. Bound read-ahead independently
-            // of peer-provided lengths and preserve the original receive deadline.
-            const MAX_WRITE_READ_AHEAD: usize = 4 * 1024 * 1024;
-            let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
-            let write = tokio::io::AsyncWriteExt::write_all(&mut writer, &frame);
-            tokio::pin!(write);
-            let mut read_open = true;
-            let mut buffer = [0_u8; 16 * 1024];
-            loop {
-                let available = MAX_WRITE_READ_AHEAD.saturating_sub(self.receive_buffer.len()).min(buffer.len());
-                tokio::select! {
-                    result = &mut write => return result,
-                    result = reader.read(&mut buffer[..available]), if read_open && available > 0 => {
-                        let read = result?;
-                        if read == 0 { read_open = false; }
-                        else { self.receive_buffer.extend_from_slice(&buffer[..read]); }
-                    }
-                }
-            }
-        })
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("peer wire write timed out: message_id={message_id:?} frame_bytes={frame_bytes} timeout_ms={}", timeout.as_millis()),
-                )
-            })??;
+        self.wire.write_message(message).await?;
         if let PeerMessage::Piece { block, .. } = message {
             self.telemetry
                 .lock()
@@ -2434,8 +2334,7 @@ where
         if self.active_download.is_none() && self.prefetched_download.is_none() {
             return Ok(());
         }
-        let deadline =
-            tokio::time::Instant::now() + self.message_timeout.min(Duration::from_secs(10));
+        let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
         let limit = self
             .request_window
             .target(tokio::time::Instant::now())
@@ -2762,8 +2661,7 @@ where
         // blocks are then admitted once through the common window.
         if !self.fast_extension_enabled {
             let requests: Vec<_> = self.sent_download_requests.keys().copied().collect();
-            let deadline =
-                tokio::time::Instant::now() + self.message_timeout.min(Duration::from_secs(10));
+            let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
             for (piece_index, begin, length) in requests {
                 tokio::time::timeout_at(
                     deadline,
@@ -4400,7 +4298,7 @@ where
     }
 
     pub fn into_inner(self) -> S {
-        self.stream
+        self.wire.into_inner()
     }
 }
 
@@ -6037,7 +5935,7 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
-                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
+                let transport = (session.wire.stream() as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 shared
                     .lock()
                     .await
@@ -6257,7 +6155,7 @@ where
                     .await
                     .allocate_availability_id()
                     .map_err(|error| error.to_string())?;
-                let transport = (&session.stream as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
+                let transport = (session.wire.stream() as &dyn std::any::Any).downcast_ref::<PeerTransport>().map(|stream| stream.kind().to_string()).unwrap_or_else(|| "generic".to_string());
                 shared
                     .lock()
                     .await
@@ -7722,13 +7620,13 @@ mod tests {
             Duration::from_secs(1),
         );
         assert_eq!(
-            standard.receive_buffer.capacity(),
-            STANDARD_PIECE_FRAME_LENGTH
+            standard.wire.receive_buffer_capacity(),
+            crate::peer::wire::STANDARD_PIECE_FRAME_LENGTH
         );
 
         let (stream, _) = tokio::io::duplex(1);
         let limited = PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(1));
-        assert_eq!(limited.receive_buffer.capacity(), 68);
+        assert_eq!(limited.wire.receive_buffer_capacity(), 68);
     }
 
     #[tokio::test]
@@ -16622,7 +16520,7 @@ mod tests {
             .await
             .unwrap();
         remote.await.unwrap();
-        assert_eq!(session.receive_buffer, expected);
+        assert_eq!(session.wire.buffered_bytes(), expected);
     }
 
     #[tokio::test(start_paused = true)]
