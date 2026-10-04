@@ -16,6 +16,7 @@ pub mod peer_id;
 pub mod pex;
 pub mod piece_availability;
 mod piece_commit;
+mod request_state;
 mod request_window;
 pub mod session;
 pub mod snub;

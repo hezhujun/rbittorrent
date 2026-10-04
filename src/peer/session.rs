@@ -37,7 +37,7 @@ use crate::peer::pex::{
 };
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode_bitfield};
 use crate::peer::piece_commit::{self, PieceCommitLocks};
-use crate::peer::snub::PeerSnubTracker;
+use crate::peer::request_state::DownloadRequestState;
 use crate::peer::state::PeerState;
 use crate::peer::tex::{LT_TEX_EXTENSION_ID, TexMessage, tracker_list_hash};
 use crate::peer::transfer_rate::TransferRateSampler;
@@ -202,17 +202,11 @@ pub struct PeerSession<S> {
     wait_stage: &'static str,
     prefetched_download: Option<PieceDownloadPlan>,
     completed_piece: Option<(u32, Vec<u8>, u64)>,
-    snub_tracker: PeerSnubTracker,
     accepted_piece_block: bool,
     last_download_progress_at: tokio::time::Instant,
-    rejected_retry_at: Option<tokio::time::Instant>,
+    requests: DownloadRequestState,
     local_allowed_fast: HashSet<u32>,
     remote_allowed_fast: HashSet<u32>,
-    outstanding_fast_requests: HashSet<(u32, u32, u32)>,
-    queued_download_requests: VecDeque<PeerMessage>,
-    sent_download_requests: std::collections::BTreeMap<(u32, u32, u32), tokio::time::Instant>,
-    remote_request_limit: usize,
-    request_window: crate::peer::request_window::DownloadRequestWindow,
     super_seed_piece: Option<u32>,
     super_seed_enabled: bool,
     suggested_pieces: VecDeque<u32>,
@@ -1007,17 +1001,11 @@ where
             wait_stage: "created",
             prefetched_download: None,
             completed_piece: None,
-            snub_tracker: PeerSnubTracker::new(PEER_SNUB_TIMEOUT),
             accepted_piece_block: false,
             last_download_progress_at: tokio::time::Instant::now(),
-            rejected_retry_at: None,
+            requests: DownloadRequestState::new(PEER_SNUB_TIMEOUT),
             local_allowed_fast: HashSet::new(),
             remote_allowed_fast: HashSet::new(),
-            outstanding_fast_requests: HashSet::new(),
-            queued_download_requests: VecDeque::new(),
-            sent_download_requests: std::collections::BTreeMap::new(),
-            remote_request_limit: 128,
-            request_window: Default::default(),
             super_seed_piece: None,
             super_seed_enabled: false,
             suggested_pieces: VecDeque::new(),
@@ -1694,7 +1682,7 @@ where
         ) {
             let handshake = ExtendedHandshake::decode_message(&message)?;
             if let Some(limit) = ExtendedHandshake::decode_request_queue_limit(&message)? {
-                self.remote_request_limit = limit.min(128);
+                self.requests.set_remote_limit(limit.min(128));
             }
             if let Some(tracker_hash) = ExtendedHandshake::decode_tracker_hash(&message)? {
                 if self
@@ -1888,55 +1876,9 @@ where
                 self.send(&reject).await?;
             }
         }
-        let fast_piece_response = if self.fast_extension_enabled {
-            match &message {
-                PeerMessage::Piece {
-                    piece_index,
-                    begin,
-                    block,
-                } => Some((
-                    *piece_index,
-                    *begin,
-                    u32::try_from(block.len()).map_err(|_| "piece block length exceeds u32")?,
-                )),
-                PeerMessage::RejectRequest {
-                    piece_index,
-                    begin,
-                    length,
-                } => Some((*piece_index, *begin, *length)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(request) = fast_piece_response
-            && !self.outstanding_fast_requests.remove(&request)
-        {
-            return Err("fast peer responded to a request that was not outstanding".into());
-        }
-        let response_request = match &message {
-            PeerMessage::Piece {
-                piece_index,
-                begin,
-                block,
-            } => Some((*piece_index, *begin, block.len() as u32)),
-            PeerMessage::RejectRequest {
-                piece_index,
-                begin,
-                length,
-            } => Some((*piece_index, *begin, *length)),
-            _ => None,
-        };
-        let was_requested = response_request
-            .is_some_and(|request| self.sent_download_requests.remove(&request).is_some());
-        if was_requested {
-            if matches!(message, PeerMessage::RejectRequest { .. }) {
-                self.snub_tracker.cancelled_request()?;
-            } else {
-                self.snub_tracker
-                    .block_received_at(tokio::time::Instant::now())?;
-            }
-        }
+        let was_requested = self
+            .requests
+            .accept_response(&message, self.fast_extension_enabled)?;
         if let PeerMessage::Piece { piece_index, .. } = &message
             && was_requested
             && let Some(plan) = self
@@ -1981,7 +1923,7 @@ where
                 self.last_download_progress_at = tokio::time::Instant::now();
             }
             if self.accepted_piece_block {
-                self.request_window.accepted_block(
+                self.requests.accepted_block(
                     plan.received_bytes() - received_before,
                     tokio::time::Instant::now(),
                 );
@@ -2007,13 +1949,8 @@ where
                 .chain(self.prefetched_download.iter())
                 .any(|plan| plan.piece_index == *piece_index);
             if pending {
-                self.queued_download_requests
-                    .push_back(PeerMessage::Request {
-                        piece_index: *piece_index,
-                        begin: *begin,
-                        length: *length,
-                    });
-                self.rejected_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                self.requests
+                    .requeue_rejected((*piece_index, *begin, *length), tokio::time::Instant::now());
                 tracing::debug!(
                     piece_index,
                     begin,
@@ -2085,7 +2022,7 @@ where
     fn refresh_peer_telemetry(&self, inventory_changed: bool) {
         let mut data = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         data.state = self.state.clone();
-        data.pending_requests = self.sent_download_requests.len();
+        data.pending_requests = self.requests.sent_count();
         if inventory_changed && let Some(availability) = &self.peer_piece_availability {
             data.inventory = Some((
                 availability.pieces().iter().filter(|piece| **piece).count(),
@@ -2213,32 +2150,24 @@ where
             request_count = plan.requests.len(),
             "starting piece download"
         );
-        self.queued_download_requests = plan.pending_requests().into();
+        self.requests.replace_queued(plan.pending_requests());
         self.active_download = Some(plan);
         self.fill_download_request_window().await
     }
 
     async fn fill_download_request_window(&mut self) -> Result<(), Box<dyn Error>> {
-        if let Some(retry_at) = self.rejected_retry_at {
-            if tokio::time::Instant::now() < retry_at {
-                return Ok(());
-            }
-            self.rejected_retry_at = None;
+        if !self.requests.retry_ready() {
+            return Ok(());
         }
         if self.active_download.is_none() && self.prefetched_download.is_none() {
             return Ok(());
         }
         let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
-        let limit = self
-            .request_window
-            .target(tokio::time::Instant::now())
-            .min(self.remote_request_limit);
-        while self.sent_download_requests.len() < limit {
-            let position = self.queued_download_requests.iter().position(|request| {
-                !self.state.peer_choking || matches!(request, PeerMessage::Request { piece_index, .. } if self.remote_allowed_fast.contains(piece_index))
-            });
-            let Some(request) =
-                position.and_then(|index| self.queued_download_requests.remove(index))
+        let limit = self.requests.target(tokio::time::Instant::now());
+        while self.requests.sent_count() < limit {
+            let Some(request) = self
+                .requests
+                .take_next(self.state.peer_choking, &self.remote_allowed_fast)
             else {
                 break;
             };
@@ -2250,9 +2179,7 @@ where
             else {
                 unreachable!();
             };
-            if self.outstanding_fast_requests.len() >= 4096 {
-                return Err("fast response ledger capacity exhausted".into());
-            }
+            self.requests.check_fast_capacity()?;
             self.wait_stage = "request_write";
             tokio::time::timeout_at(deadline, self.write_wire(&request))
                 .await
@@ -2264,12 +2191,8 @@ where
                 })??;
             let key = (piece_index, begin, length);
             let now = tokio::time::Instant::now();
-            self.request_window.request_sent(now);
-            self.sent_download_requests.insert(key, now);
-            self.snub_tracker.request_sent_at(now)?;
-            if self.fast_extension_enabled {
-                self.outstanding_fast_requests.insert(key);
-            }
+            self.requests
+                .request_written(key, self.fast_extension_enabled, now)?;
         }
         Ok(())
     }
@@ -2554,7 +2477,7 @@ where
         // Only non-Fast sessions resend requests on Unchoke. Unsent queued
         // blocks are then admitted once through the common window.
         if !self.fast_extension_enabled {
-            let requests: Vec<_> = self.sent_download_requests.keys().copied().collect();
+            let requests = self.requests.sent_keys();
             let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
             for (piece_index, begin, length) in requests {
                 tokio::time::timeout_at(
@@ -2567,13 +2490,10 @@ where
                 )
                 .await
                 .map_err(|_| "peer request resend timed out")??;
-                self.sent_download_requests
-                    .insert((piece_index, begin, length), tokio::time::Instant::now());
+                self.requests
+                    .resend_written((piece_index, begin, length), tokio::time::Instant::now());
             }
-            if self.snub_tracker.outstanding_requests() > 0 {
-                self.snub_tracker
-                    .restart_wait_at(tokio::time::Instant::now())?;
-            }
+            self.requests.restart_resend_wait()?;
         }
         self.fill_download_request_window().await?;
         Ok(true)
@@ -2600,13 +2520,7 @@ where
     }
 
     async fn cancel_piece_requests(&mut self, index: u32) -> Result<(), Box<dyn Error>> {
-        self.queued_download_requests.retain(|request| !matches!(request, PeerMessage::Request { piece_index, .. } if *piece_index == index));
-        let requests: Vec<_> = self
-            .sent_download_requests
-            .keys()
-            .filter(|key| key.0 == index)
-            .copied()
-            .collect();
+        let requests = self.requests.cancel_piece(index);
         for (piece_index, begin, length) in requests {
             self.send(&PeerMessage::Cancel {
                 piece_index,
@@ -2614,9 +2528,7 @@ where
                 length,
             })
             .await?;
-            self.sent_download_requests
-                .remove(&(piece_index, begin, length));
-            self.snub_tracker.cancelled_request()?;
+            self.requests.cancel_written((piece_index, begin, length))?;
         }
         Ok(())
     }
@@ -2644,23 +2556,19 @@ where
         &mut self,
         plan: PieceDownloadPlan,
     ) -> Result<(), Box<dyn Error>> {
-        self.queued_download_requests
-            .extend(plan.pending_requests());
+        self.requests.extend_queued(plan.pending_requests());
         self.prefetched_download = Some(plan);
         self.fill_download_request_window().await
     }
 
     fn is_snubbed_at(&self, now: tokio::time::Instant) -> bool {
-        !self.state.peer_choking && self.snub_tracker.is_snubbed_at(now)
+        !self.state.peer_choking && self.requests.is_snubbed_at(now)
     }
 
     fn download_stalled_at(&self, left: u64, now: tokio::time::Instant) -> bool {
         left > 0
             && (self.is_snubbed_at(now)
-                || (!self.state.peer_choking
-                    && self.sent_download_requests.values().any(|sent| {
-                        now.saturating_duration_since(*sent) >= Duration::from_secs(60)
-                    }))
+                || (!self.state.peer_choking && self.requests.has_expired_request(now))
                 || now.saturating_duration_since(self.last_download_progress_at)
                     >= Duration::from_secs(180))
     }
@@ -3475,7 +3383,7 @@ where
                     self.apply_super_seed_assignment(assignment).await?;
                     continue;
                 }
-                _ = tokio::time::sleep_until(self.rejected_retry_at.unwrap_or_else(tokio::time::Instant::now)), if self.rejected_retry_at.is_some() => {
+                _ = tokio::time::sleep_until(self.requests.retry_at().unwrap_or_else(tokio::time::Instant::now)), if self.requests.retry_at().is_some() => {
                     self.fill_download_request_window().await?;
                     continue;
                 }
@@ -3912,7 +3820,7 @@ where
                             .map_err(|error| error.to_string())?;
                         continue;
                     }
-                    _ = tokio::time::sleep_until(self.rejected_retry_at.unwrap_or_else(tokio::time::Instant::now)), if self.rejected_retry_at.is_some() => {
+                    _ = tokio::time::sleep_until(self.requests.retry_at().unwrap_or_else(tokio::time::Instant::now)), if self.requests.retry_at().is_some() => {
                         self.fill_download_request_window().await.map_err(|error| error.to_string())?;
                         continue;
                     }
@@ -7272,12 +7180,12 @@ mod tests {
             65536,
             Duration::from_secs(10),
         );
-        session.remote_request_limit = reqq;
+        session.requests.set_remote_limit(reqq);
         session
             .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
             .await
             .unwrap();
-        let mut max_inflight = session.sent_download_requests.len();
+        let mut max_inflight = session.requests.sent().len();
         for _ in 0..max_inflight {
             assert!(matches!(
                 PeerMessage::read_from(&mut peer, 65536).await.unwrap(),
@@ -7290,10 +7198,11 @@ mod tests {
                 !session.download_stalled_at(1, tokio::time::Instant::now()),
                 "continuous supplier prematurely disconnected at block {block}"
             );
-            let before = session.sent_download_requests.len();
+            let before = session.requests.sent().len();
             assert!(
                 session
-                    .sent_download_requests
+                    .requests
+                    .sent()
                     .contains_key(&(0, block * 16384, 16384))
             );
             PeerMessage::Piece {
@@ -7306,7 +7215,7 @@ mod tests {
             .unwrap();
             session.receive_next().await.unwrap();
             session.fill_download_request_window().await.unwrap();
-            let after = session.sent_download_requests.len();
+            let after = session.requests.sent().len();
             assert!(after <= reqq.min(128));
             max_inflight = max_inflight.max(after);
             for _ in 0..after.saturating_sub(before - 1) {
@@ -7433,7 +7342,7 @@ mod tests {
         }
         begins.sort();
         assert_eq!(begins, vec![16384, 32768]);
-        assert_eq!(session.snub_tracker.outstanding_requests(), 0);
+        assert_eq!(session.requests.outstanding_count(), 0);
         // A Fast response may already have been in flight when Cancel was sent.
         PeerMessage::Piece {
             piece_index: 0,
@@ -7444,7 +7353,7 @@ mod tests {
         .await
         .unwrap();
         session.receive_next().await.unwrap();
-        assert_eq!(session.snub_tracker.outstanding_requests(), 0);
+        assert_eq!(session.requests.outstanding_count(), 0);
     }
 
     #[test]
@@ -7454,9 +7363,7 @@ mod tests {
             PeerSession::new(stream, PeerState::default(), 64, Duration::from_secs(300));
         session.state.peer_choking = false;
         let started = session.last_download_progress_at;
-        session
-            .sent_download_requests
-            .insert((0, 0, 16384), started);
+        session.requests.resend_written((0, 0, 16384), started);
         session.last_download_progress_at = started + Duration::from_secs(59);
         assert!(!session.download_stalled_at(1, started + Duration::from_secs(59)));
         assert!(session.download_stalled_at(1, started + Duration::from_secs(60)));
@@ -9266,7 +9173,7 @@ mod tests {
             assert!(session.take_received_pex().is_none());
             assert!(!session.pending_pex_observation);
             assert!(session.has_received_pex);
-            assert_eq!(session.sent_download_requests.len(), 1);
+            assert_eq!(session.requests.sent().len(), 1);
         }
         PeerMessage::Piece {
             piece_index: 0,
@@ -13958,12 +13865,12 @@ mod tests {
                 .unwrap()
                 .has_piece(0)
         );
-        assert!(session.sent_download_requests.is_empty());
-        assert!(session.outstanding_fast_requests.is_empty());
+        assert!(session.requests.sent().is_empty());
+        assert!(session.requests.fast_outstanding_count() == 0);
         PeerMessage::Unchoke.write_to(&mut peer).await.unwrap();
         session.receive_next().await.unwrap();
         session.fill_download_request_window().await.unwrap();
-        assert!(session.sent_download_requests.is_empty());
+        assert!(session.requests.sent().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         session.fill_download_request_window().await.unwrap();
         assert_eq!(
@@ -13981,7 +13888,7 @@ mod tests {
         session.receive_next().await.unwrap();
         assert_eq!(session.completed_piece.as_ref().unwrap().1, payload);
         assert_eq!(session.accepted_payload_bytes, 32768);
-        assert!(session.outstanding_fast_requests.is_empty());
+        assert!(session.requests.fast_outstanding_count() == 0);
     }
 
     #[tokio::test]
@@ -14033,7 +13940,7 @@ mod tests {
             PeerMessage::RejectRequest { .. }
         ));
         assert!(session.active_download.is_some());
-        assert!(session.rejected_retry_at.is_some());
+        assert!(session.requests.retry_at().is_some());
         assert!(
             session
                 .peer_piece_availability
@@ -14236,8 +14143,8 @@ mod tests {
             .is_err(),
             "Fast unchoke must not duplicate a still-outstanding Request"
         );
-        assert_eq!(session.outstanding_fast_requests.len(), 1);
-        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+        assert_eq!(session.requests.fast_outstanding_count(), 1);
+        assert_eq!(session.requests.outstanding_count(), 1);
     }
 
     #[tokio::test]
@@ -16138,10 +16045,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            next.sent_download_requests
-                .keys()
-                .copied()
-                .collect::<Vec<_>>(),
+            next.requests.sent().keys().copied().collect::<Vec<_>>(),
             vec![(0, 16384, 16384)]
         );
         assert_eq!(
@@ -16188,17 +16092,17 @@ mod tests {
             .membership
             .update_peer_availability(0, session.peer_piece_availability.as_ref().unwrap())
             .unwrap();
-        session.remote_request_limit = 1;
+        session.requests.set_remote_limit(1);
         session
             .schedule_after_external_completion(&shared)
             .await
             .unwrap();
-        assert_eq!(session.sent_download_requests.len(), 1);
+        assert_eq!(session.requests.sent().len(), 1);
         assert!(session.prefetched_download.is_some());
-        session.remote_request_limit = 2;
+        session.requests.set_remote_limit(2);
         session.fill_download_request_window().await.unwrap();
         assert_eq!(
-            session.sent_download_requests.len(),
+            session.requests.sent().len(),
             2,
             "second piece must be requested before first completes"
         );
@@ -16210,7 +16114,8 @@ mod tests {
         );
         assert_eq!(
             session
-                .sent_download_requests
+                .requests
+                .sent()
                 .keys()
                 .map(|key| key.0)
                 .collect::<Vec<_>>(),
@@ -18092,7 +17997,7 @@ mod tests {
                 .unwrap(),
             second_request
         );
-        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+        assert_eq!(session.requests.outstanding_count(), 1);
     }
 
     #[tokio::test]
@@ -18224,7 +18129,7 @@ mod tests {
                 PeerMessage::Request { .. }
             ));
         }
-        assert_eq!(session.snub_tracker.outstanding_requests(), 2);
+        assert_eq!(session.requests.outstanding_count(), 2);
         assert!(session.is_snubbed_at(requested_at + Duration::from_secs(61)));
 
         PeerMessage::Piece {
@@ -18237,7 +18142,7 @@ mod tests {
         .unwrap();
         session.receive_next().await.unwrap();
         assert!(!session.accepted_piece_block);
-        assert_eq!(session.snub_tracker.outstanding_requests(), 2);
+        assert_eq!(session.requests.outstanding_count(), 2);
 
         PeerMessage::Piece {
             piece_index: 0,
@@ -18249,7 +18154,7 @@ mod tests {
         .unwrap();
         session.receive_next().await.unwrap();
         assert!(session.accepted_piece_block);
-        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+        assert_eq!(session.requests.outstanding_count(), 1);
         assert!(!session.is_snubbed_at(tokio::time::Instant::now()));
 
         PeerMessage::Piece {
@@ -18262,7 +18167,7 @@ mod tests {
         .unwrap();
         session.receive_next().await.unwrap();
         assert!(!session.accepted_piece_block);
-        assert_eq!(session.snub_tracker.outstanding_requests(), 1);
+        assert_eq!(session.requests.outstanding_count(), 1);
     }
 
     #[tokio::test]
@@ -18793,6 +18698,38 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_request_wire_write_does_not_commit_request_ledgers() {
+        let info = MetainfoContent {
+            name: "failed-request.bin".into(),
+            piece_length: 5,
+            pieces: vec![Sha1::digest(b"hello").into()],
+            file_info: MetainfoFile::File(MetainfoFileInfo::new(5)),
+        };
+        let (stream, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let mut session = PeerSession::new(
+            stream,
+            PeerState {
+                peer_choking: false,
+                ..PeerState::default()
+            },
+            64,
+            Duration::from_secs(1),
+        );
+        session.enable_fast_extension();
+        assert!(
+            session
+                .start_piece_download(PieceDownloadPlan::from_metainfo(&info, 0).unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(session.requests.sent_count(), 0);
+        assert_eq!(session.requests.outstanding_count(), 0);
+        assert_eq!(session.requests.fast_outstanding_count(), 0);
+        assert!(session.active_download.is_some());
     }
 
     #[derive(Clone, Copy, Debug)]
