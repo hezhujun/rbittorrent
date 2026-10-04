@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
+use crate::peer::delivery::{self, DeliveryOutcome};
 use crate::peer::handshake::Handshake;
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
@@ -78,31 +79,10 @@ async fn send_peer_batch_until_shutdown(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     receiver_closed_error: &'static str,
 ) -> Result<PeerBatchSendStatus, String> {
-    loop {
-        if *shutdown.borrow() {
-            return Ok(PeerBatchSendStatus::Shutdown);
-        }
-        let permit = tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(PeerBatchSendStatus::Shutdown);
-                }
-                continue;
-            }
-            permit = peer_batches.reserve() => permit,
-        };
-        match permit {
-            Ok(permit) => {
-                if *shutdown.borrow() {
-                    return Ok(PeerBatchSendStatus::Shutdown);
-                }
-                permit.send(batch);
-                return Ok(PeerBatchSendStatus::Sent);
-            }
-            Err(_) if *shutdown.borrow() => return Ok(PeerBatchSendStatus::Shutdown),
-            Err(_) => return Err(receiver_closed_error.to_owned()),
-        }
+    match delivery::send_with_shutdown(peer_batches, batch, shutdown).await {
+        DeliveryOutcome::Sent => Ok(PeerBatchSendStatus::Sent),
+        DeliveryOutcome::Shutdown => Ok(PeerBatchSendStatus::Shutdown),
+        DeliveryOutcome::Closed | DeliveryOutcome::Full => Err(receiver_closed_error.to_owned()),
     }
 }
 
@@ -1595,8 +1575,7 @@ fn spawn_outbound_connect(
                     session.set_tracker_generation(generation);
                 }
                 let remote_peer_id = remote_handshake.peer_id;
-                session.set_admission_permit(session_permit);
-                session.set_endpoint_lease(endpoint_lease);
+                session.set_outbound_admission(session_permit, endpoint_lease);
                 let successful_peer = PeerInfo {
                     peer_id: Some(remote_peer_id),
                     ip: address.ip().to_string(),

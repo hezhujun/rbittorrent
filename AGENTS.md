@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-04 四项架构优化完成：普通 v1/v2 worker 由 RunningTasks 持有并统一发布终态，TaskRegistry 完成通知替代 10ms 轮询；有界 delivery 接口与 SessionAdmission 明确交付和资源归属；PeerWire 独立完整帧 I/O；DHT 路由缓存与快照脱离 FileManager，原子文件操作下沉。取消/代际/checkpoint 优先级、背压、缓存交付顺序、半帧 deadline 和旧 API/文件格式保持；普通运行任务 panic 新增 Failed 发布。新增27项边界测试，完整Rust1970/10忽略、诊断存储163/trace8、双配置严格Clippy通过；改动文件格式通过，全仓仅既有两处差异。旧性能诊断改动及证据保留、延后，未推送部署。见[架构与验收](docs/architecture-four-optimizations-2026-10-04.md)。
+
 2026-10-04 架构主线恢复：按用户要求，既有恢复性能诊断保留记录，暂不阻塞架构优化。入站监听/路由提取到 peer/inbound，底层流到 peer/stream，共享握手超时归入 handshake；消除入口对 session 的反向依赖并保留旧 API 重导出。锁外发送、最后 listener owner 释放和 TCP/uTP/MSE 行为保持；新增两项并发生命周期边界回归。完整 Rust 1943/10 忽略、端口/协议集成 13、严格 Clippy及改动文件格式通过；全仓 fmt 仅既有 discovery/store 两处。旧诊断改动另留工作区，未推送部署。见[架构说明](docs/peer-inbound-architecture-2026-10-04.md)。本段覆盖下方历史继续性能调查的优先级安排。
 
 2026-10-03 Linux恢复验证：Debian固定864次/2592原始阶段及18次真实服务启动通过独立数据审计，48/48性能门槛通过；16KiB暖/冷CPU中位下降16.235%–23.704%，最差单对耗时+100.237%仍保留。取消仅v1 Stop通过，v1 SIGTERM在零片时取消不满足活动扫描条件，后4项未执行，整体验收未通过；按计划未启动Oracle正式矩阵。最终Python三地各116、归档器各17及额外6次服务工具资格通过，修复FD采样结束记录异常漏报；原失败/工具版本均保留。生产Rust与两台部署未改，未推送。见[报告](docs/recovery-linux-2026-10-03.md)；下一步先用可验证读片信号补全Debian取消矩阵，再验证Oracle。

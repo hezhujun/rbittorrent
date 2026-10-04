@@ -14,7 +14,9 @@ use crate::metainfo::{
     Metainfo, MetainfoV2, MetainfoV2Skeleton, V2_LEAF_BLOCK_LENGTH,
     verify_v2_piece_layer_hash_block,
 };
+use crate::peer::admission::SessionAdmission;
 use crate::peer::block::BLOCK_LENGTH;
+use crate::peer::delivery::{self, DeliveryOutcome};
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::extension::{EXTENDED_HANDSHAKE_ID, ExtendedHandshake};
 use crate::peer::fast::generate_allowed_fast_set;
@@ -185,8 +187,7 @@ pub struct PeerSession<S> {
     pipeline_hash: Option<[u8; 20]>,
     wire: PeerWire<S>,
     telemetry: std::sync::Arc<std::sync::Mutex<super::telemetry::PeerTelemetry>>,
-    admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    endpoint_lease: Option<std::sync::Arc<crate::peer::candidates::PeerAttempt>>,
+    admission: SessionAdmission,
     supply_cache: Option<PeerSupplyCache>,
     invalid_piece: bool,
     tracker_generation: Option<u64>,
@@ -444,30 +445,11 @@ async fn send_pex_peer_batch_until_shutdown(
     peers: Vec<PeerInfo>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool, String> {
-    loop {
-        if *shutdown.borrow() {
-            return Ok(false);
-        }
-        let permit = tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(false);
-                }
-                continue;
-            }
-            permit = peer_batches.reserve() => permit,
-        };
-        match permit {
-            Ok(permit) => {
-                if *shutdown.borrow() {
-                    return Ok(false);
-                }
-                permit.send(peers);
-                return Ok(true);
-            }
-            Err(_) if *shutdown.borrow() => return Ok(false),
-            Err(_) => return Err("PEX peer batch receiver is closed".to_owned()),
+    match delivery::send_with_shutdown(peer_batches, peers, shutdown).await {
+        DeliveryOutcome::Sent => Ok(true),
+        DeliveryOutcome::Shutdown => Ok(false),
+        DeliveryOutcome::Closed | DeliveryOutcome::Full => {
+            Err("PEX peer batch receiver is closed".to_owned())
         }
     }
 }
@@ -1100,8 +1082,7 @@ where
             telemetry: std::sync::Arc::new(std::sync::Mutex::new(
                 super::telemetry::PeerTelemetry::new(state.clone()),
             )),
-            admission_permit: None,
-            endpoint_lease: None,
+            admission: SessionAdmission::default(),
             supply_cache: None,
             invalid_piece: false,
             tracker_generation: None,
@@ -1170,8 +1151,7 @@ where
         &mut self,
         lease: std::sync::Arc<crate::peer::candidates::PeerAttempt>,
     ) {
-        lease.handshake_completed();
-        self.endpoint_lease = Some(lease);
+        self.admission.set_endpoint_lease(lease);
     }
 
     pub(crate) fn set_supply_cache(
@@ -1209,18 +1189,24 @@ where
     }
 
     async fn finish_peer_attempt(&mut self, neutral: bool) -> Result<(), String> {
-        if let Some(attempt) = &self.endpoint_lease {
-            attempt.finish(
+        self.admission
+            .finish(
                 self.accepted_payload_bytes > 0 && !self.invalid_piece,
                 neutral,
-            );
-            attempt.persist().await?;
-        }
-        Ok(())
+            )
+            .await
     }
 
     pub fn set_admission_permit(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
-        self.admission_permit = Some(permit);
+        self.admission.set_permit(permit);
+    }
+
+    pub(crate) fn set_outbound_admission(
+        &mut self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        lease: std::sync::Arc<crate::peer::candidates::PeerAttempt>,
+    ) {
+        self.admission.set_outbound(permit, lease);
     }
 
     pub fn set_tracker_generation(&mut self, generation: u64) {
@@ -4094,7 +4080,7 @@ where
                 if pex_received { shared.lock().await.discovery_telemetry.record_discovery("pex", pex_peers.len()); }
                 if !pex_peers.is_empty() && let Some(sender) = &shared.lock().await.candidate_batches {
                     // Discovery congestion must not stall a live data session.
-                    if sender.try_send(pex_peers).is_err() {
+                    if delivery::try_send(sender, pex_peers) != DeliveryOutcome::Sent {
                         tracing::debug!("v2 PEX batch dropped because discovery is busy or stopped");
                     }
                 }

@@ -12,6 +12,7 @@ use crate::lifecycle::OutboundPeerFailure;
 use crate::magnet::MAGNET_TRACKER_BOOTSTRAP_BUDGET;
 use crate::magnet_bootstrap::MagnetDhtDiscovery;
 use crate::metainfo::TorrentIdentity;
+use crate::peer::delivery::{self, DeliveryOutcome};
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
     PeerSessionStats, SharedV2DownloadState, V2PeerDownloadConfig, connect_v2_peer_session,
@@ -222,23 +223,33 @@ async fn send_v2_discovery_batch(
 ) -> Result<(), String> {
     // Empty successes still carry tracker selection, but never count as peers.
     if peers.is_empty() {
-        sender
-            .send(V2DiscoveryBatch {
+        if delivery::send(
+            sender,
+            V2DiscoveryBatch {
                 tracker: tracker.map(str::to_owned),
                 peers: Vec::new(),
-            })
-            .await
-            .map_err(|_| "v2 discovery receiver is closed".to_owned())?;
+            },
+        )
+        .await
+            != DeliveryOutcome::Sent
+        {
+            return Err("v2 discovery receiver is closed".to_owned());
+        }
     } else {
         for batch in peers.chunks(128) {
             crate::pipeline_timing::event(info_hash, "candidates_ready", None, batch.len() as u64);
-            sender
-                .send(V2DiscoveryBatch {
+            if delivery::send(
+                sender,
+                V2DiscoveryBatch {
                     tracker: tracker.map(str::to_owned),
                     peers: batch.to_vec(),
-                })
-                .await
-                .map_err(|_| "v2 discovery receiver is closed".to_owned())?;
+                },
+            )
+            .await
+                != DeliveryOutcome::Sent
+            {
+                return Err("v2 discovery receiver is closed".to_owned());
+            }
             crate::pipeline_timing::event(
                 info_hash,
                 "candidates_delivered",
@@ -1290,8 +1301,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                                 }
                                 session.set_tracker_generation(generation);
                             }
-                            session.set_endpoint_lease(lease);
-                            session.set_admission_permit(permit);
+                            session.set_outbound_admission(permit, lease);
                             sender
                                 .send((address, handshake, session))
                                 .await
