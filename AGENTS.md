@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-05 下载运行所有权四项完成：共享状态迁至 download_runtime，PieceCompletion 集中 payload/checkpoint 协调，DiscoveryPipeline 持有转发与合流任务，TaskExecution/TaskOperations 封装任务状态与操作身份。旧公开路径、ACK与停止顺序保持；forwarder新增全组1秒合作退出+1秒取消回收预算，receiver兼容supervisor仍不能由调用者直接join。新增15测试；干净候选完整Rust2018/10忽略、诊断存储162及双配置严格Clippy通过；首轮端口冲突和最终串行复验记录保留。旧诊断内容保留，未推送部署。见[架构验收](docs/download-ownership-architecture-2026-10-05.md)。
+
 2026-10-05 已将固定提交4110ba5部署Debian API/Web及Oracle API；原生release Rust1912通过/5忽略、Web302及生产模式1、两机最终候选各45项隔离检查通过。任务/进度/暂停/认证配置保留；Oracle startup9/9完成零失败，原15985条ready哈希全保留。Debian正式密码不可用，以1个全手停任务证明空恢复计划，不声称正式登录/startup API验收。双机健康与匿名401、进程指纹、零重启及Web双后台通过；备份与边界见[部署记录](docs/architecture-deployment-2026-10-05.md)。未提交恢复诊断内容未部署，未推送。
 
 2026-10-05 运行边界四项完成：TaskManager内部runtime窄口、owned查询快照与锁外DTO、专用checkpoint模型、来源显式的discovery_ingress；公开入口/旧保存格式/ACK/取消与来源策略保持。新增14项测试，完整Rust 2007/10忽略，诊断存储166/example8及双配置严格Clippy通过；20文件格式通过、133原公开函数声明保持。原诊断内容保留且不纳入本轮提交，未推送部署。见[架构验收](docs/runtime-boundaries-architecture-2026-10-05.md)。

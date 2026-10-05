@@ -31,18 +31,15 @@ impl TorrentTaskManager {
         }
         let mut ids = Vec::new();
         for (id, entry) in tasks.iter_mut() {
-            if entry.recovery.is_none()
-                && entry.control.is_none()
+            if entry.phase().recovery.is_none()
+                && entry.operations.control().is_none()
                 && matches!(
-                    entry.status,
+                    entry.phase().status,
                     TorrentTaskStatus::Stopped | TorrentTaskStatus::Failed { .. }
                 )
                 && entry.stop_reason != Some(TorrentTaskStopReason::UserStopped)
             {
-                let (shutdown, receiver) = watch::channel(false);
-                entry.shutdown = shutdown;
-                entry._shutdown_receiver = receiver;
-                entry.recovery = Some(TorrentTaskRecoveryPhase::Queued);
+                entry.queue_recovery();
                 ids.push(id.clone());
             }
         }
@@ -55,7 +52,7 @@ impl TorrentTaskManager {
             .lock()
             .await
             .get(id)
-            .and_then(|entry| entry.recovery)
+            .and_then(|entry| entry.phase().recovery)
     }
 
     pub(super) async fn refresh_recovery_snapshot(
@@ -66,7 +63,7 @@ impl TorrentTaskManager {
     ) {
         let mut tasks = self.tasks.lock().await;
         if let Some(entry) = tasks.get_mut(id)
-            && entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing)
+            && entry.phase().recovery == Some(TorrentTaskRecoveryPhase::Preparing)
             && entry.shutdown.same_channel(generation)
             && !matches!(entry.state, TorrentTaskState::PendingMetadata { .. })
         {
@@ -182,15 +179,16 @@ impl TorrentTaskManager {
             let Some(entry) = tasks.get_mut(id) else {
                 return Ok(false);
             };
-            if entry.recovery != Some(TorrentTaskRecoveryPhase::Queued) || *entry.shutdown.borrow()
+            if entry.phase().recovery != Some(TorrentTaskRecoveryPhase::Queued)
+                || *entry.shutdown.borrow()
             {
                 return Ok(false);
             }
             let Some(source) = entry.source.clone() else {
-                entry.recovery = None;
+                entry.execution.clear_recovery();
                 return Err(TorrentTaskRestartError::SourceUnavailable);
             };
-            entry.recovery = Some(TorrentTaskRecoveryPhase::Preparing);
+            entry.execution.begin_recovery();
             (
                 source,
                 entry.state.clone(),
@@ -676,7 +674,8 @@ mod tests {
                     .await
                     .get("source-id")
                     .unwrap()
-                    .control
+                    .operations
+                    .control()
                     .is_some()
                 {
                     break;
@@ -729,8 +728,8 @@ mod tests {
             loop {
                 let tasks = manager.tasks.lock().await;
                 let entry = tasks.get("pending-intent").unwrap();
-                if entry.recovery == Some(TorrentTaskRecoveryPhase::Preparing)
-                    && entry.control.is_some()
+                if entry.phase().recovery == Some(TorrentTaskRecoveryPhase::Preparing)
+                    && entry.operations.control().is_some()
                 {
                     break entry.shutdown.subscribe();
                 }

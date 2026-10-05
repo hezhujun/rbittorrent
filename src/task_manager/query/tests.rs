@@ -87,9 +87,9 @@ async fn blocked_get_and_list_keep_bound_instance_after_replacement() {
             entry.state = TorrentTaskState::V1(Arc::new(Mutex::new(
                 SharedDownloadState::from_file_manager(replacement),
             )));
-            entry.status = TorrentTaskStatus::Failed {
+            entry.execution.publish_status(TorrentTaskStatus::Failed {
                 error: "replacement failure".into(),
-            };
+            });
         }
         manager
             .tracker_telemetry

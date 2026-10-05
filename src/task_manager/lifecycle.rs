@@ -30,9 +30,9 @@ pub(super) enum RunningOutcome {
 impl TorrentTaskEntry {
     // This is Stop admission, not the predicate for waiting on all runtimes.
     pub(super) fn is_stop_candidate(&self) -> bool {
-        self.recovery.is_some()
+        self.phase().recovery.is_some()
             || matches!(
-                self.status,
+                self.phase().status,
                 TorrentTaskStatus::Running
                     | TorrentTaskStatus::ResolvingMetadata
                     | TorrentTaskStatus::WaitingForRetry { .. }
@@ -44,10 +44,10 @@ impl TorrentTaskEntry {
             return Err(TorrentTaskStopError::NotRunning);
         }
         let pending_metadata = matches!(
-            self.status,
+            self.phase().status,
             TorrentTaskStatus::ResolvingMetadata | TorrentTaskStatus::WaitingForRetry { .. }
         );
-        let checkpoint = if pending_metadata || self.recovery.is_some() {
+        let checkpoint = if pending_metadata || self.phase().recovery.is_some() {
             None
         } else {
             Some(
@@ -71,15 +71,15 @@ impl TorrentTaskEntry {
         self.stop_reason = Some(reason);
         // Shutdown may have installed a checkpoint while this control persisted.
         // Keep the channel already observed by the finishing worker.
-        if let Some(pending) = self.stop_checkpoint.clone() {
+        if let Some(pending) = self.operations.stop_checkpoint() {
             return UserStopPublication {
                 pending: Some(pending),
                 checkpoint: None,
             };
         }
         let checkpoint = checkpoint.map(|state| {
-            if self.status == TorrentTaskStatus::Running {
-                self.status = TorrentTaskStatus::Stopping;
+            if self.phase().status == TorrentTaskStatus::Running {
+                self.execution.publish_status(TorrentTaskStatus::Stopping);
             }
             self.install_stop_checkpoint(state)
         });
@@ -87,7 +87,7 @@ impl TorrentTaskEntry {
             self.stop_without_checkpoint();
         }
         UserStopPublication {
-            pending: self.stop_checkpoint.clone(),
+            pending: self.operations.stop_checkpoint(),
             checkpoint,
         }
     }
@@ -95,7 +95,7 @@ impl TorrentTaskEntry {
     // Called for a candidate under the shutdown admission barrier. No I/O or
     // per-task waits may occur before the caller signals every candidate.
     pub(super) fn publish_service_stop(&mut self) -> Option<PendingStopCheckpoint> {
-        let checkpoint = if self.recovery.is_some() {
+        let checkpoint = if self.phase().recovery.is_some() {
             None
         } else {
             self.checkpoint_state()
@@ -107,7 +107,7 @@ impl TorrentTaskEntry {
         }
         match checkpoint {
             Some(state) => {
-                self.status = TorrentTaskStatus::Stopping;
+                self.execution.publish_status(TorrentTaskStatus::Stopping);
                 Some(self.install_stop_checkpoint(state))
             }
             None => {
@@ -123,18 +123,12 @@ impl TorrentTaskEntry {
 
     fn install_stop_checkpoint(&mut self, state: TorrentTaskCheckpoint) -> PendingStopCheckpoint {
         let (finished, pending) = watch::channel(None);
-        self.stop_checkpoint = Some(pending);
+        self.operations.install_stop_checkpoint(pending);
         PendingStopCheckpoint { state, finished }
     }
 
     fn stop_without_checkpoint(&mut self) {
-        // Preparing still owns resources: terminal/remove must wait for its owner.
-        if self.recovery == Some(TorrentTaskRecoveryPhase::Preparing) {
-            self.status = TorrentTaskStatus::Stopping;
-        } else {
-            self.recovery = None;
-            self.status = TorrentTaskStatus::Stopped;
-        }
+        self.execution.stop_without_checkpoint();
     }
 
     pub(super) fn finish_stop_checkpoint(
@@ -142,17 +136,13 @@ impl TorrentTaskEntry {
         checkpoint: &watch::Receiver<StopCheckpointResult>,
         result: Result<(), String>,
     ) -> bool {
-        if !self
-            .stop_checkpoint
-            .as_ref()
-            .is_some_and(|current| current.same_channel(checkpoint))
-        {
+        if !self.operations.owns_stop_checkpoint(checkpoint) {
             return false;
         }
         if let Err(error) = result {
             self.terminal_failure_after_shutdown = Some(error);
         }
-        self.stop_checkpoint = None;
+        self.operations.clear_stop_checkpoint(checkpoint);
         true
     }
 
@@ -166,7 +156,7 @@ impl TorrentTaskEntry {
         if !self.shutdown.same_channel(generation) {
             return;
         }
-        let cancelled = self.status == TorrentTaskStatus::Stopping || *generation.borrow();
+        let cancelled = self.phase().status == TorrentTaskStatus::Stopping || *generation.borrow();
         if let Some(error) = partial_failure {
             self.terminal_failure_after_shutdown = Some(error);
         }
@@ -175,7 +165,7 @@ impl TorrentTaskEntry {
             RunningOutcome::Finished(result) => result,
             RunningOutcome::Panicked => Err("download worker panicked".into()),
         };
-        self.status = if cancelled {
+        self.execution.publish_status(if cancelled {
             // Durable failures take priority; ordinary errors during cooperative
             // cancellation remain Stopped, but a panic must remain observable.
             self.terminal_failure_after_shutdown
@@ -189,7 +179,7 @@ impl TorrentTaskEntry {
                 Ok(()) => TorrentTaskStatus::Completed,
                 Err(error) => TorrentTaskStatus::Failed { error },
             }
-        };
+        });
     }
 
     pub(super) fn publish_recovery_completion(
@@ -200,7 +190,7 @@ impl TorrentTaskEntry {
         cancelled: bool,
     ) {
         if !self.shutdown.same_channel(generation)
-            || self.recovery != Some(TorrentTaskRecoveryPhase::Preparing)
+            || self.phase().recovery != Some(TorrentTaskRecoveryPhase::Preparing)
         {
             return;
         }
@@ -210,7 +200,7 @@ impl TorrentTaskEntry {
             && result.is_ok()
             && matches!(self.state, TorrentTaskState::PendingMetadata { .. })
             && matches!(
-                self.status,
+                self.phase().status,
                 TorrentTaskStatus::ResolvingMetadata
                     | TorrentTaskStatus::WaitingForRetry { .. }
                     | TorrentTaskStatus::Stopping
@@ -218,8 +208,7 @@ impl TorrentTaskEntry {
         {
             return;
         }
-        self.recovery = None;
-        self.status = if cancelled {
+        self.execution.finish_recovery(if cancelled {
             // Preparation cancellation is a skipped recovery, unlike a runtime panic.
             TorrentTaskStatus::Stopped
         } else {
@@ -231,7 +220,7 @@ impl TorrentTaskEntry {
                 // (also used by tests) can finish without publishing a runner.
                 Ok(()) => TorrentTaskStatus::Stopped,
             }
-        };
+        });
     }
 
     pub(super) fn publish_metadata_recovery_completion(
@@ -239,17 +228,19 @@ impl TorrentTaskEntry {
         generation: &watch::Sender<bool>,
         panicked: bool,
     ) {
-        if !self.shutdown.same_channel(generation) || self.recovery.is_none() {
+        if !self.shutdown.same_channel(generation) || self.phase().recovery.is_none() {
             return;
         }
-        self.recovery = None;
-        if panicked {
-            self.status = TorrentTaskStatus::Failed {
+        let status = if panicked {
+            TorrentTaskStatus::Failed {
                 error: "recovery metadata worker panicked".into(),
-            };
+            }
         } else if *generation.borrow() {
-            self.status = TorrentTaskStatus::Stopped;
-        }
+            TorrentTaskStatus::Stopped
+        } else {
+            self.phase().status.clone()
+        };
+        self.execution.finish_recovery(status);
     }
 }
 

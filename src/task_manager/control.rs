@@ -15,7 +15,7 @@ pub(super) struct TaskControl {
 impl TaskControl {
     pub(super) fn admit(entry: &mut TorrentTaskEntry) -> Self {
         let (finished, pending) = watch::channel(None);
-        entry.control = Some(pending.clone());
+        entry.operations.install_control(pending.clone());
         Self {
             generation: entry.shutdown.clone(),
             finished,
@@ -25,10 +25,7 @@ impl TaskControl {
 
     fn owns(&self, entry: &TorrentTaskEntry) -> bool {
         entry.shutdown.same_channel(&self.generation)
-            && entry
-                .control
-                .as_ref()
-                .is_some_and(|current| current.same_channel(&self.pending))
+            && entry.operations.owns_control(&self.pending)
     }
 
     pub(super) fn finish(
@@ -39,7 +36,7 @@ impl TaskControl {
         if let Some(entry) = entry
             && self.owns(entry)
         {
-            entry.control = None;
+            entry.operations.clear_control(&self.pending);
         }
         if let Err(error) = &result {
             tracing::error!(%error, "durable task control failed");
@@ -97,7 +94,7 @@ impl TorrentTaskManager {
             };
             if *generation.borrow()
                 || !entry.shutdown.same_channel(generation)
-                || entry.status != expected
+                || entry.phase().status != expected
             {
                 return false;
             }
@@ -117,17 +114,17 @@ impl TorrentTaskManager {
         if let Some(entry) = entries.get_mut(id)
             && control.owns(entry)
             && !*generation.borrow()
-            && entry.status == expected
+            && entry.phase().status == expected
         {
             match &result {
                 Ok(()) => {
-                    entry.status = next;
+                    entry.execution.publish_status(next);
                     advanced = true;
                 }
                 Err(error) => {
-                    entry.status = TorrentTaskStatus::Failed {
+                    entry.execution.publish_status(TorrentTaskStatus::Failed {
                         error: format!("{failure_context}: {error}"),
-                    }
+                    });
                 }
             }
         }
@@ -222,9 +219,9 @@ impl TorrentTaskManager {
             let entry = entries
                 .get_mut(id)
                 .ok_or(TorrentTaskRemoveError::NotFound)?;
-            if entry.recovery.is_some()
+            if entry.phase().recovery.is_some()
                 || matches!(
-                    entry.status,
+                    entry.phase().status,
                     TorrentTaskStatus::ResolvingMetadata
                         | TorrentTaskStatus::WaitingForRetry { .. }
                         | TorrentTaskStatus::Running

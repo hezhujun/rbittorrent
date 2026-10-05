@@ -139,13 +139,13 @@ async fn old_generation_panic_cannot_publish_over_its_replacement() {
     let old_owner = {
         let mut tasks = manager.tasks.lock().await;
         let entry = tasks.get_mut("same").unwrap();
-        let old = entry.running.take().unwrap();
+        let old = entry.execution.take_running_for_test().unwrap();
         let (generation, receiver) = watch::channel(false);
         entry.shutdown = generation;
         entry._shutdown_receiver = receiver;
-        entry.status = TorrentTaskStatus::Failed {
+        entry.execution.publish_status(TorrentTaskStatus::Failed {
             error: "replacement state".into(),
-        };
+        });
         old
     };
     release.send(()).unwrap();
@@ -181,9 +181,9 @@ async fn stopped_worker_panic_waits_for_checkpoint_and_keeps_its_failure_priorit
     {
         let mut tasks = manager.tasks.lock().await;
         let entry = tasks.get_mut("task").unwrap();
-        entry.status = TorrentTaskStatus::Stopping;
+        entry.execution.publish_status(TorrentTaskStatus::Stopping);
         entry.shutdown.send_replace(true);
-        entry.stop_checkpoint = Some(pending);
+        entry.operations.install_stop_checkpoint(pending);
     }
     let mut terminal = Box::pin(manager.wait_for_terminal("task"));
     assert!(futures_util::poll!(terminal.as_mut()).is_pending());

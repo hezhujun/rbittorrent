@@ -32,7 +32,7 @@ async fn blocked_manual_failure_does_not_publish_into_a_replacement_generation()
     {
         let mut tasks = manager.tasks.lock().await;
         let entry = tasks.get_mut("manual").unwrap();
-        entry.status = TorrentTaskStatus::Running;
+        entry.execution.publish_status(TorrentTaskStatus::Running);
         entry.manual_peer_sender = Some(sender);
     }
     let delivery = manager.add_manual_peer("manual", "127.0.0.1:6881");

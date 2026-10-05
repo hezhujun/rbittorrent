@@ -1,5 +1,6 @@
 use super::*;
-use crate::peer::session::{SharedDownloadState, SharedV2DownloadState};
+use crate::peer::download_runtime::{SharedDownloadState, SharedV2DownloadState};
+use crate::task_manager::entry_state::{TaskExecution, TaskOperations};
 use crate::task_manager::tests::{file_manager, v2_file_manager};
 use crate::task_manager::{PeerDiagnostics, TorrentTaskSourceType};
 use tokio::sync::Mutex;
@@ -7,13 +8,9 @@ use tokio::sync::Mutex;
 fn entry(state: TorrentTaskState, status: TorrentTaskStatus) -> TorrentTaskEntry {
     let (shutdown, receiver) = watch::channel(false);
     TorrentTaskEntry {
-        running: None,
-        recovery: None,
-        status,
+        execution: TaskExecution::registered(status),
         terminal_failure_after_shutdown: None,
-        stop_checkpoint: None,
-        pending_source_write: None,
-        control: None,
+        operations: TaskOperations::default(),
         shutdown,
         _shutdown_receiver: receiver,
         state,
@@ -103,7 +100,7 @@ fn stop_admission_distinguishes_downloads_pending_metadata_and_terminal_tasks() 
     ));
     assert!(missing_runtime.is_stop_candidate());
     assert!(missing_runtime.publish_service_stop().is_none());
-    assert_eq!(missing_runtime.status, TorrentTaskStatus::Stopped);
+    assert_eq!(missing_runtime.phase().status, TorrentTaskStatus::Stopped);
 }
 
 #[test]
@@ -115,7 +112,10 @@ fn stop_keeps_preparing_owned_but_clears_queued_recovery_in_both_paths() {
         ] {
             for service in [false, true] {
                 let mut task = entry(state.clone(), failed("previous failure"));
-                task.recovery = Some(phase);
+                match phase {
+                    TorrentTaskRecoveryPhase::Queued => task.execution.queue_recovery(),
+                    TorrentTaskRecoveryPhase::Preparing => task.execution.begin_recovery(),
+                };
                 assert!(task.is_stop_candidate());
                 if service {
                     assert!(task.publish_service_stop().is_none());
@@ -128,11 +128,11 @@ fn stop_keeps_preparing_owned_but_clears_queued_recovery_in_both_paths() {
                     assert!(publication.pending.is_none());
                 }
                 if phase == TorrentTaskRecoveryPhase::Preparing {
-                    assert_eq!(task.status, TorrentTaskStatus::Stopping);
-                    assert_eq!(task.recovery, Some(phase));
+                    assert_eq!(task.phase().status, TorrentTaskStatus::Stopping);
+                    assert_eq!(task.phase().recovery, Some(phase));
                 } else {
-                    assert_eq!(task.status, TorrentTaskStatus::Stopped);
-                    assert_eq!(task.recovery, None);
+                    assert_eq!(task.phase().status, TorrentTaskStatus::Stopped);
+                    assert_eq!(task.phase().recovery, None);
                 }
                 // The caller owns sending cancellation after the required durable work.
                 assert!(!*task.shutdown.borrow());
@@ -148,18 +148,19 @@ fn admitted_user_stop_reuses_shutdown_checkpoint_and_preserves_reason_boundaries
         let plan = task.plan_user_stop().unwrap();
         task.stop_reason = Some(TorrentTaskStopReason::UserStopped);
         let checkpoint = task.publish_service_stop().unwrap();
-        let observed = task.stop_checkpoint.clone().unwrap();
+        let observed = task.operations.stop_checkpoint().unwrap();
         assert_eq!(task.stop_reason, Some(TorrentTaskStopReason::UserStopped));
         let publication =
             task.publish_user_stop(TorrentTaskStopReason::UserStopped, plan.checkpoint);
         assert!(publication.checkpoint.is_none());
         assert!(publication.pending.unwrap().same_channel(&observed));
-        assert_eq!(task.status, TorrentTaskStatus::Stopping);
+        assert_eq!(task.phase().status, TorrentTaskStatus::Stopping);
         // A stale checkpoint cannot clear the current channel or supply its error.
         let (_old, old) = watch::channel(None);
         assert!(!task.finish_stop_checkpoint(&old, Err("stale".into())));
         assert!(
-            task.stop_checkpoint
+            task.operations
+                .stop_checkpoint()
                 .as_ref()
                 .unwrap()
                 .same_channel(&observed)
@@ -170,7 +171,7 @@ fn admitted_user_stop_reuses_shutdown_checkpoint_and_preserves_reason_boundaries
         assert!(task.finish_stop_checkpoint(&observed, Err("disk failure".into())));
         let generation = task.shutdown.clone();
         task.publish_running_completion(&generation, RunningOutcome::Panicked, None);
-        assert_eq!(task.status, failed("disk failure"));
+        assert_eq!(task.phase().status, failed("disk failure"));
 
         // Settings reload uses individual control semantics, not batch-shutdown
         // reason merging. Do not broaden UserStopped priority into that API.
@@ -236,7 +237,7 @@ fn runtime_completion_preserves_cooperative_cancel_and_durable_failure_priority(
         task.shutdown.send_replace(cancelled);
         let generation = task.shutdown.clone();
         task.publish_running_completion(&generation, outcome, partial.map(str::to_owned));
-        assert_eq!(task.status, expected);
+        assert_eq!(task.phase().status, expected);
     }
 }
 
@@ -247,22 +248,28 @@ fn recovery_handoff_retains_metadata_owner_and_keeps_distinct_panic_rules() {
         TorrentTaskStatus::Stopping,
     ] {
         let mut task = entry(pending(), status.clone());
-        task.recovery = Some(TorrentTaskRecoveryPhase::Preparing);
+        task.execution.begin_recovery();
         task.shutdown
             .send_replace(status == TorrentTaskStatus::Stopping);
         let generation = task.shutdown.clone();
         task.publish_recovery_completion(&generation, true, &Ok(()), *generation.borrow());
-        assert_eq!(task.status, status);
-        assert_eq!(task.recovery, Some(TorrentTaskRecoveryPhase::Preparing));
+        assert_eq!(task.phase().status, status);
+        assert_eq!(
+            task.phase().recovery,
+            Some(TorrentTaskRecoveryPhase::Preparing)
+        );
         // The metadata owner, rather than the preparation handoff, completes this
         // recovery. Its panic must remain Failed even after cancellation.
         task.publish_metadata_recovery_completion(&generation, true);
-        assert_eq!(task.status, failed("recovery metadata worker panicked"));
-        assert_eq!(task.recovery, None);
+        assert_eq!(
+            task.phase().status,
+            failed("recovery metadata worker panicked")
+        );
+        assert_eq!(task.phase().recovery, None);
     }
     for cancelled in [false, true] {
         let mut task = entry(downloads()[0].clone(), TorrentTaskStatus::Stopping);
-        task.recovery = Some(TorrentTaskRecoveryPhase::Preparing);
+        task.execution.begin_recovery();
         task.shutdown.send_replace(cancelled);
         let generation = task.shutdown.clone();
         let cancellation_snapshot = *generation.borrow();
@@ -275,9 +282,9 @@ fn recovery_handoff_retains_metadata_owner_and_keeps_distinct_panic_rules() {
             &Err("prepare panic".into()),
             cancellation_snapshot,
         );
-        assert_eq!(task.recovery, None);
+        assert_eq!(task.phase().recovery, None);
         assert_eq!(
-            task.status,
+            task.phase().status,
             if cancelled {
                 TorrentTaskStatus::Stopped
             } else {
@@ -290,14 +297,17 @@ fn recovery_handoff_retains_metadata_owner_and_keeps_distinct_panic_rules() {
 #[test]
 fn old_generation_cannot_publish_any_worker_completion() {
     let mut task = entry(pending(), TorrentTaskStatus::ResolvingMetadata);
-    task.recovery = Some(TorrentTaskRecoveryPhase::Preparing);
+    task.execution.begin_recovery();
     task.terminal_failure_after_shutdown = Some("current failure".into());
     let (old, _receiver) = watch::channel(true);
     task.publish_running_completion(&old, RunningOutcome::Panicked, Some("stale partial".into()));
     task.publish_recovery_completion(&old, true, &Err("stale preparation".into()), true);
     task.publish_metadata_recovery_completion(&old, true);
-    assert_eq!(task.status, TorrentTaskStatus::ResolvingMetadata);
-    assert_eq!(task.recovery, Some(TorrentTaskRecoveryPhase::Preparing));
+    assert_eq!(task.phase().status, TorrentTaskStatus::ResolvingMetadata);
+    assert_eq!(
+        task.phase().recovery,
+        Some(TorrentTaskRecoveryPhase::Preparing)
+    );
     assert_eq!(
         task.terminal_failure_after_shutdown.as_deref(),
         Some("current failure")

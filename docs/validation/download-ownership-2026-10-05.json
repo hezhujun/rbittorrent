@@ -1,0 +1,298 @@
+{
+  "base": "e4056c8d4b8def1a2fda6cbc640dd5eb28eb15db",
+  "source_files": {
+    "src/task_manager.rs": "e0d90a5061b8443b85a3aead993320242711a5c2d422b1c962b68d24b610f08b",
+    "src/lifecycle.rs": "6df31eb0278c51c86965742e8d8f6d08dc5bce696966591291b790131967462c",
+    "src/torrent_runner.rs": "3178630b241c81cea8156109c8b0f18b5fad99efc7504ddcbaff99c4ec8bc8f7",
+    "src/torrent_runner/v2_runtime.rs": "2e2be91d9404ff1464c77dbd031064eb523dbf21d10204b2799997faa19114b5",
+    "src/task_manager/control.rs": "a0d2c936a9c4140223270e1aaa4c41593db3681643c635c12c0b86da51aff379",
+    "src/task_manager/recovery.rs": "169f9327e2c8facac619ccf6693e3df580255aa2d8c0af476e326e83fb77909b",
+    "src/task_manager/entry_state.rs": "e1162827bd2f411b2447c9299969bbbd721cd565126d9e30a7ac739632f06721",
+    "src/task_manager/lifecycle.rs": "350655daeb680db8337a5c6918ce9502634562a335117ee67193cd373fd48f6f",
+    "src/peer/session.rs": "385cc6586feb077b322d704cf0cbb9d7422e4fc65aaad89848c8a11350c1348b",
+    "src/peer/mod.rs": "6e0f9fc40567e57d1a11d5caf70c6184e4065778b8d9d45902c8f7ce3e45b802",
+    "src/peer/download_runtime.rs": "41d804f8ca75947b7c02755e4e2ef643b8ed5125931e19898fdb96af4d88819f",
+    "src/peer/piece_completion.rs": "306edebffb18deed04e42b91ed9a0f7c592730605286cea1dfcbaa52b0705cc8",
+    "src/peer/discovery_ingress.rs": "e2c943d0c24a9ddaae41bd230b0d06ddf811837af1794519c8ffda016814f8f8",
+    "src/peer/discovery_pipeline.rs": "d1f1a07dd4b199776ea6d68b30f155bcdb005e473846eb698d5078918b27d149",
+    "src/peer/piece_completion/tests.rs": "f7bca415ad66ddededb4e52dee3bf31eec8ef5622c89cc8fb26eb82c5462ee6f",
+    "src/peer/download_runtime/tests.rs": "6f541b4fa108fa21cf3959182c66b2ad029b4238abbd6744b19960ea165365ea",
+    "src/peer/discovery_pipeline/tests.rs": "73f611bb5bea44d27e56ef4f7c38537e359d2e4f476c3cee24619c2a58fa281c",
+    "src/peer/session/scheduler.rs": "14689a1d896b0f4b43042fe495d4e608774fdee6105db6ac49be2e851ca995bc",
+    "src/task_manager/running_tasks/tests.rs": "353901f2d22365d817b7c39c887439df1d903d80c8aed9546a4bc498a37f5500",
+    "src/task_manager/entry_state/tests.rs": "d477bd3bba7bdeffd093341fbace5f27f0a34a549f244f5e70174108037c0282",
+    "src/task_manager/runtime/tests.rs": "87195392ef225cc3278d8cd0dd67d020d6e0f46aa88db20568bd6b420b909e33",
+    "src/task_manager/lifecycle/tests.rs": "5037ebd1b8935a91ba3672e8b465f6a89c0109a26c84e340a6e2d2d216122090",
+    "src/task_manager/query/tests.rs": "6644a3496725eadc5e810d8d7e634f0ea96640f7b260ce2c73820078579d4044"
+  },
+  "final_validation": [
+    {
+      "name": "default",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=1"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 1800 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 84.74s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s",
+        "test result: ok. 120 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.82s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.81s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.76s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s",
+        "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.54s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.06s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.22s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ]
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": []
+    },
+    {
+      "name": "feature-storage",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--lib",
+        "file_manager::",
+        "--",
+        "--test-threads=1"
+      ],
+      "tokio_unstable": true,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 1642 filtered out; finished in 7.15s"
+      ]
+    },
+    {
+      "name": "feature-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "tokio_unstable": true,
+      "exit": 0,
+      "summaries": []
+    }
+  ],
+  "totals": {
+    "default_passed": 2018,
+    "default_ignored": 10,
+    "feature_storage_passed": 162
+  },
+  "initial_validation": [
+    {
+      "name": "peer",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "peer::",
+        "--",
+        "--test-threads=4"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 482 passed; 0 failed; 1 ignored; 0 measured; 1321 filtered out; finished in 4.64s"
+      ]
+    },
+    {
+      "name": "task",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "task_manager::",
+        "--",
+        "--test-threads=4"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 145 passed; 0 failed; 0 ignored; 0 measured; 1659 filtered out; finished in 3.66s"
+      ]
+    },
+    {
+      "name": "lifecycle",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--lib",
+        "lifecycle::",
+        "--",
+        "--test-threads=4"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 1748 filtered out; finished in 9.08s"
+      ]
+    },
+    {
+      "name": "default",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=4"
+      ],
+      "tokio_unstable": false,
+      "exit": 101,
+      "summaries": [
+        "test result: ok. 1800 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 24.77s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s",
+        "test result: ok. 120 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.05s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.05s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+        "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.51s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s",
+        "test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.87s"
+      ]
+    }
+  ],
+  "initial_failure": "service_restart_recovery_test::disabled_auto_resume_keeps_an_interrupted_task_stopped startup AddrInUse, code 48; exact competing process unknown",
+  "format": "23 changed Rust files scoped rustfmt check passed",
+  "public_declarations": {
+    "kind": "normalized public function declaration text check, not full semver proof",
+    "original_count": 169,
+    "missing": []
+  },
+  "fixture_preflight_failure": "first serial rerun failed because clean archive omitted local bittorrent-tracker dependency; existing node_modules linked and BEP15 fixture copied before final run",
+  "fixture": {
+    "node_modules": "/home/user/rbittorrent/tools/bep03-lab/node_modules",
+    "bep15_fixture_sha256": "c8ee56e2f4a8877f21be8c28d874f24970e78413c7931b71f0ad211db4752435",
+    "package_lock_sha256": "f23a6ff7678d8aebe1cb5c77670be0a0db542ae16cd34b02389716ec81e1e7fb"
+  },
+  "missing_fixture_validation": [
+    {
+      "name": "default",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=1"
+      ],
+      "tokio_unstable": false,
+      "exit": 101,
+      "summaries": [
+        "test result: ok. 1800 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 86.09s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s",
+        "test result: ok. 120 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.80s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.70s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.90s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.79s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.16s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.55s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.47s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s",
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s"
+      ]
+    }
+  ],
+  "new_tests": 15,
+  "old_dirty_files_preserved": 175,
+  "intermediate_commits": "integrated final tree tested; intermediate commits not separately fully tested",
+  "deployed": false,
+  "pushed": false
+}

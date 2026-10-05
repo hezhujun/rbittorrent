@@ -1,5 +1,9 @@
 # rbittorrent 学习路线与当前状态
 
+## 下载运行所有权四项优化（2026-10-05，已完成）
+
+2026-10-05 下载运行所有权四项完成：共享状态迁至 download_runtime，PieceCompletion 集中 payload/checkpoint 协调，DiscoveryPipeline 持有转发与合流任务，TaskExecution/TaskOperations 封装任务状态与操作身份。旧公开路径、ACK与停止顺序保持；forwarder新增全组1秒合作退出+1秒取消回收预算，receiver兼容supervisor仍不能由调用者直接join。新增15测试；干净候选完整Rust2018/10忽略、诊断存储162及双配置严格Clippy通过；首轮端口冲突和最终串行复验记录保留。旧诊断内容保留，未推送部署。见[架构验收](download-ownership-architecture-2026-10-05.md)。
+
 ## 架构版本部署（2026-10-05，已完成）
 
 - [x] 固定4110ba5部署Debian API/Web及Oracle API；Rust原生1912通过/5忽略、Web302及生产回归1、两机最终隔离各45检查通过。
