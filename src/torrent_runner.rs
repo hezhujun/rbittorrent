@@ -1,5 +1,6 @@
 use crate::peer::discovery_ingress::{
-    merge_discovered_peer_receivers, merge_peer_batch_receivers, retain_unique_usable_dht_peers,
+    merge_discovered_peer_receivers, merge_peer_batch_receivers_owned,
+    retain_unique_usable_dht_peers,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
@@ -40,8 +41,9 @@ use crate::metainfo::{
     Metainfo, MetainfoDocument, MetainfoFile, MetainfoNodeResolver, MetainfoV2,
     TokioMetainfoNodeResolver, TorrentIdentity, validate_hybrid_file_alignment,
 };
+use crate::peer::discovery_pipeline::{DiscoveryPipeline, FinishPolicy};
+use crate::peer::download_runtime::SharedDownloadState;
 use crate::peer::inbound::{RoutedInboundPeer, SharedPeerListener};
-use crate::peer::session::SharedDownloadState;
 use crate::peer::session::{
     PeerServiceResult, download_hybrid_piece_layers_from_candidates_with_connector,
     download_v2_metadata_and_piece_layers_from_candidates_with_connector,
@@ -1121,18 +1123,20 @@ fn observe_lsd_peers(
     telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
 ) -> tokio::sync::mpsc::Receiver<PeerInfo> {
     let (sender, receiver) = tokio::sync::mpsc::channel(20);
-    tokio::spawn(async move {
+    let mut owner = DiscoveryPipeline::default();
+    owner.spawn("LSD observation", FinishPolicy::Abort, async move {
         loop {
-            let peer = tokio::select! { biased; _ = sender.closed() => return, peer = input.recv() => peer };
+            let peer = tokio::select! { biased; _ = sender.closed() => return Ok(()), peer = input.recv() => peer };
             let Some(peer) = peer else {
-                return;
+                return Ok(());
             };
             telemetry.record_discovery("lsd", 1);
             if sender.send(peer).await.is_err() {
-                return;
+                return Ok(());
             }
         }
     });
+    owner.supervise_receiver_compatibility();
     receiver
 }
 
@@ -2067,13 +2071,16 @@ async fn prepare_torrent_with_discovery(
         // Cached endpoints use the same bounded candidate pool and backoff as live discovery.
         // They are not explicit/static peers and must not acquire its rapid retry semantics.
         let (sender, receiver) = tokio::sync::mpsc::channel(256);
-        tokio::spawn(async move {
+        let mut owner = DiscoveryPipeline::default();
+        owner.spawn("cached peer handoff", FinishPolicy::Abort, async move {
             for peer in cached_peer_candidates {
                 if sender.send(peer).await.is_err() {
                     break;
                 }
             }
+            Ok(())
         });
+        owner.supervise_receiver_compatibility();
         Some(receiver)
     };
     let lsd_peers =
@@ -2302,6 +2309,12 @@ pub async fn run_torrent_task(
                 tex_peer_sender,
                 shutdown.subscribe(),
             );
+            let mut discovery_pipeline = DiscoveryPipeline::default();
+            let peer_batches = merge_peer_batch_receivers_owned(
+                tex_peer_receiver,
+                input.manual_peer_batches.take(),
+                &mut discovery_pipeline,
+            );
             let lifecycle = async {
                 run_static_peer_lifecycle(
                     input.runtime_data_manager,
@@ -2314,10 +2327,7 @@ pub async fn run_torrent_task(
                     input.local_dht_port,
                     dht_candidates,
                     lsd_peers,
-                    Some(merge_peer_batch_receivers(
-                        tex_peer_receiver,
-                        input.manual_peer_batches.take(),
-                    )),
+                    Some(peer_batches),
                     input.verified_metadata,
                     file,
                     Some(Arc::clone(&input.shared_state)),
@@ -2333,6 +2343,9 @@ pub async fn run_torrent_task(
                 .map_err(|error| error.to_string())
             };
             let (result, tex_result) = tokio::join!(lifecycle, tex_worker);
+            // Both producers retain their existing shutdown/write ordering.
+            // Only the channel merge workers are cancelled and reaped here.
+            discovery_pipeline.shutdown().await.log_failures();
             let result = result.map_err(std::io::Error::other)?;
             tex_result.map_err(std::io::Error::other)?;
             (result.peer_service, result.outbound_failures)

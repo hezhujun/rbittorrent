@@ -14,9 +14,11 @@ use crate::magnet_bootstrap::MagnetDhtDiscovery;
 use crate::metainfo::TorrentIdentity;
 use crate::peer::delivery::{self, DeliveryOutcome};
 use crate::peer::discovery_ingress::{DiscoveryBatchPolicy, discovery_candidates};
+use crate::peer::discovery_pipeline::{DiscoveryPipeline, FinishPolicy};
+use crate::peer::download_runtime::SharedV2DownloadState;
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
-    PeerSessionStats, SharedV2DownloadState, V2PeerDownloadConfig, connect_v2_peer_session,
+    PeerSessionStats, V2PeerDownloadConfig, connect_v2_peer_session,
     establish_outbound_peer_session_with_policy, prepare_routed_v2_peer_session,
     run_v2_peer_sessions,
 };
@@ -681,58 +683,53 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         .then(|| dht_runtime.map(|runtime| runtime.local_address().port()))
         .flatten();
     let (ready_sender, ready_receiver) = tokio::sync::mpsc::channel(20);
-    let mut webtorrent_forwarder = if private {
-        None
-    } else {
-        tracker
-            .take_webtorrent_sessions()
-            .await
-            .map(|mut sessions| {
-                let sender = ready_sender.clone();
-                let shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    while let Some(negotiated) = sessions.recv().await {
-                        let verified = shared.lock().await.advertised_pieces();
-                        let established = establish_outbound_peer_session_with_policy(
-                            negotiated.transport,
-                            Some(negotiated.peer_id),
-                            identity.wire_info_hash(),
-                            local_peer_id,
-                            None,
-                            Some(listen_port),
-                            local_dht_port,
-                            true,
-                            true,
-                            &verified,
-                            max_message_length,
-                            handshake_timeout,
-                            message_timeout,
-                        )
-                        .await
-                        .map_err(|error| error.to_string());
-                        let (handshake, session) = match established {
-                            Ok(connected) => connected,
-                            Err(error) => {
-                                tracing::debug!(target: "rbittorrent::torrent_runner", %error, "WebTorrent v2 handshake failed");
-                                continue;
-                            }
-                        };
-                        if !handshake.supports_v2()
-                            || sender
-                                .send((
-                                    std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                                    handshake,
-                                    session,
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
+    let mut discovery_pipeline = DiscoveryPipeline::default();
+    if !private && let Some(mut sessions) = tracker.take_webtorrent_sessions().await {
+        let sender = ready_sender.clone();
+        let shared = Arc::clone(&shared);
+        discovery_pipeline.spawn("WebTorrent v2 forwarder", FinishPolicy::Abort, async move {
+            while let Some(negotiated) = sessions.recv().await {
+                let verified = shared.lock().await.advertised_pieces();
+                let established = establish_outbound_peer_session_with_policy(
+                    negotiated.transport,
+                    Some(negotiated.peer_id),
+                    identity.wire_info_hash(),
+                    local_peer_id,
+                    None,
+                    Some(listen_port),
+                    local_dht_port,
+                    true,
+                    true,
+                    &verified,
+                    max_message_length,
+                    handshake_timeout,
+                    message_timeout,
+                )
+                .await
+                .map_err(|error| error.to_string());
+                let (handshake, session) = match established {
+                    Ok(connected) => connected,
+                    Err(error) => {
+                        tracing::debug!(target: "rbittorrent::torrent_runner", %error, "WebTorrent v2 handshake failed");
+                        continue;
                     }
-                })
-            })
-    };
+                };
+                if !handshake.supports_v2()
+                    || sender
+                        .send((
+                            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                            handshake,
+                            session,
+                        ))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        });
+    }
     let (pex_batches, mut pex_receiver) = tokio::sync::mpsc::channel(16);
     if !private {
         shared.lock().await.candidate_batches = Some(pex_batches);
@@ -1098,10 +1095,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         if scheduler_result.is_none() {
             let _ = scheduler.as_mut().await;
         }
-        if let Some(forwarder) = webtorrent_forwarder.take() {
-            forwarder.abort();
-            let _ = forwarder.await;
-        }
+        discovery_pipeline.shutdown().await.log_failures();
         announce_v2_stopped_bounded(
             tracker,
             &mut prepared.tracker_tiers,
@@ -1123,10 +1117,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
         if scheduler_result.is_none() {
             let _ = scheduler.as_mut().await;
         }
-        if let Some(forwarder) = webtorrent_forwarder.take() {
-            forwarder.abort();
-            let _ = forwarder.await;
-        }
+        discovery_pipeline.shutdown().await.log_failures();
         announce_v2_stopped_bounded(
             tracker,
             &mut prepared.tracker_tiers,
@@ -1145,10 +1136,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             if scheduler_result.is_none() {
                 let _ = scheduler.as_mut().await;
             }
-            if let Some(forwarder) = webtorrent_forwarder.take() {
-                forwarder.abort();
-                let _ = forwarder.await;
-            }
+            discovery_pipeline.shutdown().await.log_failures();
             announce_v2_stopped_bounded(
                 tracker,
                 &mut prepared.tracker_tiers,
@@ -1705,10 +1693,7 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
     }
     .await;
     let feed_result = feed_result.and_then(|result| queue_result.map(|()| result));
-    if let Some(forwarder) = webtorrent_forwarder.take() {
-        forwarder.abort();
-        let _ = forwarder.await;
-    }
+    discovery_pipeline.shutdown().await.log_failures();
     let ((selected_tracker, mut outbound_failures), stopped) = match feed_result {
         Ok(result) => result,
         Err(error) => {

@@ -3,6 +3,7 @@ pub mod block;
 pub(crate) mod candidates;
 pub(crate) mod delivery;
 pub(crate) mod discovery_ingress;
+pub(crate) mod discovery_pipeline;
 pub mod download;
 pub mod download_runtime;
 pub(crate) mod durable_candidates;

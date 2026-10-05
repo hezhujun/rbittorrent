@@ -11,10 +11,12 @@ use crate::peer::discovery_ingress::{
     CandidateAdmission, CandidateIngress, PeerBatchSendStatus, forward_discovered_peers,
     forward_peer_batches, is_local_listener_address, send_peer_batch_until_shutdown,
 };
+use crate::peer::discovery_pipeline::{DiscoveryPipeline, FinishPolicy};
+use crate::peer::download_runtime::SharedDownloadState;
 use crate::peer::handshake::Handshake;
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::session::{
-    PeerServiceResult, PeerSession, SharedDownloadState, run_peer_service_with_routed_inbound,
+    PeerServiceResult, PeerSession, run_peer_service_with_routed_inbound,
     run_peer_service_with_shared_state,
 };
 use crate::peer::transport::{OutboundPeerConnector, PeerTransport};
@@ -1703,20 +1705,21 @@ where
     let mut initial_peers = static_peers;
     initial_peers.extend(tracker_peers);
     peer_batch_sender.send(initial_peers).await?;
-    let discovered_peer_forwarder = discovered_peers.map(|discovered| {
-        tokio::spawn(forward_discovered_peers(
-            discovered,
-            peer_batch_sender.clone(),
-            shutdown.subscribe(),
-        ))
-    });
-    let external_batch_forwarder = external_peer_batches.map(|batches| {
-        tokio::spawn(forward_peer_batches(
-            batches,
-            peer_batch_sender.clone(),
-            shutdown.subscribe(),
-        ))
-    });
+    let mut discovery_pipeline = DiscoveryPipeline::default();
+    if let Some(discovered) = discovered_peers {
+        discovery_pipeline.spawn(
+            "discovered peer forwarder",
+            FinishPolicy::Cooperative,
+            forward_discovered_peers(discovered, peer_batch_sender.clone(), shutdown.subscribe()),
+        );
+    }
+    if let Some(batches) = external_peer_batches {
+        discovery_pipeline.spawn(
+            "external peer batch forwarder",
+            FinishPolicy::Cooperative,
+            forward_peer_batches(batches, peer_batch_sender.clone(), shutdown.subscribe()),
+        );
+    }
     let allow_pex = !file.metainfo.private;
     let (enable_v2, upgraded_info_hash) = {
         let shared = shared_state.lock().await;
@@ -1727,11 +1730,11 @@ where
     };
 
     let local_listen_port = Some(listener.local_addr()?.port());
-    let webtorrent_forwarder = tracker_manager
-        .take_webtorrent_sessions()
-        .await
-        .map(|sessions| {
-            tokio::spawn(forward_webtorrent_sessions(
+    if let Some(sessions) = tracker_manager.take_webtorrent_sessions().await {
+        discovery_pipeline.spawn(
+            "WebTorrent forwarder",
+            FinishPolicy::Abort,
+            forward_webtorrent_sessions(
                 sessions,
                 accepted_sender.clone(),
                 std::sync::Arc::clone(&outbound_session_slots),
@@ -1747,8 +1750,9 @@ where
                 handshake_timeout,
                 message_timeout,
                 shutdown.subscribe(),
-            ))
-        });
+            ),
+        );
+    }
     let pex_peer_batches = allow_pex.then(|| peer_batch_sender.clone());
     let connector = connect_peer_batches(
         file_manager,
@@ -2042,18 +2046,9 @@ where
             (tracker.await, peer_result)
         }
     };
-    if let Some(forwarder) = discovered_peer_forwarder {
-        forwarder.await??;
-    }
-    if let Some(forwarder) = external_batch_forwarder {
-        forwarder.await??;
-    }
+    discovery_pipeline.shutdown().await.into_result()?;
     if let Some(reducer) = private_tracker_reducer {
         reducer.await??;
-    }
-    if let Some(forwarder) = webtorrent_forwarder {
-        forwarder.abort();
-        let _ = forwarder.await;
     }
     let outbound_failures = connector.await??;
 
@@ -2127,20 +2122,21 @@ pub async fn run_static_peer_lifecycle(
         .configure_active_sessions(active_sessions_receiver.clone());
     let (peer_batch_sender, peer_batch_receiver) = tokio::sync::mpsc::channel(1);
     peer_batch_sender.send(peers.clone()).await?;
-    let discovered_peer_forwarder = discovered_peers.map(|discovered| {
-        tokio::spawn(forward_discovered_peers(
-            discovered,
-            peer_batch_sender.clone(),
-            shutdown.subscribe(),
-        ))
-    });
-    let external_batch_forwarder = external_peer_batches.map(|batches| {
-        tokio::spawn(forward_peer_batches(
-            batches,
-            peer_batch_sender.clone(),
-            shutdown.subscribe(),
-        ))
-    });
+    let mut discovery_pipeline = DiscoveryPipeline::default();
+    if let Some(discovered) = discovered_peers {
+        discovery_pipeline.spawn(
+            "discovered peer forwarder",
+            FinishPolicy::Cooperative,
+            forward_discovered_peers(discovered, peer_batch_sender.clone(), shutdown.subscribe()),
+        );
+    }
+    if let Some(batches) = external_peer_batches {
+        discovery_pipeline.spawn(
+            "external peer batch forwarder",
+            FinishPolicy::Cooperative,
+            forward_peer_batches(batches, peer_batch_sender.clone(), shutdown.subscribe()),
+        );
+    }
     let retryable_endpoints: std::collections::HashSet<_> = peers
         .iter()
         .map(|peer| (peer.ip.clone(), peer.port))
@@ -2245,12 +2241,7 @@ pub async fn run_static_peer_lifecycle(
     let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
     reconnect.await??;
-    if let Some(forwarder) = discovered_peer_forwarder {
-        forwarder.await??;
-    }
-    if let Some(forwarder) = external_batch_forwarder {
-        forwarder.await??;
-    }
+    discovery_pipeline.shutdown().await.into_result()?;
     let outbound_failures = connector.await??;
 
     Ok(StaticPeerLifecycleResult {

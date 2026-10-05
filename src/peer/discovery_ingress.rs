@@ -2,13 +2,15 @@
 //!
 //! Source policies stay explicit: cooperative v1 delivery waits, v2 rounds own
 //! their cancellable waits, and PEX keeps its congestion policy in the session.
-//! The merge helpers preserve existing forwarding tasks; they add no refresh owner.
+//! Merge workers have an owner; receiver-only callers retain a compatibility
+//! supervisor without gaining a new discovery refresh loop.
 use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use crate::tracker::response::PeerInfo;
 
 use super::delivery::{self, DeliveryOutcome};
+use super::discovery_pipeline::{DiscoveryPipeline, FinishPolicy};
 
 type Endpoint = (String, u16);
 pub(crate) type QueuedCandidate = (PeerInfo, bool, bool);
@@ -240,6 +242,16 @@ pub(crate) fn retain_unique_usable_dht_peers(peers: &mut Vec<PeerInfo>) {
 pub(crate) fn merge_discovered_peer_receivers(
     receivers: impl IntoIterator<Item = Option<tokio::sync::mpsc::Receiver<PeerInfo>>>,
 ) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
+    let mut owner = DiscoveryPipeline::default();
+    let receiver = merge_discovered_peer_receivers_owned(receivers, &mut owner);
+    owner.supervise_receiver_compatibility();
+    receiver
+}
+
+pub(crate) fn merge_discovered_peer_receivers_owned(
+    receivers: impl IntoIterator<Item = Option<tokio::sync::mpsc::Receiver<PeerInfo>>>,
+    owner: &mut DiscoveryPipeline,
+) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
     let mut receivers = receivers.into_iter().flatten().collect::<Vec<_>>();
     if receivers.is_empty() {
         return None;
@@ -250,18 +262,18 @@ pub(crate) fn merge_discovered_peer_receivers(
     let (peers, merged) = tokio::sync::mpsc::channel(256);
     for mut receiver in receivers {
         let peers = peers.clone();
-        tokio::spawn(async move {
+        owner.spawn("peer merge", FinishPolicy::Abort, async move {
             loop {
                 let peer = tokio::select! {
                     biased;
-                    _ = peers.closed() => return,
+                    _ = peers.closed() => return Ok(()),
                     peer = receiver.recv() => peer,
                 };
                 let Some(peer) = peer else {
-                    return;
+                    return Ok(());
                 };
                 if peers.send(peer).await.is_err() {
-                    return;
+                    return Ok(());
                 }
             }
         });
@@ -270,30 +282,41 @@ pub(crate) fn merge_discovered_peer_receivers(
     Some(merged)
 }
 
+// Preserve the receiver-only compatibility boundary for existing callers.
+#[allow(dead_code)]
 pub(crate) fn merge_peer_batch_receivers(
     primary: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
     secondary: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
 ) -> tokio::sync::mpsc::Receiver<Vec<PeerInfo>> {
-    let Some(mut secondary) = secondary else {
+    let mut owner = DiscoveryPipeline::default();
+    let receiver = merge_peer_batch_receivers_owned(primary, secondary, &mut owner);
+    owner.supervise_receiver_compatibility();
+    receiver
+}
+
+pub(crate) fn merge_peer_batch_receivers_owned(
+    primary: tokio::sync::mpsc::Receiver<Vec<PeerInfo>>,
+    secondary: Option<tokio::sync::mpsc::Receiver<Vec<PeerInfo>>>,
+    owner: &mut DiscoveryPipeline,
+) -> tokio::sync::mpsc::Receiver<Vec<PeerInfo>> {
+    let Some(secondary) = secondary else {
         return primary;
     };
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
-    let mut primary = primary;
-    let primary_sender = sender.clone();
-    tokio::spawn(async move {
-        while let Some(batch) = primary.recv().await {
-            if primary_sender.send(batch).await.is_err() {
-                return;
+    for mut input in [primary, secondary] {
+        let sender = sender.clone();
+        owner.spawn("peer batch merge", FinishPolicy::Abort, async move {
+            // Unlike peer merge, an idle batch source deliberately waits for
+            // upstream close/activity, unless its explicit owner is cancelled.
+            while let Some(batch) = input.recv().await {
+                if sender.send(batch).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
-    tokio::spawn(async move {
-        while let Some(batch) = secondary.recv().await {
-            if sender.send(batch).await.is_err() {
-                return;
-            }
-        }
-    });
+            Ok(())
+        });
+    }
+    drop(sender);
     receiver
 }
 
