@@ -1,5 +1,7 @@
 # Web 独立部署与后台切换
 
+从 `0.2.0` 起，部署使用固定 `vMAJOR.MINOR.PATCH` 标签导出的源码包，记录归档/产物 SHA-256；部署后分别核对 API `/api/v1/version` 和 Web `/version.json` 的版本、commit 与 `dirty: false`。版本打包、比较及旧部署迁移见[版本管理](versioning.md)。
+
 Web 是独立 Node 服务，可部署在与 Rust API 不同的主机。浏览器只访问 Web 的同源 `/api`；Web 代理转发到管理员配置的后台，无需开启 API CORS。本功能不是纯静态站点导出。
 
 可在页面展开 Add backend service，填写名称、API origin 和默认后台管理密码，保存后在下拉框切换。服务记录写入 Web 服务器磁盘，Web/系统重启后自动读取。目标地址应填写 API 地址，不是 Web 页面地址；新后台切换后单独登录。

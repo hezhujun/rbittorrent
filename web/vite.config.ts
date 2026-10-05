@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+import { readBuildVersion } from './scripts/build-version';
 import { sites } from '@openai/sites-vite-plugin';
 import tailwindcss from '@tailwindcss/postcss';
 import vinext from 'vinext';
@@ -44,7 +46,10 @@ export default defineConfig(async () => {
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
   const { cloudflare } = await import('@cloudflare/vite-plugin');
 
+  const buildVersion = readBuildVersion(fileURLToPath(new URL('..', import.meta.url)));
+
   return {
+    define: { __RBITTORRENT_WEB_BUILD__: JSON.stringify(buildVersion) },
     css: { postcss: { plugins: [tailwindcss()] } },
     server: {
       host: '127.0.0.1',

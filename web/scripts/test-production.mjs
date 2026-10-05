@@ -43,7 +43,7 @@ test('production serves compiled pages and preserves API requests and auth respo
     await new Promise(resolve => reservation.close(resolve));
     const apiUrl = `http://127.0.0.1:${api.address().port}`;
     child = spawn(process.execPath, ['node_modules/vinext/dist/cli.js', 'start', '--hostname', '127.0.0.1', '--port', String(webPort)], {
-      cwd: new URL('..', import.meta.url), env: { ...process.env, RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: apiUrl }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: new URL('..', import.meta.url), env: { ...process.env, RBITTORRENT_VERSION: 'runtime-override', RBITTORRENT_COMMIT: 'runtime-override', RBITTORRENT_DIRTY: 'false', GIT_DIR: '/nonexistent-runtime-git', RBITTORRENT_BACKENDS_FILE: store, RBITTORRENT_BACKENDS: JSON.stringify([{ name: 'First', url: apiUrl }, { name: 'Second', url: `http://127.0.0.1:${second.address().port}` }]) }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     exit = once(child, 'exit');
     let logs = '';
@@ -59,6 +59,16 @@ test('production serves compiled pages and preserves API requests and auth respo
     const html = await page.text();
     assert.match(html, /Checking access/);
     assert.doesNotMatch(html, /vite-rsc\/entry-browser|\/@vite\/client/);
+    const beforeVersion = requests.length;
+    const webVersionResponse = await fetch(base + '/version.json');
+    assert.equal(webVersionResponse.status, 200);
+    assert.equal(webVersionResponse.headers.get('cache-control'), 'no-store');
+    const webVersion = await webVersionResponse.json();
+    assert.deepEqual(Object.keys(webVersion).sort(), ['commit', 'dirty', 'version']);
+    assert.equal(webVersion.version, (await readFile(new URL('../../VERSION', import.meta.url), 'utf8')).trim());
+    assert.ok(webVersion.commit === null || /^[0-9a-f]{40}$/.test(webVersion.commit));
+    assert.ok(webVersion.dirty === null || typeof webVersion.dirty === 'boolean');
+    assert.equal(requests.length, beforeVersion, 'Web identity must not be forwarded to a backend');
     const status = await fetch(base+'/api/v1/auth/status?fixture=1', { headers: { authorization: 'Bearer fixture' } });
     assert.equal(status.status, 200);
     assert.deepEqual(await status.json(), { enabled: true });

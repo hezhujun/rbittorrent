@@ -9,8 +9,15 @@ mod v2_cli;
 
 use cli::parse_arguments;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if rbittorrent::build_info::print_version_if_requested("rbittorrent") {
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = parse_arguments(std::env::args().skip(1))?;
     app::run(arguments).await
 }

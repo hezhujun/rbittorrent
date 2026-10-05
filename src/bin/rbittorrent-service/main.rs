@@ -17,8 +17,15 @@ mod recovery_tests;
 #[cfg(test)]
 mod contract_tests;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if rbittorrent::build_info::print_version_if_requested("rbittorrent-service") {
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

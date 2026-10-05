@@ -2,7 +2,7 @@ use rbittorrent::dht::bootstrap::{DhtBootstrapHost, default_dht_bootstrap_hosts}
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
-pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <IP:port>] [--download-directory <PATH>] [--auth-password <PASSWORD>] [--enable-discovery] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]";
+pub(crate) const USAGE: &str = "usage: rbittorrent-service [--listen <IP:port>] [--download-directory <PATH>] [--auth-password <PASSWORD>] [--enable-discovery] [--dht-listen <IPv4:port>] [--dht-bootstrap <host:port>]\n       rbittorrent-service --version | -V | --version-json";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ServiceConfig {

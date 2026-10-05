@@ -98,6 +98,7 @@ pub(crate) fn router(state: AppState) -> Router {
             }),
         )
         .route("/api/v1/health", get(health))
+        .route("/api/v1/version", get(version))
         .route("/api/v1/startup", get(startup))
         .route("/api/v1/settings", get(settings).put(update_settings))
         .route("/api/v1/torrents", get(list_torrents).post(add_torrent))
@@ -202,6 +203,13 @@ fn is_allowed_loopback_authority(value: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+async fn version() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(rbittorrent::build_info::BUILD_INFO),
+    )
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -362,6 +370,56 @@ mod tests {
             .await
             .unwrap();
         router(state)
+    }
+
+    #[tokio::test]
+    async fn version_is_anonymous_and_frozen_without_changing_health_or_auth() {
+        let app = auth_router("secret");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/version")
+                    .header(header::HOST, "service.example:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        assert_eq!(
+            body,
+            serde_json::to_value(rbittorrent::build_info::BUILD_INFO).unwrap()
+        );
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            &to_bytes(health.into_body(), 1024).await.unwrap()[..],
+            br#"{"status":"ok"}"#
+        );
+        let protected = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/torrents")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(protected.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -307,7 +307,7 @@ pub(crate) async fn require_auth(
 fn is_auth_exempt(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/health" | "/api/v1/auth/status" | "/api/v1/auth/login"
+        "/api/v1/health" | "/api/v1/version" | "/api/v1/auth/status" | "/api/v1/auth/login"
     )
 }
 

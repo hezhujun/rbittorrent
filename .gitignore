@@ -14,3 +14,9 @@
 /.discovery.sqlite.sync.lock
 /discovery-backup-*/
 /.discovery-local-*/
+
+# Source-release identity is generated into exported archives only.
+/.release.json
+
+# Python tooling bytecode is not a source change.
+__pycache__/

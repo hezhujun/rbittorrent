@@ -5,6 +5,7 @@ import { LanguageSelector } from './language-settings';
 import { BackendProvider } from './backend-provider';
 import { StartupProvider } from './startup-provider';
 import { AuthGate } from './auth-gate';
+import { webBuildVersion } from '../lib/version';
 
 type ConsoleSection = 'torrents' | 'discovery' | 'settings';
 
@@ -45,7 +46,7 @@ export function ConsoleLayout({ active, children, label }: ConsoleLayoutProps) {
               {t(section.label)}
             </a>
           ))}
-          <div className="rail__footer"><span>{t("Rust engine")}</span><code>{t("Remote ready")}</code></div>
+          <div className="rail__footer"><span>Web</span><a href="/version.json"><code>v{webBuildVersion.version}</code></a></div>
         </nav>
         <section className="workspace" aria-label={t(label)}>
           <BackendProvider><AuthGate><StartupProvider>

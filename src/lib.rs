@@ -1,6 +1,7 @@
 mod atomic_file;
 pub mod bencode;
 pub mod bittorrent_value;
+pub mod build_info;
 pub mod compact;
 pub mod dht;
 pub mod encryption;

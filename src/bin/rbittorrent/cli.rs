@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 use rbittorrent::dht::compact::CompactNode6;
 
-pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--local-tracker-discovery] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]";
+pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--local-tracker-discovery] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]\n       rbittorrent --version | -V | --version-json";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CliArguments {
