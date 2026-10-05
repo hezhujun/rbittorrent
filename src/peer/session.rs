@@ -8,7 +8,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileItem, V2FileManager};
+#[cfg(test)]
+use crate::file_manager::FileManager;
+use crate::file_manager::{FileItem, RuntimeDataManager, V2FileItem, V2FileManager};
 use crate::metainfo::{
     MetainfoV2, MetainfoV2Skeleton, V2_LEAF_BLOCK_LENGTH, verify_v2_piece_layer_hash_block,
 };
@@ -47,6 +49,7 @@ use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims, encode
 use crate::peer::piece_commit;
 #[cfg(test)]
 use crate::peer::piece_commit::PieceCommitLocks;
+use crate::peer::piece_completion::{CompletionCheckpoint, PieceCompletion};
 use crate::peer::piece_selection::{self, PieceInventory, PieceSelection};
 use crate::peer::request_state::DownloadRequestState;
 use crate::peer::state::PeerState;
@@ -2149,160 +2152,43 @@ where
             .map(|(_piece_index, piece, _received_bytes)| piece)
     }
 
+    fn piece_completion(&mut self) -> PieceCompletion<'_> {
+        PieceCompletion {
+            completed_piece: &mut self.completed_piece,
+            held_claims: &mut self.held_claims,
+            committed_payload_bytes: &mut self.committed_payload_bytes,
+            payload_wait_us: &mut self.payload_wait_us,
+            payload_io_us: &mut self.payload_io_us,
+            checkpoint_wait_us: &mut self.checkpoint_wait_us,
+            wait_stage: &mut self.wait_stage,
+            pipeline_hash: self.pipeline_hash,
+        }
+    }
+
     async fn persist_shared_piece(
         &mut self,
         shared: &tokio::sync::Mutex<SharedDownloadState>,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        let Some(index) = self.completed_piece.as_ref().map(|piece| piece.0) else {
-            return Ok(None);
-        };
-        let commit_lock = shared.lock().await.piece_commit_lock.clone();
-        self.wait_stage = "payload_wait";
-        let started = tokio::time::Instant::now();
-        let _commit = commit_lock.lock(index).await;
-        let wait = started.elapsed();
-        let mut snapshot = {
-            let state = shared.lock().await;
-            if state.file_manager.finished_pieces[index as usize] {
-                self.completed_piece = None;
-                self.held_claims.remove(&index);
-                return Ok(None);
-            }
-            state.file_manager.file().clone()
-        };
-        self.wait_stage = "payload_write";
-        let disk_started = tokio::time::Instant::now();
-        let Some(commit) =
-            piece_commit::persist_v1(&mut self.completed_piece, &mut snapshot).await?
-        else {
-            return Ok(None);
-        };
-        let disk_time = disk_started.elapsed();
-        self.payload_wait_us = self.payload_wait_us.saturating_add(wait.as_micros() as u64);
-        self.payload_io_us = self
-            .payload_io_us
-            .saturating_add(disk_time.as_micros() as u64);
-        let completed_bytes = commit.completed_bytes();
-        let mut state = shared.lock().await;
-        let final_piece = state
-            .file_manager
-            .verified_pieces
-            .iter()
-            .enumerate()
-            .all(|(i, done)| i == index as usize || *done);
-        if final_piece {
-            drop(state);
-            if let Err(error) = FileManager::finish_payload_layout(&snapshot).await {
-                self.completed_piece = Some(commit.into_completed());
-                return Err(error);
-            }
-            state = shared.lock().await;
-        }
-        if let Err(error) = commit.publish_v1(state.file_manager.file_mut()) {
-            self.completed_piece = Some(commit.into_completed());
-            return Err(error);
-        }
-        if self.committed_payload_bytes == 0
-            && let Some(hash) = self.pipeline_hash
-        {
-            crate::pipeline_timing::event(hash, "first_verified_piece", None, index as u64);
-        }
-        self.committed_payload_bytes = self.committed_payload_bytes.saturating_add(completed_bytes);
-        state.claims.complete(index as usize)?;
-        state.partial_downloads.pieces.remove(&index);
-        self.held_claims.remove(&index);
-        let _ = state.completed_pieces.send(index);
-        tracing::debug!(
-            piece_index = index,
-            commit_wait_us = wait.as_micros() as u64,
-            payload_us = disk_time.as_micros() as u64,
-            "piece commit timing"
-        );
-        Ok(Some(index))
+        self.piece_completion().persist_v1(shared).await
     }
 
     async fn persist_shared_v2_piece(
         &mut self,
         shared: &tokio::sync::Mutex<SharedV2DownloadState>,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        let Some(index) = self.completed_piece.as_ref().map(|piece| piece.0) else {
-            return Ok(None);
-        };
-        let commit_lock = shared.lock().await.piece_commit_lock.clone();
-        self.wait_stage = "payload_wait";
-        let started = tokio::time::Instant::now();
-        let _commit = commit_lock.lock(index).await;
-        self.payload_wait_us = self
-            .payload_wait_us
-            .saturating_add(started.elapsed().as_micros() as u64);
-        let mut snapshot = {
-            let state = shared.lock().await;
-            if state.file_manager.finished_pieces[index as usize] {
-                self.completed_piece = None;
-                self.held_claims.remove(&index);
-                return Ok(None);
-            }
-            state.file_manager.checkpoint_copy()
-        };
-        self.wait_stage = "payload_write";
-        let started = tokio::time::Instant::now();
-        let Some(commit) =
-            piece_commit::persist_v2(&mut self.completed_piece, &mut snapshot, false).await?
-        else {
-            return Ok(None);
-        };
-        self.payload_io_us = self
-            .payload_io_us
-            .saturating_add(started.elapsed().as_micros() as u64);
-        self.finish_shared_v2_commit(shared, &snapshot, commit)
-            .await
+        self.piece_completion().persist_v2(shared).await
     }
 
-    // The caller retains this piece's commit lane through layout and publication.
+    #[cfg(test)]
     async fn finish_shared_v2_commit(
         &mut self,
         shared: &tokio::sync::Mutex<SharedV2DownloadState>,
         snapshot: &V2FileManager,
         commit: piece_commit::PayloadCommit,
     ) -> Result<Option<u32>, Box<dyn Error>> {
-        let index = commit.index();
-        let mut state = shared.lock().await;
-        let final_piece = state
-            .file_manager
-            .verified_pieces
-            .iter()
-            .enumerate()
-            .all(|(i, done)| i == index as usize || *done);
-        if final_piece {
-            drop(state);
-            if let Err(error) = FileManager::materialize_v2_empty_files(
-                &snapshot.metainfo,
-                &snapshot.download_directory,
-            )
+        self.piece_completion()
+            .finish_v2(shared, snapshot, commit)
             .await
-            {
-                self.completed_piece = Some(commit.into_completed());
-                return Err(error);
-            }
-            state = shared.lock().await;
-        }
-        if let Err(error) = commit.publish_v2(&mut state.file_manager) {
-            self.completed_piece = Some(commit.into_completed());
-            return Err(error);
-        }
-        if self.committed_payload_bytes == 0
-            && let Some(hash) = self.pipeline_hash
-        {
-            crate::pipeline_timing::event(hash, "first_verified_piece", None, index as u64);
-        }
-        self.committed_payload_bytes = self
-            .committed_payload_bytes
-            .saturating_add(commit.completed_bytes());
-        state.claims.complete(index as usize)?;
-        state.partial_downloads.pieces.remove(&index);
-        self.held_claims.remove(&index);
-        state.publish_completed_piece(index);
-        Ok(Some(index))
     }
 
     async fn persist_completed_piece(
@@ -2975,22 +2861,9 @@ where
                 (downloaded, checkpoint)
             };
             if let Some((runtime_data_manager, file)) = checkpoint {
-                self.wait_stage = "checkpoint";
-                let started = tokio::time::Instant::now();
-                let stage = self
-                    .pipeline_hash
-                    .map(|hash| crate::pipeline_timing::StageTimer::start(hash, "checkpoint"));
-                let result = runtime_data_manager.save_completed_file_state(&file).await;
-                if let Some(stage) = stage {
-                    stage.finish(result.is_ok());
-                }
-                result?;
-                if let Some(hash) = self.pipeline_hash {
-                    crate::pipeline_timing::event(hash, "checkpoint_ack", None, 1);
-                }
-                self.checkpoint_wait_us = self
-                    .checkpoint_wait_us
-                    .saturating_add(started.elapsed().as_micros() as u64);
+                self.piece_completion()
+                    .checkpoint(CompletionCheckpoint::V1(&runtime_data_manager, &file))
+                    .await?;
             }
             if downloaded {
                 self.record_verified_supply().await;
@@ -3348,14 +3221,10 @@ where
                     )
                 };
                 if let Some(checkpoint) = checkpoint {
-                    self.wait_stage = "checkpoint";
-                    let started = tokio::time::Instant::now();
-                    let stage = self.pipeline_hash.map(|hash| crate::pipeline_timing::StageTimer::start(hash, "checkpoint"));
-                    let result = checkpoint.persist_completed_state().await;
-                    if let Some(stage) = stage { stage.finish(result.is_ok()); }
-                    result.map_err(|error| error.to_string())?;
-                    if let Some(hash) = self.pipeline_hash { crate::pipeline_timing::event(hash, "checkpoint_ack", None, 1); }
-                    self.checkpoint_wait_us = self.checkpoint_wait_us.saturating_add(started.elapsed().as_micros() as u64);
+                    self.piece_completion()
+                        .checkpoint(CompletionCheckpoint::V2(&checkpoint))
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
                 if let Some(piece_index) = downloaded_piece_index {
                     self.send(&PeerMessage::Have { piece_index })
