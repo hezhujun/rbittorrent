@@ -1,0 +1,252 @@
+{
+  "public_api_declaration_check": {
+    "kind": "normalized public declaration text, not full semver proof",
+    "count": 293,
+    "missing": []
+  },
+  "base": "a0c8d007a6aa2653ebe44e7a93d8aadfb89a95d8",
+  "branch": "codex/extract-transfer-rate",
+  "source_files": {
+    "src/metainfo.rs": {
+      "worktree_sha256": "69831b4e6e25a2535d61f5afca39402308c5bf6fb77d84f30262f3ea798bb881",
+      "candidate_sha256": "69831b4e6e25a2535d61f5afca39402308c5bf6fb77d84f30262f3ea798bb881"
+    },
+    "src/lsd.rs": {
+      "worktree_sha256": "d0338b497186e94f67d7412f5c56f6bfd41292b536cef39a44d35858e5fde2fd",
+      "candidate_sha256": "d0338b497186e94f67d7412f5c56f6bfd41292b536cef39a44d35858e5fde2fd"
+    },
+    "src/file_manager.rs": {
+      "worktree_sha256": "0a4d7fd39a4820c1232342a0de948942a78f2949fb9d89526cca9c61d697a2e1",
+      "candidate_sha256": "915202d43cdb20cbbc10a74f3bb17f09a7ff90922f2055a26065ecd81302ac36"
+    },
+    "src/task_manager.rs": {
+      "worktree_sha256": "650cee2600f5ea1fc8a5a4d24398b44a16dd37c00e9a50d46acd065d7ccd2a2f",
+      "candidate_sha256": "650cee2600f5ea1fc8a5a4d24398b44a16dd37c00e9a50d46acd065d7ccd2a2f"
+    },
+    "src/torrent_runner.rs": {
+      "worktree_sha256": "21289ae04ad036a73246b961481d1de04f57476c428be9408caf2c3038e7d616",
+      "candidate_sha256": "21289ae04ad036a73246b961481d1de04f57476c428be9408caf2c3038e7d616"
+    },
+    "src/torrent_runner/preparation.rs": {
+      "worktree_sha256": "d041d658bb18dcea4a66e65519568613ef9fb6bd22f7d9320aaf1a7d7af69f8d",
+      "candidate_sha256": "d041d658bb18dcea4a66e65519568613ef9fb6bd22f7d9320aaf1a7d7af69f8d"
+    },
+    "src/task_manager/recovery.rs": {
+      "worktree_sha256": "3e8bc4d6ea252b8093d9e5de3370521cabfcac5bccbbb5c47c39aa1addba25a4",
+      "candidate_sha256": "3e8bc4d6ea252b8093d9e5de3370521cabfcac5bccbbb5c47c39aa1addba25a4"
+    },
+    "src/task_manager/startup.rs": {
+      "worktree_sha256": "0f422f591938da5e71aeda200bb1234052537c29456180739f235b8b8565aa0e",
+      "candidate_sha256": "0f422f591938da5e71aeda200bb1234052537c29456180739f235b8b8565aa0e"
+    },
+    "src/peer/session.rs": {
+      "worktree_sha256": "0512043fba72d942d1a96350e85a0419df9ce067d1777e4103d491b1143ffc02",
+      "candidate_sha256": "0512043fba72d942d1a96350e85a0419df9ce067d1777e4103d491b1143ffc02"
+    },
+    "src/peer/piece_commit.rs": {
+      "worktree_sha256": "70216177fa65af19f4f7a1def1ed5296c0abd0203721a5b9aca624ae0a2114ab",
+      "candidate_sha256": "70216177fa65af19f4f7a1def1ed5296c0abd0203721a5b9aca624ae0a2114ab"
+    },
+    "src/peer/download_runtime.rs": {
+      "worktree_sha256": "056f1f31eec0d416dc51fc68895a9f367e3ab1887bc2384bd395dca7ac301c03",
+      "candidate_sha256": "056f1f31eec0d416dc51fc68895a9f367e3ab1887bc2384bd395dca7ac301c03"
+    },
+    "src/peer/piece_completion.rs": {
+      "worktree_sha256": "8778d0402b1d9273d515c398eefb88db7d1fa5e509e2e9af96f2f442c3c40cdf",
+      "candidate_sha256": "8778d0402b1d9273d515c398eefb88db7d1fa5e509e2e9af96f2f442c3c40cdf"
+    },
+    "src/peer/discovery_ingress.rs": {
+      "worktree_sha256": "06ffa29e0144d9c80d035fdd8626a1e15fbb85292e08eb09356cdc6f42aff666",
+      "candidate_sha256": "06ffa29e0144d9c80d035fdd8626a1e15fbb85292e08eb09356cdc6f42aff666"
+    },
+    "src/peer/inbound.rs": {
+      "worktree_sha256": "ffaf3de106bdf4f68c0e599c176124b7f5bec9ae713de66a0edfde5ee50830de",
+      "candidate_sha256": "ffaf3de106bdf4f68c0e599c176124b7f5bec9ae713de66a0edfde5ee50830de"
+    },
+    "src/file_manager/payload_write.rs": {
+      "worktree_sha256": "d7230816742fe4ebd8a61caf5a0a9c9e3f9e8fc2fccc58d00959bae41578fa88",
+      "candidate_sha256": "d7230816742fe4ebd8a61caf5a0a9c9e3f9e8fc2fccc58d00959bae41578fa88"
+    },
+    "src/file_manager/payload_write/tests.rs": {
+      "worktree_sha256": "ef2e2ad10f576fec0deb2211bcc2e9768676b05d3f59b05aaa9189464dea392e",
+      "candidate_sha256": "ef2e2ad10f576fec0deb2211bcc2e9768676b05d3f59b05aaa9189464dea392e"
+    },
+    "src/peer/piece_completion/tests.rs": {
+      "worktree_sha256": "742ae548257c131333235bed21306a2d7d785c721761d918719e08ef0f9139d3",
+      "candidate_sha256": "742ae548257c131333235bed21306a2d7d785c721761d918719e08ef0f9139d3"
+    },
+    "src/peer/download_runtime/tests.rs": {
+      "worktree_sha256": "0168e96b6b35365c97c24e143022c9e4642a0e7f733d31a55d4fe43ad26965a1",
+      "candidate_sha256": "0168e96b6b35365c97c24e143022c9e4642a0e7f733d31a55d4fe43ad26965a1"
+    },
+    "src/peer/download_runtime/operations.rs": {
+      "worktree_sha256": "fc0b451dddcdf3754cac55981e28b23b6dc9403290806c0f788d9e8544f252d8",
+      "candidate_sha256": "fc0b451dddcdf3754cac55981e28b23b6dc9403290806c0f788d9e8544f252d8"
+    },
+    "src/peer/inbound/tests.rs": {
+      "worktree_sha256": "81a7249fb24bb8c23b7e494ec9b29524bb373299eb712b07eb14914d55caf783",
+      "candidate_sha256": "81a7249fb24bb8c23b7e494ec9b29524bb373299eb712b07eb14914d55caf783"
+    },
+    "src/peer/session/scheduler.rs": {
+      "worktree_sha256": "0091fcb8a3c0eda3152a24068c22f3296d8ea8029323b231a81135b44a8186fa",
+      "candidate_sha256": "0091fcb8a3c0eda3152a24068c22f3296d8ea8029323b231a81135b44a8186fa"
+    },
+    "src/task_manager/startup/tests.rs": {
+      "worktree_sha256": "abf4018b99cdcee1ef918f4b4a690e622a7009630dab7c2bc57c84a03a51617c",
+      "candidate_sha256": "abf4018b99cdcee1ef918f4b4a690e622a7009630dab7c2bc57c84a03a51617c"
+    }
+  },
+  "commands": [
+    {
+      "name": "check",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--offline",
+        "--all-targets"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": []
+    },
+    {
+      "name": "default",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=1"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 1817 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 83.19s",
+        "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s",
+        "test result: ok. 120 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.69s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.89s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.83s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.25s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.54s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.44s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.91s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ]
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "tokio_unstable": false,
+      "exit": 0,
+      "summaries": []
+    },
+    {
+      "name": "feature-storage",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--lib",
+        "file_manager::",
+        "--",
+        "--test-threads=1"
+      ],
+      "tokio_unstable": true,
+      "exit": 0,
+      "summaries": [
+        "test result: ok. 169 passed; 0 failed; 0 ignored; 0 measured; 1652 filtered out; finished in 7.39s"
+      ]
+    },
+    {
+      "name": "feature-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--features",
+        "checkpoint-blocking-diagnostics",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "tokio_unstable": true,
+      "exit": 0,
+      "summaries": []
+    }
+  ],
+  "totals": {
+    "check": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "default": {
+      "passed": 2035,
+      "failed": 0,
+      "ignored": 10
+    },
+    "clippy": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    },
+    "feature-storage": {
+      "passed": 169,
+      "failed": 0,
+      "ignored": 0
+    },
+    "feature-clippy": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0
+    }
+  },
+  "environment": {
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_TARGET_DIR": "/home/user/rbittorrent/target"
+  },
+  "new_tests": 17,
+  "scoped_rustfmt": true,
+  "no_push_or_deploy": true,
+  "old_diagnostic_changes_excluded": true
+}

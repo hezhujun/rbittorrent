@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::error::Error;
 
-use crate::file_manager::{FileItem, FileManager, RuntimeDataManager, V2FileManager};
+use crate::file_manager::payload_write::{PayloadLayoutPlan, PayloadWritePlan};
+use crate::file_manager::{FileItem, RuntimeDataManager, V2FileManager};
 use crate::peer::download_runtime::{SharedDownloadState, SharedV2DownloadState};
 use crate::peer::piece_commit;
 
@@ -42,23 +43,29 @@ impl PieceCompletion<'_> {
         let Some(index) = self.completed_piece.as_ref().map(|piece| piece.0) else {
             return Ok(None);
         };
-        let commit_lock = shared.lock().await.piece_commit_lock.clone();
+        let commit_lock = shared.lock().await.piece_commit_locks();
         *self.wait_stage = "payload_wait";
         let started = tokio::time::Instant::now();
         let _commit = commit_lock.lock(index).await;
         let wait = started.elapsed();
-        let mut snapshot = {
+        let plan = {
             let state = shared.lock().await;
-            if state.file_manager.finished_pieces[index as usize] {
+            if state.piece_finished(index) {
                 *self.completed_piece = None;
                 self.held_claims.remove(&index);
                 return Ok(None);
             }
-            state.file_manager.file().clone()
+            let (_, piece, received) = self
+                .completed_piece
+                .as_ref()
+                .expect("completed piece exists");
+            PayloadWritePlan::v1(state.file_manager.file(), index, *received, piece.len())
+                .map_err(|error| error.to_string())
         };
         *self.wait_stage = "payload_write";
+        let plan = plan?;
         let disk_started = tokio::time::Instant::now();
-        let Some(commit) = piece_commit::persist_v1(self.completed_piece, &mut snapshot).await?
+        let Some(commit) = piece_commit::persist_plan(self.completed_piece, &plan, false).await?
         else {
             return Ok(None);
         };
@@ -69,21 +76,16 @@ impl PieceCompletion<'_> {
             .saturating_add(disk_time.as_micros() as u64);
         let completed_bytes = commit.completed_bytes();
         let mut state = shared.lock().await;
-        let final_piece = state
-            .file_manager
-            .verified_pieces
-            .iter()
-            .enumerate()
-            .all(|(i, done)| i == index as usize || *done);
+        let final_piece = state.is_final_piece(index);
         if final_piece {
             drop(state);
-            if let Err(error) = FileManager::finish_payload_layout(&snapshot).await {
+            if let Err(error) = plan.layout().finish().await {
                 *self.completed_piece = Some(commit.into_completed());
                 return Err(error);
             }
             state = shared.lock().await;
         }
-        if let Err(error) = commit.publish_v1(state.file_manager.file_mut()) {
+        if let Err(error) = state.publish_payload(&commit) {
             *self.completed_piece = Some(commit.into_completed());
             return Err(error);
         }
@@ -94,10 +96,9 @@ impl PieceCompletion<'_> {
         }
         *self.committed_payload_bytes =
             self.committed_payload_bytes.saturating_add(completed_bytes);
-        state.claims.complete(index as usize)?;
-        state.partial_downloads.pieces.remove(&index);
+        state.complete_piece_claim(index)?;
         self.held_claims.remove(&index);
-        let _ = state.completed_pieces.send(index);
+        state.notify_completed_piece(index);
         tracing::debug!(target: "rbittorrent::peer::session",
             piece_index = index,
             commit_wait_us = wait.as_micros() as u64,
@@ -114,64 +115,72 @@ impl PieceCompletion<'_> {
         let Some(index) = self.completed_piece.as_ref().map(|piece| piece.0) else {
             return Ok(None);
         };
-        let commit_lock = shared.lock().await.piece_commit_lock.clone();
+        let commit_lock = shared.lock().await.piece_commit_locks();
         *self.wait_stage = "payload_wait";
         let started = tokio::time::Instant::now();
         let _commit = commit_lock.lock(index).await;
         *self.payload_wait_us = self
             .payload_wait_us
             .saturating_add(started.elapsed().as_micros() as u64);
-        let mut snapshot = {
+        let plan = {
             let state = shared.lock().await;
-            if state.file_manager.finished_pieces[index as usize] {
+            if state.piece_finished(index) {
                 *self.completed_piece = None;
                 self.held_claims.remove(&index);
                 return Ok(None);
             }
-            state.file_manager.checkpoint_copy()
+            let (_, piece, received) = self
+                .completed_piece
+                .as_ref()
+                .expect("completed piece exists");
+            PayloadWritePlan::v2(state.file_manager.file(), index, *received, piece.len())
+                .map_err(|error| error.to_string())
         };
         *self.wait_stage = "payload_write";
+        let plan = plan?;
         let started = tokio::time::Instant::now();
-        let Some(commit) =
-            piece_commit::persist_v2(self.completed_piece, &mut snapshot, false).await?
+        let Some(commit) = piece_commit::persist_plan(self.completed_piece, &plan, true).await?
         else {
             return Ok(None);
         };
         *self.payload_io_us = self
             .payload_io_us
             .saturating_add(started.elapsed().as_micros() as u64);
-        self.finish_v2(shared, &snapshot, commit).await
+        self.finish_v2_plan(shared, plan.layout(), commit).await
     }
 
-    // The caller retains this piece's commit lane through layout and publication.
+    // Compatibility entry for existing receipt/layout tests. Production uses
+    // the immutable plan captured before payload I/O.
+    #[cfg(test)]
     pub(super) async fn finish_v2(
         &mut self,
         shared: &tokio::sync::Mutex<SharedV2DownloadState>,
         snapshot: &V2FileManager,
         commit: piece_commit::PayloadCommit,
     ) -> Result<Option<u32>, Box<dyn Error>> {
+        self.finish_v2_plan(shared, &PayloadLayoutPlan::v2(snapshot.file()), commit)
+            .await
+    }
+
+    // The caller retains this piece's commit lane through layout and publication.
+    pub(super) async fn finish_v2_plan(
+        &mut self,
+        shared: &tokio::sync::Mutex<SharedV2DownloadState>,
+        layout: &PayloadLayoutPlan,
+        commit: piece_commit::PayloadCommit,
+    ) -> Result<Option<u32>, Box<dyn Error>> {
         let index = commit.index();
         let mut state = shared.lock().await;
-        let final_piece = state
-            .file_manager
-            .verified_pieces
-            .iter()
-            .enumerate()
-            .all(|(i, done)| i == index as usize || *done);
+        let final_piece = state.is_final_piece(index);
         if final_piece {
             drop(state);
-            if let Err(error) = FileManager::materialize_v2_empty_files(
-                &snapshot.metainfo,
-                &snapshot.download_directory,
-            )
-            .await
-            {
+            if let Err(error) = layout.finish().await {
                 *self.completed_piece = Some(commit.into_completed());
                 return Err(error);
             }
             state = shared.lock().await;
         }
-        if let Err(error) = commit.publish_v2(&mut state.file_manager) {
+        if let Err(error) = state.publish_payload(&commit) {
             *self.completed_piece = Some(commit.into_completed());
             return Err(error);
         }
@@ -183,10 +192,9 @@ impl PieceCompletion<'_> {
         *self.committed_payload_bytes = self
             .committed_payload_bytes
             .saturating_add(commit.completed_bytes());
-        state.claims.complete(index as usize)?;
-        state.partial_downloads.pieces.remove(&index);
+        state.complete_piece_claim(index)?;
         self.held_claims.remove(&index);
-        state.publish_completed_piece(index);
+        state.notify_completed_piece(index);
         Ok(Some(index))
     }
 

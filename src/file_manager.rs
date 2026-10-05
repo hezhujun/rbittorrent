@@ -18,6 +18,7 @@ mod revalidation_tests;
 mod v2_checkpoint_lock;
 use checkpoint_timing::{AtomicTiming, Clock, Kind as TimingKind, Timing, measure};
 mod payload_policy;
+pub(crate) mod payload_write;
 use payload_policy::PayloadPolicy;
 mod checkpoint_store;
 #[cfg(test)]
@@ -36,7 +37,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 use crate::atomic_file::{AtomicStateFile, cleanup_legacy_temporary};
 use crate::dht::{
@@ -1514,117 +1515,9 @@ impl RuntimeDataManager {
     async fn validate_restored_payload_paths(
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let download_directory = Path::new(file.dir_path.as_deref().ok_or("dir path is none")?);
-        let file_count = match &file.metainfo.info.file_info {
-            MetainfoFile::File(_) => 1,
-            MetainfoFile::Directory(directory) => directory.files.len(),
-        };
-        for file_index in 0..file_count {
-            let (expected_length, padding, symlink_target) = match &file.metainfo.info.file_info {
-                MetainfoFile::File(info) => (info.length, info.attributes.padding, None),
-                MetainfoFile::Directory(directory) => {
-                    let entry = &directory.files[file_index];
-                    (
-                        entry.length,
-                        entry.attributes.padding,
-                        entry
-                            .attributes
-                            .symlink
-                            .then_some((entry.path.len(), entry.symlink_path.as_ref())),
-                    )
-                }
-            };
-            if padding {
-                continue;
-            }
-            let relative_path = file
-                .get_file_relative_path(file_index)
-                .ok_or("file path is none")?;
-            let mut existing_prefix = download_directory.to_path_buf();
-            if let Some(parent) = relative_path.parent() {
-                for component in parent.components() {
-                    let Component::Normal(component) = component else {
-                        return Err("payload path contains an unsafe component".into());
-                    };
-                    existing_prefix.push(component);
-                    match tokio::fs::symlink_metadata(&existing_prefix).await {
-                        Ok(metadata) if metadata.file_type().is_symlink() => {
-                            return Err(format!(
-                                "refusing to traverse managed payload symlink {}",
-                                existing_prefix.display()
-                            )
-                            .into());
-                        }
-                        Ok(metadata) if !metadata.is_dir() => {
-                            return Err(format!(
-                                "managed payload parent is not a directory {}",
-                                existing_prefix.display()
-                            )
-                            .into());
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            let payload_path = download_directory.join(relative_path);
-            if let Some((path_depth, target_path)) = symlink_target {
-                #[cfg(unix)]
-                {
-                    let target_path = target_path.ok_or("symlink path not found")?;
-                    let mut expected_target = PathBuf::new();
-                    for _ in 0..path_depth.saturating_sub(1) {
-                        expected_target.push("..");
-                    }
-                    expected_target.extend(target_path);
-                    match tokio::fs::symlink_metadata(&payload_path).await {
-                        Ok(metadata) if metadata.file_type().is_symlink() => {
-                            if tokio::fs::read_link(&payload_path).await? != expected_target {
-                                return Err("existing symlink has a different target".into());
-                            }
-                        }
-                        Ok(_) => {
-                            return Err("refusing to replace an existing symlink path".into());
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = (path_depth, target_path, &payload_path);
-                continue;
-            }
-            match tokio::fs::symlink_metadata(&payload_path).await {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(format!(
-                        "refusing to read managed payload symlink {}",
-                        payload_path.display()
-                    )
-                    .into());
-                }
-                Ok(metadata) if !metadata.is_file() => {
-                    return Err(format!(
-                        "managed payload path is not a regular file {}",
-                        payload_path.display()
-                    )
-                    .into());
-                }
-                Ok(metadata) if metadata.len() > expected_length => {
-                    return Err(format!(
-                        "managed payload exceeds expected length: {} has {} bytes, expected {}",
-                        payload_path.display(),
-                        metadata.len(),
-                        expected_length
-                    )
-                    .into());
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+        payload_write::V1LayoutRef::from(file)
+            .validate_paths()
+            .await
     }
 
     async fn revalidate_restored_pieces(
@@ -1948,147 +1841,29 @@ impl FileManager {
         piece_idx: u64,
         piece: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if piece_idx >= file.metainfo.info.pieces.len() as u64 {
-            return Err("piece index out of range".into());
-        }
-        if file.dir_path.is_none() {
-            return Err("dir path is none".into());
-        }
-        match &file.metainfo.info.file_info {
-            MetainfoFile::File(inner) => {
-                if piece_idx == file.metainfo.info.pieces.len() as u64 - 1 {
-                    let expect_size = inner.length
-                        - (file.metainfo.info.pieces.len() - 1) as u64
-                            * file.metainfo.info.piece_length as u64;
-                    if piece.len() as u64 != expect_size {
-                        return Err("piece length not match".into());
-                    }
-                } else {
-                    if piece.len() as u64 != file.metainfo.info.piece_length as u64 {
-                        return Err("piece length not match".into());
-                    }
-                }
-
-                let file_offset = piece_idx * file.metainfo.info.piece_length as u64;
-                if let Some(file_path) = file.get_file_absolute_path(0) {
-                    let mut file = tokio::fs::File::options()
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(file_path)
-                        .await?;
-                    file.seek(SeekFrom::Start(file_offset)).await?;
-                    file.write_all(piece).await?;
-                    file.flush().await?;
-                    file.sync_data().await?;
-                } else {
-                    return Err("file path is none".into());
-                }
-            }
-            MetainfoFile::Directory(inner) => {
-                file.init_piece_to_files_map();
-                let piece_to_files_map = file
-                    .piece_to_files_map
-                    .get()
-                    .ok_or("piece to files map is none")?;
-                let mut piece_offset = 0u64;
-                for chunk in piece_to_files_map
-                    .get(&piece_idx)
-                    .ok_or("piece index out of range")?
-                {
-                    if chunk.file_index >= inner.files.len() {
-                        return Err("file index out of range".into());
-                    }
-                    let file_info = &inner.files[chunk.file_index];
-                    if file_info.attributes.padding {
-                        piece_offset += chunk.length;
-                    } else if let Some(file_path) = file.get_file_absolute_path(chunk.file_index) {
-                        if let Some(parent) = file_path.parent() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
-                        let mut file = tokio::fs::File::options()
-                            .write(true)
-                            .create(true)
-                            .truncate(false)
-                            .open(file_path)
-                            .await?;
-                        file.seek(SeekFrom::Start(chunk.file_offset)).await?;
-                        file.write_all(
-                            &piece[piece_offset as usize..(piece_offset + chunk.length) as usize],
-                        )
-                        .await?;
-                        file.flush().await?;
-                        file.sync_data().await?;
-                        piece_offset += chunk.length;
-                    } else {
-                        return Err("file path is none".into());
-                    }
-                }
-            }
-        }
-        Ok(())
+        payload_write::WriteTargets::v1(file, piece_idx, piece.len())?
+            .write(piece)
+            .await
     }
 
     async fn materialize_empty_files(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        RuntimeDataManager::validate_restored_payload_paths(file).await?;
-        let empty_file_indexes = match &file.metainfo.info.file_info {
-            MetainfoFile::File(info)
-                if info.length == 0 && !info.attributes.padding && !info.attributes.symlink =>
-            {
-                vec![0]
-            }
-            MetainfoFile::File(_) => Vec::new(),
-            MetainfoFile::Directory(directory) => directory
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    entry.length == 0 && !entry.attributes.padding && !entry.attributes.symlink
-                })
-                .map(|(index, _)| index)
-                .collect(),
-        };
-        for file_index in empty_file_indexes {
-            let path = file
-                .get_file_absolute_path(file_index)
-                .ok_or("file path is none")?;
-            Self::materialize_empty_file(&path).await?;
-        }
-        Ok(())
+        payload_write::V1LayoutRef::from(file)
+            .materialize_empty_files()
+            .await
     }
 
     pub(crate) async fn materialize_v2_empty_files(
         metainfo: &MetainfoV2,
         download_directory: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        for entry in metainfo.info.files.iter().filter(|entry| entry.length == 0) {
-            let mut existing_prefix = download_directory.to_path_buf();
-            for component in entry.path.iter().take(entry.path.len().saturating_sub(1)) {
-                existing_prefix.push(component);
-                match tokio::fs::symlink_metadata(&existing_prefix).await {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err(format!(
-                            "refusing to traverse managed v2 payload symlink {}",
-                            existing_prefix.display()
-                        )
-                        .into());
-                    }
-                    Ok(metadata) if !metadata.is_dir() => {
-                        return Err(format!(
-                            "managed v2 payload parent is not a directory {}",
-                            existing_prefix.display()
-                        )
-                        .into());
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let path = v2_file_path(download_directory, &entry.path)?;
-            Self::materialize_empty_file(&path).await?;
-        }
-        Ok(())
+        let paths: Vec<&[String]> = metainfo
+            .info
+            .files
+            .iter()
+            .filter(|entry| entry.length == 0)
+            .map(|entry| entry.path.as_slice())
+            .collect();
+        payload_write::materialize_v2_paths(download_directory, &paths).await
     }
 
     async fn materialize_empty_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -2119,102 +1894,34 @@ impl FileManager {
 
     #[cfg(unix)]
     async fn materialize_symlinks(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        let MetainfoFile::Directory(directory) = &file.metainfo.info.file_info else {
-            return Ok(());
-        };
-        let download_directory = file.dir_path.as_deref().ok_or("dir path is none")?;
-        let torrent_root = Path::new(download_directory).join(&file.metainfo.info.name);
-
-        for entry in directory
-            .files
-            .iter()
-            .filter(|entry| entry.attributes.symlink)
-        {
-            let link_path = torrent_root.join(entry.path.iter().collect::<PathBuf>());
-            let target_path = entry
-                .symlink_path
-                .as_ref()
-                .ok_or("symlink path not found")?;
-            let mut relative_target = PathBuf::new();
-            for _ in 0..entry.path.len().saturating_sub(1) {
-                relative_target.push("..");
-            }
-            relative_target.extend(target_path);
-
-            match tokio::fs::symlink_metadata(&link_path).await {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    if tokio::fs::read_link(&link_path).await? != relative_target {
-                        return Err("existing symlink has a different target".into());
-                    }
-                }
-                Ok(_) => return Err("refusing to replace an existing symlink path".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = link_path.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    tokio::fs::symlink(&relative_target, &link_path).await?;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+        payload_write::V1LayoutRef::from(file)
+            .materialize_symlinks()
+            .await
     }
 
     #[cfg(not(unix))]
     async fn materialize_symlinks(file: &FileItem) -> Result<(), Box<dyn std::error::Error>> {
-        let has_symlink = match &file.metainfo.info.file_info {
-            MetainfoFile::File(_) => false,
-            MetainfoFile::Directory(directory) => {
-                directory.files.iter().any(|entry| entry.attributes.symlink)
-            }
-        };
-        if has_symlink {
-            return Err("symlink materialization is unsupported on this platform".into());
-        }
-        Ok(())
+        payload_write::V1LayoutRef::from(file)
+            .materialize_symlinks()
+            .await
     }
 
     #[cfg(unix)]
     async fn apply_executable_permissions(
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let executable_file_indexes: Vec<usize> = match &file.metainfo.info.file_info {
-            MetainfoFile::File(info) if info.attributes.executable => vec![0],
-            MetainfoFile::File(_) => Vec::new(),
-            MetainfoFile::Directory(directory) => directory
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    entry.attributes.executable
-                        && !entry.attributes.symlink
-                        && !entry.attributes.padding
-                })
-                .map(|(index, _)| index)
-                .collect(),
-        };
-
-        for file_index in executable_file_indexes {
-            let path = file
-                .get_file_absolute_path(file_index)
-                .ok_or("file path is none")?;
-            let metadata = tokio::fs::metadata(&path).await?;
-            let mode = metadata.permissions().mode();
-            if mode & 0o111 != 0o111 {
-                let permissions = std::fs::Permissions::from_mode(mode | 0o111);
-                tokio::fs::set_permissions(path, permissions).await?;
-            }
-        }
-        Ok(())
+        payload_write::V1LayoutRef::from(file)
+            .apply_executable_permissions()
+            .await
     }
 
     #[cfg(not(unix))]
     async fn apply_executable_permissions(
         _file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        Ok(())
+        payload_write::V1LayoutRef::from(_file)
+            .apply_executable_permissions()
+            .await
     }
 
     pub(crate) async fn read_v2_upload_block(
@@ -2275,23 +1982,9 @@ impl FileManager {
         if !metainfo.verify_piece(piece_index, piece)? {
             return Err("piece hash does not match metainfo".into());
         }
-        let location = metainfo
-            .piece_location(piece_index)
-            .ok_or("piece index out of range")?;
-        let file_path = v2_file_path(download_directory, &location.path)?;
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut file = tokio::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(file_path)
+        payload_write::WriteTargets::v2(metainfo, download_directory, piece_index, piece.len())?
+            .write(piece)
             .await?;
-        file.seek(SeekFrom::Start(location.offset)).await?;
-        file.write_all(piece).await?;
-        file.flush().await?;
-        file.sync_data().await?;
         Ok(())
     }
 
@@ -2529,6 +2222,7 @@ impl FileManager {
         .await
     }
 
+    #[allow(dead_code)] // Compatibility entry for callers using a full file snapshot.
     pub(crate) async fn finish_payload_layout(
         file: &FileItem,
     ) -> Result<(), Box<dyn std::error::Error>> {

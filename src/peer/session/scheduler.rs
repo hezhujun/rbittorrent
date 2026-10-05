@@ -10,7 +10,7 @@ use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
 use crate::peer::download_runtime::{
-    SharedDownloadState, SharedV2DownloadState, persist_partial_cache, upload_slot_mode,
+    SharedDownloadState, SharedV2DownloadState, persist_partial_cache,
 };
 use crate::peer::handshake::Handshake;
 use crate::peer::inbound::RoutedInboundPeer;
@@ -73,9 +73,7 @@ where
                 _ = shutdown.changed() => break,
                 _ = upload_slot_interval.tick() => {
                     let mut shared = shared.lock().await;
-                    let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.membership.upload_slots.set_mode(mode);
-                    shared.membership.upload_slots.tick();
+                    shared.peer_participation().tick_upload_slots();
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
@@ -92,9 +90,7 @@ where
             _ = shutdown.changed() => break,
             _ = upload_slot_interval.tick() => {
                 let mut shared = shared.lock().await;
-                let mode = upload_slot_mode(shared.file_manager.left);
-                shared.membership.upload_slots.set_mode(mode);
-                shared.membership.upload_slots.tick();
+                shared.peer_participation().tick_upload_slots();
             }
             accepted = accepted_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = accepted else {
@@ -110,7 +106,7 @@ where
                 shared
                     .lock()
                     .await
-                    .membership.register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
+                    .peer_participation().register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
                 let peer_batches = peer_batches.clone();
                 let dht_candidates = dht_candidates.clone();
@@ -176,7 +172,7 @@ where
                     let result = persistence.and(result);
                     membership::unregister_download_peer(&shared, availability_id).await;
                     shared.lock().await.remove_tex_session(availability_id);
-                    shared.lock().await.membership.remove_active_peer(availability_id);
+                    shared.lock().await.peer_participation().remove_active_peer(availability_id);
                     let result = match session.cache_and_release_v1(&mut *shared.lock().await) {
                         Ok(()) => result,
                         Err(error) => Err(error.to_string()),
@@ -284,9 +280,7 @@ where
                 _ = shutdown.changed() => break,
                 _ = upload_slot_interval.tick() => {
                     let mut shared = shared.lock().await;
-                    let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.membership.upload_slots.set_mode(mode);
-                    shared.membership.upload_slots.tick();
+                    shared.peer_participation().tick_upload_slots();
                 }
                 joined = tasks.join_next() => {
                     if let Some(joined) = joined {
@@ -302,9 +296,7 @@ where
             _ = shutdown.changed() => break,
             _ = upload_slot_interval.tick() => {
                 let mut shared = shared.lock().await;
-                let mode = upload_slot_mode(shared.file_manager.left);
-                shared.membership.upload_slots.set_mode(mode);
-                shared.membership.upload_slots.tick();
+                shared.peer_participation().tick_upload_slots();
             }
             ready = ready_peers.recv() => {
                 let Some((remote_address, handshake, mut session)) = ready else {
@@ -320,7 +312,7 @@ where
                 shared
                     .lock()
                     .await
-                    .membership.register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
+                    .peer_participation().register_active_peer(availability_id, session.active_peer(remote_address, handshake.peer_id, &transport));
                 let session_shutdown = shutdown.clone();
                 let span = tracing::info_span!(target: "rbittorrent::peer::session", "peer_session", task_id = %task_id,
                     wire_info_hash = %hex::encode(handshake.info_hash),
@@ -341,7 +333,7 @@ where
                     let result = persistence.and(result);
                     session.report_session(remote_address, &transport, session_started.elapsed(), result.is_err());
                     shared.lock().await.remove_tex_session(availability_id);
-                    shared.lock().await.membership.remove_active_peer(availability_id);
+                    shared.lock().await.peer_participation().remove_active_peer(availability_id);
                     (result_span, PeerSessionTaskResult {
                         remote_address,
                         remote_peer_id: handshake.peer_id,

@@ -239,6 +239,7 @@ pub(crate) fn retain_unique_usable_dht_peers(peers: &mut Vec<PeerInfo>) {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn merge_discovered_peer_receivers(
     receivers: impl IntoIterator<Item = Option<tokio::sync::mpsc::Receiver<PeerInfo>>>,
 ) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {

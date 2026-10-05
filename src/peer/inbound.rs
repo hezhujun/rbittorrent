@@ -17,6 +17,13 @@ pub struct RoutedInboundPeer {
     pub handshake: Handshake,
 }
 
+// A weak channel identity does not keep the data stream open.
+#[derive(Clone)]
+pub(crate) struct InboundRegistration {
+    info_hash: [u8; 20],
+    sender: tokio::sync::mpsc::WeakSender<RoutedInboundPeer>,
+}
+
 #[derive(Clone, Default)]
 pub struct InboundPeerRouter {
     routes: std::sync::Arc<RwLock<HashMap<[u8; 20], tokio::sync::mpsc::Sender<RoutedInboundPeer>>>>,
@@ -32,6 +39,22 @@ impl InboundPeerRouter {
         info_hash: [u8; 20],
         capacity: usize,
     ) -> Result<tokio::sync::mpsc::Receiver<RoutedInboundPeer>, String> {
+        self.register_owned(info_hash, capacity)
+            .await
+            .map(|(receiver, _)| receiver)
+    }
+
+    pub(crate) async fn register_owned(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
+            InboundRegistration,
+        ),
+        String,
+    > {
         if capacity == 0 {
             return Err("inbound peer route capacity must be positive".to_string());
         }
@@ -40,8 +63,26 @@ impl InboundPeerRouter {
             return Err("inbound peer route is already registered".to_string());
         }
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        let registration = InboundRegistration {
+            info_hash,
+            sender: sender.downgrade(),
+        };
         routes.insert(info_hash, sender);
-        Ok(receiver)
+        Ok((receiver, registration))
+    }
+
+    pub(crate) async fn unregister_owned(&self, registration: &InboundRegistration) -> bool {
+        let mut routes = self.routes.write().await;
+        let owns = registration.sender.upgrade().is_some_and(|expected| {
+            routes
+                .get(&registration.info_hash)
+                .is_some_and(|current| current.same_channel(&expected))
+        });
+        if !owns {
+            return false;
+        }
+        routes.remove(&registration.info_hash);
+        true
     }
 
     pub async fn unregister(&self, info_hash: &[u8; 20]) -> bool {
@@ -201,6 +242,24 @@ impl SharedPeerListener {
 
     pub fn handshake_timeout(&self) -> Duration {
         self.inner.handshake_timeout
+    }
+
+    pub(crate) async fn register_owned(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Receiver<RoutedInboundPeer>,
+            InboundRegistration,
+        ),
+        String,
+    > {
+        self.inner.router.register_owned(info_hash, capacity).await
+    }
+
+    pub(crate) async fn unregister_owned(&self, registration: &InboundRegistration) -> bool {
+        self.inner.router.unregister_owned(registration).await
     }
 
     pub async fn register(

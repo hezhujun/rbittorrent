@@ -1,0 +1,40 @@
+    Checking rbittorrent v0.1.0 (/private/tmp/rb-resource-boundaries-20261005/candidate)
+warning: type `StartupAttempt` is more private than the item `task_manager::TorrentTaskManager::add_pending_coordinated_for_generation`
+    --> src/task_manager.rs:1063:5
+     |
+1063 | /     pub(super) async fn add_pending_coordinated_for_generation<F, Fut>(
+1064 | |         &self,
+1065 | |         id: String,
+1066 | |         name: String,
+...    |
+1075 | |         F: Fn(Self, String, watch::Sender<bool>, StartupAttempt) -> Fut + Clone + Send + 'static,
+1076 | |         Fut: Future<Output = Result<PrepareOutcome<String>, String>> + Send + 'static,
+     | |______________________________________________________________________________________^ method `task_manager::TorrentTaskManager::add_pending_coordinated_for_generation` is reachable at visibility `pub(crate)`
+     |
+note: but type `StartupAttempt` is only usable at visibility `pub(in crate::task_manager)`
+    --> src/task_manager/startup.rs:6:1
+     |
+   6 | pub(super) struct StartupAttempt {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = note: `#[warn(private_bounds)]` on by default
+
+warning: function `merge_discovered_peer_receivers` is never used
+   --> src/peer/discovery_ingress.rs:242:15
+    |
+242 | pub(crate) fn merge_discovered_peer_receivers(
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `rbittorrent` (lib) generated 2 warnings
+error[E0593]: closure is expected to take 4 arguments, but it takes 3 arguments
+   --> src/task_manager/recovery.rs:573:30
+    |
+573 | ...                   .add_pending_coordinated_for_generation(
+    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected closure that takes 4 arguments
+...
+581 | ...                       move |_, _, _| {
+    |                           -------------- takes 3 arguments
+
+For more information about this error, try `rustc --explain E0593`.
+error: could not compile `rbittorrent` (lib test) due to 1 previous error

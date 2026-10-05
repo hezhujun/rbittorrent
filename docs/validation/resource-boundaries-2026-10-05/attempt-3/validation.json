@@ -1,0 +1,31 @@
+[
+  {
+    "name": "check",
+    "command": [
+      "cargo",
+      "check",
+      "--locked",
+      "--offline",
+      "--all-targets"
+    ],
+    "tokio_unstable": false,
+    "exit": 0,
+    "summaries": []
+  },
+  {
+    "name": "default",
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--",
+      "--test-threads=1"
+    ],
+    "tokio_unstable": false,
+    "exit": 101,
+    "summaries": [
+      "test result: FAILED. 1816 passed; 1 failed; 4 ignored; 0 measured; 0 filtered out; finished in 83.69s"
+    ]
+  }
+]

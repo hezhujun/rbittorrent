@@ -167,6 +167,44 @@ pub(super) async fn persist_v2(
     }))
 }
 
+/// Shared-state path: the plan contains only immutable I/O inputs. Returning a
+/// receipt does not publish progress or acknowledge a checkpoint.
+pub(super) async fn persist_plan(
+    completed: &mut Option<CompletedPiece>,
+    plan: &crate::file_manager::payload_write::PayloadWritePlan,
+    v2: bool,
+) -> Result<Option<PayloadCommit>, Box<dyn Error>> {
+    let Some((index, piece, received_bytes)) = completed.take() else {
+        return Ok(None);
+    };
+    let receipt = match plan.write(&piece).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            *completed = Some((index, piece, received_bytes));
+            return Err(error);
+        }
+    };
+    if v2 {
+        tracing::debug!(
+            piece_index = index,
+            piece_length = piece.len(),
+            "v2 piece hash verified and persisted"
+        );
+    } else {
+        tracing::debug!(
+            piece_index = index,
+            piece_length = piece.len(),
+            "piece hash verified and persisted"
+        );
+    }
+    Ok(Some(PayloadCommit {
+        index,
+        downloaded_delta: receipt.downloaded_delta(),
+        completed_bytes: receipt.completed_bytes(),
+        retry: (index, piece, received_bytes),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

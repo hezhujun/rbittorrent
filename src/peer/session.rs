@@ -18,7 +18,6 @@ use crate::peer::admission::SessionAdmission;
 use crate::peer::block::BLOCK_LENGTH;
 use crate::peer::delivery::{self, DeliveryOutcome};
 use crate::peer::download::PieceDownloadPlan;
-use crate::peer::download_runtime::upload_slot_mode;
 #[cfg(test)]
 use crate::peer::download_runtime::{
     PartialPieceCache, REGULAR_UPLOAD_SLOT_COUNT, persist_partial_cache,
@@ -1918,18 +1917,7 @@ where
     ) -> Result<(), Box<dyn Error>> {
         let interested = {
             let state = shared.lock().await;
-            self.peer_piece_availability
-                .as_ref()
-                .map(|availability| {
-                    availability
-                        .select_next_selected_piece(
-                            &state.file_manager.finished_pieces,
-                            &state.file_manager.selected_pieces,
-                        )
-                        .map(|piece| piece.is_some())
-                })
-                .transpose()?
-                .unwrap_or(false)
+            state.has_interesting_piece(self.peer_piece_availability.as_ref())?
         };
         if interested != self.state.am_interested {
             self.send(&if interested {
@@ -1942,35 +1930,12 @@ where
         if self.can_request_piece() && interested && self.active_download.is_none() {
             let plan = {
                 let mut state = shared.lock().await;
-                let SharedDownloadState {
-                    file_manager,
-                    claims,
-                    membership,
-                    hybrid_v2_metainfo,
-                    ..
-                } = &mut *state;
-                if let Some(v2) = hybrid_v2_metainfo {
-                    self.plan_next_hybrid_claimed_piece_with_counts(
-                        file_manager,
-                        v2,
-                        claims,
-                        Some(membership.piece_availability_counts()),
-                    )?
-                } else {
-                    self.plan_next_claimed_piece_with_counts(
-                        file_manager,
-                        claims,
-                        Some(membership.piece_availability_counts()),
-                    )?
-                }
+                state.plan_next_piece(&mut self.piece_selection())?
             };
             if let Some(plan) = plan {
                 let (plan, store) = {
                     let mut state = shared.lock().await;
-                    (
-                        state.partial_downloads.resume(plan),
-                        state.partial_downloads.store.clone(),
-                    )
+                    state.resume_partial(plan)
                 };
                 let plan = restore_partial(store, plan).await;
                 self.start_piece_download(plan).await?;
@@ -1979,31 +1944,9 @@ where
         if self.can_request_piece() && interested {
             let plan = {
                 let mut state = shared.lock().await;
-                if self.can_prefetch(
-                    state.file_manager.metainfo.info.piece_length as u64,
-                    state.membership.peer_count(),
-                ) {
-                    let SharedDownloadState {
-                        file_manager,
-                        claims,
-                        membership,
-                        hybrid_v2_metainfo,
-                        ..
-                    } = &mut *state;
-                    if let Some(v2) = hybrid_v2_metainfo {
-                        self.plan_next_hybrid_claimed_piece_with_counts(
-                            file_manager,
-                            v2,
-                            claims,
-                            Some(membership.piece_availability_counts()),
-                        )?
-                    } else {
-                        self.plan_next_claimed_piece_with_counts(
-                            file_manager,
-                            claims,
-                            Some(membership.piece_availability_counts()),
-                        )?
-                    }
+                let (piece_length, peer_count) = state.prefetch_context();
+                if self.can_prefetch(piece_length, peer_count) {
+                    state.plan_next_piece(&mut self.piece_selection())?
                 } else {
                     None
                 }
@@ -2011,10 +1954,7 @@ where
             if let Some(plan) = plan {
                 let (plan, store) = {
                     let mut state = shared.lock().await;
-                    (
-                        state.partial_downloads.resume(plan),
-                        state.partial_downloads.store.clone(),
-                    )
+                    state.resume_partial(plan)
                 };
                 let plan = restore_partial(store, plan).await;
                 self.start_prefetched_download(plan).await?;
@@ -2037,25 +1977,12 @@ where
         if self.can_request_piece() && self.active_download.is_none() {
             let plan = {
                 let mut state = shared.lock().await;
-                let SharedV2DownloadState {
-                    file_manager,
-                    claims,
-                    membership,
-                    ..
-                } = &mut *state;
-                self.plan_next_v2_claimed_piece_with_counts(
-                    file_manager,
-                    claims,
-                    Some(membership.piece_availability_counts()),
-                )?
+                state.plan_next_piece(&mut self.piece_selection())?
             };
             if let Some(plan) = plan {
                 let (plan, store) = {
                     let mut state = shared.lock().await;
-                    (
-                        state.partial_downloads.resume(plan),
-                        state.partial_downloads.store.clone(),
-                    )
+                    state.resume_partial(plan)
                 };
                 let plan = restore_partial(store, plan).await;
                 self.start_piece_download(plan).await?;
@@ -2064,21 +1991,9 @@ where
         if self.can_request_piece() {
             let plan = {
                 let mut state = shared.lock().await;
-                if self.can_prefetch(
-                    state.file_manager.metainfo.info.piece_length,
-                    state.membership.peer_count(),
-                ) {
-                    let SharedV2DownloadState {
-                        file_manager,
-                        claims,
-                        membership,
-                        ..
-                    } = &mut *state;
-                    self.plan_next_v2_claimed_piece_with_counts(
-                        file_manager,
-                        claims,
-                        Some(membership.piece_availability_counts()),
-                    )?
+                let (piece_length, peer_count) = state.prefetch_context();
+                if self.can_prefetch(piece_length, peer_count) {
+                    state.plan_next_piece(&mut self.piece_selection())?
                 } else {
                     None
                 }
@@ -2086,10 +2001,7 @@ where
             if let Some(plan) = plan {
                 let (plan, store) = {
                     let mut state = shared.lock().await;
-                    (
-                        state.partial_downloads.resume(plan),
-                        state.partial_downloads.store.clone(),
-                    )
+                    state.resume_partial(plan)
                 };
                 let plan = restore_partial(store, plan).await;
                 self.start_prefetched_download(plan).await?;
@@ -2395,34 +2307,26 @@ where
         &mut self,
         state: &mut SharedDownloadState,
     ) -> Result<(), Box<dyn Error>> {
-        for plan in self
-            .active_download
-            .take()
-            .into_iter()
-            .chain(self.prefetched_download.take())
-        {
-            if !state.file_manager.finished_pieces[plan.piece_index as usize] {
-                state.partial_downloads.insert(plan);
-            }
-        }
-        self.release_current_claim(&mut state.claims)
+        state.cache_and_release_claims(
+            self.active_download
+                .take()
+                .into_iter()
+                .chain(self.prefetched_download.take()),
+            &mut self.held_claims,
+        )
     }
 
     fn cache_and_release_v2(
         &mut self,
         state: &mut SharedV2DownloadState,
     ) -> Result<(), Box<dyn Error>> {
-        for plan in self
-            .active_download
-            .take()
-            .into_iter()
-            .chain(self.prefetched_download.take())
-        {
-            if !state.file_manager.finished_pieces[plan.piece_index as usize] {
-                state.partial_downloads.insert(plan);
-            }
-        }
-        self.release_current_claim(&mut state.claims)
+        state.cache_and_release_claims(
+            self.active_download
+                .take()
+                .into_iter()
+                .chain(self.prefetched_download.take()),
+            &mut self.held_claims,
+        )
     }
 
     fn release_current_claim(&mut self, claims: &mut PieceClaims) -> Result<(), Box<dyn Error>> {
@@ -2525,12 +2429,12 @@ where
     ) -> Result<PeerSessionStats, Box<dyn Error>> {
         self.last_download_progress_at = tokio::time::Instant::now();
         let mut stats = PeerSessionStats::default();
-        let mut completed_piece_events = shared.lock().await.completed_pieces.subscribe();
+        let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         if let Some(availability) = &self.peer_piece_availability {
             let mut state = shared.lock().await;
             state
-                .membership
-                .update_peer_availability(availability_id, availability)?;
+                .peer_participation()
+                .update_availability(availability_id, availability)?;
         }
         let mut super_seed_assignment = if let Some(availability) = &self.peer_piece_availability {
             shared
@@ -2549,7 +2453,7 @@ where
         let mut upload_target = shared
             .lock()
             .await
-            .membership
+            .peer_participation()
             .register_upload_peer(availability_id)?;
         let mut pex_queue = PexEventQueue::default();
         let mut registered_pex_address = None;
@@ -2617,7 +2521,7 @@ where
                         self.cache_and_release_v1(&mut shared)?;
                         return Err("peer download stalled; freeing connection slot".into());
                     }
-                    shared.membership.upload_slots.update_snubbed(
+                    shared.peer_participation().update_snubbed(
                         availability_id,
                         self.is_snubbed_at(tokio::time::Instant::now()),
                     )?;
@@ -2805,24 +2709,20 @@ where
                     PeerMessage::Interested | PeerMessage::NotInterested
                 ) {
                     shared
-                        .membership
-                        .upload_slots
+                        .peer_participation()
                         .update_interest(availability_id, self.state.peer_interested)?;
                 }
                 if self.accepted_piece_block
                     && let PeerMessage::Piece { block, .. } = &message
                 {
                     shared
-                        .membership
-                        .upload_slots
+                        .peer_participation()
                         .record_downloaded_bytes(availability_id, u64::try_from(block.len())?)?;
                 }
                 if self.accepted_piece_block {
-                    shared.last_download_block_at = tokio::time::Instant::now();
                     shared
-                        .membership
-                        .upload_slots
-                        .update_snubbed(availability_id, false)?;
+                        .peer_participation()
+                        .record_progress(availability_id)?;
                 }
                 if matches!(
                     message,
@@ -2837,27 +2737,13 @@ where
                         .as_ref()
                         .ok_or("peer piece availability is not configured")?;
                     shared
-                        .membership
-                        .update_peer_availability(availability_id, availability)?;
+                        .peer_participation()
+                        .update_availability(availability_id, availability)?;
                     shared.update_super_seed_peer(availability_id, availability)?;
                 }
-                let SharedDownloadState {
-                    file_manager,
-                    runtime_data_manager,
-                    membership,
-                    ..
-                } = &mut *shared;
                 let downloaded = completed_index.is_some();
-                membership
-                    .upload_slots
-                    .set_mode(upload_slot_mode(file_manager.left));
-                let checkpoint = downloaded
-                    .then(|| {
-                        runtime_data_manager.as_ref().map(|manager| {
-                            (std::sync::Arc::clone(manager), file_manager.file().clone())
-                        })
-                    })
-                    .flatten();
+                shared.peer_participation().refresh_upload_mode();
+                let checkpoint = downloaded.then(|| shared.persistence_snapshot()).flatten();
                 (downloaded, checkpoint)
             };
             if let Some((runtime_data_manager, file)) = checkpoint {
@@ -2978,7 +2864,7 @@ where
         let mut upload_target = shared
             .lock()
             .await
-            .membership
+            .peer_participation()
             .register_upload_peer(availability_id)?;
         let mut completed_piece_events = shared.lock().await.subscribe_completed_pieces();
         let mut tex_interval = tokio::time::interval(Duration::from_secs(1));
@@ -3043,7 +2929,7 @@ where
                         if self.download_stalled_at(shared.file_manager.left, tokio::time::Instant::now()) {
                             break Err("peer download stalled; freeing connection slot".to_owned());
                         }
-                        shared.membership.upload_slots.update_snubbed(
+                        shared.peer_participation().update_snubbed(
                             availability_id,
                             self.is_snubbed_at(tokio::time::Instant::now()),
                         ).map_err(|error| error.to_string())?;
@@ -3169,7 +3055,7 @@ where
                     ) {
                         let interested = self.state.peer_interested;
                         shared
-                            .membership.upload_slots
+                            .peer_participation()
                             .update_interest(availability_id, interested)
                             .map_err(|error| error.to_string())?;
                     }
@@ -3177,7 +3063,7 @@ where
                         && let PeerMessage::Piece { block, .. } = &message
                     {
                         shared
-                            .membership.upload_slots
+                            .peer_participation()
                             .record_downloaded_bytes(
                                 availability_id,
                                 u64::try_from(block.len()).map_err(|error| error.to_string())?,
@@ -3185,10 +3071,7 @@ where
                             .map_err(|error| error.to_string())?;
                     }
                     if self.accepted_piece_block {
-                        shared.last_download_block_at = tokio::time::Instant::now();
-                        shared
-                            .membership.upload_slots
-                            .update_snubbed(availability_id, false)
+                        shared.peer_participation().record_progress(availability_id)
                             .map_err(|error| error.to_string())?;
                     }
                     if matches!(
@@ -3211,8 +3094,7 @@ where
                     }
                     let checkpoint = downloaded_piece_index
                         .map(|_| shared.file_manager.checkpoint_copy());
-                    let mode = upload_slot_mode(shared.file_manager.left);
-                    shared.membership.upload_slots.set_mode(mode);
+                    shared.peer_participation().refresh_upload_mode();
                     (
                         downloaded_piece_index,
                         checkpoint,
@@ -3271,7 +3153,9 @@ where
 
         let mut shared = shared.lock().await;
         let release_result = self.cache_and_release_v2(&mut shared);
-        shared.membership.unregister_download_peer(availability_id);
+        shared
+            .peer_participation()
+            .unregister_download_peer(availability_id);
         release_result?;
         result.map_err(Into::into)
     }

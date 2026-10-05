@@ -391,6 +391,13 @@ impl LsdAnnounceScheduler {
     }
 }
 
+// A weak channel identity does not keep the data stream open.
+#[derive(Clone)]
+pub(crate) struct LsdRegistration {
+    info_hash: [u8; 20],
+    sender: mpsc::WeakSender<PeerInfo>,
+}
+
 #[derive(Clone, Default)]
 pub struct LsdPeerRouter {
     routes: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<PeerInfo>>>>,
@@ -407,6 +414,16 @@ impl LsdPeerRouter {
         info_hash: [u8; 20],
         capacity: usize,
     ) -> Result<mpsc::Receiver<PeerInfo>, String> {
+        self.register_owned(info_hash, capacity)
+            .await
+            .map(|(receiver, _)| receiver)
+    }
+
+    pub(crate) async fn register_owned(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<(mpsc::Receiver<PeerInfo>, LsdRegistration), String> {
         if capacity == 0 {
             return Err("LSD route capacity must be positive".to_string());
         }
@@ -415,9 +432,28 @@ impl LsdPeerRouter {
             return Err("LSD route is already registered".to_string());
         }
         let (sender, receiver) = mpsc::channel(capacity);
+        let registration = LsdRegistration {
+            info_hash,
+            sender: sender.downgrade(),
+        };
         routes.insert(info_hash, sender);
         self.changed.notify_one();
-        Ok(receiver)
+        Ok((receiver, registration))
+    }
+
+    pub(crate) async fn unregister_owned(&self, registration: &LsdRegistration) -> bool {
+        let mut routes = self.routes.lock().await;
+        let owns = registration.sender.upgrade().is_some_and(|expected| {
+            routes
+                .get(&registration.info_hash)
+                .is_some_and(|current| current.same_channel(&expected))
+        });
+        if !owns {
+            return false;
+        }
+        routes.remove(&registration.info_hash);
+        self.changed.notify_one();
+        true
     }
 
     pub async fn unregister(&self, info_hash: &[u8; 20]) {
@@ -648,6 +684,18 @@ impl SharedLsdService {
                 observations: tokio::sync::broadcast::channel(128).0,
             }),
         }
+    }
+
+    pub(crate) async fn register_owned(
+        &self,
+        info_hash: [u8; 20],
+        capacity: usize,
+    ) -> Result<(mpsc::Receiver<PeerInfo>, LsdRegistration), String> {
+        self.inner.router.register_owned(info_hash, capacity).await
+    }
+
+    pub(crate) async fn unregister_owned(&self, registration: &LsdRegistration) -> bool {
+        self.inner.router.unregister_owned(registration).await
     }
 
     pub async fn register(
@@ -1255,5 +1303,25 @@ mod tests {
                 cookie: Some(b"self".to_vec()),
             }
         );
+    }
+    #[tokio::test]
+    async fn owned_lsd_registration_cannot_remove_replacement_or_hold_channel_open() {
+        let router = LsdPeerRouter::new();
+        let hash = [9; 20];
+        let (mut old, stale) = router.register_owned(hash, 1).await.unwrap();
+        assert!(router.register_owned(hash, 1).await.is_err());
+        let in_flight = router.routes.lock().await.get(&hash).cloned().unwrap();
+        router.unregister(&hash).await;
+        let (mut new, current) = router.register_owned(hash, 1).await.unwrap();
+        router.routes_changed().await; // consume the real registration notification
+        assert!(!router.unregister_owned(&stale).await);
+        drop(in_flight);
+        assert!(old.recv().await.is_none(), "weak token must not delay EOF");
+        let mut changed = Box::pin(router.routes_changed());
+        assert!(futures_util::poll!(changed.as_mut()).is_pending());
+        drop(changed);
+        assert_eq!(router.active_info_hashes().await, [hash]);
+        assert!(router.unregister_owned(&current).await);
+        assert!(new.recv().await.is_none());
     }
 }

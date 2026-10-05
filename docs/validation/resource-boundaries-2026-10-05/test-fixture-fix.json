@@ -1,0 +1,20 @@
+{
+  "scope": [
+    "src/peer/download_runtime/tests.rs"
+  ],
+  "old_sha256": "3cd6b5ea0a69ecb4f9a5be30d446ce56a73acce2684f3b845c2fde1cef970e7b",
+  "new_sha256": "0168e96b6b35365c97c24e143022c9e4642a0e7f733d31a55d4fe43ad26965a1",
+  "production_unchanged": true,
+  "manifest_verified_files": 5,
+  "reason": "Fixture released claim before completing it; now actual runtime endgame selection creates a second owner before completion, and stale partial cleanup preserves other piece owner.",
+  "added_assertions": [
+    "competing plan is piece 1",
+    "piece 1 has two live claims before completion",
+    "cleanup empties original held claims",
+    "completed piece 1 has zero claims"
+  ],
+  "cargo_run_by_agent": false,
+  "prior_fixture": "prior-test-fixture/tests.rs",
+  "prior_manifest": "prior-test-fixture/files.json",
+  "original_failure_log": "/tmp/rb-resource-boundaries-20261005/default.log"
+}

@@ -96,7 +96,7 @@ impl TorrentTaskManager {
                         };
                         let worker_cleanup = cleanup.clone();
                         manager
-                            .add_pending_for_generation(
+                            .add_pending_coordinated_for_generation(
                                 id,
                                 name,
                                 source_type,
@@ -104,7 +104,7 @@ impl TorrentTaskManager {
                                 source,
                                 cleanup,
                                 Some(generation),
-                                move |manager, source, generation| {
+                                move |manager, source, generation, attempt| {
                                     let directory = download_directory.clone();
                                     let cleanup = worker_cleanup.clone();
                                     async move {
@@ -112,8 +112,8 @@ impl TorrentTaskManager {
                                             && is_v2 == Some(true)
                                         {
                                             manager
-                                                .start_v2_torrent_with_shutdown(
-                                                    source, directory, generation,
+                                                .start_v2_torrent_with_attempt(
+                                                    source, directory, generation, attempt,
                                                 )
                                                 .await
                                                 .map(PrepareOutcome::Ready)
@@ -128,8 +128,9 @@ impl TorrentTaskManager {
                                                 |cleanup| (cleanup.tracker(), cleanup.peer_id()),
                                             );
                                             manager
-                                                .start_torrent_with_tracker_and_shutdown_outcome(
-                                                    source, directory, tracker, peer_id, generation,
+                                                .start_torrent_with_attempt(
+                                                    source, directory, tracker, peer_id,
+                                                    generation, attempt,
                                                 )
                                                 .await
                                         }
@@ -569,7 +570,7 @@ mod tests {
                     "pending",
                     move |manager, id, source, _, generation| async move {
                         manager
-                            .add_pending_for_generation(
+                            .add_pending_coordinated_for_generation(
                                 id,
                                 "pending file".into(),
                                 super::super::TorrentTaskSourceType::TorrentFile,
@@ -577,7 +578,7 @@ mod tests {
                                 source,
                                 None,
                                 Some(generation),
-                                move |_, _, _| {
+                                move |_, _, _, _| {
                                     let release = Arc::clone(&worker_release);
                                     let started = started.clone();
                                     async move {

@@ -1,5 +1,5 @@
 use crate::peer::discovery_ingress::{
-    merge_discovered_peer_receivers, merge_peer_batch_receivers_owned,
+    merge_discovered_peer_receivers_owned, merge_peer_batch_receivers_owned,
     retain_unique_usable_dht_peers,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -64,6 +64,9 @@ pub use v2_runtime::{
 };
 
 mod preparation;
+#[cfg(test)]
+use crate::peer::discovery_ingress::merge_discovered_peer_receivers;
+pub(crate) use preparation::{OwnedPreparedTorrent, PreparationResources};
 pub use preparation::{PreparationContext, PreparationFailure, PrepareOutcome};
 
 pub fn redact_source_for_log(source: &str) -> String {
@@ -1121,9 +1124,9 @@ async fn discover_dht_into_peer_queue(
 fn observe_lsd_peers(
     mut input: tokio::sync::mpsc::Receiver<PeerInfo>,
     telemetry: crate::tracker::tracker_manager::TrackerTelemetry,
+    owner: &mut DiscoveryPipeline,
 ) -> tokio::sync::mpsc::Receiver<PeerInfo> {
     let (sender, receiver) = tokio::sync::mpsc::channel(20);
-    let mut owner = DiscoveryPipeline::default();
     owner.spawn("LSD observation", FinishPolicy::Abort, async move {
         loop {
             let peer = tokio::select! { biased; _ = sender.closed() => return Ok(()), peer = input.recv() => peer };
@@ -1136,7 +1139,6 @@ fn observe_lsd_peers(
             }
         }
     });
-    owner.supervise_receiver_compatibility();
     receiver
 }
 
@@ -1484,6 +1486,8 @@ async fn prepare_torrent_with_discovery(
     local_peer_id: [u8; 20],
     metadata_public_trackers: Vec<String>,
     shutdown: Option<watch::Receiver<bool>>,
+    discovery: &mut DiscoveryPipeline,
+    routes: &mut preparation::PreparationRoutes,
 ) -> Result<PreparedTorrent, Box<dyn Error>> {
     crate::file_manager::check_preparation_shutdown(shutdown.as_ref())?;
     tracing::info!(
@@ -2035,15 +2039,17 @@ async fn prepare_torrent_with_discovery(
     }
     let shared_state = Arc::new(tokio::sync::Mutex::new(shared_state));
     let runtime_data_manager = Arc::new(runtime_data_manager);
-    let routed_inbound = listener.register(info_hash, 20).await?;
+    let (routed_inbound, registration) = listener.register_owned(info_hash, 20).await?;
+    routes.listener = Some((listener.clone(), info_hash, Some(registration)));
     let lsd_peers = match decentralized_discovery {
-        true => match lsd_service.register(info_hash, 20).await {
-            Ok(peers) => Some(observe_lsd_peers(peers, tracker.telemetry())),
-            Err(error) => {
-                listener.unregister(&info_hash).await;
-                return Err(std::io::Error::other(error).into());
-            }
-        },
+        true => {
+            let (peers, registration) = lsd_service
+                .register_owned(info_hash, 20)
+                .await
+                .map_err(std::io::Error::other)?;
+            routes.lsd = Some((lsd_service.clone(), info_hash, Some(registration)));
+            Some(observe_lsd_peers(peers, tracker.telemetry(), discovery))
+        }
         false => None,
     };
     if !source.starts_with("magnet:")
@@ -2071,8 +2077,7 @@ async fn prepare_torrent_with_discovery(
         // Cached endpoints use the same bounded candidate pool and backoff as live discovery.
         // They are not explicit/static peers and must not acquire its rapid retry semantics.
         let (sender, receiver) = tokio::sync::mpsc::channel(256);
-        let mut owner = DiscoveryPipeline::default();
-        owner.spawn("cached peer handoff", FinishPolicy::Abort, async move {
+        discovery.spawn("cached peer handoff", FinishPolicy::Abort, async move {
             for peer in cached_peer_candidates {
                 if sender.send(peer).await.is_err() {
                     break;
@@ -2080,11 +2085,12 @@ async fn prepare_torrent_with_discovery(
             }
             Ok(())
         });
-        owner.supervise_receiver_compatibility();
         Some(receiver)
     };
-    let lsd_peers =
-        merge_discovered_peer_receivers([lsd_peers, deferred_discovery_peers, cached_peers]);
+    let lsd_peers = merge_discovered_peer_receivers_owned(
+        [lsd_peers, deferred_discovery_peers, cached_peers],
+        discovery,
+    );
     let magnet_tracker_lifecycle =
         source.starts_with("magnet:") && !tracker_tiers.is_empty() && decentralized_discovery;
 
@@ -2130,16 +2136,23 @@ pub async fn run_prepared_torrent(
     prepared: PreparedTorrent,
     shutdown: tokio::sync::watch::Sender<bool>,
 ) -> Result<TorrentTaskResult, Box<dyn Error>> {
-    let listener_address = prepared.listener_address;
     let info_hash = prepared.input.info_hash;
     let listener = prepared.input.listener.clone();
     let lsd_service = prepared.input.lsd_service.clone();
-    let result = run_torrent_task(prepared.input, shutdown)
+    let result = run_prepared_torrent_owned(prepared, shutdown)
         .await
         .map_err(|error| error.to_string());
     listener.unregister(&info_hash).await;
     lsd_service.unregister(&info_hash).await;
-    let mut result = result.map_err(std::io::Error::other)?;
+    result.map_err(|error| std::io::Error::other(error).into())
+}
+
+pub(crate) async fn run_prepared_torrent_owned(
+    prepared: PreparedTorrent,
+    shutdown: tokio::sync::watch::Sender<bool>,
+) -> Result<TorrentTaskResult, Box<dyn Error>> {
+    let listener_address = prepared.listener_address;
+    let mut result = run_torrent_task(prepared.input, shutdown).await?;
     result.listener_address = listener_address;
     Ok(result)
 }
@@ -6521,7 +6534,8 @@ mod tests {
     async fn lsd_observations_reach_details_and_cancel_with_receiver() {
         let telemetry = crate::tracker::tracker_manager::TrackerTelemetry::default();
         let (sender, input) = tokio::sync::mpsc::channel(2);
-        let mut receiver = observe_lsd_peers(input, telemetry.clone());
+        let mut owner = DiscoveryPipeline::default();
+        let mut receiver = observe_lsd_peers(input, telemetry.clone(), &mut owner);
         sender
             .send(PeerInfo {
                 peer_id: None,
@@ -6536,6 +6550,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), sender.closed())
             .await
             .unwrap();
+        owner.shutdown().await.into_result().unwrap();
     }
 
     #[tokio::test]

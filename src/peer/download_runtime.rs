@@ -579,5 +579,7 @@ impl SharedV2DownloadState {
     }
 }
 
+mod operations;
+
 #[cfg(test)]
 mod tests;

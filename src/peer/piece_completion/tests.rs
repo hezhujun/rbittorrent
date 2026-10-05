@@ -103,7 +103,7 @@ async fn v1_checkpoint_failure_cannot_acknowledge_already_published_payload() {
         .claim_next_selected(&availability, &[true])
         .unwrap();
     let shared = tokio::sync::Mutex::new(state);
-    let mut events = shared.lock().await.completed_pieces.subscribe();
+    let mut events = shared.lock().await.subscribe_completed_pieces();
     let mut owner = CompletionOwner::ready();
     assert_eq!(
         owner.coordinator().persist_v1(&shared).await.unwrap(),
@@ -234,7 +234,7 @@ async fn cancelling_a_commit_lane_wait_leaves_session_bytes_and_claim_owned() {
             .unwrap(),
         Some(0)
     );
-    let lanes = state.piece_commit_lock.clone();
+    let lanes = state.piece_commit_locks();
     let gate = lanes.lock(0).await;
     let shared = tokio::sync::Mutex::new(state);
     let mut owner = CompletionOwner::ready();

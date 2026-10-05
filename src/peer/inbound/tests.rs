@@ -165,3 +165,21 @@ async fn shared_peer_listener_clones_keep_accepting_until_last_owner_drops() {
     .await
     .expect("the final listener owner must stop accepting and release its port");
 }
+
+#[tokio::test]
+async fn owned_inbound_registration_preserves_replacement_and_does_not_delay_eof() {
+    let router = InboundPeerRouter::new();
+    let (mut old, stale) = router.register_owned(INFO_HASH, 1).await.unwrap();
+    assert!(router.register_owned(INFO_HASH, 1).await.is_err());
+    let in_flight = router.routes.read().await.get(&INFO_HASH).cloned().unwrap();
+    assert!(router.unregister(&INFO_HASH).await);
+    let (mut new, current) = router.register_owned(INFO_HASH, 1).await.unwrap();
+    assert!(!router.unregister_owned(&stale).await);
+    drop(in_flight);
+    assert!(old.recv().await.is_none(), "weak token must not delay EOF");
+    let (_client, peer) = routed_tcp_peer(LOCAL_PEER_ID).await;
+    router.route(peer).await.unwrap();
+    assert_eq!(new.recv().await.unwrap().handshake.peer_id, LOCAL_PEER_ID);
+    assert!(router.unregister_owned(&current).await);
+    assert!(new.recv().await.is_none());
+}

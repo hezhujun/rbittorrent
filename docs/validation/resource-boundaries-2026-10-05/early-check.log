@@ -1,0 +1,88 @@
+    Checking rbittorrent v0.1.0 (/private/tmp/rb-resource-boundaries-20261005/candidate)
+warning: unused import: `PreparationResources`
+  --> src/torrent_runner.rs:69:52
+   |
+69 | pub(crate) use preparation::{OwnedPreparedTorrent, PreparationResources};
+   |                                                    ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `merge_discovered_peer_receivers` is never used
+   --> src/peer/discovery_ingress.rs:242:15
+    |
+242 | pub(crate) fn merge_discovered_peer_receivers(
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `piece_commit_locks`, `piece_finished`, `is_final_piece`, `publish_payload`, `complete_piece_claim`, and `notify_completed_piece` are never used
+   --> src/peer/download_runtime/operations.rs:177:28
+    |
+106 | impl SharedDownloadState {
+    | ------------------------ methods in this implementation
+...
+177 |     pub(in crate::peer) fn piece_commit_locks(&self) -> Arc<PieceCommitLocks> {
+    |                            ^^^^^^^^^^^^^^^^^^
+...
+181 |     pub(in crate::peer) fn piece_finished(&self, index: u32) -> bool {
+    |                            ^^^^^^^^^^^^^^
+...
+185 |     pub(in crate::peer) fn is_final_piece(&self, index: u32) -> bool {
+    |                            ^^^^^^^^^^^^^^
+...
+195 |     pub(in crate::peer) fn publish_payload(
+    |                            ^^^^^^^^^^^^^^^
+...
+202 |     pub(in crate::peer) fn complete_piece_claim(
+    |                            ^^^^^^^^^^^^^^^^^^^^
+...
+211 |     pub(in crate::peer) fn notify_completed_piece(&self, index: u32) {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: methods `piece_commit_locks`, `piece_finished`, `is_final_piece`, `publish_payload`, `complete_piece_claim`, and `notify_completed_piece` are never used
+   --> src/peer/download_runtime/operations.rs:298:28
+    |
+237 | impl SharedV2DownloadState {
+    | -------------------------- methods in this implementation
+...
+298 |     pub(in crate::peer) fn piece_commit_locks(&self) -> Arc<PieceCommitLocks> {
+    |                            ^^^^^^^^^^^^^^^^^^
+...
+302 |     pub(in crate::peer) fn piece_finished(&self, index: u32) -> bool {
+    |                            ^^^^^^^^^^^^^^
+...
+306 |     pub(in crate::peer) fn is_final_piece(&self, index: u32) -> bool {
+    |                            ^^^^^^^^^^^^^^
+...
+316 |     pub(in crate::peer) fn publish_payload(
+    |                            ^^^^^^^^^^^^^^^
+...
+323 |     pub(in crate::peer) fn complete_piece_claim(
+    |                            ^^^^^^^^^^^^^^^^^^^^
+...
+332 |     pub(in crate::peer) fn notify_completed_piece(&self, index: u32) {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `rbittorrent` (lib) generated 4 warnings (run `cargo fix --lib -p rbittorrent` to apply 1 suggestion)
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+    --> src/torrent_runner.rs:6537:28
+     |
+6537 |         let mut receiver = observe_lsd_peers(input, telemetry.clone());
+     |                            ^^^^^^^^^^^^^^^^^-------------------------- argument #3 of type `&mut discovery_pipeline::DiscoveryPipeline` is missing
+     |
+note: function defined here
+    --> src/torrent_runner.rs:1124:4
+     |
+1124 | fn observe_lsd_peers(
+     |    ^^^^^^^^^^^^^^^^^
+...
+1127 |     owner: &mut DiscoveryPipeline,
+     |     -----------------------------
+help: provide the argument
+     |
+6537 |         let mut receiver = observe_lsd_peers(input, telemetry.clone(), /* &mut discovery_pipeline::DiscoveryPipeline */);
+     |                                                                      ++++++++++++++++++++++++++++++++++++++++++++++++++
+
+For more information about this error, try `rustc --explain E0061`.
+warning: `rbittorrent` (lib test) generated 1 warning (1 duplicate)
+error: could not compile `rbittorrent` (lib test) due to 1 previous error; 1 warning emitted

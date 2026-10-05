@@ -437,6 +437,35 @@ pub struct MetainfoV2 {
     pub piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
 }
 
+/// Owned verification inputs for one v2 piece, without copying the file tree or layers.
+/// Missing roots/layers retain the parser-invariant checks at verification time.
+#[derive(Clone, Copy)]
+pub(crate) struct V2PieceVerification {
+    root: Option<[u8; 32]>,
+    layer: Option<[u8; 32]>,
+    single_piece_file: bool,
+    piece_length: u64,
+    expected_length: u64,
+}
+
+impl V2PieceVerification {
+    pub(crate) fn verify(&self, data: &[u8]) -> Result<bool, Box<dyn std::error::Error>> {
+        if data.len() as u64 != self.expected_length {
+            return Err("v2 piece payload length does not match file piece boundary".into());
+        }
+        let root = self
+            .root
+            .expect("a non-empty v2 file always has a pieces root after parsing");
+        if self.single_piece_file {
+            return Ok(calculate_v2_file_root(data) == Some(root));
+        }
+        let expected_hash = self
+            .layer
+            .expect("a multi-piece v2 file always has a complete piece layer after parsing");
+        Ok(calculate_v2_piece_hash(data, self.piece_length)? == expected_hash)
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct MetainfoV2Skeleton {
     pub private: bool,
@@ -733,6 +762,13 @@ impl MetainfoV2 {
         piece_index: usize,
         data: &[u8],
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.piece_verification(piece_index)?.verify(data)
+    }
+
+    pub(crate) fn piece_verification(
+        &self,
+        piece_index: usize,
+    ) -> Result<V2PieceVerification, Box<dyn std::error::Error>> {
         let mut remaining_index = piece_index;
         for file in &self.info.files {
             let file_piece_count = file.length.div_ceil(self.info.piece_length) as usize;
@@ -741,22 +777,18 @@ impl MetainfoV2 {
                 continue;
             }
             let piece_offset = remaining_index as u64 * self.info.piece_length;
-            let expected_length = (file.length - piece_offset).min(self.info.piece_length);
-            if data.len() as u64 != expected_length {
-                return Err("v2 piece payload length does not match file piece boundary".into());
-            }
-            let root = file
-                .pieces_root
-                .expect("a non-empty v2 file always has a pieces root after parsing");
-            if file_piece_count == 1 {
-                return Ok(calculate_v2_file_root(data) == Some(root));
-            }
-            let expected_hash = self
-                .piece_layers
-                .get(&root)
-                .and_then(|hashes| hashes.get(remaining_index))
-                .expect("a multi-piece v2 file always has a complete piece layer after parsing");
-            return Ok(calculate_v2_piece_hash(data, self.info.piece_length)? == *expected_hash);
+            return Ok(V2PieceVerification {
+                root: file.pieces_root,
+                layer: file.pieces_root.and_then(|root| {
+                    self.piece_layers
+                        .get(&root)
+                        .and_then(|hashes| hashes.get(remaining_index))
+                        .copied()
+                }),
+                single_piece_file: file_piece_count == 1,
+                piece_length: self.info.piece_length,
+                expected_length: (file.length - piece_offset).min(self.info.piece_length),
+            });
         }
         Err("v2 piece index is out of range".into())
     }

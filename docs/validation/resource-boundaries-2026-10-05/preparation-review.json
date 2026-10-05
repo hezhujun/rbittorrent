@@ -1,0 +1,25 @@
+{
+  "source_head": "a0c8d007a6aa2653ebe44e7a93d8aadfb89a95d8",
+  "new_tests": 6,
+  "cargo_run": false,
+  "scoped_rustfmt_check": true,
+  "owned_manager_path": "PreparationResources is per attempt; manager prepare_owned_with_resources no receiver compatibility supervisor. LSD/cached/merge workers transfer with OwnedPreparedTorrent. DHT/Tracker/persistent writes retain separate lifecycles and budgets.",
+  "registration": "Weak channel tokens; same_channel comparison and deletion under same router lock. No token keeps data channels open. Legacy public struct/function adapters retain old unconditional route boundary.",
+  "cancellation": "Metadata outer owns cloned attempt, owns Box-pinned future, explicitly drops it before cleanup; cooperative recovery still waits rather than discarding in-flight persistence. Failed/continued attempts clean before retry/terminal publication.",
+  "handoff": "Transfer marker set immediately after start_shared/start_v2_shared publishes runtime and returns, before another await; outer cancellation cleanup skips transferred resources. Running owner catches panic, cleans routes/pipeline, resumes original panic for RunningTasks failure publication.",
+  "startup_coordinator": "Moved start_shared/v2 registration and lock_for_running_registration unchanged to startup.rs; metadata pending removal sequence extracted unchanged. Registry/generation/control/Stop intent checks and disk-operation order retained; no cross-store atomic transaction claimed.",
+  "new_tests_detail": [
+    "inbound stale token with live old sender cannot remove replacement; token does not delay EOF",
+    "LSD stale token with live old sender cannot remove replacement or notify falsely; token does not delay EOF",
+    "retained preparation owner drains after inner future holding resource lock is dropped",
+    "real metadata manager Stop drops Box future holding resource lock then drains registration",
+    "real metadata cancellation after runtime transfer preserves route until runtime finishes",
+    "real running panic cleans route before RunningTasks publishes original Failed state"
+  ],
+  "limitations": [
+    "Arbitrary caller dropping public prepare/start future still does not synchronously join asynchronous cleanup; Drop is not a join guarantee. Managed metadata attempts retain an explicit outer owner.",
+    "Legacy receiver-only prepare adapts through compatibility supervisor and cannot carry generation-safe tokens in unchanged public struct literals.",
+    "No new bounded abort applies to DHT, Tracker announcements, cache writes or checkpoints."
+  ],
+  "runtime_future_boundary": "Each v1/v2 runtime task boxes its returned download future once (Send + static), preserving deferred factory execution inside the owned worker, panic handling, cancellation and publication order. This adds one heap allocation per task start and does not claim zero cost."
+}

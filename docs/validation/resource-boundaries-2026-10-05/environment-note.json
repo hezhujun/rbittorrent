@@ -1,0 +1,7 @@
+{
+  "failure": "No space left on device during test codegen",
+  "cleaned": "target/debug/incremental only, approximately 19GB",
+  "final_environment": {
+    "CARGO_INCREMENTAL": "0"
+  }
+}
