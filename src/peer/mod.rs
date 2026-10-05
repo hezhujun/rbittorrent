@@ -4,6 +4,7 @@ pub(crate) mod candidates;
 pub(crate) mod delivery;
 pub(crate) mod discovery_ingress;
 pub mod download;
+pub mod download_runtime;
 pub(crate) mod durable_candidates;
 pub mod extension;
 pub mod fast;

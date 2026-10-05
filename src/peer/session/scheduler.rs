@@ -9,6 +9,9 @@ use tokio::net::TcpListener;
 use tracing::Instrument;
 
 use crate::file_manager::{FileItem, RuntimeDataManager};
+use crate::peer::download_runtime::{
+    SharedDownloadState, SharedV2DownloadState, persist_partial_cache, upload_slot_mode,
+};
 use crate::peer::handshake::Handshake;
 use crate::peer::inbound::RoutedInboundPeer;
 use crate::peer::membership;
@@ -19,9 +22,8 @@ use crate::tracker::response::PeerInfo;
 
 use super::{
     PeerServiceResult, PeerSession, PeerSessionStats, PeerSessionTaskResult, PexPeerRegistry,
-    SharedDownloadState, SharedV2DownloadState, accept_peer_sessions_until_shutdown,
-    accept_routed_peer_sessions_until_shutdown, persist_partial_cache, report_download_progress,
-    upload_slot_mode,
+    accept_peer_sessions_until_shutdown, accept_routed_peer_sessions_until_shutdown,
+    report_download_progress,
 };
 
 const UPLOAD_SLOT_RESELECT_INTERVAL: Duration = Duration::from_secs(10);
