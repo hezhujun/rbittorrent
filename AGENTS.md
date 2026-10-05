@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-05 已将固定提交4110ba5部署Debian API/Web及Oracle API；原生release Rust1912通过/5忽略、Web302及生产模式1、两机最终候选各45项隔离检查通过。任务/进度/暂停/认证配置保留；Oracle startup9/9完成零失败，原15985条ready哈希全保留。Debian正式密码不可用，以1个全手停任务证明空恢复计划，不声称正式登录/startup API验收。双机健康与匿名401、进程指纹、零重启及Web双后台通过；备份与边界见[部署记录](docs/architecture-deployment-2026-10-05.md)。未提交恢复诊断内容未部署，未推送。
+
 2026-10-05 运行边界四项完成：TaskManager内部runtime窄口、owned查询快照与锁外DTO、专用checkpoint模型、来源显式的discovery_ingress；公开入口/旧保存格式/ACK/取消与来源策略保持。新增14项测试，完整Rust 2007/10忽略，诊断存储166/example8及双配置严格Clippy通过；20文件格式通过、133原公开函数声明保持。原诊断内容保留且不纳入本轮提交，未推送部署。见[架构验收](docs/runtime-boundaries-architecture-2026-10-05.md)。
 
 2026-10-04 peer 会话四项职责拆分完成：DownloadRequestState 集中请求账本/窗口/snub/retry，PieceSelection 集中同步选片/预取，session 内部 scheduler/metadata_fetch 分离编排；旧公开入口、写后记账、Fast迟到响应、claims与4MiB预算、退出顺序和日志target保持。新增12项测试，Peer 463、完整Rust 1993/10忽略、严格Clippy及改动格式通过；146个原函数声明保持。既有诊断改动保留，未推送部署。见[架构验收](docs/peer-session-architecture-2026-10-04.md)。

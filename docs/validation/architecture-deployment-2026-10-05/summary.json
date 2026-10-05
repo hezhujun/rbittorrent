@@ -1,0 +1,114 @@
+{
+  "source_commit": "4110ba596f801ab0bc627dfc2e807cf03de3b282",
+  "deployed": {
+    "debian": {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": false,
+      "backup": "/home/user/.local/opt/rbittorrent/rb-pipeline-4110ba5-3tttejo6",
+      "expected_old_sha256": "36a39e67259e555a745fbd3916f16595679e684edb02095b18fded0a6213c313",
+      "finished_at": "2026-10-04T17:10:18.490459+00:00",
+      "inventory_log_sha256": "f1321d959517a4bd7b22bd317a959ae819ef3c9b482c8519112f1db9dba7252d",
+      "manual_stops_preserved": true,
+      "mode": "debian",
+      "new_pid": 1863393,
+      "new_sha256": "54cfae108dcccd547466f3351aa04e3128e392c867d51be3fed7a2c38e1efdd9",
+      "old_pid": 4163442,
+      "pending_count": 0,
+      "progress_preserved": true,
+      "schema": 1,
+      "started_at": "2026-10-04T17:10:07.198609+00:00",
+      "startup_preflight": {
+        "api_available": false,
+        "empty_plan_basis": "all_registered_tasks_user_stopped",
+        "recovery_verifiable": true
+      },
+      "startup_verification": {
+        "api_verified": false,
+        "basis": "all_registered_tasks_user_stopped",
+        "journal_sha256": "f1321d959517a4bd7b22bd317a959ae819ef3c9b482c8519112f1db9dba7252d",
+        "method": "empty_persisted_plan",
+        "phase_observed": null,
+        "recovery_required": false,
+        "task_count": 1
+      },
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 1.605,
+      "task_count": 1,
+      "v1_count": 1,
+      "v2_count": 0,
+      "web_was_active": true,
+      "restored_id_count": 1,
+      "restored_ids_sha256": "581feaf0a4047489361e57f7fb62e87256973f5bfcdaa59f37ae49a053e01a79",
+      "original_receipt_sha256": "3b71827138c09d766a3b96ffefe80c1a1ad0367cded85684bb64bdb1ea42a303"
+    },
+    "oracle": {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": true,
+      "authenticated_inventory_preserved": true,
+      "backup": "/var/backups/rb-pipeline-4110ba5-hp37vaue",
+      "expected_old_sha256": "8916911dd660ef647721a5639992b41aebf72c48663e43b033f108756de88089",
+      "finished_at": "2026-10-04T17:26:06.818224+00:00",
+      "inventory_log_sha256": "9d7716def609f31be1eaf6135ee370d45b1e90f5e9ca6629e99a56eaa54933f8",
+      "manual_stops_preserved": true,
+      "mode": "oracle",
+      "new_pid": 828866,
+      "new_sha256": "d45ef49ff25c706b5520e594e9357af603f581ffda43bdea638eaca1c94448ff",
+      "old_pid": 741542,
+      "pending_count": 4,
+      "progress_preserved": true,
+      "ready_after": 15989,
+      "ready_before": 15985,
+      "ready_preserved": true,
+      "schema": 1,
+      "started_at": "2026-10-04T17:12:14.325637+00:00",
+      "startup_verification": {
+        "api_verified": true,
+        "completed": 9,
+        "failed": 0,
+        "method": "authenticated_startup_api",
+        "phase_observed": "ready",
+        "total": 9,
+        "wait_seconds": 403.471
+      },
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 5.442,
+      "task_count": 10,
+      "v1_count": 6,
+      "v2_count": 0,
+      "restored_id_count": 10,
+      "restored_ids_sha256": "536ea6001d10ac2374cebfb964c001dd8c5be69fc3c8e617ee737d3e443f2a42",
+      "original_receipt_sha256": "216ab697daba59323742a606a12f3a36057aa1cae866411e33e9e16cfc2b5777"
+    }
+  },
+  "validation": {
+    "linux_rust_passed": 1912,
+    "linux_rust_ignored": 5,
+    "web_tests": 302,
+    "web_production_tests": 1,
+    "candidate_checks_per_final_binary": 45,
+    "deployment_script_tests": 20
+  },
+  "web": {
+    "ok": true,
+    "configured_backends": 2,
+    "backend_checks": [
+      {
+        "backend": "debian",
+        "health": 200,
+        "auth_enabled": true,
+        "anonymous_torrents": 401
+      },
+      {
+        "backend": "oracle",
+        "health": 200,
+        "auth_enabled": true,
+        "anonymous_torrents": 401
+      }
+    ],
+    "pages": 3
+  },
+  "no_public_throughput_claim": true,
+  "uncommitted_diagnostics_excluded": true
+}
