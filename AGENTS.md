@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-14 已按 v0.3.0（69d4612）部署 Debian API/Web 与 Oracle API，在线 version/commit/dirty=false 一致；两机候选各 65 项、最终健康/认证边界/Web 双后台通过。Oracle startup ready 10/10、0 失败；Debian 唯一手动暂停任务保留，以空持久恢复计划验收，未冒充正式登录验证。按用户要求不新增备份，保留数据/配置/端口，未运行 Oracle 性能探针。见[部署记录](docs/deployment-0.3.0-2026-10-14.md)。
+
 2026-10-13 全局传输限速已完成（0.3.0）：进程级上下行独立额度，CLI KiB/s、API 持久整数 bytes/s 与 Web Settings 共用；0 不限速，旧文件默认 0、旧 PUT 省略字段保留当前值，成功保存后才应用。仅修改限速不停止/重启任务，Tracker 变更仍走原收尾流程。每方向共享 16 KiB 突发，在途数据及 HTTP/TCP 缓冲可造成瞬时超额，不承诺网卡精确整形；控制消息不计入 payload 限速。完整 Rust 2070 通过 / 10 忽略；Web 324 与生产回归 1 通过，全目标严格 Clippy、18 个改动 Rust 文件格式、Web 类型检查/静态检查/构建和版本一致性通过。未推送部署。见[用法与边界](docs/transfer-limits.md)。
 
 2026-10-05 新增统一版本管理：VERSION 0.2.0 与 Rust/Web 清单同步，构建冻结 version/commit/dirty；CLI --version/--version-json、API /api/v1/version 和 Web /version.json 分别报告自身身份。后续部署使用不可移动的 vMAJOR.MINOR.PATCH 标签、发布源码包及产物 SHA-256，分别核对 API/Web 在线身份；旧部署不能据新仓库版本追认升级。发布工具提供 check/archive/compare，说明见[版本管理](docs/versioning.md)。本轮不推送、不部署。

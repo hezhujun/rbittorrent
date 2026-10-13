@@ -1,0 +1,10 @@
+{
+  "debian-candidate.json": "1985d3a58ee84bb2040550c47e3ef0606ac819b7208e36df9b02dfdb17d87a1d",
+  "oracle-candidate.json": "f6b40203e12f2be0bdcdfc5ef5d582cee141ac6519eb493c9a8cad7ebfb88c75",
+  "debian-health.json": "7247ee58f855ad157b3b8ee93f54deb19bf0b81516d456c1eeb7d9d55f693c05",
+  "oracle-health.json": "a2fde1d6f8dbda52f98ca265e50edfee2b3c6aa2b93e91c7d25eb7a4dc327791",
+  "debian-final.json": "d41968c96ce1368bad7f8f196a4ea603944cd8f65fe76128574758b719da5a10",
+  "debian-deployment.jsonl": "e73b793196910e1501e4582c493cbb7d8af416f55c02407be9c0717d74653d84",
+  "oracle-deployment.jsonl": "5c99d71471010802abf7ed3dbcd2a3659dc7855a05c3e5ee6f833d55afebd4c4",
+  "source.tar.gz.json": "4649a40b0933d12596e49ce47afbfe0b4f7f16bd65c35d0ad8dc827e97d1b771"
+}
