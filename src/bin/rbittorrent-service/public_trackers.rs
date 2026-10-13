@@ -13,6 +13,10 @@ pub(crate) struct ServiceSettings {
     pub(crate) max_working_trackers: usize,
     #[serde(default = "default_auto_resume_interrupted")]
     pub(crate) auto_resume_interrupted: bool,
+    #[serde(default)]
+    pub(crate) upload_limit_bytes: u64,
+    #[serde(default)]
+    pub(crate) download_limit_bytes: u64,
 }
 
 fn default_auto_resume_interrupted() -> bool {
@@ -46,11 +50,14 @@ impl PublicTrackerSettings {
                     trackers: Vec::new(),
                     max_working_trackers: default_max_working_trackers(),
                     auto_resume_interrupted: true,
+                    upload_limit_bytes: 0,
+                    download_limit_bytes: 0,
                 });
             }
             Err(error) => return Err(error.into()),
         };
         let mut saved: ServiceSettings = serde_json::from_slice(&bytes)?;
+        validate_transfer_limits(saved.upload_limit_bytes, saved.download_limit_bytes)?;
         let normalized = normalize(saved.trackers.clone())?;
         if normalized != saved.trackers {
             saved.trackers = normalized;
@@ -64,11 +71,16 @@ impl PublicTrackerSettings {
         trackers: Vec<String>,
         max_working_trackers: usize,
         auto_resume_interrupted: bool,
+        upload_limit_bytes: u64,
+        download_limit_bytes: u64,
     ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
+        validate_transfer_limits(upload_limit_bytes, download_limit_bytes)?;
         let settings = ServiceSettings {
             trackers: normalize(trackers)?,
             max_working_trackers: validate_max_working_trackers(max_working_trackers)?,
             auto_resume_interrupted,
+            upload_limit_bytes,
+            download_limit_bytes,
         };
         let _guard = self.lock.lock().await;
         self.write_locked(&settings).await?;
@@ -106,6 +118,20 @@ impl PublicTrackerSettings {
         result?;
         Ok(())
     }
+}
+
+pub(crate) fn validate_transfer_limits(
+    upload: u64,
+    download: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let maximum = rbittorrent::transfer_limits::MAX_RATE_BYTES_PER_SECOND;
+    if upload > maximum || download > maximum {
+        return Err(format!(
+            "transfer limits must be between 0 and {maximum} bytes per second (0 is unlimited)"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 // Only conventional public endpoints are eligible for automatic sharing. In
@@ -219,7 +245,9 @@ mod tests {
             ServiceSettings {
                 trackers: Vec::new(),
                 max_working_trackers: default_max_working_trackers(),
-                auto_resume_interrupted: true
+                auto_resume_interrupted: true,
+                upload_limit_bytes: 0,
+                download_limit_bytes: 0,
             }
         );
     }
@@ -239,6 +267,8 @@ mod tests {
                 ],
                 48,
                 false,
+                65_536,
+                262_144,
             )
             .await
             .unwrap();
@@ -252,6 +282,10 @@ mod tests {
         );
         assert!(!saved.auto_resume_interrupted);
         assert_eq!(saved.max_working_trackers, 48);
+        assert_eq!(
+            (saved.upload_limit_bytes, saved.download_limit_bytes),
+            (65_536, 262_144)
+        );
         assert_eq!(settings.load().await.unwrap(), saved);
 
         #[cfg(unix)]
@@ -276,6 +310,8 @@ mod tests {
                 vec!["https://tracker.example/announce".to_owned()],
                 default_max_working_trackers(),
                 true,
+                0,
+                0,
             )
             .await
             .unwrap();
@@ -286,6 +322,8 @@ mod tests {
                     vec!["file:///tmp/not-a-tracker".to_owned()],
                     default_max_working_trackers(),
                     false,
+                    0,
+                    0,
                 )
                 .await
                 .is_err()
@@ -345,6 +383,31 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(settings.load().await.unwrap().auto_resume_interrupted);
+        let loaded = settings.load().await.unwrap();
+        assert!(loaded.auto_resume_interrupted);
+        assert_eq!(
+            (loaded.upload_limit_bytes, loaded.download_limit_bytes),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_persisted_transfer_limit_is_rejected_without_rewriting_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = PublicTrackerSettings::new(root.path());
+        tokio::fs::create_dir_all(settings.path.parent().unwrap())
+            .await
+            .unwrap();
+        for limit in ["-1", "0.5", "1073741825", "null"] {
+            let bytes = format!(
+                r#"{{"trackers":["https://tracker.example/announce","https://tracker.example/announce"],"upload_limit_bytes":{limit}}}"#
+            );
+            tokio::fs::write(&settings.path, &bytes).await.unwrap();
+            assert!(settings.load().await.is_err(), "accepted {limit}");
+            assert_eq!(
+                tokio::fs::read(&settings.path).await.unwrap(),
+                bytes.as_bytes()
+            );
+        }
     }
 }

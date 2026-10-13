@@ -73,7 +73,7 @@ async fn settings_cancelled_request_finishes_accepted_save() {
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
     let (stop_seen, release) = controlled_task(&state, "active").await;
     let trackers = vec!["https://tracker.example/announce".to_owned()];
-    let mut request = Box::pin(state.save_settings(trackers.clone(), 7, false));
+    let mut request = Box::pin(state.save_settings(trackers.clone(), 7, false, None, None));
     tokio::select! {
         result = &mut request => panic!("update finished before runner was released: {result:?}"),
         result = stop_seen => result.unwrap(),
@@ -99,7 +99,13 @@ async fn settings_save_failure_preserves_original_error_and_old_settings() {
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
     let old = state
-        .save_settings(vec!["https://old.example/announce".into()], 4, true)
+        .save_settings(
+            vec!["https://old.example/announce".into()],
+            4,
+            true,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let (stop_seen, release) = controlled_task(&state, "active").await;
@@ -107,7 +113,7 @@ async fn settings_save_failure_preserves_original_error_and_old_settings() {
         stop_seen.await.unwrap();
         release.send(()).unwrap();
     };
-    let update = state.save_settings(vec!["not a tracker".into()], 9, false);
+    let update = state.save_settings(vec!["not a tracker".into()], 9, false, None, None);
     let (result, ()) = tokio::join!(update, release_runner);
     let error = result.unwrap_err().to_string();
     assert!(
@@ -133,7 +139,7 @@ async fn settings_waits_for_service_task_control_before_stopping() {
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
     let (mut stop_seen, release) = controlled_task(&state, "active").await;
     let user_control = state.managed_task_lock.lock().await;
-    let mut request = Box::pin(state.save_settings(vec![], 4, true));
+    let mut request = Box::pin(state.save_settings(vec![], 4, true, None, None));
     tokio::select! {
         result = &mut request => panic!("settings passed the user control lock: {result:?}"),
         _ = tokio::time::sleep(Duration::from_millis(30)) => {},
@@ -160,7 +166,10 @@ async fn settings_keeps_already_paused_task_stopped() {
     stop_seen.await.unwrap();
     release.send(()).unwrap();
     state.torrent_manager.wait_for_terminal("paused").await;
-    state.save_settings(vec![], 5, false).await.unwrap();
+    state
+        .save_settings(vec![], 5, false, None, None)
+        .await
+        .unwrap();
     let snapshot = state.torrent_manager.get("paused").await.unwrap();
     assert_eq!(snapshot.status, TorrentTaskStatus::Stopped);
     assert_eq!(
@@ -188,7 +197,7 @@ async fn settings_partial_restart_failure_attempts_every_stopped_task() {
         last_stopped.await.unwrap();
         last_release.send(()).unwrap();
     };
-    let update = state.save_settings(vec![], 6, false);
+    let update = state.save_settings(vec![], 6, false, None, None);
     let (result, ()) = tokio::join!(update, runners);
     let error = result.unwrap_err().to_string();
     assert!(error.contains("failed to restart task a-first"), "{error}");
@@ -210,10 +219,20 @@ async fn settings_concurrent_updates_finish_in_admission_order_after_waiter_canc
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
     let held = state.managed_task_lock.lock().await;
-    let mut first =
-        Box::pin(state.save_settings(vec!["https://first.example/announce".into()], 3, true));
-    let mut second =
-        Box::pin(state.save_settings(vec!["https://last.example/announce".into()], 8, false));
+    let mut first = Box::pin(state.save_settings(
+        vec!["https://first.example/announce".into()],
+        3,
+        true,
+        None,
+        None,
+    ));
+    let mut second = Box::pin(state.save_settings(
+        vec!["https://last.example/announce".into()],
+        8,
+        false,
+        None,
+        None,
+    ));
     assert!(futures_util::poll!(first.as_mut()).is_pending());
     assert!(futures_util::poll!(second.as_mut()).is_pending());
     drop(first);
@@ -237,14 +256,14 @@ async fn settings_shutdown_closes_admission_and_drains_without_late_restart() {
         root.path().into(),
     );
     let (stop_seen, release) = controlled_task(&state, "active").await;
-    let mut request = Box::pin(state.save_settings(vec![], 9, false));
+    let mut request = Box::pin(state.save_settings(vec![], 9, false, None, None));
     tokio::select! {
         result = &mut request => panic!("update ended before shutdown boundary: {result:?}"),
         result = stop_seen => result.unwrap(),
     }
     state.close_settings_updates();
     let late = state
-        .save_settings(vec![], 20, true)
+        .save_settings(vec![], 20, true, None, None)
         .await
         .unwrap_err()
         .to_string();
@@ -291,11 +310,11 @@ async fn settings_bounded_admission_wakes_unaccepted_waiters_on_shutdown() {
     let held = state.managed_task_lock.lock().await;
     let mut accepted = Vec::new();
     for _ in 0..crate::application::settings::MAX_ACCEPTED_UPDATES {
-        let mut request = Box::pin(state.save_settings(vec![], 4, true));
+        let mut request = Box::pin(state.save_settings(vec![], 4, true, None, None));
         assert!(futures_util::poll!(request.as_mut()).is_pending());
         accepted.push(request);
     }
-    let mut waiting = Box::pin(state.save_settings(vec![], 8, false));
+    let mut waiting = Box::pin(state.save_settings(vec![], 8, false, None, None));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     state.close_settings_updates();
     assert_eq!(
@@ -329,13 +348,24 @@ async fn settings_rename_then_directory_sync_failure_restores_verified_disk_valu
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
     let old = state
-        .save_settings(vec!["https://old.example/announce".into()], 4, true)
+        .save_settings(
+            vec!["https://old.example/announce".into()],
+            4,
+            true,
+            Some(1024),
+            Some(2048),
+        )
         .await
         .unwrap();
     let parent = root.path().join(".rbittorrent");
     let (stop_seen, release) = controlled_task(&state, "active").await;
-    let mut request =
-        Box::pin(state.save_settings(vec!["https://new.example/announce".into()], 9, false));
+    let mut request = Box::pin(state.save_settings(
+        vec!["https://new.example/announce".into()],
+        9,
+        false,
+        Some(8192),
+        Some(4096),
+    ));
     tokio::select! {
         result = &mut request => panic!("update ended before fault injection: {result:?}"),
         result = stop_seen => result.unwrap(),
@@ -361,6 +391,7 @@ async fn settings_rename_then_directory_sync_failure_restores_verified_disk_valu
         "{error}"
     );
     assert!(error.contains("failed to restart task active"), "{error}");
+    assert_eq!(state.transfer_limiter.limits(), (1024, 2048));
     assert_eq!(state.public_trackers.load().await.unwrap(), old);
     assert_eq!(state.torrent_manager.public_trackers().await, old.trackers);
     assert_eq!(
@@ -381,7 +412,7 @@ async fn settings_invalid_disk_snapshot_does_not_stop_tasks() {
         .unwrap();
     let (mut stopped, release) = controlled_task(&state, "active").await;
     let error = state
-        .save_settings(vec![], 5, false)
+        .save_settings(vec![], 5, false, None, None)
         .await
         .unwrap_err()
         .to_string();
@@ -410,7 +441,10 @@ async fn settings_checkpoint_stop_failure_recovers_the_current_stopped_task() {
     use rbittorrent::metainfo::{MetainfoV2, MetainfoV2Content, MetainfoV2File};
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new(TorrentTaskManager::new(), root.path().into());
-    let old = state.save_settings(vec![], 4, true).await.unwrap();
+    let old = state
+        .save_settings(vec![], 4, true, None, None)
+        .await
+        .unwrap();
     let item = V2FileItem::new(
         MetainfoV2 {
             announce: String::new(),
@@ -459,7 +493,10 @@ async fn settings_checkpoint_stop_failure_recovers_the_current_stopped_task() {
         stop_seen.await.unwrap();
         release.send(()).unwrap();
     };
-    let (result, ()) = tokio::join!(state.save_settings(vec![], 8, false), release_runner);
+    let (result, ()) = tokio::join!(
+        state.save_settings(vec![], 8, false, None, None),
+        release_runner
+    );
     let error = result.unwrap_err().to_string();
     assert!(
         error.contains("failed to checkpoint torrent state"),
@@ -488,7 +525,7 @@ async fn settings_pre_stop_failure_does_not_wait_for_or_restart_running_task() {
     tokio::fs::create_dir_all(&obstacle).await.unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        state.save_settings(vec![], 8, false),
+        state.save_settings(vec![], 8, false, None, None),
     )
     .await
     .expect("a stop that failed before cancellation must not wait for the live runner");
@@ -513,4 +550,123 @@ async fn settings_pre_stop_failure_does_not_wait_for_or_restart_running_task() {
     state.torrent_manager.stop("active").await.unwrap();
     release.send(()).unwrap();
     state.torrent_manager.wait_for_terminal("active").await;
+}
+
+#[tokio::test]
+async fn transfer_limit_only_update_keeps_running_tasks_and_invalid_update_keeps_quota() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new(TorrentTaskManager::new(), root.path().into());
+    let (mut stopped, release) = controlled_task(&state, "active").await;
+    let runtime_trackers = vec!["https://runtime.example/announce".to_owned()];
+    state
+        .torrent_manager
+        .set_public_trackers(runtime_trackers.clone())
+        .await;
+    let maximum = rbittorrent::task_manager::DEFAULT_MAX_WORKING_TRACKERS;
+    let saved = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.save_settings(vec![], maximum, true, Some(65_536), Some(262_144)),
+    )
+    .await
+    .expect("quota update must not wait for a running task")
+    .unwrap();
+    assert_eq!(state.transfer_limiter.limits(), (65_536, 262_144));
+    assert_eq!(state.public_trackers.load().await.unwrap(), saved);
+    assert_eq!(
+        state.torrent_manager.public_trackers().await,
+        runtime_trackers
+    );
+    assert_eq!(
+        state.torrent_manager.get("active").await.unwrap().status,
+        TorrentTaskStatus::Running
+    );
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let invalid = rbittorrent::transfer_limits::MAX_RATE_BYTES_PER_SECOND + 1;
+    assert!(
+        state
+            .save_settings(vec![], maximum, true, Some(invalid), Some(0))
+            .await
+            .is_err()
+    );
+    assert_eq!(state.transfer_limiter.limits(), (65_536, 262_144));
+    assert_eq!(state.public_trackers.load().await.unwrap(), saved);
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    state.torrent_manager.stop("active").await.unwrap();
+    stopped.await.unwrap();
+    release.send(()).unwrap();
+    state.torrent_manager.wait_for_terminal("active").await;
+}
+
+#[tokio::test]
+async fn queued_legacy_update_preserves_cancelled_waiters_durable_transfer_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new(TorrentTaskManager::new(), root.path().into());
+    let held = state.managed_task_lock.lock().await;
+    let mut first = Box::pin(state.save_settings(vec![], 32, true, Some(65_536), Some(262_144)));
+    let mut legacy = Box::pin(state.save_settings(vec![], 8, false, None, None));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert!(futures_util::poll!(legacy.as_mut()).is_pending());
+    drop(first);
+    drop(held);
+    let saved = tokio::time::timeout(Duration::from_secs(3), legacy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (saved.upload_limit_bytes, saved.download_limit_bytes),
+        (65_536, 262_144)
+    );
+    assert_eq!(state.transfer_limiter.limits(), (65_536, 262_144));
+    assert_eq!(state.public_trackers.load().await.unwrap(), saved);
+    let restarted = AppState::new(TorrentTaskManager::new(), root.path().into());
+    assert_eq!(restarted.transfer_limiter.limits(), (0, 0));
+    assert_eq!(restarted.load_settings().await.unwrap(), saved);
+    assert_eq!(restarted.transfer_limiter.limits(), (65_536, 262_144));
+    assert!(state.drain_settings_updates().await.is_empty());
+}
+
+#[tokio::test]
+async fn settings_rename_failure_keeps_both_active_transfer_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new(TorrentTaskManager::new(), root.path().into());
+    state
+        .save_settings(vec![], 4, true, Some(1024), Some(2048))
+        .await
+        .unwrap();
+    let (stopped, release) = controlled_task(&state, "active").await;
+    let mut update = Box::pin(state.save_settings(vec![], 8, true, Some(8192), Some(4096)));
+    tokio::select! {
+        result = &mut update => panic!("save ended before fault injection: {result:?}"),
+        result = stopped => result.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("update did not reach stop boundary"),
+    }
+    let path = root.path().join(".rbittorrent/public-trackers.json");
+    let backup = path.with_extension("before.json");
+    tokio::fs::rename(&path, &backup).await.unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), update)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(state.transfer_limiter.limits(), (1024, 2048));
+    assert!(
+        path.is_dir(),
+        "failed rename must not replace the injected target"
+    );
+    tokio::fs::remove_dir(&path).await.unwrap();
+    tokio::fs::rename(&backup, &path).await.unwrap();
+    let saved = state.public_trackers.load().await.unwrap();
+    assert_eq!(
+        (saved.upload_limit_bytes, saved.download_limit_bytes),
+        (1024, 2048)
+    );
 }

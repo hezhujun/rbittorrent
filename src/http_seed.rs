@@ -8,6 +8,7 @@ use crate::logging::redact_url_origin;
 use crate::metainfo::MetainfoV2;
 use crate::peer::download::PieceDownloadPlan;
 use crate::peer::message::PeerMessage;
+use crate::transfer_limits::{MAX_BURST_BYTES, RateLimiter, global_limiter};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum HttpSeedResponse {
@@ -74,6 +75,72 @@ pub fn build_http_seed_url(
 
 pub(crate) const SEED_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) struct SeedDownloadOptions<'a> {
+    pub(crate) checkpoint: Option<&'a RuntimeDataManager>,
+    pub(crate) shutdown: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    pub(crate) limiter: &'a RateLimiter,
+}
+
+/// A piece's original network budget, excluding time waiting for local quota.
+/// The seed loop's shutdown future separately covers both kinds of waiting.
+pub(crate) struct SeedNetworkBudget {
+    remaining: Duration,
+}
+
+impl SeedNetworkBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: SEED_NETWORK_TIMEOUT,
+        }
+    }
+
+    pub(crate) async fn read<T>(
+        &mut self,
+        network: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+    ) -> Result<T, Box<dyn Error>> {
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(self.remaining, network).await;
+        self.remaining = self.remaining.saturating_sub(started.elapsed());
+        match result {
+            Ok(result) => result.map_err(|error| error.without_url().into()),
+            Err(_) => Err("seed network request timed out".into()),
+        }
+    }
+}
+
+/// reqwest may already hold a transport chunk in memory. Hand its payload to
+/// the assembler in bounded units, and finish charging that chunk before
+/// polling the next one. This limits application payload, not TCP/TLS buffers.
+pub(crate) async fn read_seed_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    overflow_message: &'static str,
+    budget: &mut SeedNetworkBudget,
+    limiter: Option<&RateLimiter>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = budget.read(response.chunk()).await?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(overflow_message.into());
+        }
+        for block in chunk.chunks(MAX_BURST_BYTES as usize) {
+            let permit = match limiter {
+                Some(limiter) => Some(limiter.acquire(block.len() as u64).await?),
+                None => None,
+            };
+            body.extend_from_slice(block);
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+        }
+    }
+    Ok(body)
+}
+
 pub(crate) fn seed_shutdown_requested(
     shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> bool {
@@ -83,6 +150,22 @@ pub(crate) fn seed_shutdown_requested(
 /// Only wrap network reads or retry sleeps here, never payload/checkpoint I/O.
 /// Returning None asks the seed loop to preserve and return its current snapshot.
 pub(crate) async fn wait_for_seed_network<T>(
+    network: impl std::future::Future<Output = Result<T, Box<dyn Error>>>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<T>, String> {
+    wait_for_seed_shutdown(
+        async {
+            match tokio::time::timeout(SEED_NETWORK_TIMEOUT, network).await {
+                Ok(result) => result,
+                Err(_) => Err("seed network request timed out".into()),
+            }
+        },
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) async fn wait_for_seed_shutdown<T>(
     network: impl std::future::Future<Output = Result<T, Box<dyn Error>>>,
     shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<T>, String> {
@@ -102,44 +185,44 @@ pub(crate) async fn wait_for_seed_network<T>(
     tokio::select! {
         biased;
         () = cancelled => Ok(None),
-        result = tokio::time::timeout(SEED_NETWORK_TIMEOUT, network) => {
-            match result {
-                Ok(result) => result.map(Some).map_err(|error| error.to_string()),
-                Err(_) => Err("seed network request timed out".to_owned()),
-            }
-        }
+        result = network => result.map(Some).map_err(|error| error.to_string()),
     }
 }
 
+#[cfg(test)]
 async fn fetch_piece(
     client: &reqwest::Client,
     url: url::Url,
     expected_length: usize,
 ) -> Result<HttpSeedResponse, Box<dyn Error>> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let limits = crate::transfer_limits::TransferLimiter::default();
+    fetch_piece_limited(client, url, expected_length, limits.download()).await
+}
+
+async fn fetch_piece_limited(
+    client: &reqwest::Client,
+    url: url::Url,
+    expected_length: usize,
+    limiter: &RateLimiter,
+) -> Result<HttpSeedResponse, Box<dyn Error>> {
+    let mut budget = SeedNetworkBudget::new();
+    let response = budget.read(client.get(url).send()).await?;
     if response.content_length().is_some_and(|length| {
         usize::try_from(length).map_or(true, |length| length > expected_length.max(32))
     }) {
         return Err("HTTP seed response exceeds its expected body limit".into());
     }
     let status = response.status().as_u16();
-    let mut response = response;
-    let mut body = Vec::new();
     let limit = if status == 503 { 32 } else { expected_length };
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err("HTTP seed response exceeds its expected body limit".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    // Retry/status bodies are control messages, not downloaded piece payload.
+    let body = read_seed_body(
+        response,
+        limit,
+        "HTTP seed response exceeds its expected body limit",
+        &mut budget,
+        (status == 200).then_some(limiter),
+    )
+    .await?;
     classify_http_seed_response(status, body, expected_length)
 }
 
@@ -171,7 +254,19 @@ pub async fn download_from_http_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
-    download_from_http_seeds_inner(client, seed_urls, info_hash, file, hybrid_v2, None, None).await
+    download_from_http_seeds_inner(
+        client,
+        seed_urls,
+        info_hash,
+        file,
+        hybrid_v2,
+        SeedDownloadOptions {
+            checkpoint: None,
+            shutdown: None,
+            limiter: global_limiter().download(),
+        },
+    )
+    .await
 }
 
 pub(crate) async fn download_from_http_seeds_with_checkpoint(
@@ -189,8 +284,11 @@ pub(crate) async fn download_from_http_seeds_with_checkpoint(
         info_hash,
         file,
         hybrid_v2,
-        Some(runtime_data_manager),
-        shutdown,
+        SeedDownloadOptions {
+            checkpoint: Some(runtime_data_manager),
+            shutdown,
+            limiter: global_limiter().download(),
+        },
     )
     .await
 }
@@ -201,9 +299,13 @@ async fn download_from_http_seeds_inner(
     info_hash: [u8; 20],
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
-    runtime_data_manager: Option<&RuntimeDataManager>,
-    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    options: SeedDownloadOptions<'_>,
 ) -> Result<usize, Box<dyn Error>> {
+    let SeedDownloadOptions {
+        checkpoint: runtime_data_manager,
+        shutdown,
+        limiter,
+    } = options;
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
         if seed_shutdown_requested(shutdown) {
@@ -224,8 +326,8 @@ async fn download_from_http_seeds_inner(
         for seed_url in seed_urls {
             for attempt in 0..3 {
                 let url = build_http_seed_url(seed_url, info_hash, piece_index_wire)?;
-                let response = match wait_for_seed_network(
-                    fetch_piece(client, url, expected_length),
+                let response = match wait_for_seed_shutdown(
+                    fetch_piece_limited(client, url, expected_length, limiter),
                     shutdown,
                 )
                 .await
@@ -834,3 +936,6 @@ mod tests {
         assert!(!root.path().join("cancellable.bin").exists());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod rate_tests;

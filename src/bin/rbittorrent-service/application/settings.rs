@@ -124,6 +124,9 @@ pub(crate) struct UpdateSettings {
     pub(crate) trackers: Vec<String>,
     pub(crate) max_working_trackers: usize,
     pub(crate) auto_resume: bool,
+    pub(crate) transfer_limiter: rbittorrent::transfer_limits::TransferLimiter,
+    pub(crate) upload_limit_bytes: Option<u64>,
+    pub(crate) download_limit_bytes: Option<u64>,
 }
 
 impl UpdateSettings {
@@ -145,7 +148,28 @@ impl UpdateSettings {
         if old_disk.max_working_trackers == 0 {
             return Err("max working trackers must be greater than zero".into());
         }
-        let active_ids = self.torrent_manager.active_task_ids().await;
+        // Merge omissions only after acquiring the serial transaction locks. An
+        // old client queued behind a newer limit update must preserve that update.
+        let upload_limit = self
+            .upload_limit_bytes
+            .unwrap_or(old_disk.upload_limit_bytes);
+        let download_limit = self
+            .download_limit_bytes
+            .unwrap_or(old_disk.download_limit_bytes);
+        crate::public_trackers::validate_transfer_limits(upload_limit, download_limit)
+            .map_err(|error| error.to_string())?;
+        let limits_only = (self.upload_limit_bytes.is_some()
+            || self.download_limit_bytes.is_some())
+            && self.trackers == old_disk.trackers
+            && self.max_working_trackers == old_disk.max_working_trackers
+            && self.auto_resume == old_disk.auto_resume_interrupted;
+        // Quota updates wake active transfers in place; tracker changes retain
+        // their existing checkpoint/Stopped/restart transaction.
+        let active_ids = if limits_only {
+            Vec::new()
+        } else {
+            self.torrent_manager.active_task_ids().await
+        };
         let old_trackers = self.torrent_manager.public_trackers().await;
         let old_maximum = self.torrent_manager.max_working_trackers().await;
         let old_auto_resume = *self.auto_resume_interrupted.read().await;
@@ -183,6 +207,8 @@ impl UpdateSettings {
                 self.trackers.clone(),
                 self.max_working_trackers,
                 self.auto_resume,
+                upload_limit,
+                download_limit,
             )
             .await
             .map_err(|error| error.to_string())
@@ -190,6 +216,9 @@ impl UpdateSettings {
             Ok(settings) => settings,
             Err(error) => {
                 let disk_recovery = self.restore_disk_if_changed(&old_disk).await;
+                if limits_only {
+                    return Err(with_recovery_error(error, disk_recovery));
+                }
                 self.torrent_manager.set_public_trackers(old_trackers).await;
                 // These values were already accepted by the manager. Keep the
                 // original save error if recovery itself nevertheless fails.
@@ -206,6 +235,13 @@ impl UpdateSettings {
                 ));
             }
         };
+        // Persistence (including directory sync) succeeded. No await separates
+        // the durable acknowledgement from publishing both validated quotas.
+        self.transfer_limiter
+            .set_limits(settings.upload_limit_bytes, settings.download_limit_bytes)?;
+        if limits_only {
+            return Ok(settings);
+        }
         self.torrent_manager
             .set_public_trackers(settings.trackers.clone())
             .await;
@@ -230,6 +266,8 @@ impl UpdateSettings {
                 old.trackers.clone(),
                 old.max_working_trackers,
                 old.auto_resume_interrupted,
+                old.upload_limit_bytes,
+                old.download_limit_bytes,
             )
             .await
             .map(|_| ())

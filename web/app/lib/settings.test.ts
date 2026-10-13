@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fetchServiceSettings, normalizePublicTrackers, preparePublicTrackers, updateServiceSettings } from './settings';
+import { fetchServiceSettings, hasTransferLimits, parseRateKiB, normalizePublicTrackers, preparePublicTrackers, updateServiceSettings } from './settings';
 
 describe('fetchServiceSettings', () => {
   it('returns a validated download directory', async () => {
@@ -75,5 +75,51 @@ describe('normalizePublicTrackers', () => {
   it('accepts WebTorrent tracker URLs', () => {
     expect(normalizePublicTrackers(['wss://tracker.example/announce']))
       .toEqual(['wss://tracker.example/announce']);
+  });
+});
+
+
+describe('global transfer limits', () => {
+  const base = { downloadDirectory: '/data', publicTrackers: [], maxWorkingTrackers: 32, autoResumeInterrupted: true };
+  it('preserves known limits when reading settings and identifies old backends', async () => {
+    const limits = { uploadLimitBytes: 1024, downloadLimitBytes: 4096 };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...base, ...limits })));
+    expect(await fetchServiceSettings(fetcher)).toEqual({ ...base, ...limits });
+    expect(hasTransferLimits(base)).toBe(false);
+  });
+  it('sends both validated byte limits with the other settings', async () => {
+    const limits = { uploadLimitBytes: 1024, downloadLimitBytes: 0 };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...base, ...limits })));
+    await expect(updateServiceSettings([], 32, true, fetcher, limits)).resolves.toEqual({ ...base, ...limits });
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ publicTrackers: [], maxWorkingTrackers: 32, autoResumeInterrupted: true, ...limits });
+  });
+  it('does not claim success when an older backend ignores requested limits', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(base)));
+    await expect(updateServiceSettings([], 32, true, fetcher, { uploadLimitBytes: 1, downloadLimitBytes: 1 })).rejects.toThrow('does not support');
+  });
+  it('rejects malformed, negative, fractional and excessive API rates', async () => {
+    for (const limits of [
+      { uploadLimitBytes: 1 }, { uploadLimitBytes: null, downloadLimitBytes: 0 },
+      { uploadLimitBytes: -1, downloadLimitBytes: 0 }, { uploadLimitBytes: 0.5, downloadLimitBytes: 0 },
+      { uploadLimitBytes: 1073741825, downloadLimitBytes: 0 },
+    ]) {
+      const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...base, ...limits })));
+      await expect(fetchServiceSettings(fetcher)).rejects.toThrow('Invalid service settings');
+    }
+  });
+  it('converts KiB/s exactly and accepts unlimited and byte-sized rates', () => {
+    expect(parseRateKiB('0')).toBe(0);
+    expect(parseRateKiB('1024')).toBe(1048576);
+    expect(parseRateKiB('1.5')).toBe(1536);
+    expect(parseRateKiB('0.0009765625')).toBe(1);
+    expect(parseRateKiB('1048576')).toBe(1073741824);
+    for (const value of ['', '-1', 'NaN', 'Infinity', '1e3', '1048577', '0.1', '01']) {
+      expect(() => parseRateKiB(value)).toThrow();
+    }
+  });
+  it('does not send invalid byte limits', async () => {
+    const fetcher = vi.fn();
+    await expect(updateServiceSettings([], 32, true, fetcher, { uploadLimitBytes: -1, downloadLimitBytes: 0 })).rejects.toThrow('Invalid transfer limits');
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });

@@ -20,6 +20,7 @@ pub(crate) struct AppState {
     pub(crate) managed_task_lock: Arc<Mutex<()>>,
     pub(crate) public_trackers: PublicTrackerSettings,
     pub(crate) auto_resume_interrupted: Arc<RwLock<bool>>,
+    pub(crate) transfer_limiter: rbittorrent::transfer_limits::TransferLimiter,
     settings_reload_lock: Arc<Mutex<()>>,
     settings_updates: crate::application::settings::SettingsUpdates,
 }
@@ -28,6 +29,12 @@ impl AppState {
     pub(crate) fn new(torrent_manager: TorrentTaskManager, download_directory: PathBuf) -> Self {
         let managed_sources = ManagedSourceRegistry::new(&download_directory);
         let public_trackers = PublicTrackerSettings::new(&download_directory);
+        // Every production task shares the process limiter. Service fixtures use
+        // isolated instances so parallel tests cannot change each other's budget.
+        #[cfg(not(test))]
+        let transfer_limiter = rbittorrent::transfer_limits::global_limiter().clone();
+        #[cfg(test)]
+        let transfer_limiter = rbittorrent::transfer_limits::TransferLimiter::default();
         Self {
             dht: None,
             collector: None,
@@ -40,6 +47,7 @@ impl AppState {
             managed_task_lock: Arc::default(),
             public_trackers,
             auto_resume_interrupted: Arc::new(RwLock::new(true)),
+            transfer_limiter,
             settings_reload_lock: Arc::default(),
             settings_updates: Default::default(),
         }
@@ -70,6 +78,8 @@ impl AppState {
             .set_max_working_trackers(settings.max_working_trackers)
             .await?;
         *self.auto_resume_interrupted.write().await = settings.auto_resume_interrupted;
+        self.transfer_limiter
+            .set_limits(settings.upload_limit_bytes, settings.download_limit_bytes)?;
         Ok(settings)
     }
 
@@ -78,6 +88,8 @@ impl AppState {
         trackers: Vec<String>,
         max_working_trackers: usize,
         auto_resume_interrupted: bool,
+        upload_limit_bytes: Option<u64>,
+        download_limit_bytes: Option<u64>,
     ) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
         self.settings_updates
             .execute(crate::application::settings::UpdateSettings {
@@ -90,6 +102,9 @@ impl AppState {
                 trackers,
                 max_working_trackers,
                 auto_resume: auto_resume_interrupted,
+                transfer_limiter: self.transfer_limiter.clone(),
+                upload_limit_bytes,
+                download_limit_bytes,
             })
             .await
             .map_err(Into::into)
@@ -133,6 +148,8 @@ impl AppState {
                     settings.trackers,
                     settings.max_working_trackers,
                     settings.auto_resume_interrupted,
+                    settings.upload_limit_bytes,
+                    settings.download_limit_bytes,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -260,6 +277,10 @@ mod tests {
     async fn discovered_trackers_persist_deduplicate_and_exclude_private_tasks() {
         let root = tempfile::tempdir().unwrap();
         let state = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
+        state
+            .save_settings(vec![], 32, true, Some(1024), Some(2048))
+            .await
+            .unwrap();
         for (id, private, url) in [
             ("public", false, "udp://tracker.example.org:80/announce"),
             ("private", true, "https://private.example.org/announce"),
@@ -287,6 +308,11 @@ mod tests {
         let restarted = AppState::new(TorrentTaskManager::new(), root.path().to_path_buf());
         let settings = restarted.load_settings().await.unwrap();
         assert_eq!(settings.trackers.len(), 2);
+        assert_eq!(
+            (settings.upload_limit_bytes, settings.download_limit_bytes),
+            (1024, 2048)
+        );
+        assert_eq!(restarted.transfer_limiter.limits(), (1024, 2048));
         assert!(
             settings
                 .trackers

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use rbittorrent::dht::bootstrap::DhtBootstrapHost;
 use rbittorrent::dht::compact::CompactNode6;
 
-pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--local-tracker-discovery] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--pcp] [--nat-pmp] [--upnp]\n       rbittorrent --version | -V | --version-json";
+pub(crate) const USAGE: &str = "usage: rbittorrent <torrent-file|magnet-uri> <download-directory> [--public-tracker-list <HTTPS-URL>] [--local-tracker-discovery] [--dht-bootstrap <host:port>]... [--no-dht-bootstrap] [--dht-seed6 <40-hex-node-id>@[IPv6]:port]... [--tracker-source <IP>]... [--mse] [--super-seed] [--upload-limit-kib <KiB/s>] [--download-limit-kib <KiB/s>] [--pcp] [--nat-pmp] [--upnp]\n       rbittorrent --version | -V | --version-json";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CliArguments {
@@ -21,6 +21,8 @@ pub(crate) struct CliArguments {
     pub(crate) pcp_enabled: bool,
     pub(crate) mse_enabled: bool,
     pub(crate) super_seed_enabled: bool,
+    pub(crate) upload_limit_bytes: u64,
+    pub(crate) download_limit_bytes: u64,
 }
 
 pub(crate) fn parse_arguments(
@@ -39,8 +41,24 @@ pub(crate) fn parse_arguments(
     let mut pcp_enabled = false;
     let mut mse_enabled = false;
     let mut super_seed_enabled = false;
+    let mut upload_limit_bytes = None;
+    let mut download_limit_bytes = None;
     while let Some(flag) = arguments.next() {
         match flag.as_str() {
+            "--upload-limit-kib" | "--download-limit-kib" => {
+                let encoded = arguments
+                    .next()
+                    .ok_or_else(|| format!("{flag} requires a KiB/s value (0 is unlimited)"))?;
+                let limit = parse_transfer_limit_kib(&flag, &encoded)?;
+                let target = if flag == "--upload-limit-kib" {
+                    &mut upload_limit_bytes
+                } else {
+                    &mut download_limit_bytes
+                };
+                if target.replace(limit).is_some() {
+                    return Err(format!("{flag} may only be specified once"));
+                }
+            }
             "--no-dht-bootstrap" => dht_bootstrap_enabled = false,
             "--upnp" => upnp_enabled = true,
             "--nat-pmp" => nat_pmp_enabled = true,
@@ -83,7 +101,28 @@ pub(crate) fn parse_arguments(
         pcp_enabled,
         mse_enabled,
         super_seed_enabled,
+        upload_limit_bytes: upload_limit_bytes.unwrap_or(0),
+        download_limit_bytes: download_limit_bytes.unwrap_or(0),
     })
+}
+
+fn parse_transfer_limit_kib(flag: &str, encoded: &str) -> Result<u64, String> {
+    let maximum = rbittorrent::transfer_limits::MAX_RATE_BYTES_PER_SECOND;
+    let invalid = || {
+        format!(
+            "{flag} must be an integer from 0 to {} KiB/s (0 is unlimited)",
+            maximum / 1024
+        )
+    };
+    if encoded.is_empty() || !encoded.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    encoded
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(1024))
+        .filter(|value| *value <= maximum)
+        .ok_or_else(invalid)
 }
 
 pub(crate) fn parse_dht_bootstrap_host(encoded: &str) -> Result<DhtBootstrapHost, String> {
@@ -166,6 +205,8 @@ mod tests {
                 pcp_enabled: false,
                 mse_enabled: false,
                 super_seed_enabled: false,
+                upload_limit_bytes: 0,
+                download_limit_bytes: 0,
             }
         );
         assert_eq!(
@@ -189,6 +230,8 @@ mod tests {
                 pcp_enabled: false,
                 mse_enabled: false,
                 super_seed_enabled: false,
+                upload_limit_bytes: 0,
+                download_limit_bytes: 0,
             }
         );
     }
@@ -461,5 +504,78 @@ mod tests {
         )
         .unwrap();
         assert!(enabled.local_tracker_discovery);
+    }
+
+    #[test]
+    fn transfer_limit_flags_convert_kib_and_accept_zero_and_maximum() {
+        let maximum = rbittorrent::transfer_limits::MAX_RATE_BYTES_PER_SECOND;
+        for (upload, download, expected) in [
+            ("0".to_owned(), "0".to_owned(), (0, 0)),
+            ("64".to_owned(), "256".to_owned(), (65_536, 262_144)),
+            (
+                (maximum / 1024).to_string(),
+                "1".to_owned(),
+                (maximum, 1024),
+            ),
+        ] {
+            let parsed = parse_arguments(
+                [
+                    "test.torrent".to_owned(),
+                    "downloads".to_owned(),
+                    "--upload-limit-kib".to_owned(),
+                    upload,
+                    "--download-limit-kib".to_owned(),
+                    download,
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+            assert_eq!(
+                (parsed.upload_limit_bytes, parsed.download_limit_bytes),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_limit_flags_reject_invalid_overflow_missing_and_duplicate_values() {
+        for flag in ["--upload-limit-kib", "--download-limit-kib"] {
+            for value in [
+                "-1",
+                "1.5",
+                "+1",
+                "",
+                "NaN",
+                "1048577",
+                "18446744073709551615",
+                "18446744073709551616",
+            ] {
+                assert!(
+                    parse_arguments(
+                        ["test.torrent", "downloads", flag, value]
+                            .map(str::to_owned)
+                            .into_iter()
+                    )
+                    .is_err(),
+                    "{flag}={value}"
+                );
+            }
+            assert!(
+                parse_arguments(
+                    ["test.torrent", "downloads", flag]
+                        .map(str::to_owned)
+                        .into_iter()
+                )
+                .is_err()
+            );
+            assert!(
+                parse_arguments(
+                    ["test.torrent", "downloads", flag, "1", flag, "2"]
+                        .map(str::to_owned)
+                        .into_iter()
+                )
+                .is_err()
+            );
+        }
     }
 }

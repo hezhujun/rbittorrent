@@ -27,6 +27,8 @@ struct SettingsResponse {
     public_trackers: Vec<String>,
     max_working_trackers: usize,
     auto_resume_interrupted: bool,
+    upload_limit_bytes: u64,
+    download_limit_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +38,18 @@ struct UpdateSettingsRequest {
     #[serde(default = "default_max_working_trackers")]
     max_working_trackers: usize,
     auto_resume_interrupted: bool,
+    #[serde(default, deserialize_with = "optional_transfer_limit")]
+    upload_limit_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "optional_transfer_limit")]
+    download_limit_bytes: Option<u64>,
+}
+
+// Missing fields are an old-client patch. Explicit null/negative/fractional
+// values are invalid rather than silently turning into omitted updates.
+fn optional_transfer_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
 }
 
 fn default_max_working_trackers() -> usize {
@@ -217,11 +231,14 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn settings(State(state): State<AppState>) -> Json<SettingsResponse> {
+    let (upload_limit_bytes, download_limit_bytes) = state.transfer_limiter.limits();
     Json(SettingsResponse {
         download_directory: state.download_directory.to_string_lossy().into_owned(),
         public_trackers: state.torrent_manager.public_trackers().await,
         max_working_trackers: state.torrent_manager.max_working_trackers().await,
         auto_resume_interrupted: *state.auto_resume_interrupted.read().await,
+        upload_limit_bytes,
+        download_limit_bytes,
     })
 }
 
@@ -234,6 +251,8 @@ async fn update_settings(
             request.public_trackers,
             request.max_working_trackers,
             request.auto_resume_interrupted,
+            request.upload_limit_bytes,
+            request.download_limit_bytes,
         )
         .await
         .map_err(|error| crate::error::ApiError::invalid_settings(error.to_string()))?;
@@ -242,6 +261,8 @@ async fn update_settings(
         public_trackers: settings.trackers,
         max_working_trackers: settings.max_working_trackers,
         auto_resume_interrupted: settings.auto_resume_interrupted,
+        upload_limit_bytes: settings.upload_limit_bytes,
+        download_limit_bytes: settings.download_limit_bytes,
     }))
 }
 
@@ -290,6 +311,8 @@ pub(crate) fn contract_fixture_responses() -> Vec<(&'static str, serde_json::Val
                 },
                 max_working_trackers: if full { 32 } else { 1 },
                 auto_resume_interrupted: full,
+                upload_limit_bytes: if full { 64 * 1024 } else { 0 },
+                download_limit_bytes: if full { 256 * 1024 } else { 0 },
             })
             .unwrap(),
         ));
@@ -784,7 +807,9 @@ mod tests {
                     .to_string_lossy(),
                 "publicTrackers": [],
                 "maxWorkingTrackers": 32,
-                "autoResumeInterrupted": true
+                "autoResumeInterrupted": true,
+                "uploadLimitBytes": 0,
+                "downloadLimitBytes": 0
             })
         );
     }
@@ -803,7 +828,7 @@ mod tests {
                     .uri("/api/v1/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"],"maxWorkingTrackers":48,"autoResumeInterrupted":false}"#,
+                        r#"{"publicTrackers":[" https://tracker.example/announce ","https://tracker.example/announce","udp://tracker.example:6969/announce"],"maxWorkingTrackers":48,"autoResumeInterrupted":false,"uploadLimitBytes":65536,"downloadLimitBytes":262144}"#,
                     ))
                     .unwrap(),
             )
@@ -811,6 +836,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.transfer_limiter.limits(), (65_536, 262_144));
+        let response_bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let response_json: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
+        assert_eq!(response_json["uploadLimitBytes"], 65_536);
+        assert_eq!(response_json["downloadLimitBytes"], 262_144);
         assert_eq!(
             state.torrent_manager.public_trackers().await,
             vec![
@@ -833,6 +863,7 @@ mod tests {
         );
         assert!(!restored_settings.auto_resume_interrupted);
         assert_eq!(restored_settings.max_working_trackers, 48);
+        assert_eq!(restarted.transfer_limiter.limits(), (65_536, 262_144));
         assert!(!*restarted.auto_resume_interrupted.read().await);
     }
 
@@ -2024,5 +2055,103 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn settings_http_omitted_limit_fields_preserve_each_existing_direction() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            root.path().into(),
+        );
+        state
+            .save_settings(vec![], 32, true, Some(1024), Some(2048))
+            .await
+            .unwrap();
+        for (patch, expected) in [
+            (serde_json::json!({}), (1024, 2048)),
+            (serde_json::json!({"uploadLimitBytes":0}), (0, 2048)),
+            (serde_json::json!({"downloadLimitBytes":0}), (0, 0)),
+        ] {
+            let mut body = serde_json::json!({"publicTrackers":[],"maxWorkingTrackers":32,"autoResumeInterrupted":true});
+            for (key, value) in patch.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/settings")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(state.transfer_limiter.limits(), expected);
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/settings")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["uploadLimitBytes"], expected.0);
+            assert_eq!(body["downloadLimitBytes"], expected.1);
+            let persisted = state.public_trackers.load().await.unwrap();
+            assert_eq!(
+                (persisted.upload_limit_bytes, persisted.download_limit_bytes),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_http_rejects_invalid_transfer_limits_without_changing_disk_or_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            rbittorrent::task_manager::TorrentTaskManager::new(),
+            root.path().into(),
+        );
+        let old = state
+            .save_settings(vec![], 32, true, Some(1024), Some(2048))
+            .await
+            .unwrap();
+        for field in ["uploadLimitBytes", "downloadLimitBytes"] {
+            for invalid in [
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(1_073_741_825_u64),
+                serde_json::Value::Null,
+                serde_json::json!("1024"),
+            ] {
+                let mut body = serde_json::json!({"publicTrackers":[],"maxWorkingTrackers":32,"autoResumeInterrupted":true});
+                body[field] = invalid.clone();
+                let response = router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method("PUT")
+                            .uri("/api/v1/settings")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    response.status().is_client_error(),
+                    "accepted {field}={invalid}"
+                );
+                assert_eq!(state.transfer_limiter.limits(), (1024, 2048));
+                assert_eq!(state.public_trackers.load().await.unwrap(), old);
+            }
+        }
     }
 }

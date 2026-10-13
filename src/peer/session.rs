@@ -84,6 +84,10 @@ pub use metadata_fetch::{
     download_v2_metadata_from_peer, download_v2_metadata_from_peer_with_connector,
 };
 
+#[cfg(test)]
+mod rate_tests;
+mod transfer;
+
 mod scheduler;
 pub use scheduler::{
     run_inbound_peer_service, run_peer_service, run_peer_service_with_routed_inbound,
@@ -246,6 +250,10 @@ pub struct PeerSession<S> {
     accepted_piece_block: bool,
     last_download_progress_at: tokio::time::Instant,
     requests: DownloadRequestState,
+    transfer_limits: crate::transfer_limits::TransferLimiter,
+    download_credit: Option<transfer::TransferWait>,
+    upload_credit: Option<transfer::TransferWait>,
+    sent_upload_blocks: u64,
     local_allowed_fast: HashSet<u32>,
     remote_allowed_fast: HashSet<u32>,
     super_seed_piece: Option<u32>,
@@ -278,6 +286,7 @@ pub struct PeerSession<S> {
     local_tracker_hash: Option<[u8; 20]>,
     local_upload_only: bool,
     received_peer_message: bool,
+    idle_probe_sent: bool,
     sent_peer_message: bool,
 }
 
@@ -484,6 +493,10 @@ where
             accepted_piece_block: false,
             last_download_progress_at: tokio::time::Instant::now(),
             requests: DownloadRequestState::new(PEER_SNUB_TIMEOUT),
+            transfer_limits: crate::transfer_limits::global_limiter().clone(),
+            download_credit: None,
+            upload_credit: None,
+            sent_upload_blocks: 0,
             local_allowed_fast: HashSet::new(),
             remote_allowed_fast: HashSet::new(),
             super_seed_piece: None,
@@ -519,6 +532,7 @@ where
             local_tracker_hash: None,
             local_upload_only: false,
             received_peer_message: false,
+            idle_probe_sent: false,
             sent_peer_message: false,
         }
     }
@@ -1033,35 +1047,48 @@ where
     }
 
     pub async fn receive_next(&mut self) -> Result<PeerMessage, Box<dyn Error>> {
+        loop {
+            let event = self.read_next_event().await?;
+            if let Some(message) = self.finish_read_event(event).await? {
+                return Ok(message);
+            }
+        }
+    }
+
+    // Only this read phase may participate in a quota/control select. It never
+    // writes: once selected, probe and Fast responses finish outside the select.
+    async fn read_next_event(&mut self) -> Result<Option<PeerMessage>, Box<dyn Error>> {
         self.wait_stage = "peer_read";
         self.accepted_piece_block = false;
-        let mut idle_probe_sent = false;
-        let message = loop {
+        loop {
             let message = match self.wire.read_frame().await {
-                Ok(message) => Some(message),
+                Ok(message) => message,
                 Err(error) => {
                     let should_probe = self.wire.receive_buffer_is_empty()
-                        && !idle_probe_sent
+                        && (!self.idle_probe_sent
+                            || self.locally_throttled_without_network_request())
                         && error
                             .downcast_ref::<std::io::Error>()
                             .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
-                    if !should_probe {
-                        return Err(error);
-                    }
-                    None
+                    return if should_probe { Ok(None) } else { Err(error) };
                 }
             };
-            // End the non-Send error's scope before the probe performs I/O.
-            let Some(message) = message else {
-                self.send(&PeerMessage::KeepAlive).await?;
-                self.wire.restart_receive_timeout();
-                idle_probe_sent = true;
-                continue;
-            };
-            idle_probe_sent = false;
+            self.idle_probe_sent = false;
             if message != PeerMessage::KeepAlive {
-                break message;
+                return Ok(Some(message));
             }
+        }
+    }
+
+    async fn finish_read_event(
+        &mut self,
+        event: Option<PeerMessage>,
+    ) -> Result<Option<PeerMessage>, Box<dyn Error>> {
+        let Some(message) = event else {
+            self.send(&PeerMessage::KeepAlive).await?;
+            self.wire.restart_receive_timeout();
+            self.idle_probe_sent = true;
+            return Ok(None);
         };
         if matches!(&message, PeerMessage::Bitfield { .. }) && self.received_peer_message {
             return Err("bitfield must be the first peer message".into());
@@ -1450,7 +1477,8 @@ where
                     .client = Some(name);
             }
         }
-        Ok(message)
+        self.reconcile_transfer_waits();
+        Ok(Some(message))
     }
 
     async fn write_wire(&mut self, message: &PeerMessage) -> Result<(), Box<dyn Error>> {
@@ -1546,6 +1574,7 @@ where
                 self.pending_uploads.clear();
             }
         }
+        self.reconcile_transfer_waits();
         Ok(())
     }
 
@@ -1602,18 +1631,44 @@ where
     }
 
     async fn fill_download_request_window(&mut self) -> Result<(), Box<dyn Error>> {
+        let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
+        // Non-Fast resends are admitted again; their old ledger entry remains
+        // valid for a late response but is not a network timeout while queued.
+        while !self.state.peer_choking {
+            let Some(key) = self.requests.next_resend() else {
+                break;
+            };
+            let Some(permit) = self.download_permit(key)? else {
+                return Ok(());
+            };
+            let request = PeerMessage::Request {
+                piece_index: key.0,
+                begin: key.1,
+                length: key.2,
+            };
+            let restart_network_wait = !self.requests.has_network_requests();
+            permit.commit();
+            tokio::time::timeout_at(deadline, self.write_wire(&request))
+                .await
+                .map_err(|_| "peer request resend timed out")??;
+            self.requests
+                .resend_written(key, tokio::time::Instant::now());
+            if restart_network_wait {
+                self.requests.restart_resend_wait()?;
+            }
+        }
         if !self.requests.retry_ready() {
             return Ok(());
         }
         if self.active_download.is_none() && self.prefetched_download.is_none() {
+            self.download_credit = None;
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
         let limit = self.requests.target(tokio::time::Instant::now());
         while self.requests.sent_count() < limit {
             let Some(request) = self
                 .requests
-                .take_next(self.state.peer_choking, &self.remote_allowed_fast)
+                .peek_next(self.state.peer_choking, &self.remote_allowed_fast)
             else {
                 break;
             };
@@ -1626,7 +1681,13 @@ where
                 unreachable!();
             };
             self.requests.check_fast_capacity()?;
+            let key = (piece_index, begin, length);
+            let Some(permit) = self.download_permit(key)? else {
+                break;
+            };
             self.wait_stage = "request_write";
+            // Once wire I/O starts a short/failed frame must not refund credit.
+            permit.commit();
             tokio::time::timeout_at(deadline, self.write_wire(&request))
                 .await
                 .map_err(|_| {
@@ -1635,11 +1696,15 @@ where
                         "peer request window write timed out",
                     )
                 })??;
-            let key = (piece_index, begin, length);
-            let now = tokio::time::Instant::now();
             self.requests
-                .request_written(key, self.fast_extension_enabled, now)?;
+                .take_next(self.state.peer_choking, &self.remote_allowed_fast);
+            self.requests.request_written(
+                key,
+                self.fast_extension_enabled,
+                tokio::time::Instant::now(),
+            )?;
         }
+        self.reconcile_transfer_waits();
         Ok(())
     }
 
@@ -1812,23 +1877,7 @@ where
         // Only non-Fast sessions resend requests on Unchoke. Unsent queued
         // blocks are then admitted once through the common window.
         if !self.fast_extension_enabled {
-            let requests = self.requests.sent_keys();
-            let deadline = tokio::time::Instant::now() + self.wire.write_timeout();
-            for (piece_index, begin, length) in requests {
-                tokio::time::timeout_at(
-                    deadline,
-                    self.write_wire(&PeerMessage::Request {
-                        piece_index,
-                        begin,
-                        length,
-                    }),
-                )
-                .await
-                .map_err(|_| "peer request resend timed out")??;
-                self.requests
-                    .resend_written((piece_index, begin, length), tokio::time::Instant::now());
-            }
-            self.requests.restart_resend_wait()?;
+            self.requests.queue_resends();
         }
         self.fill_download_request_window().await?;
         Ok(true)
@@ -1856,6 +1905,7 @@ where
 
     async fn cancel_piece_requests(&mut self, index: u32) -> Result<(), Box<dyn Error>> {
         let requests = self.requests.cancel_piece(index);
+        self.reconcile_transfer_waits();
         for (piece_index, begin, length) in requests {
             self.send(&PeerMessage::Cancel {
                 piece_index,
@@ -1907,8 +1957,9 @@ where
         left > 0
             && (self.is_snubbed_at(now)
                 || (!self.state.peer_choking && self.requests.has_expired_request(now))
-                || now.saturating_duration_since(self.last_download_progress_at)
-                    >= Duration::from_secs(180))
+                || (!self.locally_throttled_without_network_request()
+                    && now.saturating_duration_since(self.last_download_progress_at)
+                        >= Duration::from_secs(180)))
     }
 
     async fn schedule_after_external_completion(
@@ -2164,11 +2215,15 @@ where
                     self.write_wire(&reject).await?;
                 }
                 self.pending_uploads.pop_next();
+                self.queue_next_upload_wait()?;
                 return Ok(None);
             }
             UploadAdmission::Wait => return Ok(None),
             UploadAdmission::Serve => {}
         }
+        let Some(permit) = self.upload_permit(&request)? else {
+            return Ok(None);
+        };
         match file
             .response(&request)
             .await
@@ -2182,9 +2237,15 @@ where
                     .uploaded()
                     .checked_add(u64::try_from(block.len())?)
                     .ok_or("uploaded byte count overflow")?;
+                permit.commit();
                 self.write_wire(&response).await?;
+                self.sent_upload_blocks = self
+                    .sent_upload_blocks
+                    .checked_add(1)
+                    .ok_or("uploaded block count overflow")?;
                 crate::traffic::record(0, block.len() as u64);
                 self.pending_uploads.pop_next();
+                self.queue_next_upload_wait()?;
                 Ok(Some(uploaded))
             }
             Err(error) if self.fast_extension_enabled => {
@@ -2192,6 +2253,7 @@ where
                     .expect("pending uploads contain only request messages");
                 self.write_wire(&reject).await?;
                 self.pending_uploads.pop_next();
+                self.queue_next_upload_wait()?;
                 tracing::debug!(%error, "fast upload request rejected");
                 Ok(None)
             }
@@ -2203,7 +2265,7 @@ where
         &mut self,
         file: &mut FileItem,
     ) -> Result<(PeerMessage, bool, bool), Box<dyn Error>> {
-        let message = self.receive_next().await?;
+        let message = self.receive_with_uploads(file).await?;
         self.fill_download_request_window().await?;
         let downloaded_piece_index = self.persist_completed_piece(file).await?;
         if let Some(piece_index) = downloaded_piece_index {
@@ -2229,7 +2291,7 @@ where
         file: &mut FileItem,
         claims: &mut PieceClaims,
     ) -> Result<(PeerMessage, bool, bool), Box<dyn Error>> {
-        let message = self.receive_next().await?;
+        let message = self.receive_with_uploads(file).await?;
         let (downloaded, uploaded) = self
             .process_received_with_claims(&message, file, claims)
             .await?;
@@ -2307,6 +2369,8 @@ where
         &mut self,
         state: &mut SharedDownloadState,
     ) -> Result<(), Box<dyn Error>> {
+        self.download_credit = None;
+        self.upload_credit = None;
         state.cache_and_release_claims(
             self.active_download
                 .take()
@@ -2320,6 +2384,8 @@ where
         &mut self,
         state: &mut SharedV2DownloadState,
     ) -> Result<(), Box<dyn Error>> {
+        self.download_credit = None;
+        self.upload_credit = None;
         state.cache_and_release_claims(
             self.active_download
                 .take()
@@ -2330,6 +2396,8 @@ where
     }
 
     fn release_current_claim(&mut self, claims: &mut PieceClaims) -> Result<(), Box<dyn Error>> {
+        self.download_credit = None;
+        self.upload_credit = None;
         for piece_index in self.held_claims.drain() {
             if claims.claim_count(piece_index as usize).unwrap_or(0) > 0 {
                 claims.release(piece_index as usize)?;
@@ -2344,9 +2412,10 @@ where
         claims: &mut PieceClaims,
     ) -> Result<PeerSessionStats, Box<dyn Error>> {
         let mut stats = PeerSessionStats::default();
+        let uploads_before = self.sent_upload_blocks;
         loop {
             match self.process_next_with_claims(file, claims).await {
-                Ok((_message, downloaded, uploaded)) => {
+                Ok((_message, downloaded, _uploaded)) => {
                     stats.received_messages = stats
                         .received_messages
                         .checked_add(1)
@@ -2357,12 +2426,7 @@ where
                             .checked_add(1)
                             .ok_or("downloaded piece count overflow")?;
                     }
-                    if uploaded {
-                        stats.uploaded_blocks = stats
-                            .uploaded_blocks
-                            .checked_add(1)
-                            .ok_or("uploaded block count overflow")?;
-                    }
+                    stats.uploaded_blocks = self.sent_upload_blocks - uploads_before;
                 }
                 Err(error) => {
                     self.release_current_claim(claims)?;
@@ -2370,6 +2434,7 @@ where
                         .downcast_ref::<PeerMessageReadError>()
                         .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed)
                     {
+                        stats.uploaded_blocks = self.sent_upload_blocks - uploads_before;
                         return Ok(stats);
                     }
                     return Err(error);
@@ -2482,6 +2547,8 @@ where
                 self.cache_and_release_v1(&mut shared)?;
                 return Ok(stats);
             }
+            let upload = transfer::waiter(&self.upload_credit);
+            let download = transfer::waiter(&self.download_credit);
             let received = tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -2606,13 +2673,37 @@ where
                     continue;
                 }
                 received = async {
-                    self.receive_next()
+                    self.read_next_event()
                         .await
                         .map_err(classify_peer_session_error)
                 } => received,
+                permit = transfer::ready(download) => {
+                    self.grant_download_credit(permit);
+                    self.fill_download_request_window().await?;
+                    continue;
+                }
+                permit = transfer::ready(upload) => {
+                    self.grant_upload_credit(permit);
+                    if self.send_shared_upload(shared).await? {
+                        stats.uploaded_blocks = stats.uploaded_blocks.checked_add(1).ok_or("uploaded block count overflow")?;
+                        let state = shared.lock().await;
+                        if let Some(sender) = &state.transfer_stats {
+                            let _ = sender.send(TrackerTransferStats { downloaded: state.file_manager.downloaded, uploaded: state.file_manager.uploaded, left: state.file_manager.left });
+                        }
+                    }
+                    continue;
+                }
+            };
+            let received = match received {
+                Ok(event) => self
+                    .finish_read_event(event)
+                    .await
+                    .map_err(classify_peer_session_error),
+                Err(error) => Err(error),
             };
             let message = match received {
-                Ok(message) => message,
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
                 Err((connection_closed, error_message)) => {
                     let mut shared = shared.lock().await;
                     self.cache_and_release_v1(&mut shared)?;
@@ -2769,25 +2860,7 @@ where
                 self.resume_active_download().await?;
             }
             self.schedule_after_external_completion(shared).await?;
-            let uploaded = if self.pending_uploads.requests.is_empty() {
-                false
-            } else {
-                let mut file = shared.lock().await.file_manager.file().clone();
-                let before = file.uploaded;
-                let sent = self.send_next_upload(&mut file).await?;
-                if sent {
-                    let mut state = shared.lock().await;
-                    state
-                        .transfer_rates
-                        .record_payload(0, file.uploaded - before);
-                    state.file_manager.uploaded = state
-                        .file_manager
-                        .uploaded
-                        .checked_add(file.uploaded - before)
-                        .ok_or("uploaded byte count overflow")?;
-                }
-                sent
-            };
+            let uploaded = self.send_shared_upload(shared).await?;
             let transfer_stats = if downloaded || uploaded {
                 let state = shared.lock().await;
                 state.transfer_stats.as_ref().map(|sender| {
@@ -2886,6 +2959,8 @@ where
                 if *shutdown.borrow() {
                     break Ok(stats);
                 }
+                let upload = transfer::waiter(&self.upload_credit);
+                let download = transfer::waiter(&self.download_credit);
                 let message = tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -2987,11 +3062,28 @@ where
                         continue;
                     }
                     received = async {
-                        self.receive_next().await.map_err(|error| error.to_string())
+                        self.read_next_event().await.map_err(|error| error.to_string())
                     } => match received {
                         Ok(message) => message,
                         Err(error) => break Err(error),
                     },
+                    permit = transfer::ready(download) => {
+                        self.grant_download_credit(permit);
+                        self.fill_download_request_window().await.map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    permit = transfer::ready(upload) => {
+                        self.grant_upload_credit(permit);
+                        if self.send_shared_v2_upload(shared).await.map_err(|error| error.to_string())? {
+                            stats.uploaded_blocks = stats.uploaded_blocks.checked_add(1).ok_or_else(|| "uploaded block count overflow".to_owned())?;
+                        }
+                        continue;
+                    }
+                };
+                let message = match self.finish_read_event(message).await.map_err(|error| error.to_string()) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(error) => break Err(error),
                 };
                 self.fill_download_request_window().await.map_err(|error| error.to_string())?;
                 let pex_received = std::mem::take(&mut self.pending_pex_observation);
@@ -3119,18 +3211,8 @@ where
                 }
                 // Snapshot under the shared lock; payload reads and wire writes
                 // must not block other peers or Stop on this torrent.
-                if !*shutdown.borrow() && !self.pending_uploads.requests.is_empty() {
-                    let mut file = shared.lock().await.file_manager.file().clone();
-                    let before = file.uploaded;
-                    if self.send_next_v2_upload(&mut file).await.map_err(|error| error.to_string())? {
-                        let bytes = file.uploaded - before;
-                        let mut state = shared.lock().await;
-                        state.file_manager.uploaded = state.file_manager.uploaded.checked_add(bytes)
-                            .ok_or_else(|| "uploaded byte count overflow".to_owned())?;
-                        state.transfer_rates.record_payload(0, bytes);
-                        stats.uploaded_blocks = stats.uploaded_blocks.checked_add(1)
-                            .ok_or_else(|| "uploaded block count overflow".to_owned())?;
-                    }
+                if !*shutdown.borrow() && self.send_shared_v2_upload(shared).await.map_err(|error| error.to_string())? {
+                    stats.uploaded_blocks = stats.uploaded_blocks.checked_add(1).ok_or_else(|| "uploaded block count overflow".to_owned())?;
                 }
                 if torrent_completed {
                     if super_seed {
@@ -3162,9 +3244,10 @@ where
 
     pub async fn run(&mut self, file: &mut FileItem) -> Result<PeerSessionStats, Box<dyn Error>> {
         let mut stats = PeerSessionStats::default();
+        let uploads_before = self.sent_upload_blocks;
         loop {
             match self.process_next(file).await {
-                Ok((_message, downloaded, uploaded)) => {
+                Ok((_message, downloaded, _uploaded)) => {
                     stats.received_messages = stats
                         .received_messages
                         .checked_add(1)
@@ -3175,18 +3258,14 @@ where
                             .checked_add(1)
                             .ok_or("downloaded piece count overflow")?;
                     }
-                    if uploaded {
-                        stats.uploaded_blocks = stats
-                            .uploaded_blocks
-                            .checked_add(1)
-                            .ok_or("uploaded block count overflow")?;
-                    }
+                    stats.uploaded_blocks = self.sent_upload_blocks - uploads_before;
                 }
                 Err(error)
                     if error
                         .downcast_ref::<PeerMessageReadError>()
                         .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed) =>
                 {
+                    stats.uploaded_blocks = self.sent_upload_blocks - uploads_before;
                     return Ok(stats);
                 }
                 Err(error) => return Err(error),
@@ -4407,7 +4486,7 @@ where
 
     while file.left > 0 {
         let result = async {
-            let message = session.receive_next().await?;
+            let message = session.receive_with_downloads().await?;
             session.fill_download_request_window().await?;
             stats.received_messages = stats
                 .received_messages
@@ -4502,19 +4581,14 @@ pub async fn download_piece<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let pending_requests = plan.pending_requests();
-    for request in &pending_requests {
-        request.write_to(stream).await?;
-    }
-
-    for _ in 0..pending_requests.len() {
-        let message = read_non_keepalive(stream, max_message_length, message_timeout).await?;
-        if let Some(piece) = plan.apply_piece_message(&message)? {
-            return Ok(piece);
-        }
-    }
-
-    Err("peer did not send a complete piece".into())
+    transfer::legacy_download(
+        stream,
+        plan,
+        max_message_length,
+        message_timeout,
+        crate::transfer_limits::global_limiter().download().clone(),
+    )
+    .await
 }
 
 pub async fn handle_upload_request<S>(
@@ -4539,6 +4613,11 @@ where
         .checked_add(u64::try_from(block.len())?)
         .ok_or("uploaded byte count overflow")?;
 
+    let permit = crate::transfer_limits::global_limiter()
+        .upload()
+        .acquire(block.len() as u64)
+        .await?;
+    permit.commit();
     response.write_to(stream).await?;
     crate::traffic::record(0, block.len() as u64);
     file.uploaded = uploaded;
@@ -4597,36 +4676,15 @@ pub async fn run_upload_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut pending = PendingUploadRequests::default();
-    let mut sent_blocks = 0_u64;
-
-    loop {
-        match receive_upload_message(
-            stream,
-            state,
-            &mut pending,
-            max_message_length,
-            message_timeout,
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(error)
-                if error
-                    .downcast_ref::<PeerMessageReadError>()
-                    .is_some_and(|error| *error == PeerMessageReadError::ConnectionClosed) =>
-            {
-                return Ok(sent_blocks);
-            }
-            Err(error) => return Err(error),
-        }
-
-        if send_next_pending_upload(stream, file, state, &mut pending).await? {
-            sent_blocks = sent_blocks
-                .checked_add(1)
-                .ok_or("sent block count overflow")?;
-        }
-    }
+    transfer::legacy_upload(
+        stream,
+        file,
+        state,
+        max_message_length,
+        message_timeout,
+        crate::transfer_limits::global_limiter().upload().clone(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -9589,7 +9647,7 @@ mod tests {
         assert_eq!(completed.recv().await.unwrap(), 1);
     }
 
-    async fn v2_upload_fixture(path: &std::path::Path) -> V2FileItem {
+    pub(super) async fn v2_upload_fixture(path: &std::path::Path) -> V2FileItem {
         let pieces = [b"first".as_slice(), b"second".as_slice()];
         let metainfo = MetainfoV2 {
             announce: String::new(),
@@ -16192,7 +16250,7 @@ mod tests {
         }
     }
 
-    fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
+    pub(super) fn upload_file_item(path: &std::path::Path, verified: bool) -> FileItem {
         FileItem {
             id: "upload".to_string(),
             metainfo: Metainfo {

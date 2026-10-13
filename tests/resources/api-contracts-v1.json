@@ -4429,8 +4429,10 @@
       "response": {
         "autoResumeInterrupted": false,
         "downloadDirectory": "/downloads/fixture",
+        "downloadLimitBytes": 0,
         "maxWorkingTrackers": 1,
-        "publicTrackers": []
+        "publicTrackers": [],
+        "uploadLimitBytes": 0
       }
     },
     {
@@ -4439,10 +4441,12 @@
       "response": {
         "autoResumeInterrupted": true,
         "downloadDirectory": "/downloads/fixture",
+        "downloadLimitBytes": 262144,
         "maxWorkingTrackers": 32,
         "publicTrackers": [
           "https://tracker.example/announce"
-        ]
+        ],
+        "uploadLimitBytes": 65536
       }
     },
     {

@@ -19,6 +19,7 @@ pub(super) struct DownloadRequestState {
     window: DownloadRequestWindow,
     snub: PeerSnubTracker,
     retry_at: Option<Instant>,
+    resends: VecDeque<RequestKey>,
 }
 
 impl DownloadRequestState {
@@ -31,6 +32,7 @@ impl DownloadRequestState {
             window: DownloadRequestWindow::default(),
             snub: PeerSnubTracker::new(snub_timeout),
             retry_at: None,
+            resends: VecDeque::new(),
         }
     }
 
@@ -66,6 +68,35 @@ impl DownloadRequestState {
 
     pub(super) fn sent_count(&self) -> usize {
         self.sent.len()
+    }
+
+    pub(super) fn peek_next(
+        &self,
+        choking: bool,
+        allowed_fast: &HashSet<u32>,
+    ) -> Option<PeerMessage> {
+        self.queued.iter().find(|request| {
+            !choking || matches!(request, PeerMessage::Request { piece_index, .. } if allowed_fast.contains(piece_index))
+        }).cloned()
+    }
+
+    pub(super) fn queue_resends(&mut self) {
+        self.resends = self.sent_keys().into();
+    }
+
+    pub(super) fn next_resend(&mut self) -> Option<RequestKey> {
+        while self
+            .resends
+            .front()
+            .is_some_and(|key| !self.sent.contains_key(key))
+        {
+            self.resends.pop_front();
+        }
+        self.resends.front().copied()
+    }
+
+    pub(super) fn has_network_requests(&self) -> bool {
+        self.sent.keys().any(|key| !self.resends.contains(key))
     }
 
     pub(super) fn take_next(
@@ -177,6 +208,7 @@ impl DownloadRequestState {
 
     pub(super) fn resend_written(&mut self, key: RequestKey, now: Instant) {
         self.sent.insert(key, now);
+        self.resends.retain(|pending| *pending != key);
     }
 
     pub(super) fn restart_resend_wait(&mut self) -> Result<(), Box<dyn Error>> {
@@ -202,13 +234,14 @@ impl DownloadRequestState {
     }
 
     pub(super) fn is_snubbed_at(&self, now: Instant) -> bool {
-        self.snub.is_snubbed_at(now)
+        self.has_network_requests() && self.snub.is_snubbed_at(now)
     }
 
     pub(super) fn has_expired_request(&self, now: Instant) -> bool {
-        self.sent
-            .values()
-            .any(|sent| now.saturating_duration_since(*sent) >= Duration::from_secs(60))
+        self.sent.iter().any(|(key, sent)| {
+            !self.resends.contains(key)
+                && now.saturating_duration_since(*sent) >= Duration::from_secs(60)
+        })
     }
 
     #[cfg(test)]

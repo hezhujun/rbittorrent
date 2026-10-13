@@ -19,5 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = parse_arguments(std::env::args().skip(1))?;
+    rbittorrent::transfer_limits::global_limiter()
+        .set_limits(arguments.upload_limit_bytes, arguments.download_limit_bytes)?;
     app::run(arguments).await
 }

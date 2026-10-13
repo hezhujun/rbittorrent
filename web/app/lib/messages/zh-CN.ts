@@ -1,5 +1,14 @@
 // English source text is the stable key and fallback for missing translations.
 export const zhCN = {
+  'Global download limit (KiB/s)': '全局下载限速（KiB/s）',
+  'Global upload limit (KiB/s)': '全局上传限速（KiB/s）',
+  '0 means unlimited. Shared by all tasks on the selected backend. Changing only these limits does not restart downloads.': '0 表示不限速。所选后台的所有任务共用限速，仅修改这些限速值无需重启下载。',
+  'Upgrade the selected backend to configure transfer limits.': '升级所选后台后即可设置传输限速。',
+  'Selected backend does not support transfer limits': '所选后台不支持传输限速',
+  'Invalid transfer limits': '传输限速值无效',
+  'Enter a rate from 0 to 1048576 KiB/s in whole bytes': '请输入 0 到 1048576 KiB/s，换算后需为整数个字节',
+  'Settings saved. {invalid} Tasks use up to {count} public trackers. {resume}': '设置已保存。{invalid}每个任务最多使用 {count} 个公共 Tracker。{resume}',
+
   "Recovery status unavailable": "暂时无法读取恢复状态",
   "Checking startup recovery…": "正在检查启动恢复状态…",
   "Service stopping": "服务正在停止",

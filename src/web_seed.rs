@@ -3,9 +3,13 @@ use std::error::Error;
 
 use crate::bencode::BencodeValue;
 use crate::file_manager::{FileItem, FileManager, RuntimeDataManager};
-use crate::http_seed::{seed_shutdown_requested, verify_http_seed_piece, wait_for_seed_network};
+use crate::http_seed::{
+    SeedDownloadOptions, SeedNetworkBudget, read_seed_body, seed_shutdown_requested,
+    verify_http_seed_piece, wait_for_seed_shutdown,
+};
 use crate::logging::redact_url_origin;
 use crate::metainfo::{MetainfoFile, MetainfoV2};
+use crate::transfer_limits::{MAX_BURST_BYTES, RateLimiter, global_limiter};
 
 pub fn parse_web_seed_urls(encoded_metainfo: &[u8]) -> Result<Vec<String>, Box<dyn Error>> {
     let BencodeValue::Dict(mut metainfo) = BencodeValue::decode(encoded_metainfo)? else {
@@ -99,11 +103,32 @@ fn parse_content_range(value: &str) -> Result<(u64, u64), Box<dyn Error>> {
     Ok((start, end))
 }
 
+#[cfg(test)]
 async fn fetch_web_seed_range(
     client: &reqwest::Client,
     url: url::Url,
     start: u64,
     length: u64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let limits = crate::transfer_limits::TransferLimiter::default();
+    fetch_web_seed_range_limited(
+        client,
+        url,
+        start,
+        length,
+        limits.download(),
+        &mut SeedNetworkBudget::new(),
+    )
+    .await
+}
+
+async fn fetch_web_seed_range_limited(
+    client: &reqwest::Client,
+    url: url::Url,
+    start: u64,
+    length: u64,
+    limiter: &RateLimiter,
+    budget: &mut SeedNetworkBudget,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     if length == 0 {
         return Ok(Vec::new());
@@ -111,12 +136,14 @@ async fn fetch_web_seed_range(
     let end = start
         .checked_add(length - 1)
         .ok_or("web seed byte range overflow")?;
-    let response = client
-        .get(url)
-        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let response = budget
+        .read(
+            client
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send(),
+        )
+        .await?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(format!(
             "web seed returned status {}, expected 206",
@@ -139,18 +166,14 @@ async fn fetch_web_seed_range(
         return Err("web seed returned the wrong Content-Length".into());
     }
     let expected_length = usize::try_from(length)?;
-    let mut response = response;
-    let mut body = Vec::with_capacity(expected_length);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
-        if body.len().saturating_add(chunk.len()) > expected_length {
-            return Err("web seed response exceeds the requested range".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_seed_body(
+        response,
+        expected_length,
+        "web seed response exceeds the requested range",
+        budget,
+        Some(limiter),
+    )
+    .await?;
     if body.len() != expected_length {
         return Err("web seed response is shorter than the requested range".into());
     }
@@ -162,7 +185,9 @@ async fn fetch_web_seed_piece(
     base_url: &str,
     file: &FileItem,
     piece_index: usize,
+    limiter: &RateLimiter,
 ) -> Result<(Vec<u8>, u64), Box<dyn Error>> {
+    let mut budget = SeedNetworkBudget::new();
     file.init_piece_to_files_map();
     let chunks = file
         .piece_to_files_map
@@ -194,11 +219,31 @@ async fn fetch_web_seed_piece(
             continue;
         }
         let url = build_web_seed_file_url(base_url, &file.metainfo.info.name, path, multi_file)?;
-        let bytes = fetch_web_seed_range(client, url, chunk.file_offset(), chunk.length()).await?;
-        downloaded = downloaded
-            .checked_add(chunk.length())
-            .ok_or("web seed downloaded byte count overflow")?;
-        piece.extend_from_slice(&bytes);
+        let mut offset = 0;
+        while offset < chunk.length() {
+            let remaining = chunk.length() - offset;
+            // Unlimited preserves the original one-range-per-file-chunk path.
+            // Recheck between requests so dynamic changes affect the next range.
+            let length = if limiter.bytes_per_second() == 0 {
+                remaining
+            } else {
+                remaining.min(MAX_BURST_BYTES)
+            };
+            let bytes = fetch_web_seed_range_limited(
+                client,
+                url.clone(),
+                chunk.file_offset() + offset,
+                length,
+                limiter,
+                &mut budget,
+            )
+            .await?;
+            downloaded = downloaded
+                .checked_add(length)
+                .ok_or("web seed downloaded byte count overflow")?;
+            piece.extend_from_slice(&bytes);
+            offset += length;
+        }
     }
     Ok((piece, downloaded))
 }
@@ -209,7 +254,18 @@ pub async fn download_from_web_seeds(
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
 ) -> Result<usize, Box<dyn Error>> {
-    download_from_web_seeds_inner(client, seed_urls, file, hybrid_v2, None, None).await
+    download_from_web_seeds_inner(
+        client,
+        seed_urls,
+        file,
+        hybrid_v2,
+        SeedDownloadOptions {
+            checkpoint: None,
+            shutdown: None,
+            limiter: global_limiter().download(),
+        },
+    )
+    .await
 }
 
 pub(crate) async fn download_from_web_seeds_with_checkpoint(
@@ -225,8 +281,11 @@ pub(crate) async fn download_from_web_seeds_with_checkpoint(
         seed_urls,
         file,
         hybrid_v2,
-        Some(runtime_data_manager),
-        shutdown,
+        SeedDownloadOptions {
+            checkpoint: Some(runtime_data_manager),
+            shutdown,
+            limiter: global_limiter().download(),
+        },
     )
     .await
 }
@@ -236,9 +295,13 @@ async fn download_from_web_seeds_inner(
     seed_urls: &[String],
     file: &mut FileItem,
     hybrid_v2: Option<&MetainfoV2>,
-    runtime_data_manager: Option<&RuntimeDataManager>,
-    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    options: SeedDownloadOptions<'_>,
 ) -> Result<usize, Box<dyn Error>> {
+    let SeedDownloadOptions {
+        checkpoint: runtime_data_manager,
+        shutdown,
+        limiter,
+    } = options;
     let mut discarded = HashSet::new();
     let mut completed = 0;
     for piece_index in 0..file.finished_pieces.len() {
@@ -252,8 +315,8 @@ async fn download_from_web_seeds_inner(
             if discarded.contains(seed_url) {
                 continue;
             }
-            let (piece, downloaded_bytes) = match wait_for_seed_network(
-                fetch_web_seed_piece(client, seed_url, file, piece_index),
+            let (piece, downloaded_bytes) = match wait_for_seed_shutdown(
+                fetch_web_seed_piece(client, seed_url, file, piece_index, limiter),
                 shutdown,
             )
             .await
@@ -579,3 +642,6 @@ mod tests {
         server.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod rate_tests;
