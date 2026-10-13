@@ -38,3 +38,9 @@ Oracle 正式认证与 startup API 验收通过：ready，10/10 完成，失败 
 Debian 首轮切换后，脚本将任务页误写成不存在的 `/torrents`，导致最后页面检查 404；API/Web 版本及之前的数据/配置保全门槛已通过，服务保持运行。修正为 `/` 后只读复验通过，未重复部署。第一次两后台代理检查恰逢 Oracle 停机，未通过；Oracle 启动后复验通过。原失败回执保留，不以失败验收宣称部署成功。
 
 脱敏结果见 `validation/deployment-0.3.0/`。构建/部署原日志留在 Debian `/var/tmp/rb-build-030/`、Oracle `/var/tmp/rb-v030-*` 和本机 `/tmp/rb-deploy-030/`。这些是构建与验收记录，不是数据备份。既有 `v0.3.0` 标签保持固定，无 Git 推送。
+
+## 后续旧备份清理（2026-10-14）
+
+部署验收后，用户明确要求删除之前的备份。已清理 Debian 安装目录下 31 个 `backup-*` / `rb-pipeline-*` 旧部署备份，以及 Oracle `/var/backups` 下 13 个 `rbittorrent-*` / `rb-pipeline-*` 备份。对应清理目录的原磁盘占用分别为 6,771,752,960 与 9,598,779,392 字节，共约 15.2 GiB；清理后两处匹配目录均为零。
+
+删除前核对现用路径、symlink 引用及挂载点；未触及当前程序、下载数据或其他应用备份。删除后两台 API 与 Debian Web 的 PID/active 状态保持，health 和 0.3.0 冻结版本检查通过。历史部署文档中上述目录的回滚路径现已失效，不应继续用于恢复。远端清理回执保留在各主机 `/var/tmp/rb-delete-old-backups.jsonl`。
