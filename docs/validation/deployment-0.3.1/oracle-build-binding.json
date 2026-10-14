@@ -1,0 +1,17 @@
+{
+  "version": "0.3.1",
+  "commit": "60e6bc7d23109aa5f402b7848416b6f856704aba",
+  "dirty": false,
+  "source_archive_sha256": "3f87ad5177fe5b560c71b178a69a0410e15cd8f9f72ab48d51b150428c81bcdb",
+  "binary": "/tmp/rb-deploy-031/rbittorrent-service-oracle-v031",
+  "binary_sha256": "4d0f784525e6e9d9bfb71af7bc0e7ccade328cdee140b3233c27003391096201",
+  "binary_bytes": 32645856,
+  "target": "x86_64-unknown-linux-gnu.2.31",
+  "offline": true,
+  "build_exit_code": 0,
+  "build_script_sha256": "cb0ed194e0484a2d07a0fc74ba16974659f0639273f8d93ab39693a1a0d28388",
+  "build_log_sha256": "43fc509dde7fb2d1e1dfdf5e4d2917316434edcb2daaabc2638dd58c64096a3f",
+  "smoke_script_sha256": "912608deeb8170d59d22358165f5faae0d8904cbc846b7e4fb3c3c57cceae094",
+  "tool_tests": 6,
+  "created_utc": "2026-10-14T16:04:19.673849+00:00"
+}

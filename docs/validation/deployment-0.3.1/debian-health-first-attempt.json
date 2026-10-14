@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "phase": "backend_proxy_checks",
+  "error": "TimeoutError",
+  "timeout_seconds": 10,
+  "oracle_recovery_still_in_progress": true,
+  "note": "Exact upstream not emitted by original checker; retry after recovery without attributing cause."
+}

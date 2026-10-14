@@ -1,0 +1,93 @@
+{
+  "completed_at": 1791994196.9924333,
+  "identity": {
+    "version": "0.3.1",
+    "commit": "60e6bc7d23109aa5f402b7848416b6f856704aba",
+    "dirty": false
+  },
+  "files": {
+    "rbittorrent-service": {
+      "path": "/var/tmp/rb-build-031/rbittorrent-service",
+      "sha256": "800d70d7843ce1715b5e11adca5847dc5b46b33ab2db69487578e8c87136961c",
+      "bytes": 41548024
+    },
+    "web/dist/server/index.js": {
+      "path": "/var/tmp/rb-build-031/web/dist/server/index.js",
+      "sha256": "9df9ce5966937d95f5e34bb8db3682b2e16e4463a167b8a8139d5a67cdf00fde",
+      "bytes": 188305
+    },
+    ".release.json": {
+      "path": "/var/tmp/rb-build-031/.release.json",
+      "sha256": "fcdc0eb4b4d27dd30f9c0aad469582a0874688c671cee4ee63cca0ebf4a4c003",
+      "bytes": 99
+    },
+    "rust-build.log": {
+      "path": "/var/tmp/rb-build-031/rust-build.log",
+      "sha256": "b545c7a6c13b3ecf5500227173e66577c7665c49cd6dd11fc6891d4a2141a0a0",
+      "bytes": 301
+    },
+    "web-lint.log": {
+      "path": "/var/tmp/rb-build-031/web-lint.log",
+      "sha256": "c5125c0eecc7eb734175be84561b179d098ad3907e10fd7e2caa83526ae3a475",
+      "bytes": 87
+    },
+    "web-typecheck.log": {
+      "path": "/var/tmp/rb-build-031/web-typecheck.log",
+      "sha256": "4b275f87d2f4bf51a5272bdfdee38fe5e98b09f41cc6f4e2f8bf0006613348c2",
+      "bytes": 51
+    },
+    "web-test.log": {
+      "path": "/var/tmp/rb-build-031/web-test.log",
+      "sha256": "26e9765229c50360f36367f0efa16e5e9d4743ce13e97c4c084f832a30559849",
+      "bytes": 5445
+    },
+    "web-build.log": {
+      "path": "/var/tmp/rb-build-031/web-build.log",
+      "sha256": "fab40f942cf768b8c3de70af68ebd9a76988dd06ce039053578b54e606ee8afc",
+      "bytes": 1424
+    },
+    "candidate-smoke.json": {
+      "path": "/var/tmp/rb-build-031/candidate-smoke.json",
+      "sha256": "d2059e49a8512c68140f8ad206fbc174a917f9c9b5e494ac78dca95354447125",
+      "bytes": 3045
+    },
+    "candidate-version.json": {
+      "path": "/var/tmp/rb-build-031/candidate-version.json",
+      "sha256": "86b0acc325af3b67936855041430d2f1fbcd98918eddd605df41705682377369",
+      "bytes": 86
+    },
+    "build-environment.json": {
+      "path": "/var/tmp/rb-build-031/build-environment.json",
+      "sha256": "a892e141f94078496c48f91576b697a7e70038911ab888b964d4635b074012a9",
+      "bytes": 622
+    },
+    "build-debian.sh": {
+      "path": "/var/tmp/rb-build-031/build-debian.sh",
+      "sha256": "8af5b41e05d5ca91bc22835da497891c6eb4f8c30b1c0b10d29f0785ce0c4672",
+      "bytes": 3345
+    },
+    "candidate-smoke.py": {
+      "path": "/var/tmp/rb-build-031/candidate-smoke.py",
+      "sha256": "912608deeb8170d59d22358165f5faae0d8904cbc846b7e4fb3c3c57cceae094",
+      "bytes": 14109
+    }
+  },
+  "web_root": "/var/tmp/rb-build-031/web",
+  "web_dist": "/var/tmp/rb-build-031/web/dist",
+  "web_files": 88,
+  "web_manifest_sha256": "64c083025bb5ce4eee9106e86fd4289b414aa11ffe8cd878c6fb066962176d0f",
+  "compiled_web_commit_files": [
+    "web/dist/server/_next/static/route-5HkZ-8YZ.js",
+    "web/dist/server/ssr/_next/static/console-layout-SS8gyII9.js"
+  ],
+  "candidate_checks": 65,
+  "web_tests_passed": 326,
+  "web_test_files_passed": 31,
+  "rust_native_release_build": true,
+  "web_lint_typecheck_test_build": true,
+  "native_full_rust_tests_rerun": false,
+  "web_production_smoke_rerun": false,
+  "initial_summary_error": "FileNotFoundError: web/build/index.js; corrected to web/dist after successful build and smoke; no rerun",
+  "production_service_modified": false,
+  "ok": true
+}
