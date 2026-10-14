@@ -1032,6 +1032,39 @@ impl UtpConnection {
         Ok(())
     }
 
+    // This is only a sequence disposition, not packet validation. Callers must
+    // retain their type/ID/extension/ACK checks before accepting any side effects.
+    fn data_exceeds_receive_window(&self, data: &UtpPacket) -> bool {
+        data.header.packet_type == UtpPacketType::Data
+            && self.phase == UtpConnectionPhase::Connected
+            && self.in_flight_fin.is_none()
+            && self.eof_pkt.is_none()
+            && matches!(compare_utp_sequence(self.ack_nr, data.header.seq_nr),
+                UtpSequenceRelation::Ahead(distance) if distance > UTP_SACK_WINDOW_PACKETS + 1)
+    }
+
+    // A repeated ACK is an observation of existing receive state, not progress.
+    fn current_receive_ack(
+        &self,
+        timestamp_microseconds: u32,
+        timestamp_difference_microseconds: u32,
+        wnd_size: u32,
+    ) -> UtpPacket {
+        UtpPacket {
+            header: UtpHeader {
+                packet_type: UtpPacketType::State,
+                connection_id: self.send_connection_id,
+                timestamp_microseconds,
+                timestamp_difference_microseconds,
+                wnd_size: self.available_receive_window(wnd_size),
+                seq_nr: self.next_seq_nr,
+                ack_nr: self.ack_nr,
+            },
+            extensions: self.selective_ack_extensions(),
+            payload: Vec::new(),
+        }
+    }
+
     pub fn accept_data_and_build_ack(
         &mut self,
         data: &UtpPacket,
@@ -1058,6 +1091,16 @@ impl UtpConnection {
                 return Err("uTP DATA packet has wrong connection ID".into());
             }
             data.validate_extensions()?;
+            if self.data_exceeds_receive_window(data) {
+                // The missing prefix must be retransmitted first. Retain the
+                // bounded queue and ACK/SACK exactly; do not treat a dropped
+                // payload as flow-control, timing or retry progress.
+                return Ok(self.current_receive_ack(
+                    timestamp_microseconds,
+                    timestamp_difference_microseconds,
+                    wnd_size,
+                ));
+            }
             let sequence_relation = compare_utp_sequence(self.ack_nr, data.header.seq_nr);
             if let UtpSequenceRelation::Ahead(forward_distance) = sequence_relation
                 && let Some(eof_pkt) = self.eof_pkt
@@ -1113,21 +1156,11 @@ impl UtpConnection {
         self.peer_wnd_size = data.header.wnd_size as usize;
         self.observe_packet_timing(data, timestamp_microseconds);
 
-        let extensions = self.selective_ack_extensions();
-
-        let acknowledgement = UtpPacket {
-            header: UtpHeader {
-                packet_type: UtpPacketType::State,
-                connection_id: self.send_connection_id,
-                timestamp_microseconds,
-                timestamp_difference_microseconds,
-                wnd_size: self.available_receive_window(wnd_size),
-                seq_nr: self.next_seq_nr,
-                ack_nr: self.ack_nr,
-            },
-            extensions,
-            payload: Vec::new(),
-        };
+        let acknowledgement = self.current_receive_ack(
+            timestamp_microseconds,
+            timestamp_difference_microseconds,
+            wnd_size,
+        );
         self.last_activity_microseconds = timestamp_microseconds;
         self.consecutive_timeouts = 0;
         Ok(acknowledgement)
@@ -1229,6 +1262,11 @@ impl UtpConnection {
             })
             .map(|packet| packet.payload.len())
             .sum::<usize>();
+        // A dropped forward DATA may still carry an independently valid ACK
+        // for our upload. Only newly acknowledged bytes justify timing/progress
+        // updates; duplicate/SACK loss detection below keeps its existing rules.
+        let now_microseconds = now_microseconds
+            .filter(|_| !self.data_exceeds_receive_window(state) || acknowledged_bytes > 0);
         if let Some(now_microseconds) = now_microseconds {
             let previous_ack_nr = self.last_cumulative_data_ack_nr;
             let samples = self
@@ -2746,10 +2784,26 @@ where
         socket.send_to(&packet, session.remote).await?;
     }
 
+    let mut deadline = tokio::time::Instant::now()
+        + timeout_duration(session.connection.retransmission_timeout_ms());
     while send_batch_is_pending(&session.connection, &batch_sequences) {
-        let wait = timeout_duration(session.connection.retransmission_timeout_ms());
-        match tokio::time::timeout(wait, session.packets.recv_timed()).await {
-            Ok(Some(received)) => {
+        if let Some(reset) = session.packets.try_recv_reset_timed() {
+            return process_priority_reset(socket, session, reset, wnd_size).await;
+        }
+        // Incoming traffic without new upload ACKs must not postpone retry.
+        // Prefer the timer even when the packet queue is continuously ready.
+        let received = if tokio::time::Instant::now() >= deadline {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => None,
+                received = session.packets.recv_timed() => Some(received),
+            }
+        };
+        match received {
+            Some(Some(received)) => {
+                let before = session.connection.in_flight_data_packets();
                 let (now, timestamp_difference_microseconds) =
                     timing.received_timing(&received, &mut now_microseconds);
                 let receive = process_session_packet(
@@ -2761,6 +2815,10 @@ where
                     wnd_size,
                 )
                 .await?;
+                if session.connection.in_flight_data_packets() < before {
+                    deadline = tokio::time::Instant::now()
+                        + timeout_duration(session.connection.retransmission_timeout_ms());
+                }
                 if matches!(
                     receive,
                     UtpSessionReceive::Data(_)
@@ -2778,15 +2836,15 @@ where
                     return Err("uTP peer closed during write".into());
                 }
             }
-            Ok(None) => return Err("uTP session packet channel has closed".into()),
-            Err(_) => {
+            Some(None) => return Err("uTP session packet channel has closed".into()),
+            None => {
                 report_send_stall(session, "ack_wait");
                 let timestamp_difference_microseconds =
                     timing.outgoing_reply_microseconds(&session.connection);
                 let available_receive_window = session.available_receive_window(wnd_size);
                 let retransmission = session
                     .connection
-                    .handle_timeout(
+                    .retransmit_after_timeout(
                         now_microseconds(),
                         timestamp_difference_microseconds,
                         available_receive_window,
@@ -2794,6 +2852,8 @@ where
                     .ok_or("uTP timeout had no packet to retransmit")?;
                 let encoded = retransmission.encode()?;
                 socket.send_to(&encoded, session.remote).await?;
+                deadline = tokio::time::Instant::now()
+                    + timeout_duration(session.connection.retransmission_timeout_ms());
             }
         }
     }
@@ -2977,6 +3037,7 @@ async fn process_session_packet(
     let wnd_size = session.available_receive_window(wnd_size);
     match packet.header.packet_type {
         UtpPacketType::Data => {
+            let dropped_outside_window = session.connection.data_exceeds_receive_window(&packet);
             if session.connection.in_flight_data_packets() > 0 {
                 session
                     .connection
@@ -3013,6 +3074,15 @@ async fn process_session_packet(
                     payload_bytes = packet.payload.len(),
                     "uTP DATA rejected");
                 })?;
+            if dropped_outside_window {
+                let c = &session.connection;
+                tracing::debug!(peer = %session.remote, action = "dropped_outside_receive_window",
+                    connection_id = c.receive_connection_id, packet_seq = packet.header.seq_nr,
+                    packet_ack = packet.header.ack_nr, receive_ack = c.ack_nr,
+                    forward_distance = packet.header.seq_nr.wrapping_sub(c.ack_nr),
+                    out_of_order_packets = c.out_of_order_data.len(),
+                    payload_bytes = packet.payload.len(), "uTP DATA disposition");
+            }
             let encoded_acknowledgement = acknowledgement.encode()?;
             socket
                 .send_to(&encoded_acknowledgement, session.remote)
@@ -6849,7 +6919,7 @@ mod tests {
     }
 
     #[test]
-    fn bep29_out_of_order_data_rejects_packets_beyond_sack_window() {
+    fn bep29_out_of_order_data_drops_packets_beyond_sack_window() {
         let (sender, syn) = UtpConnection::initiate(7, 0, 4096);
         let (mut receiver, state) = UtpConnection::accept_syn(&syn, 40, 0, 0, 4096).unwrap();
         let first = UtpPacket {
@@ -6877,13 +6947,13 @@ mod tests {
             ..first
         };
 
-        assert_eq!(
-            receiver
-                .accept_data_and_build_ack(&outside_window, 0, 0, 4096)
-                .unwrap_err()
-                .to_string(),
-            "uTP DATA packet is outside the 1024-packet receive window"
-        );
+        let before = receiver.clone();
+        let acknowledgement = receiver
+            .accept_data_and_build_ack(&outside_window, 100, 0, 4096)
+            .unwrap();
+        assert_eq!(acknowledgement.header.ack_nr, 2);
+        assert!(acknowledgement.extensions.is_empty());
+        assert_eq!(receiver, before);
     }
 
     #[test]
@@ -11635,3 +11705,7 @@ mod tests {
         assert_eq!(session.connection.in_flight_data_packets(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "utp/window_tests.rs"]
+mod window_tests;

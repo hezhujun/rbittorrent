@@ -1525,8 +1525,16 @@ where
     }
 
     fn report_session(&self, peer: SocketAddr, transport: &str, elapsed: Duration, failed: bool) {
+        let uploaded_bytes = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uploaded_bytes();
         tracing::info!(%peer, transport, lifetime_ms = elapsed.as_millis() as u64, failed,
             accepted_bytes = self.accepted_payload_bytes, committed_bytes = self.committed_payload_bytes,
+            uploaded_bytes, pending_requests = self.requests.sent_count(),
+            am_choking = self.state.am_choking, am_interested = self.state.am_interested,
+            peer_choking = self.state.peer_choking, peer_interested = self.state.peer_interested,
             payload_wait_us = self.payload_wait_us, payload_io_us = self.payload_io_us,
             checkpoint_wait_us = self.checkpoint_wait_us, stage = self.wait_stage,
             "peer session summary");

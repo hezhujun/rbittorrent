@@ -1,5 +1,14 @@
 # rbittorrent 学习路线与当前状态
 
+## uTP 越窗恢复（2026-10-14，已完成本地验收）
+
+- [x] 对照 libtorrent/rqbit，将合法 Connected 超窗 DATA 从断线改为有界丢弃及当前 ACK/SACK；保留 FIN/非法包严格校验。
+- [x] 保留有效反向 ACK，丢弃不伪造进展；公共批次发送使用绝对重传期限。
+- [x] 补充失败会话上传字节、请求数和双方 choke/interest 摘要，记录 Oracle 909a 最后一片停滞的证据边界。
+- [x] 新增 6 项回归，uTP 149、完整 Rust 2076 通过/10 忽略，全目标严格 Clippy 与改动格式通过。
+
+见[修复与诊断](utp-receive-window-recovery-2026-10-14.md)。未部署，未宣称公网性能或 909a 任务恢复。
+
 ## v0.3.0 双机部署（2026-10-14，已完成）
 
 2026-10-14 已按 v0.3.0（69d4612）部署 Debian API/Web 与 Oracle API，在线 version/commit/dirty=false 一致；两机候选各 65 项、最终健康/认证边界/Web 双后台通过。Oracle startup ready 10/10、0 失败；Debian 唯一手动暂停任务保留，以空持久恢复计划验收，未冒充正式登录验证。按用户要求不新增备份，保留数据/配置/端口，未运行 Oracle 性能探针。见[部署记录](deployment-0.3.0-2026-10-14.md)。

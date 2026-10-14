@@ -61,6 +61,10 @@ impl PeerTelemetry {
         self.uploaded = self.uploaded.saturating_add(uploaded);
         self.rates.record_payload(downloaded, uploaded);
     }
+    pub(super) fn uploaded_bytes(&self) -> u64 {
+        self.uploaded
+    }
+
     fn snapshot(
         &mut self,
         session_id: u64,
