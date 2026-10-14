@@ -66,7 +66,14 @@ export function torrentProgress(torrent: TorrentSummary): number {
   if (torrent.totalBytes === 0) {
     return torrent.status === 'completed' && torrent.leftBytes === 0 ? 100 : 0;
   }
-  return Math.round((torrentCompletedBytes(torrent) / torrent.totalBytes) * 100);
+  return completionPercent(torrent.totalBytes, torrent.leftBytes);
+}
+
+// Reserve 100% for verified completion, even when a tiny remainder rounds away.
+function completionPercent(totalBytes: number, leftBytes: number): number {
+  if (leftBytes === 0) return 100;
+  const completedBytes = totalBytes - Math.min(leftBytes, totalBytes);
+  return Math.min(99.99, Math.round((completedBytes / totalBytes) * 10_000) / 100);
 }
 
 export function torrentCompletedBytes(torrent: TorrentSummary): number {
@@ -129,9 +136,7 @@ export function summarizeTorrents(torrents: TorrentSummary[]): TorrentOverview {
     overview.uploadBytesPerSecond += torrent.uploadBytesPerSecond;
   }
   if (totalBytes > 0) {
-    overview.completionPercent = Math.round(
-      ((totalBytes - overview.remainingBytes) / totalBytes) * 100,
-    );
+    overview.completionPercent = completionPercent(totalBytes, overview.remainingBytes);
   } else if (
     torrents.length > 0 &&
     torrents.every(({ status, leftBytes }) => status === 'completed' && leftBytes === 0)

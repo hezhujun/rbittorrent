@@ -348,6 +348,7 @@ function TorrentRow({
         </div>
         <span className="torrent-row__progress-bytes">
           {torrent.verifiedPieces} / {torrent.selectedPieces} {t("pieces · ")}{formatBytes(completedBytes)} / {formatBytes(torrent.totalBytes)}
+          {torrent.leftBytes > 0 && <> · {t("Remaining")}: {formatBytes(torrent.leftBytes)}</>}
         </span>
       </div>
       <dl className="torrent-row__rates">

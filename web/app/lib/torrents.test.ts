@@ -287,6 +287,20 @@ describe('torrent presentation', () => {
     expect(torrentProgress({ ...runningTorrent, leftBytes: 2_000 })).toBe(0);
   });
 
+  it('keeps the final missing piece visible in both task and overview progress', () => {
+    const torrent = { ...runningTorrent, totalBytes: 1_123_194_712, leftBytes: 1_218_392 };
+    expect(torrentProgress(torrent)).toBe(99.89);
+    expect(summarizeTorrents([torrent]).completionPercent).toBe(99.89);
+  });
+
+  it('reserves 100 percent for zero remaining bytes, including tiny remainders', () => {
+    const torrent = { ...runningTorrent, totalBytes: 1_000_000_000_000, leftBytes: 1 };
+    expect(torrentProgress(torrent)).toBe(99.99);
+    expect(summarizeTorrents([torrent, { ...torrent, leftBytes: 0 }]).completionPercent).toBe(99.99);
+    expect(torrentProgress({ ...torrent, leftBytes: 0 })).toBe(100);
+    expect(summarizeTorrents([{ ...torrent, leftBytes: 0 }]).completionPercent).toBe(100);
+  });
+
   it('handles an empty completed torrent and formats rates', () => {
     expect(
       torrentProgress({ ...runningTorrent, status: 'completed', totalBytes: 0, leftBytes: 0 }),
@@ -385,7 +399,7 @@ describe('torrent summary', () => {
     ).toEqual({
       totalCount: 3,
       activeCount: 2,
-      completionPercent: 63,
+      completionPercent: 63.33,
       remainingBytes: 1_100,
       downloadBytesPerSecond: 1_500_500,
       uploadBytesPerSecond: 15,
