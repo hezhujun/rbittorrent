@@ -1,0 +1,14 @@
+{
+  "web_tests": 330,
+  "typecheck": true,
+  "lint": true,
+  "build": true,
+  "production_tests": 1,
+  "polling": {
+    "success_delay_ms": 30000,
+    "failure_delay_ms": 30000,
+    "boundary_test_passed": true,
+    "no_overlap_test_passed": true
+  },
+  "rust_tests_rerun": false
+}
