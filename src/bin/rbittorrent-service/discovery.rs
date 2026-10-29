@@ -28,6 +28,8 @@ use std::net::SocketAddrV4;
 use std::{sync::atomic::Ordering, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 
+pub(crate) mod tracker_stats;
+
 #[cfg(test)]
 fn bind_ipv6(loopback: bool, port: u16) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = socket2::Socket::new(
@@ -414,6 +416,71 @@ pub(crate) async fn detail(
             .ok_or_else(ApiError::task_not_found)?,
     ))
 }
+pub(crate) async fn tracker_stats(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<tracker_stats::TrackerStats>, ApiError> {
+    valid_id(&id)?;
+    let store = catalogue(&state).await?;
+    let detail = store
+        .detail(id, 0)
+        .await
+        .map_err(ApiError::discovery_failed)?
+        .ok_or_else(ApiError::task_not_found)?;
+    let id = detail.torrent.id;
+    if !store
+        .options()
+        .await
+        .map_err(ApiError::discovery_failed)?
+        .public_tracker
+    {
+        return Ok(Json(tracker_stats::TrackerStats::unknown("disabled")));
+    }
+    let raw = store
+        .raw_info(id.clone())
+        .await
+        .map_err(ApiError::discovery_failed)?;
+    let Some(raw) = raw else {
+        return Ok(Json(tracker_stats::TrackerStats::unknown(
+            "metadata_unavailable",
+        )));
+    };
+    let metadata = tokio::task::spawn_blocking(move || {
+        rbittorrent::discovery::validate_metadata_with_limit(&id, &raw, raw.len())
+    })
+    .await
+    .map_err(|_| ApiError::discovery_failed("metadata validation failed".into()))?
+    .map_err(ApiError::discovery_failed)?;
+    let policy = state.torrent_manager.discovery_policy().snapshot().await;
+    if metadata.private
+        || policy.private_hashes.contains(&metadata.id)
+        || metadata
+            .v1_hash
+            .as_ref()
+            .is_some_and(|hash| policy.private_hashes.contains(hash))
+        || metadata
+            .v2_hash
+            .as_ref()
+            .is_some_and(|hash| policy.private_hashes.contains(hash))
+    {
+        return Ok(Json(tracker_stats::TrackerStats::unknown("private")));
+    }
+    let trackers = policy.public_trackers;
+    // BEP 52 uses the first 20 bytes of the v2 hash for Tracker requests.
+    let hash = metadata
+        .v1_hash
+        .as_ref()
+        .or(metadata.v2_hash.as_ref())
+        .unwrap();
+    let bytes = hex::decode(&hash[..40]).map_err(|_| ApiError::invalid_source())?;
+    let hash = bytes.try_into().map_err(|_| ApiError::invalid_source())?;
+    Ok(Json(
+        state
+            .discovery_tracker_stats
+            .query(metadata.id, hash, trackers)
+            .await,
+    ))
+}
 pub(crate) async fn download(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -507,6 +574,164 @@ pub(crate) fn contract_fixture_statuses() -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn tracker_stats_require_enabled_public_source_and_verified_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = TorrentTaskManager::new();
+        let collector = crate::collector::CollectorManager::new(
+            root.path().into(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            tasks.clone(),
+        )
+        .await
+        .unwrap();
+        let store = collector.store.clone();
+        let mut state = AppState::new(tasks, root.path().into());
+        state.collector = Some(collector);
+        store
+            .observe(rbittorrent::dht::observation::DhtObservation {
+                key: [7; 20],
+                peer: None,
+                seen_at: worker::now(),
+            })
+            .await
+            .unwrap();
+        let router = crate::app::router(state);
+        let uri = format!("/api/v1/discovery/{}/tracker-stats", hex::encode([7; 20]));
+        for (enabled, expected) in [(false, "disabled"), (true, "metadata_unavailable")] {
+            store
+                .set_options(rbittorrent::discovery::options::CollectorOptions {
+                    public_tracker: enabled,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["status"], expected);
+            assert!(body["seeders"].is_null());
+        }
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discovery/invalid/tracker-stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn tracker_stats_resolve_v2_alias_use_truncated_hash_and_preserve_detail_contract() {
+        use sha2::{Digest as _, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let tasks = TorrentTaskManager::new();
+        let collector = crate::collector::CollectorManager::new(
+            root.path().into(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            tasks.clone(),
+        )
+        .await
+        .unwrap();
+        let raw = b"d9:file treed4:testd0:d6:lengthi0eeee12:meta versioni2e4:name4:demo12:piece lengthi16384ee".to_vec();
+        let hash = Sha256::digest(&raw);
+        let key: [u8; 20] = hash[..20].try_into().unwrap();
+        let alias = hex::encode(key);
+        let store = collector.store.clone();
+        store
+            .observe(rbittorrent::dht::observation::DhtObservation {
+                key,
+                peer: None,
+                seen_at: worker::now(),
+            })
+            .await
+            .unwrap();
+        store.save_metadata(alias.clone(), raw).await.unwrap();
+        store
+            .set_options(rbittorrent::discovery::options::CollectorOptions {
+                public_tracker: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tasks
+            .set_public_trackers(vec![format!(
+                "http://{}/announce?secret=hidden",
+                listener.local_addr().unwrap()
+            )])
+            .await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            let encoded: String = key.iter().map(|v| format!("%{v:02X}")).collect();
+            assert!(
+                String::from_utf8_lossy(&request[..n]).contains(&format!("info_hash={encoded}"))
+            );
+            let mut body = b"d5:filesd20:".to_vec();
+            body.extend_from_slice(&key);
+            body.extend_from_slice(b"d8:completei12eeee");
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        let mut state = AppState::new(tasks, root.path().into());
+        state.collector = Some(collector);
+        let router = crate::app::router(state);
+        for id in [&alias, &hex::encode(hash)] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/discovery/{id}/tracker-stats"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["seeders"], 12);
+            assert!(!body["source"].as_str().unwrap().contains("hidden"));
+        }
+        server.await.unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/discovery/{alias}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(body.get("files").is_some());
+        assert_eq!(body["torrent"]["version"], "v2");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_workers_share_one_shutdown_deadline() {

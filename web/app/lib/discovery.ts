@@ -1,6 +1,12 @@
 import { record, validId, hash, isCollectorOptions, parseDiscoverySnapshot, parseDiscoveryDetail, type DiscoveryItem, type DiscoverySnapshot, type DiscoveryDetail, type CollectorOptions } from './contracts/discovery';
 export type { DiscoveryItem, DiscoveryPage, BootstrapOutcome, BootstrapDiagnostics, DiscoveryStatus, DiscoverySnapshot, DiscoveryDetail, CollectorOptions } from './contracts/discovery';
 import { apiFetch, type Fetcher } from './auth';
+import { parseTrackerStats, type TrackerStats } from './contracts/discovery';
+export type { TrackerStats } from './contracts/discovery';
+export async function fetchDiscoveryTrackerStats(id: string, fetcher: Fetcher = apiFetch, signal?: AbortSignal): Promise<TrackerStats> {
+  if (!validId(id)) throw new Error('Invalid discovery ID');
+  return parseTrackerStats(await request(`/api/v1/discovery/${encodeURIComponent(id)}/tracker-stats`, fetcher, { signal }));
+}
 export function discoveryMagnetLink(item: DiscoveryItem): string | undefined {
   const topics: string[] = [];
   if (item.v1Hash !== null && hash(item.v1Hash, 40)) topics.push(`urn:btih:${item.v1Hash}`);

@@ -99,6 +99,10 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/api/v1/discovery/{id}", get(crate::discovery::detail))
         .route(
+            "/api/v1/discovery/{id}/tracker-stats",
+            get(crate::discovery::tracker_stats),
+        )
+        .route(
             "/api/v1/discovery/{id}/download",
             axum::routing::post(crate::discovery::download),
         )

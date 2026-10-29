@@ -9,6 +9,7 @@ import { fetchCollectorOptions, updateCollectorOptions, type CollectorOptions } 
 import { watchRequest } from '../lib/watch-request';
 import { watchDiscovery } from '../lib/watch-discovery';
 import { copyText } from '../lib/clipboard';
+import { DiscoveryTrackerStats } from './discovery-tracker-stats';
 
 export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const { t, locale } = useI18n();
@@ -114,6 +115,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       {detail.torrent.v1Hash && <p>{t("SHA-1 ")}<code>{detail.torrent.v1Hash}</code></p>}
       {detail.torrent.v2Hash && <p>{t("SHA-256 ")}<code>{detail.torrent.v2Hash}</code></p>}
       {detail.torrent.error && <p>{detail.torrent.error}</p>}
+      <DiscoveryTrackerStats key={detail.torrent.id} id={detail.torrent.id} />
       <ul>{detail.files.map((file, index) => <li key={index}><span>{file.path}</span><span>{formatBytes(file.length)}</span></li>)}</ul>
       {detail.torrent.fileCount > 100 && <div className="discovery-actions"><button disabled={detailPending || detail.fileOffset === 0} onClick={() => void showDetail(detail.torrent.id, Math.max(0, detail.fileOffset - 100))}>{t("Previous files")}</button><button disabled={detailPending || detail.fileOffset + 100 >= detail.torrent.fileCount} onClick={() => void showDetail(detail.torrent.id, detail.fileOffset + 100)}>{t("Next files")}</button></div>}
     </div>}

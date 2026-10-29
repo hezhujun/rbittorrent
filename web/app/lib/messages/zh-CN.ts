@@ -440,5 +440,19 @@ export const zhCN = {
   "observations · ": "次观测 · ",
   "of ": "共 ",
   "pieces · ": "个分片 · ",
-  "· Latest response from retained nodes: ": "· 保留节点最近响应： "
+  "· Latest response from retained nodes: ": "· 保留节点最近响应： ",
+  "Tracker seeders": "Tracker 做种数",
+  "Tracker leechers": "Tracker 下载中 peer 数",
+  "Checking…": "查询中…",
+  "Checked at": "查询时间",
+  "Tracker statistics": "Tracker 统计",
+  "Check Tracker statistics": "查询 Tracker 统计",
+  "No Tracker returned a usable count.": "没有 Tracker 返回有效数量。",
+  "Enable Public Tracker in collector settings to query counts.": "请在采集设置中启用公共 Tracker 后查询数量。",
+  "Public Trackers are not queried for private torrents.": "私有种子不向公共 Tracker 查询。",
+  "Verified metadata is required to query public Trackers.": "验证元数据后才能向公共 Tracker 查询。",
+  "No supported public Trackers are configured.": "尚未配置支持查询的公共 Tracker。",
+  "Tracker queries are busy. Try again shortly.": "Tracker 查询繁忙，请稍后重试。",
+  "Could not query Tracker statistics.": "无法查询 Tracker 统计。",
+  "Highest count reported by queried Trackers; not a global total or a connectivity guarantee. Successful results are cached for 5 minutes; failed queries for 1 minute.": "取已查询 Tracker 报告的最高值，不代表全网总数或保证可连接。成功结果缓存 5 分钟，失败查询缓存 1 分钟。"
 } as const;

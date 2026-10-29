@@ -10,6 +10,24 @@ export type BootstrapDiagnostics = { outcome: BootstrapOutcome; steps: { stage: 
 export type DiscoveryStatus = { enabled: boolean; udpAddress: string; goodNodes: number; lastRoutingResponseAt: number | null; bootstrap: BootstrapDiagnostics; active: number; dropped: number; error: string | null };
 export type DiscoverySnapshot = { page: DiscoveryPage; status: DiscoveryStatus };
 export type DiscoveryDetail = { torrent: DiscoveryItem; files: { path: string; length: number }[]; fileOffset: number };
+export type TrackerStats = {
+  seeders: number | null; leechers: number | null; source: string | null;
+  checkedAt: number | null; retryAt: number | null;
+  status: 'ok' | 'unknown' | 'disabled' | 'private' | 'metadata_unavailable' | 'no_trackers' | 'busy';
+};
+export function parseTrackerStats(value: unknown): TrackerStats {
+  const count = (value: unknown) => integer(value) && value <= 4294967295;
+  if (!record(value)
+    || !['ok', 'unknown', 'disabled', 'private', 'metadata_unavailable', 'no_trackers', 'busy'].includes(String(value.status))
+    || !(value.seeders === null || count(value.seeders)) || !(value.leechers === null || count(value.leechers))
+    || !optionalText(value.source) || !(value.checkedAt === null || integer(value.checkedAt))
+    || !(value.retryAt === null || integer(value.retryAt))
+    || (value.status === 'ok' ? !count(value.seeders) || typeof value.source !== 'string' || !value.source || !integer(value.checkedAt) || !integer(value.retryAt)
+      : value.seeders !== null || value.leechers !== null || value.source !== null)) {
+    throw new Error('Invalid Tracker statistics');
+  }
+  return value as TrackerStats;
+}
 export const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 const integer = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalText = (value: unknown) => value === null || typeof value === 'string';

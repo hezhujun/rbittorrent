@@ -1,10 +1,31 @@
 import { describe, it, expect, vi } from 'vitest';
-import { fetchDiscovery, fetchDiscoveryDetail, updateDiscovery, downloadDiscovery, addDhtNode, discoveryMagnetLink } from './discovery';
+import { fetchDiscovery, fetchDiscoveryDetail, fetchDiscoveryTrackerStats, updateDiscovery, downloadDiscovery, addDhtNode, discoveryMagnetLink } from './discovery';
 import { fetchCollectorOptions, updateCollectorOptions } from './discovery';
 import type { DiscoveryItem } from './discovery';
 const id = 'a'.repeat(40);
 const item: DiscoveryItem = { id, version: 'v1', v1Hash: id, v2Hash: null, name: 'test', totalBytes: 1, fileCount: 1, firstSeen: 1, lastSeen: 2, observations: 3, source: 'get_peers', status: 'ready', attempts: 1, nextRetryAt: 0, error: null };
 describe('discovery API', () => {
+  it('distinguishes zero seeders from unknown and validates source and timestamps', async () => {
+    const stats = { seeders: 0, leechers: 3, source: 'udp://tracker.example:80', checkedAt: 10, retryAt: 310, status: 'ok' };
+    const fetcher = vi.fn(async () => Response.json(stats));
+    expect(await fetchDiscoveryTrackerStats(id, fetcher)).toEqual(stats);
+    expect(fetcher.mock.calls[0]).toBeDefined();
+    const unknown = { seeders: null, leechers: null, source: null, checkedAt: 10, retryAt: 70, status: 'unknown' };
+    expect(await fetchDiscoveryTrackerStats(id, async () => Response.json(unknown))).toEqual(unknown);
+    for (const bad of [{ ...stats, seeders: -1 }, { ...stats, source: null }, { ...stats, checkedAt: null }, { ...stats, status: 'unknown' }, { ...stats, seeders: 4294967296 }, { ...unknown, status: 'invented' }]) {
+      await expect(fetchDiscoveryTrackerStats(id, async () => Response.json(bad))).rejects.toThrow('Invalid Tracker');
+    }
+  });
+  it('cancels statistics requests when the detail is closed', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason));
+    }));
+    const result = fetchDiscoveryTrackerStats(id, fetcher, controller.signal);
+    controller.abort();
+    await expect(result).rejects.toBeDefined();
+    expect(fetcher.mock.calls[0][0]).toBe(`/api/v1/discovery/${id}/tracker-stats`);
+  });
   it('builds v1, v2, and hybrid magnet links from exact hashes', () => {
     const v2 = 'b'.repeat(64);
     expect(discoveryMagnetLink(item)).toBe(`magnet:?xt=urn:btih:${id}&dn=test`);

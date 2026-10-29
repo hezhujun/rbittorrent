@@ -4,6 +4,7 @@ mod redaction;
 pub mod registry;
 pub mod request_param;
 pub mod response;
+pub mod scrape;
 pub mod tracker_manager;
 pub mod udp;
 pub mod webtorrent;
