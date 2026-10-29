@@ -29,5 +29,6 @@ it('polls the unfiltered first page only after the previous read completes', asy
   const fetch = vi.fn(() => new Promise<number>(resolve => { finish = resolve; }));
   const stop = watchDiscovery(fetch, vi.fn(), vi.fn(), { repeat: true });
   await vi.advanceTimersByTimeAsync(10000); expect(fetch).toHaveBeenCalledTimes(1);
-  finish(1); await vi.advanceTimersByTimeAsync(5000); expect(fetch).toHaveBeenCalledTimes(2); stop(); finish(2);
+  finish(1); await vi.advanceTimersByTimeAsync(29999); expect(fetch).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1); expect(fetch).toHaveBeenCalledTimes(2); stop(); finish(2);
 });
