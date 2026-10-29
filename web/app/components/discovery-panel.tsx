@@ -26,6 +26,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   const [pending, setPending] = useState(false);
   const [detail, setDetail] = useState<DiscoveryDetail>();
   const [detailPending, setDetailPending] = useState(false);
+  const [detailId, setDetailId] = useState<string>();
   const [copyStatus, setCopyStatus] = useState<{ id: string; result: 'copied' | 'failed' }>();
   const generation = useRef(0);
   const requestKey = JSON.stringify([query, offset, reload]);
@@ -55,7 +56,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
   }
   async function showDetail(id: string, fileOffset = 0) {
     const current = ++generation.current;
-    setDetailPending(true); setError('');
+    setDetailId(id); setDetailPending(true); setError('');
     try { const value = await fetchDiscoveryDetail(id, fileOffset); if (current === generation.current) setDetail(value); }
     catch (error) { if (current === generation.current) setError(error instanceof Error ? error.message : 'Could not load details'); }
     finally { if (current === generation.current) setDetailPending(false); }
@@ -96,21 +97,20 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     {query && snapshot && <p role="status">{t("Search results stay fixed. Press Search to refresh.")}</p>}
     {snapshot?.page.items.length === 0 && <p>{t(query ? "No matching torrents" : "No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
     <ul className="discovery-list">{snapshot?.page.items.map(item => <li key={item.id}>
-      <div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>
+      <div className="discovery-row"><div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>
         <small>{item.version} · {item.status === 'ready' ? t('{size} · {count} files', { size: formatBytes(item.totalBytes!), count: item.fileCount ?? 0 }) : t(item.status.replaceAll('_', ' '))} · {item.observations} {t("observations · ")}{t(item.source)}</small>
         <small>{t("Last seen ")}{new Date(item.lastSeen * 1000).toLocaleString(locale)}{item.nextRetryAt > 0 ? t(' · Retry {time}', { time: new Date(item.nextRetryAt * 1000).toLocaleString(locale) }) : ''}</small>
       </div>
-      <div className="discovery-actions"><button disabled={detailPending} onClick={() => void showDetail(item.id)}>{t("Details")}</button>
+      <div className="discovery-actions"><button disabled={detailPending} aria-expanded={detailId === item.id} onClick={() => void showDetail(item.id)}>{t("Details")}</button>
         <button disabled={discoveryMagnetLink(item) === undefined} onClick={() => void copyText(discoveryMagnetLink(item)!).then(
           () => setCopyStatus({ id: item.id, result: 'copied' }),
           () => setCopyStatus({ id: item.id, result: 'failed' }),
         )}>{t("Copy magnet")}</button>
         {copyStatus?.id === item.id && <span role="status">{copyStatus.result === 'copied' ? t("Magnet copied") : t("Copy failed")}</span>}
         <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage({ key: 'Added {name} to downloads', values: { name: item.name ?? item.id } }); })}>{t("Add download")}</button></div>
-    </li>)}</ul>
-    {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>{t("Previous")}</button><span>{t('{start}–{end} of {total}', { start: snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1, end: snapshot.page.offset + snapshot.page.items.length, total: snapshot.page.total })}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>{t("Next")}</button></div>}
-    {detailPending && <p role="status">{t("Loading files…")}</p>}
-    {detail && <div className="discovery-detail"><div className="discovery-heading"><h3>{detail.torrent.name ?? detail.torrent.id}</h3><button onClick={() => { generation.current++; setDetail(undefined); setDetailPending(false); }}>{t("Close details")}</button></div>
+      </div>
+    {detailPending && detailId === item.id && <p role="status">{t("Loading files…")}</p>}
+    {detail && detailId === item.id && detail.torrent.id === item.id && <div className="discovery-detail" id={`discovery-detail-${item.id}`}><div className="discovery-heading"><h3>{detail.torrent.name ?? detail.torrent.id}</h3><button onClick={() => { generation.current++; setDetail(undefined); setDetailId(undefined); setDetailPending(false); }}>{t("Close details")}</button></div>
       <p>{t("First seen ")}{new Date(detail.torrent.firstSeen * 1000).toLocaleString(locale)} · {detail.torrent.attempts} {t("collection attempts")}</p>
       {detail.torrent.v1Hash && <p>{t("SHA-1 ")}<code>{detail.torrent.v1Hash}</code></p>}
       {detail.torrent.v2Hash && <p>{t("SHA-256 ")}<code>{detail.torrent.v2Hash}</code></p>}
@@ -119,6 +119,9 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
       <ul>{detail.files.map((file, index) => <li key={index}><span>{file.path}</span><span>{formatBytes(file.length)}</span></li>)}</ul>
       {detail.torrent.fileCount > 100 && <div className="discovery-actions"><button disabled={detailPending || detail.fileOffset === 0} onClick={() => void showDetail(detail.torrent.id, Math.max(0, detail.fileOffset - 100))}>{t("Previous files")}</button><button disabled={detailPending || detail.fileOffset + 100 >= detail.torrent.fileCount} onClick={() => void showDetail(detail.torrent.id, detail.fileOffset + 100)}>{t("Next files")}</button></div>}
     </div>}
+    </li>)}</ul>
+    {snapshot && <div className="discovery-actions"><button disabled={offset === 0} onClick={() => setOffset(value => Math.max(0, value - 50))}>{t("Previous")}</button><span>{t('{start}–{end} of {total}', { start: snapshot.page.total === 0 ? 0 : snapshot.page.offset + 1, end: snapshot.page.offset + snapshot.page.items.length, total: snapshot.page.total })}</span><button disabled={offset + 50 >= snapshot.page.total} onClick={() => setOffset(value => value + 50)}>{t("Next")}</button></div>}
+
   </section>;
 }
 
