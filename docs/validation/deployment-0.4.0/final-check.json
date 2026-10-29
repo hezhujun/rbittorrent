@@ -1,0 +1,8 @@
+{
+  "panic_or_fatal_matches": 0,
+  "isolated_ports_closed": {
+    "18072": true,
+    "18073": true,
+    "18074": true
+  }
+}

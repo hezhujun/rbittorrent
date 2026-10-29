@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "backends": [
+    {
+      "name": "Local service",
+      "health": 200,
+      "auth_status": 200,
+      "version": {
+        "version": "0.4.0",
+        "commit": "97e9525c540418dbf33d4add40487803e3355247",
+        "dirty": false
+      },
+      "anonymous_torrents": 401
+    },
+    {
+      "name": "Oracle",
+      "health": 200,
+      "auth_status": 200,
+      "version": {
+        "version": "0.3.1",
+        "commit": "60e6bc7d23109aa5f402b7848416b6f856704aba",
+        "dirty": false
+      },
+      "anonymous_torrents": 401
+    }
+  ],
+  "web_version": {
+    "version": "0.4.0",
+    "commit": "97e9525c540418dbf33d4add40487803e3355247",
+    "dirty": false
+  }
+}

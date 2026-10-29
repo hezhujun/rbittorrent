@@ -1,5 +1,7 @@
 # rbittorrent 协作指南
 
+2026-10-30 已将 v0.4.0（97e9525）部署 Debian API/Web，在线身份一致且 dirty=false；原 1 个任务完整 JSON、空 pending、2484 条 ready 元数据原始哈希及配置保留。Debian native release、Web 330、65+42 项隔离候选验收、合成数据真实浏览器和 Web 双后台通过；真实 3 条发现样本得到 1 个有效 0、2 个未知。用户授权后已有环境密码仍返回 401，未改认证，不声称正式登录后验收。构建位于用户指定 `/data/repository/user/work/rbittorrent-tracker-stats-20261029`；Oracle 仍 v0.3.1。详见[部署记录](docs/deployment-0.4.0-2026-10-30.md)。
+
 2026-10-29 发现详情 Tracker 统计完成（0.4.0）：HTTP/UDP 只读 scrape，按需显示最高报告做种数、同来源下载中 peer 数、脱敏来源与查询时间，未知与 0 区分；验证公开元数据并遵守公共 Tracker 开关，16 endpoint/4 并发/3 秒端点/约 6 秒轮次，全进程 2 轮，成功/失败缓存 300/60 秒、最多 256 项。无发现数据库迁移，未实现 DHT scrape。新增 Rust 11 项，完整 Rust 2087 通过/10 忽略、全目标严格 Clippy、改动格式、Web 330/生产 1/类型检查/lint/构建通过。详见[说明](docs/discovery-tracker-stats.md)；Debian 部署另行记录。
 
 2026-10-15 已将 v0.3.1（60e6bc7）部署 Debian API/Web 与 Oracle API，在线版本/提交/dirty=false 一致；两机候选各 65 项及最终 Web 双后台验收通过。Oracle ready 10/10、0 失败，Debian 唯一手动暂停任务保留（空持久恢复计划，非正式登录验收）。数据/配置/限速保留，按用户要求无备份。见[部署记录](docs/deployment-0.3.1-2026-10-15.md)。

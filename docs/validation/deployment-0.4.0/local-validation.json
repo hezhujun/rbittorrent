@@ -1,0 +1,31 @@
+{
+  "rust": {
+    "passed": 2087,
+    "failed": 0,
+    "ignored": 10
+  },
+  "new_rust_tests": 11,
+  "strict_clippy_all_targets": true,
+  "changed_rust_files_format": true,
+  "web": {
+    "tests": 330,
+    "production_tests": 1,
+    "typecheck": true,
+    "lint": true,
+    "build": true
+  },
+  "initial_failures": [
+    "sandbox rejected loopback bind; unchanged tests passed with network permission",
+    "test SHA256 digest trait import corrected",
+    "virtual timer deadline assertion corrected for 1ms resolution",
+    "two test read amounts handled for Clippy"
+  ],
+  "browser": {
+    "environment": "isolated Debian native candidate, synthetic data",
+    "seeders": 7,
+    "leechers": 2,
+    "source_and_timestamp_visible": true,
+    "chinese_labels": true,
+    "repeat_query_timestamp_unchanged": true
+  }
+}

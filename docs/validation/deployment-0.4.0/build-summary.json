@@ -1,0 +1,11 @@
+{
+  "identity": {
+    "version": "0.4.0",
+    "commit": "97e9525c540418dbf33d4add40487803e3355247",
+    "dirty": false
+  },
+  "binary_sha256": "08a009fe7e0914effaa70a02a9af6800962d95b589ffc119492215338cbbc6de",
+  "source_sha256": "3782f9a4d918a6b4ac50d057f46145e9b149e80eb921d7411a23adf920e8ac98",
+  "web_files": 88,
+  "ok": true
+}

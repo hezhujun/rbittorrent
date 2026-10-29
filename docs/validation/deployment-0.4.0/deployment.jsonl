@@ -1,0 +1,3 @@
+{"event": "preflight_passed", "identity": {"version": "0.4.0", "commit": "97e9525c540418dbf33d4add40487803e3355247", "dirty": false}, "ready": 2484, "tasks": 1, "web_files": 88}
+{"event": "services_stopped", "elapsed_seconds": 0.165}
+{"event": "deployment_passed", "ok": true, "identity": {"version": "0.4.0", "commit": "97e9525c540418dbf33d4add40487803e3355247", "dirty": false}, "binary_sha256": "08a009fe7e0914effaa70a02a9af6800962d95b589ffc119492215338cbbc6de", "api_pid": 667313, "preserved": {"tasks": 1, "pending": 0, "ready_before": 2484, "ready_after": 2484, "all_original_ready_hashes_preserved": true}, "fatal_log_count": 0, "production_authenticated_checks": false, "completed_at_unix": 1793290319}

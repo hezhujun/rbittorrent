@@ -1,0 +1,90 @@
+{
+  "ok": true,
+  "identity": {
+    "version": "0.4.0",
+    "commit": "97e9525c540418dbf33d4add40487803e3355247",
+    "dirty": false
+  },
+  "checks": {
+    "candidate_healthy": true,
+    "isolated_login": true,
+    "stats_anonymous_401": true,
+    "http_3": true,
+    "http_4": true,
+    "http_5": true,
+    "source_disabled_no_query": true,
+    "http_7": true,
+    "http_8": true,
+    "http_9": true,
+    "no_trackers_unknown": true,
+    "http_11": true,
+    "http_12": true,
+    "scrape_not_announce": true,
+    "http_14": true,
+    "real_zero_count": true,
+    "source_redacted": true,
+    "success_ttl_300": true,
+    "http_18": true,
+    "same_hash_cached": true,
+    "http_20": true,
+    "http_21": true,
+    "settings_change_invalidates_cache": true,
+    "http_23": true,
+    "private_never_queried": true,
+    "http_25": true,
+    "http_26": true,
+    "live_bounded_8a84d694c25d42abf554a82ec68983aaf4c41630": true,
+    "live_semantics_8a84d694c25d42abf554a82ec68983aaf4c41630": true,
+    "http_29": true,
+    "live_cache_8a84d694c25d42abf554a82ec68983aaf4c41630": true,
+    "http_31": true,
+    "live_bounded_8a919addfe9d37909128c4b92410e02937bb4678": true,
+    "live_semantics_8a919addfe9d37909128c4b92410e02937bb4678": true,
+    "http_34": true,
+    "live_cache_8a919addfe9d37909128c4b92410e02937bb4678": true,
+    "http_36": true,
+    "live_bounded_8ade68eea833bef7c728c86ff9d7f551c0e37070": true,
+    "live_semantics_8ade68eea833bef7c728c86ff9d7f551c0e37070": true,
+    "http_39": true,
+    "live_cache_8ade68eea833bef7c728c86ff9d7f551c0e37070": true,
+    "graceful_shutdown": true
+  },
+  "live_samples": [
+    {
+      "id": "8a84d694c25d42abf554a82ec68983aaf4c41630",
+      "elapsed_seconds": 6.004,
+      "stats": {
+        "seeders": null,
+        "leechers": null,
+        "source": null,
+        "checkedAt": 1793290022,
+        "retryAt": 1793290082,
+        "status": "unknown"
+      }
+    },
+    {
+      "id": "8a919addfe9d37909128c4b92410e02937bb4678",
+      "elapsed_seconds": 6.004,
+      "stats": {
+        "seeders": 0,
+        "leechers": 0,
+        "source": "http://1337.abcvg.info",
+        "checkedAt": 1793290029,
+        "retryAt": 1793290329,
+        "status": "ok"
+      }
+    },
+    {
+      "id": "8ade68eea833bef7c728c86ff9d7f551c0e37070",
+      "elapsed_seconds": 6.004,
+      "stats": {
+        "seeders": null,
+        "leechers": null,
+        "source": null,
+        "checkedAt": 1793290035,
+        "retryAt": 1793290095,
+        "status": "unknown"
+      }
+    }
+  ]
+}
