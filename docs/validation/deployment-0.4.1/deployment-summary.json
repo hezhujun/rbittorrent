@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "web": {
+    "version": "0.4.1",
+    "commit": "6856cf923e5a855bb694b725aa891aacac3c9c43",
+    "dirty": false
+  },
+  "api": {
+    "version": "0.4.0",
+    "commit": "97e9525c540418dbf33d4add40487803e3355247",
+    "dirty": false
+  },
+  "api_pid_unchanged": true,
+  "web_files": 88,
+  "production_authenticated_page_checked": false,
+  "candidate_browser_synthetic_data": true
+}
