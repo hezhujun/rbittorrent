@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "identity": {
+    "version": "0.4.3",
+    "commit": "34d5ee4d2216cd3a9f74e54fb9a802016ed9b5ea",
+    "dirty": false
+  },
+  "sha256": "8e7f3fb489e2d231eddd601cda42709085cfcc14b81024af4847c5192742172f",
+  "max_glibc": "2.30",
+  "openssl": "1.1",
+  "source_sha256": "4bba20c3d5b54300fe482a1889f4fd90e75ec7f4136a40f04128d1fecd512193"
+}
