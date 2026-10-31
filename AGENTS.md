@@ -1,6 +1,6 @@
 # rbittorrent 协作指南
 
-2026-10-31 Oracle v0.4.3 发布准备完成但尚未发布：Debian work/rbittorrent-oracle-20261031 中已生成固定 34d5ee4 候选，glibc 需求≤2.30/OpenSSL1.1/冻结身份及 sysroot 旧加载器下 71 项隔离检查通过。Oracle SSH 后续直连/中转持续断开，未停止或更改正式程序/数据；用户已授权使用 Oracle 现有密码，但正式登录预检未成功执行。恢复 SSH 后需继续 Oracle 本机候选与正式恢复/保全验收。见[准备记录](docs/oracle-0.4.3-preparation-2026-10-31.md)。
+2026-10-31 Oracle API v0.4.3（34d5ee4）发布完成，在线 dirty=false；本机候选 71 项、正式 startup ready 11/11 零失败、11 任务及配置/进度保全通过，发布前 43052 条 ready 原始哈希全保留（最终 43055）。真实统计返回有效 0，匿名 401/稳定性通过。Debian 新地址 192.0.2.214，Web 仍 v0.4.3、API 仍 v0.4.0；保留前轮审计索引问题、启动超时及程序回滚记录，未覆盖任务数据、未推送。见[发布记录](docs/oracle-deployment-0.4.3-2026-10-31.md)。
 
 2026-10-31 发现列表取消自动轮询，增加保留搜索条件和页码的刷新按钮。Web v0.4.3（34d5ee4）已更新 Debian；本地 Web 330/类型检查/lint/构建/生产代理 1，Debian 候选及正式 Web 身份/代理/稳定性检查通过，API v0.4.0 PID 未变。正式登录后浏览器交互未验收。见[更新记录](docs/deployment-0.4.3-2026-10-31.md)。
 

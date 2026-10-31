@@ -1,0 +1,241 @@
+{
+  "native_smoke": {
+    "candidate_sha256": "8e7f3fb489e2d231eddd601cda42709085cfcc14b81024af4847c5192742172f",
+    "checks": {
+      "candidate_bytes_unchanged": true,
+      "initial.anonymous_settings_401": true,
+      "initial.anonymous_startup_401": true,
+      "initial.anonymous_torrents_401": true,
+      "initial.anonymous_tracker_stats": true,
+      "initial.auth_enabled": true,
+      "initial.auth_status": true,
+      "initial.authenticated_settings": true,
+      "initial.authenticated_startup": true,
+      "initial.authenticated_torrents": true,
+      "initial.child_alive_before_stop": true,
+      "initial.collector_disabled": true,
+      "initial.collector_status": true,
+      "initial.correct_password_login": true,
+      "initial.credential_is_private_file": true,
+      "initial.empty_task_inventory": true,
+      "initial.environment_isolated": true,
+      "initial.health": true,
+      "initial.incorrect_password_401": true,
+      "initial.invalid_tracker_stats_id": true,
+      "initial.limits_default_zero": true,
+      "initial.limits_readback": true,
+      "initial.login_token_valid": true,
+      "initial.persist_returns_session": true,
+      "initial.persist_via_password_api": true,
+      "initial.public_host_health": true,
+      "initial.public_host_health_body": true,
+      "initial.put_limits": true,
+      "initial.put_limits_applied": true,
+      "initial.readback_limits": true,
+      "initial.settings_fields": true,
+      "initial.sigint_exit_zero": true,
+      "initial.started": true,
+      "initial.startup_ready_empty": true,
+      "initial.unknown_tracker_stats_id": true,
+      "initial.version": true,
+      "initial.version_identity": true,
+      "owned_children_reaped": true,
+      "restart_without_password_env.anonymous_settings_401": true,
+      "restart_without_password_env.anonymous_startup_401": true,
+      "restart_without_password_env.anonymous_torrents_401": true,
+      "restart_without_password_env.anonymous_tracker_stats": true,
+      "restart_without_password_env.auth_enabled": true,
+      "restart_without_password_env.auth_status": true,
+      "restart_without_password_env.authenticated_settings": true,
+      "restart_without_password_env.authenticated_startup": true,
+      "restart_without_password_env.authenticated_torrents": true,
+      "restart_without_password_env.child_alive_before_stop": true,
+      "restart_without_password_env.collector_disabled": true,
+      "restart_without_password_env.collector_status": true,
+      "restart_without_password_env.correct_password_login": true,
+      "restart_without_password_env.empty_task_inventory": true,
+      "restart_without_password_env.environment_isolated": true,
+      "restart_without_password_env.health": true,
+      "restart_without_password_env.incorrect_password_401": true,
+      "restart_without_password_env.invalid_tracker_stats_id": true,
+      "restart_without_password_env.limits_persisted": true,
+      "restart_without_password_env.limits_reset_zero": true,
+      "restart_without_password_env.login_token_valid": true,
+      "restart_without_password_env.public_host_health": true,
+      "restart_without_password_env.public_host_health_body": true,
+      "restart_without_password_env.put_limits": true,
+      "restart_without_password_env.put_limits_applied": true,
+      "restart_without_password_env.readback_limits": true,
+      "restart_without_password_env.settings_fields": true,
+      "restart_without_password_env.sigint_exit_zero": true,
+      "restart_without_password_env.started": true,
+      "restart_without_password_env.startup_ready_empty": true,
+      "restart_without_password_env.unknown_tracker_stats_id": true,
+      "restart_without_password_env.version": true,
+      "restart_without_password_env.version_identity": true
+    },
+    "ok": true
+  },
+  "audit_attempt": [
+    {
+      "phase": "ready_audit",
+      "mode": "oracle"
+    },
+    {
+      "backup": "/var/backups/rb-oracle-043-h_97q6s5",
+      "expected_old_sha256": "4d0f784525e6e9d9bfb71af7bc0e7ccade328cdee140b3233c27003391096201",
+      "failure_phase": "ready_audit",
+      "failure_type": "InterruptedError",
+      "finished_at": "2026-10-31T05:11:46.222199+00:00",
+      "mode": "oracle",
+      "new_sha256": "8e7f3fb489e2d231eddd601cda42709085cfcc14b81024af4847c5192742172f",
+      "old_pid": 900849,
+      "schema": 1,
+      "started_at": "2026-10-31T04:55:35.940848+00:00",
+      "status": "failed"
+    }
+  ],
+  "pk_attempt": [
+    {
+      "phase": "ready_audit",
+      "mode": "oracle"
+    },
+    {
+      "phase": "stopping",
+      "tasks": 11
+    },
+    {
+      "phase": "starting"
+    },
+    {
+      "authenticated_inventory_available": true,
+      "backup": "/var/backups/rb-oracle-043-tw_drsiz",
+      "expected_old_sha256": "4d0f784525e6e9d9bfb71af7bc0e7ccade328cdee140b3233c27003391096201",
+      "failure_phase": "startup_verify",
+      "failure_type": "GateFailure",
+      "finished_at": "2026-10-31T05:39:16.715273+00:00",
+      "inventory_log_sha256": "e7b86131c2009b1d3a894a9919fc21da8d30d2d8fed599c4cd515515f94abefb",
+      "mode": "oracle",
+      "new_sha256": "8e7f3fb489e2d231eddd601cda42709085cfcc14b81024af4847c5192742172f",
+      "old_pid": 900849,
+      "restored_ids": [
+        "1f5e0510670e1bd725fab5336ee68ac556fdd096",
+        "45238584bfe59f30fe40b4bf4a7a6c2728e86deb",
+        "4f625dadef0be4a6dbd1c87720f4d9ee66071d83",
+        "4fac3f397ab512be92e5f11bba28acec8c561ab2",
+        "8a97f2a97fd3e2f5f16b5ad256f1ccbaa0721beb",
+        "8afc9c09f085ddfc45759bea4f4e21412fda0300",
+        "909a4643fae33fd05652e5670a53f69be6dc701f",
+        "b1438e1ccd6a129ef1f54531cce3f6305f603339",
+        "ba90e51eddcb0dd5c1e3a2c958d2c2d9705f5419",
+        "bb734be4a4fc82dacb198e6b85aae9ba14f807c2",
+        "f7abcf39a238e53a0156af2f58b18e71995a3b76"
+      ],
+      "rollback_pid": 1004619,
+      "rolled_back": true,
+      "schema": 1,
+      "started_at": "2026-10-31T05:12:50.128830+00:00",
+      "state_overlaid": false,
+      "status": "failed",
+      "stop_seconds": 5.498
+    }
+  ],
+  "auth_attempt": [
+    {
+      "phase": "ready_audit",
+      "mode": "oracle"
+    },
+    {
+      "phase": "stopping",
+      "tasks": 11
+    },
+    {
+      "phase": "starting"
+    },
+    {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": true,
+      "authenticated_inventory_preserved": true,
+      "backup": "/var/backups/rb-oracle-043-_4mzn1xb",
+      "expected_old_sha256": "4d0f784525e6e9d9bfb71af7bc0e7ccade328cdee140b3233c27003391096201",
+      "expected_version": {
+        "commit": "34d5ee4d2216cd3a9f74e54fb9a802016ed9b5ea",
+        "dirty": false,
+        "version": "0.4.3"
+      },
+      "finished_at": "2026-10-31T05:56:31.615736+00:00",
+      "inventory_log_sha256": "8b774379111fe8e54dff2e05e41de7b25deef12a85b158a1a701c5f3ce3f7621",
+      "manual_stops_preserved": true,
+      "mode": "oracle",
+      "new_pid": 1004985,
+      "new_sha256": "8e7f3fb489e2d231eddd601cda42709085cfcc14b81024af4847c5192742172f",
+      "old_pid": 1004619,
+      "pending_count": 2,
+      "progress_preserved": true,
+      "ready_after": 43055,
+      "ready_baseline_records": 43044,
+      "ready_baseline_sha256": "56e93d764ffea173189ee22c7e326d956540739d020adf5b2938744bc8d7e821",
+      "ready_before": 43052,
+      "ready_preserved": true,
+      "restored_ids": [
+        "1f5e0510670e1bd725fab5336ee68ac556fdd096",
+        "45238584bfe59f30fe40b4bf4a7a6c2728e86deb",
+        "4f625dadef0be4a6dbd1c87720f4d9ee66071d83",
+        "4fac3f397ab512be92e5f11bba28acec8c561ab2",
+        "8a97f2a97fd3e2f5f16b5ad256f1ccbaa0721beb",
+        "8afc9c09f085ddfc45759bea4f4e21412fda0300",
+        "909a4643fae33fd05652e5670a53f69be6dc701f",
+        "b1438e1ccd6a129ef1f54531cce3f6305f603339",
+        "ba90e51eddcb0dd5c1e3a2c958d2c2d9705f5419",
+        "bb734be4a4fc82dacb198e6b85aae9ba14f807c2",
+        "f7abcf39a238e53a0156af2f58b18e71995a3b76"
+      ],
+      "schema": 1,
+      "started_at": "2026-10-31T05:40:22.516507+00:00",
+      "startup_verification": {
+        "api_verified": true,
+        "completed": 11,
+        "failed": 0,
+        "method": "authenticated_startup_api",
+        "phase_observed": "ready",
+        "total": 11,
+        "wait_seconds": 400.108
+      },
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 39.813,
+      "task_count": 11,
+      "v1_count": 9,
+      "v2_count": 0
+    }
+  ],
+  "final": {
+    "ok": true,
+    "identity": {
+      "version": "0.4.3",
+      "commit": "34d5ee4d2216cd3a9f74e54fb9a802016ed9b5ea",
+      "dirty": false
+    },
+    "pid": 1004985,
+    "tasks": 11,
+    "startup": {
+      "phase": "ready",
+      "total": 11,
+      "completed": 11,
+      "failed": 0,
+      "currentTaskId": null,
+      "queuedTaskIds": []
+    },
+    "fatal_matches": 0,
+    "real_tracker_stats": {
+      "seeders": 0,
+      "leechers": 0,
+      "source": "http://1337.abcvg.info",
+      "checkedAt": 1793426203,
+      "retryAt": 1793426503,
+      "status": "ok"
+    },
+    "anonymous_torrents": 401,
+    "anonymous_stats": 401
+  }
+}
