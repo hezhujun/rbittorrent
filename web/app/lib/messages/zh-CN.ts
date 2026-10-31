@@ -454,5 +454,6 @@ export const zhCN = {
   "No supported public Trackers are configured.": "尚未配置支持查询的公共 Tracker。",
   "Tracker queries are busy. Try again shortly.": "Tracker 查询繁忙，请稍后重试。",
   "Could not query Tracker statistics.": "无法查询 Tracker 统计。",
-  "Highest count reported by queried Trackers; not a global total or a connectivity guarantee. Successful results are cached for 5 minutes; failed queries for 1 minute.": "取已查询 Tracker 报告的最高值，不代表全网总数或保证可连接。成功结果缓存 5 分钟，失败查询缓存 1 分钟。"
+  "Highest count reported by queried Trackers; not a global total or a connectivity guarantee. Successful results are cached for 5 minutes; failed queries for 1 minute.": "取已查询 Tracker 报告的最高值，不代表全网总数或保证可连接。成功结果缓存 5 分钟，失败查询缓存 1 分钟。",
+  "The list does not refresh automatically. Press Refresh to update.": "列表不会自动刷新，点击刷新获取最新结果。"
 } as const;

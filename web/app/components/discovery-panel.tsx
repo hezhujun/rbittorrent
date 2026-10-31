@@ -38,7 +38,6 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     signal => fetchDiscovery(query, offset, undefined, signal),
     value => { setResult({ key: requestKey, value }); setOffline(false); },
     error => { setResult({ key: requestKey, error: error instanceof Error ? error.message : 'Discovery request failed' }); setOffline(true); },
-    { repeat: !query && offset === 0 },
   ), [query, offset, requestKey]);
   // Settings failures must not discard successful search results.
   useEffect(() => watchRequest(
@@ -91,10 +90,11 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     <form className="discovery-search" onSubmit={event => { event.preventDefault(); if (submitting) return; setQuery(search.trim()); setOffset(0); setReload(value => value + 1); }}>
       <label htmlFor="discovery-search">{t("Search name or hash")}</label><input id="discovery-search" maxLength={256} value={search} onChange={event => setSearch(event.target.value)} />
       <button type="submit" disabled={submitting} aria-busy={submitting}>{submitting && <span className="discovery-spinner" aria-hidden="true" />}{t(submitting ? "Searching…" : "Search")}</button>
+      <button type="button" disabled={loading} aria-busy={loading} onClick={() => setReload(value => value + 1)}>{t("Refresh")}</button>
     </form>
     {error && <p role="alert">{t(error)}</p>}{message && <p role="status">{t(message)}</p>}
     {loading && <div className="discovery-loading" role="status" aria-live="polite"><span className="discovery-spinner" aria-hidden="true" /><div><strong>{t(query ? "Searching…" : "Loading discovery…")}</strong><p>{t("Waiting for the catalogue to respond. Please wait.")}</p></div></div>}
-    {query && snapshot && <p role="status">{t("Search results stay fixed. Press Search to refresh.")}</p>}
+    {snapshot && <p role="status">{t("The list does not refresh automatically. Press Refresh to update.")}</p>}
     {snapshot?.page.items.length === 0 && <p>{t(query ? "No matching torrents" : "No matching observations yet. Incoming DHT traffic depends on UDP reachability and routing; a single node sees only part of the network.")}</p>}
     <ul className="discovery-list">{snapshot?.page.items.map(item => <li key={item.id}>
       <div className="discovery-row"><div><strong>{item.name ?? t("Metadata not resolved")}</strong><code>{item.id}</code>
