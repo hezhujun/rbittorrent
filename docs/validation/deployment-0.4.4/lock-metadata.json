@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "actual_installed_version": "0.4.3",
+  "old_lock_sha256": "329d604d2936d0d2b92e00b5d76573d0747adad5f93d37cb79efd4e16ad2bf10",
+  "corrected_lock_sha256": "152c3450a788d9f1caae2f02c0ff2aaadc8cbb7fca81456a810932548df44c9c",
+  "compiled_dist_changed": false,
+  "source_tag_moved": false
+}

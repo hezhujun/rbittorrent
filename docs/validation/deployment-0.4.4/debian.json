@@ -1,0 +1,158 @@
+{
+  "debian-smoke.json": {
+    "candidate_sha256": "537e24a5cc15865a1fbdeffbec93cd7a775871c42f54919b286eb536e1236896",
+    "checks": {
+      "candidate_bytes_unchanged": true,
+      "initial.anonymous_settings_401": true,
+      "initial.anonymous_startup_401": true,
+      "initial.anonymous_torrents_401": true,
+      "initial.anonymous_tracker_stats": true,
+      "initial.auth_enabled": true,
+      "initial.auth_status": true,
+      "initial.authenticated_settings": true,
+      "initial.authenticated_startup": true,
+      "initial.authenticated_torrents": true,
+      "initial.child_alive_before_stop": true,
+      "initial.collector_disabled": true,
+      "initial.collector_status": true,
+      "initial.correct_password_login": true,
+      "initial.credential_is_private_file": true,
+      "initial.empty_task_inventory": true,
+      "initial.environment_isolated": true,
+      "initial.health": true,
+      "initial.incorrect_password_401": true,
+      "initial.invalid_tracker_stats_id": true,
+      "initial.limits_default_zero": true,
+      "initial.limits_readback": true,
+      "initial.login_token_valid": true,
+      "initial.persist_returns_session": true,
+      "initial.persist_via_password_api": true,
+      "initial.public_host_health": true,
+      "initial.public_host_health_body": true,
+      "initial.put_limits": true,
+      "initial.put_limits_applied": true,
+      "initial.readback_limits": true,
+      "initial.settings_fields": true,
+      "initial.sigint_exit_zero": true,
+      "initial.started": true,
+      "initial.startup_ready_empty": true,
+      "initial.unknown_tracker_stats_id": true,
+      "initial.version": true,
+      "initial.version_identity": true,
+      "owned_children_reaped": true,
+      "restart_without_password_env.anonymous_settings_401": true,
+      "restart_without_password_env.anonymous_startup_401": true,
+      "restart_without_password_env.anonymous_torrents_401": true,
+      "restart_without_password_env.anonymous_tracker_stats": true,
+      "restart_without_password_env.auth_enabled": true,
+      "restart_without_password_env.auth_status": true,
+      "restart_without_password_env.authenticated_settings": true,
+      "restart_without_password_env.authenticated_startup": true,
+      "restart_without_password_env.authenticated_torrents": true,
+      "restart_without_password_env.child_alive_before_stop": true,
+      "restart_without_password_env.collector_disabled": true,
+      "restart_without_password_env.collector_status": true,
+      "restart_without_password_env.correct_password_login": true,
+      "restart_without_password_env.empty_task_inventory": true,
+      "restart_without_password_env.environment_isolated": true,
+      "restart_without_password_env.health": true,
+      "restart_without_password_env.incorrect_password_401": true,
+      "restart_without_password_env.invalid_tracker_stats_id": true,
+      "restart_without_password_env.limits_persisted": true,
+      "restart_without_password_env.limits_reset_zero": true,
+      "restart_without_password_env.login_token_valid": true,
+      "restart_without_password_env.public_host_health": true,
+      "restart_without_password_env.public_host_health_body": true,
+      "restart_without_password_env.put_limits": true,
+      "restart_without_password_env.put_limits_applied": true,
+      "restart_without_password_env.readback_limits": true,
+      "restart_without_password_env.settings_fields": true,
+      "restart_without_password_env.sigint_exit_zero": true,
+      "restart_without_password_env.started": true,
+      "restart_without_password_env.startup_ready_empty": true,
+      "restart_without_password_env.unknown_tracker_stats_id": true,
+      "restart_without_password_env.version": true,
+      "restart_without_password_env.version_identity": true
+    },
+    "ok": true
+  },
+  "debian-files.json": {
+    "ok": true,
+    "cross_file_verified_bytes": {
+      "a": 3,
+      "b": 1,
+      "empty": 0
+    },
+    "candidate_sha256": "537e24a5cc15865a1fbdeffbec93cd7a775871c42f54919b286eb536e1236896"
+  },
+  "final.json": {
+    "ok": true,
+    "identity": {
+      "version": "0.4.4",
+      "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+      "dirty": false
+    },
+    "pid": 3663634,
+    "task_count": 1,
+    "formal_files_checked": false
+  },
+  "deployment": [
+    {
+      "phase": "ready_audit",
+      "mode": "debian"
+    },
+    {
+      "phase": "stopping",
+      "tasks": 1
+    },
+    {
+      "phase": "starting"
+    },
+    {
+      "auth_and_config_preserved": true,
+      "authenticated_inventory_available": false,
+      "backup": "/home/user/.local/opt/rbittorrent/rb-files-044-ta4pip42",
+      "expected_old_sha256": "08a009fe7e0914effaa70a02a9af6800962d95b589ffc119492215338cbbc6de",
+      "expected_version": {
+        "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+        "dirty": false,
+        "version": "0.4.4"
+      },
+      "finished_at": "2026-11-01T04:01:08.578668+00:00",
+      "inventory_log_sha256": "c9ea9e399f33e1d3194ece68a5294db8166eb20f28d2b38e0e7b8c52f3fe10e4",
+      "manual_stops_preserved": true,
+      "mode": "debian",
+      "new_pid": 3663634,
+      "new_sha256": "537e24a5cc15865a1fbdeffbec93cd7a775871c42f54919b286eb536e1236896",
+      "old_pid": 667313,
+      "pending_count": 0,
+      "progress_preserved": true,
+      "restored_ids": [
+        "cc50d0cfda1b616b32742c35c25a3b36d1782cd2"
+      ],
+      "schema": 1,
+      "started_at": "2026-11-01T04:00:37.121997+00:00",
+      "startup_preflight": {
+        "api_available": false,
+        "empty_plan_basis": "all_registered_tasks_user_stopped",
+        "recovery_verifiable": true
+      },
+      "startup_verification": {
+        "api_verified": false,
+        "basis": "all_registered_tasks_user_stopped",
+        "journal_sha256": "c9ea9e399f33e1d3194ece68a5294db8166eb20f28d2b38e0e7b8c52f3fe10e4",
+        "method": "empty_persisted_plan",
+        "phase_observed": null,
+        "recovery_required": false,
+        "task_count": 1
+      },
+      "state_overlaid": false,
+      "status": "deployed",
+      "stop_seconds": 3.549,
+      "task_count": 1,
+      "v1_count": 1,
+      "v2_count": 0,
+      "web_was_active": true
+    }
+  ]
+}

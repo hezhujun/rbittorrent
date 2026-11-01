@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "web": {
+    "version": "0.4.4",
+    "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+    "dirty": false
+  },
+  "backends": [
+    {
+      "id": "0398673719884a6295ed087fe9520379ddb77f6a812044908fca120b687cc4b2",
+      "name": "Local service",
+      "checks": {
+        "health": 200,
+        "version": {
+          "version": "0.4.4",
+          "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+          "dirty": false
+        },
+        "anonymous_tasks": 401
+      },
+      "failed_attempts": []
+    },
+    {
+      "id": "799eda046cbb27913a30cb03bfa166f7e3e7fef68a8dbc9eb342dc660af7f62e",
+      "name": "Oracle",
+      "checks": {
+        "health": 200,
+        "version": {
+          "version": "0.4.4",
+          "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+          "dirty": false
+        },
+        "anonymous_tasks": 401
+      },
+      "failed_attempts": []
+    }
+  ],
+  "formal_browser_login_checked": false
+}
