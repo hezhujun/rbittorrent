@@ -48,7 +48,7 @@ export type TorrentDetail = TorrentSummary & {
     status: 'queued' | 'connecting' | 'connected' | 'failed' | 'rejected';
     message: string;
   }[];
-  files: { path: string; size: number }[];
+  files: { path: string; size: number; completedBytes?: number }[];
 };
 
 export type TorrentTracker = {
@@ -111,7 +111,7 @@ export function isTorrentDetail(value: unknown): value is TorrentDetail {
     Array.isArray(detail.trackers) && detail.trackers.every(isTorrentTracker) &&
     Array.isArray(detail.peers) && detail.peers.every(isTorrentPeer) &&
     Array.isArray(detail.peerDiagnostics) && detail.peerDiagnostics.every(isPeerDiagnostic) &&
-    Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size))
+    Array.isArray(detail.files) && detail.files.every((item) => isRecord(item) && typeof item.path === 'string' && isNonNegativeNumber(item.size) && (item.completedBytes === undefined || (isNonNegativeNumber(item.completedBytes) && item.completedBytes <= item.size)))
   );
 }
 

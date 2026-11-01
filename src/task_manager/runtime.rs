@@ -193,6 +193,22 @@ fn piece_counts(selected: &[bool], verified: &[bool]) -> (usize, usize) {
     )
 }
 
+fn file_completed_bytes(start: u64, size: u64, piece_size: u64, verified: &[bool]) -> u64 {
+    if piece_size == 0 || size == 0 {
+        return 0;
+    }
+    let end = start.saturating_add(size);
+    let first = start / piece_size;
+    let last = (end - 1) / piece_size;
+    (first..=last.min(verified.len().saturating_sub(1) as u64))
+        .filter(|&index| verified.get(index as usize) == Some(&true))
+        .map(|index| {
+            end.min(index.saturating_add(1).saturating_mul(piece_size))
+                .saturating_sub(start.max(index.saturating_mul(piece_size)))
+        })
+        .sum()
+}
+
 impl TorrentTaskState {
     pub(super) async fn query_snapshot(&self) -> RuntimeQuerySnapshot {
         match self {
@@ -228,17 +244,34 @@ impl TorrentTaskState {
                 });
                 let (selected_pieces, verified_pieces) =
                     piece_counts(&file.selected_pieces, &file.verified_pieces);
+                let mut offset = 0;
                 let files = match &file.metainfo.info.file_info {
                     crate::metainfo::MetainfoFile::File(info) => vec![TorrentFileSnapshot {
                         path: name.clone(),
                         size: info.length,
+                        completed_bytes: file_completed_bytes(
+                            0,
+                            info.length,
+                            file.metainfo.info.piece_length as u64,
+                            &file.verified_pieces,
+                        ),
                     }],
                     crate::metainfo::MetainfoFile::Directory(directory) => directory
                         .files
                         .iter()
-                        .map(|file| TorrentFileSnapshot {
-                            path: file.path.join("/"),
-                            size: file.length,
+                        .map(|entry| {
+                            let completed_bytes = file_completed_bytes(
+                                offset,
+                                entry.length,
+                                file.metainfo.info.piece_length as u64,
+                                &file.verified_pieces,
+                            );
+                            offset += entry.length;
+                            TorrentFileSnapshot {
+                                path: entry.path.join("/"),
+                                size: entry.length,
+                                completed_bytes,
+                            }
                         })
                         .collect(),
                 };
@@ -311,9 +344,20 @@ impl TorrentTaskState {
                         .info
                         .files
                         .iter()
-                        .map(|file| TorrentFileSnapshot {
-                            path: file.path.join("/"),
-                            size: file.length,
+                        .scan(0u64, |offset, entry| {
+                            let piece_size = file.metainfo.info.piece_length;
+                            let completed_bytes = file_completed_bytes(
+                                *offset,
+                                entry.length,
+                                piece_size,
+                                &file.verified_pieces,
+                            );
+                            *offset += entry.length.div_ceil(piece_size) * piece_size;
+                            Some(TorrentFileSnapshot {
+                                path: entry.path.join("/"),
+                                size: entry.length,
+                                completed_bytes,
+                            })
                         })
                         .collect(),
                 }
@@ -324,3 +368,12 @@ impl TorrentTaskState {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn file_progress_intersections() {
+    assert_eq!(file_completed_bytes(3, 6, 4, &[true, false, true]), 2);
+    assert_eq!(file_completed_bytes(4, 3, 4, &[false, true]), 3);
+    assert_eq!(file_completed_bytes(0, 0, 4, &[true]), 0);
+    assert_eq!(file_completed_bytes(0, 3, 4, &[]), 0);
+}

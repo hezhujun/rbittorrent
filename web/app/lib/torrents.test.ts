@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   fetchTorrents,
+  fileProgress,
   fetchTorrent,
   formatBytes,
   formatByteRate,
@@ -534,4 +535,11 @@ describe('torrent sorting', () => {
       'a',
     ]);
   });
+});
+
+it('reports file progress and reserves 100 percent for completion', () => {
+  expect(fileProgress({ size: 100 })).toBe('—');
+  expect(fileProgress({ size: 100, completedBytes: 25 })).toBe('25%');
+  expect(fileProgress({ size: 1000000, completedBytes: 999999 })).toBe('99.99%');
+  expect(fileProgress({ size: 0, completedBytes: 0 })).toBe('100%');
 });

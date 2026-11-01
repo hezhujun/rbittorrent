@@ -69,6 +69,11 @@ export function torrentProgress(torrent: TorrentSummary): number {
   return completionPercent(torrent.totalBytes, torrent.leftBytes);
 }
 
+export function fileProgress(file: { size: number; completedBytes?: number }): string {
+  if (file.completedBytes === undefined) return '—';
+  return `${completionPercent(file.size, file.size - file.completedBytes)}%`;
+}
+
 // Reserve 100% for verified completion, even when a tiny remainder rounds away.
 function completionPercent(totalBytes: number, leftBytes: number): number {
   if (leftBytes === 0) return 100;

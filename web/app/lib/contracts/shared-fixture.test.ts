@@ -58,6 +58,7 @@ function mutate(value: Json, path: string[], replacement: Json | undefined): Jso
   return JSON.parse(JSON.stringify(clone)) as Json;
 }
 function optional(kind: string, path: string[]): boolean {
+  if (kind === 'torrentDetail' && path.length === 3 && path[0] === 'files' && path[2] === 'completedBytes') return true;
   if (['torrentSummary', 'torrentDetail'].includes(kind) && path.length === 1
     && ['stopReason', 'error', 'retryAttempt', 'nextRetryAt'].includes(path[0])) return true;
   const peer = kind === 'peer' ? path.length === 1 : path.length === 3 && path[0] === 'peers';

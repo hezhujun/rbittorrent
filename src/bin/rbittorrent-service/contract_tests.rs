@@ -183,6 +183,7 @@ fn add_torrents(cases: &mut Vec<Value>) {
                     vec![TorrentFileSnapshot {
                         path: "dir/测试.bin".into(),
                         size: 1024,
+                        completed_bytes: 512,
                     }]
                 } else {
                     vec![]

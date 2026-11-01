@@ -27,6 +27,7 @@ import {
   torrentListUnavailable,
   torrentCompletedBytes,
   torrentProgress,
+  fileProgress,
   type TorrentDetail,
   type TorrentFilter,
   type TorrentSummary,
@@ -567,7 +568,7 @@ function TorrentDetailPanel({
           />
         </>
       )}
-      {tab === 'content' && <DetailTable headers={['Path', 'Size']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size)])} empty={t("Metadata is not available")} />}
+      {tab === 'content' && <DetailTable headers={['Path', 'Size', 'Completed', 'Progress']} rows={torrent.files.map((file) => [file.path, formatBytes(file.size), file.completedBytes === undefined ? '—' : formatBytes(file.completedBytes), fileProgress(file)])} empty={t("Metadata is not available")} />}
     </div>
   );
 }

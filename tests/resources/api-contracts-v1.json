@@ -76,6 +76,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -674,6 +675,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -1264,6 +1266,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -1852,6 +1855,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -2443,6 +2447,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -3032,6 +3037,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }
@@ -3624,6 +3630,7 @@
         "fileCount": 1,
         "files": [
           {
+            "completedBytes": 512,
             "path": "dir/测试.bin",
             "size": 1024
           }

@@ -251,6 +251,7 @@ pub struct TorrentTrackerSnapshot {
 pub struct TorrentFileSnapshot {
     pub path: String,
     pub size: u64,
+    pub completed_bytes: u64,
 }
 
 mod discovery_policy;
