@@ -1,0 +1,44 @@
+{
+  "mode": "read-only /proc memory metadata and offline ELF disassembly; no attach, pause or memory writes",
+  "pid": 1082430,
+  "task_id": "45c46812029fc043e269b2f050e5031778d07ed7",
+  "elf_sha256": "5beb2eb68f93419e8e4a5c40538a5ea5be7ae7e7060c4e5649203dc5d9a90aef",
+  "identity": {"version": "0.4.4", "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770", "dirty": false},
+  "future": {
+    "task_header": "0x7fea808bd480",
+    "task_dealloc_elf_relative": "0xc46b40",
+    "task_dealloc_calls": "drop_in_place<rbittorrent::lifecycle::run_static_peer_lifecycle::closure::closure> at ELF-relative 0xc044d0",
+    "dealloc_caveat": "two dealloc symbols share 0xc46b40; identical destructor code was merged, so its static-path label does not identify the actual task type",
+    "task_poll_chain_elf_relative": ["0xc3e730", "0x7d0570", "0x9d4f10", "0x948590"],
+    "task_poll_calls": "Core::poll at 0x9d4f10 directly calls run_bep03_lifecycle_with_public_bootstrap_policy::closure::closure at 0x948590 (call site 0x9d4f4f)",
+    "confirmed_path": "Tracker/BEP03 connector worker",
+    "outer_base": "0x7fea808bdc00",
+    "outer_state_offset": "0x173",
+    "inner_base": "0x7fea808bdda8",
+    "info_hash_offset": "0x37c",
+    "peer_id_prefix_at_hash_plus": 20,
+    "inner_state_offset": "0x3bb",
+    "state_19_resume_elf_relative": "0x93db4d",
+    "state_19_calls": "tokio::sync::mpsc::chan::Rx<T,S>::recv at ELF-relative 0x1160de0 through call site 0x944549",
+    "preceding_cleanup": "call to DurableCandidates::cancel_connecting at ELF-relative 0x944476, resolved target 0x12f41c0",
+    "receiver_address": "0x7fea808bde70",
+    "channel_pointer": "0x7fea82483000",
+    "receiver_waker_task": "0x7fea808bd480",
+    "rx_closed_offset_from_channel_pointer": "0x1b8",
+    "semaphore_raw_offset_from_channel_pointer": "0x1e0",
+    "semaphore_bound_offset_from_channel_pointer": "0x1e8",
+    "idle_check": "ELF-relative 0x1e723e0 compares (raw >> 1) with bound"
+  },
+  "snapshots": [
+    {"utc": "2026-11-23T02:05:16.742596+00:00", "hash_matches": true, "outer_state": 3, "inner_state": 19, "recv_state": 3, "receiver_closed": 1, "semaphore_raw": 3, "capacity_bound": 1, "task_state": "0x118"},
+    {"utc": "2026-11-23T02:05:17.743786+00:00", "hash_matches": true, "outer_state": 3, "inner_state": 19, "recv_state": 3, "receiver_closed": 1, "semaphore_raw": 3, "capacity_bound": 1, "task_state": "0x118"}
+  ],
+  "interpretation": {
+    "capacity_available": 1,
+    "task_running": false,
+    "task_complete": false,
+    "task_notified": false,
+    "wait_site": "connect_peer_batches shutdown candidate drain, not peer wire, checkpoint or Tracker announce",
+    "historical_reservation_schedule": "not directly recorded; equivalent cancellation/close ordering reproduced with pinned Tokio 1.52.3"
+  }
+}

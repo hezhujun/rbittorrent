@@ -1741,7 +1741,7 @@ mod tests {
                     }))),
                 "peers": [],
                 "peerDiagnostics": [],
-                "files": [{"path": "active.bin", "size": 1}]
+                "files": [{"path": "active.bin", "size": 1, "completedBytes": 0}]
             })
         );
     }

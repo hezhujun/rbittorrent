@@ -34,6 +34,39 @@ const TEX_CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const TRACKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_PENDING_OUTBOUND_PEERS: usize = 4096;
 
+async fn finish_lifecycle_workers<T, P, C>(
+    tracker: T,
+    peers: P,
+    cleanup: C,
+    shutdown: &tokio::sync::watch::Sender<bool>,
+) -> (T::Output, P::Output, C::Output)
+where
+    T: std::future::Future,
+    P: std::future::Future,
+    C: std::future::Future,
+{
+    // A completed future can still own candidate senders. Drop both producer
+    // futures before awaiting the connector's closed-channel drain. In
+    // particular, cancelling an assigned reserve() can restore capacity without
+    // waking that drain; dropping the final sender supplies its close wakeup.
+    let (tracker_result, peer_result) = {
+        tokio::pin!(tracker);
+        tokio::pin!(peers);
+        tokio::select! {
+            biased;
+            result = &mut tracker => {
+                let _ = shutdown.send(true);
+                (result, peers.await)
+            }
+            result = &mut peers => {
+                let _ = shutdown.send(true);
+                (tracker.await, result)
+            }
+        }
+    };
+    (tracker_result, peer_result, cleanup.await)
+}
+
 // Retain the periodic owner until its bounded Stopped cleanup has finished,
 // even when either candidate producer fails first.
 async fn supervise_tracker_workers<P, R, T>(
@@ -1792,7 +1825,9 @@ where
     let tex_peer_batches = peer_batch_sender.clone();
     let tracker_shared_state = std::sync::Arc::clone(&shared_state);
     let replenishment_shared_state = std::sync::Arc::clone(&shared_state);
-    let tracker = async {
+    let tracker_shutdown_sender = shutdown.clone();
+    let tracker = Box::pin(async move {
+        let shutdown = tracker_shutdown_sender;
         let mut tracker_tiers = tracker_tiers;
         let mut started_trackers = started_trackers;
         let mut latest_response = initial_tracker_response;
@@ -1979,8 +2014,10 @@ where
             return Err(error);
         }
         Ok::<TrackerResponse, String>(latest)
-    };
-    let peer_lifecycle = async {
+    });
+    let peer_shutdown_sender = shutdown.clone();
+    let peer_lifecycle = Box::pin(async move {
+        let shutdown = peer_shutdown_sender;
         match routed_inbound {
             Some(routed_inbound) => {
                 run_peer_service_with_routed_inbound(
@@ -2027,30 +2064,18 @@ where
                 .await
             }
         }
-    };
-    let peers = async { peer_lifecycle.await.map_err(|error| error.to_string()) };
-    tokio::pin!(tracker);
-    tokio::pin!(peers);
-
-    let (latest_tracker_response, peer_service) = tokio::select! {
-        biased;
-        tracker_result = &mut tracker => {
-            let _ = shutdown.send(true);
-            (
-                tracker_result,
-                peers.await,
-            )
+    });
+    let peers = async move { peer_lifecycle.await.map_err(|error| error.to_string()) };
+    let cleanup = async {
+        discovery_pipeline.shutdown().await.into_result()?;
+        if let Some(reducer) = private_tracker_reducer {
+            reducer.await??;
         }
-        peer_result = &mut peers => {
-            let _ = shutdown.send(true);
-            (tracker.await, peer_result)
-        }
+        Ok::<_, Box<dyn Error>>(connector.await??)
     };
-    discovery_pipeline.shutdown().await.into_result()?;
-    if let Some(reducer) = private_tracker_reducer {
-        reducer.await??;
-    }
-    let outbound_failures = connector.await??;
+    let (latest_tracker_response, peer_service, outbound_failures) =
+        finish_lifecycle_workers(tracker, peers, cleanup, &shutdown).await;
+    let outbound_failures = outbound_failures?;
 
     Ok(Bep03LifecycleResult {
         latest_tracker_response: latest_tracker_response.map_err(std::io::Error::other)?,
@@ -2230,7 +2255,7 @@ pub async fn run_static_peer_lifecycle(
                 accepted_receiver,
                 inbound_session_slots,
                 active_sessions_sender,
-                pex_peer_batches,
+                pex_peer_batches.clone(),
                 dht_candidates,
                 None,
                 shutdown.subscribe(),
@@ -2240,6 +2265,9 @@ pub async fn run_static_peer_lifecycle(
     };
     let peer_service = peer_service.map_err(|error| error.to_string());
     let _ = shutdown.send(true);
+    // The routed branch gives the service a clone. Keeping this original until
+    // after connector.await can strand its closed-channel drain without a wake.
+    drop(pex_peer_batches);
     reconnect.await??;
     discovery_pipeline.shutdown().await.into_result()?;
     let outbound_failures = connector.await??;
@@ -5018,3 +5046,7 @@ mod tests {
 #[cfg(test)]
 #[path = "lifecycle/public_discovery_tests.rs"]
 mod public_discovery_tests;
+
+#[cfg(test)]
+#[path = "lifecycle/shutdown_tests.rs"]
+mod shutdown_tests;

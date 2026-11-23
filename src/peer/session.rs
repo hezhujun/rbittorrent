@@ -86,6 +86,9 @@ pub use metadata_fetch::{
 
 #[cfg(test)]
 mod rate_tests;
+
+#[cfg(test)]
+mod inbound_shutdown_tests;
 mod transfer;
 
 mod scheduler;
@@ -3738,23 +3741,47 @@ pub async fn accept_routed_peer_sessions_until_shutdown<'a>(
         }) else {
             return Ok(accepted_count);
         };
-        let local_verified_pieces = inventory.snapshot().await;
         let remote_address = routed.remote_address;
-        match accept_routed_peer_session(
-            routed,
-            info_hash,
-            local_peer_id,
-            local_metadata_size,
-            local_listen_port,
-            local_dht_port,
-            allow_pex,
-            enable_v2,
-            &local_verified_pieces,
-            max_message_length,
-            message_timeout,
-        )
-        .await
-        {
+        // The shared router has read the remote header, but our reply can still
+        // block on a peer that stops reading. No session owns this stream yet:
+        // cancellation must drop it and release both admission permits.
+        let established = {
+            let handshake = tokio::time::timeout(message_timeout, async {
+                let local_verified_pieces = inventory.snapshot().await;
+                accept_routed_peer_session(
+                    routed,
+                    info_hash,
+                    local_peer_id,
+                    local_metadata_size,
+                    local_listen_port,
+                    local_dht_port,
+                    allow_pex,
+                    enable_v2,
+                    &local_verified_pieces,
+                    max_message_length,
+                    message_timeout,
+                )
+                .await
+            });
+            tokio::pin!(handshake);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(accepted_count);
+                        }
+                    }
+                    result = &mut handshake => {
+                        break result.unwrap_or_else(|_| Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "routed inbound peer handshake timed out",
+                        ).into()));
+                    }
+                }
+            }
+        };
+        match established {
             Ok((address, handshake, mut session)) => {
                 session.set_admission_permit(session_permit);
                 if let Some(generation) = &tracker_generation {
