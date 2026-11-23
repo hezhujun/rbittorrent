@@ -1,0 +1,23 @@
+{
+  "authenticated_inventory_available": true,
+  "backup": "/var/backups/rb-files-045-7qsof9zy",
+  "expected_old_sha256": "5beb2eb68f93419e8e4a5c40538a5ea5be7ae7e7060c4e5649203dc5d9a90aef",
+  "failure_phase": "stop",
+  "failure_type": "GateFailure",
+  "finished_at": "2026-11-23T15:24:30.015129+00:00",
+  "mode": "oracle",
+  "new_sha256": "2ec7e785fe8fbdb2f73bdf72f4e675605f839135f7fd00df7a622ab5d5eaac61",
+  "old_pid": 1082430,
+  "old_stop_used_systemd_timeout": true,
+  "pre_stop_stuck_ids": [
+    "45c46812029fc043e269b2f050e5031778d07ed7"
+  ],
+  "ready_baseline_records": 67152,
+  "ready_baseline_sha256": "6944284d45a9c6cf7fd709fffe6dd5a6a10ffd51f4d8b1ffd9ccd5150a5e7503",
+  "rollback_pid": 1107549,
+  "rolled_back": true,
+  "schema": 1,
+  "started_at": "2026-11-23T15:18:52.825332+00:00",
+  "state_overlaid": false,
+  "status": "failed"
+}

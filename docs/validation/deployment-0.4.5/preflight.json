@@ -1,0 +1,23 @@
+{
+  "identity": {
+    "commit": "19f310f9743b8bd3e65dae0df96d1851d606f770",
+    "dirty": false,
+    "version": "0.4.4"
+  },
+  "old_sha256": "5beb2eb68f93419e8e4a5c40538a5ea5be7ae7e7060c4e5649203dc5d9a90aef",
+  "pid": 1082430,
+  "ready_audit_seconds": 530.192,
+  "ready_records": 67152,
+  "task_statuses": {
+    "1f5e0510670e1bd725fab5336ee68ac556fdd096": "running",
+    "45238584bfe59f30fe40b4bf4a7a6c2728e86deb": "running",
+    "45c46812029fc043e269b2f050e5031778d07ed7": "stopping",
+    "4fac3f397ab512be92e5f11bba28acec8c561ab2": "running",
+    "8a97f2a97fd3e2f5f16b5ad256f1ccbaa0721beb": "running",
+    "8afc9c09f085ddfc45759bea4f4e21412fda0300": "running",
+    "909a4643fae33fd05652e5670a53f69be6dc701f": "running",
+    "b1438e1ccd6a129ef1f54531cce3f6305f603339": "running",
+    "ba90e51eddcb0dd5c1e3a2c958d2c2d9705f5419": "running",
+    "bb734be4a4fc82dacb198e6b85aae9ba14f807c2": "running"
+  }
+}
