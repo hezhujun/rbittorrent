@@ -14,6 +14,12 @@ const PRUNE_QUERY: &str = "SELECT id FROM torrents INDEXED BY discovery_expiry W
 // containing large raw_info/files values through the worker queue index.
 const SEARCH_FILTER: &str = "WHERE status='ready' AND (instr(lower(id),?1)>0 OR instr(lower(coalesce(v1_hash,'')),?1)>0 OR instr(lower(coalesce(v2_hash,'')),?1)>0 OR instr(lower(coalesce(name,'')),?1)>0)";
 const SEARCH_INDEX: &str = "CREATE INDEX IF NOT EXISTS discovery_ready_search ON torrents(status,last_seen DESC,id ASC,name,v1_hash,v2_hash) WHERE status='ready'";
+// One-time schema migrations are versioned so they never rescan the catalogue
+// on later opens. The version backfill used to run every start; on a multi-GiB
+// catalogue that meant minutes of reads before the service could serve HTTP.
+const SCHEMA_VERSION: i64 = 1;
+const VERSION_BACKFILL: &str =
+    "UPDATE torrents SET version='v1',v1_hash=id WHERE status='ready' AND version='unknown'";
 
 pub const MAX_METADATA: usize = 4 * 1024 * 1024;
 pub type StoreResult<T> = Result<T, String>;
@@ -130,7 +136,11 @@ impl DiscoveryStore {
                     db.execute_batch(&format!("ALTER TABLE torrents ADD COLUMN {name} {declaration}")).map_err(|e|e.to_string())?;
                 }
             }
-            db.execute_batch("UPDATE torrents SET version='v1',v1_hash=id WHERE status='ready' AND version='unknown';").map_err(|e|e.to_string())?;
+            let schema_version = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).map_err(|e|e.to_string())?;
+            if schema_version < SCHEMA_VERSION {
+                db.execute_batch(VERSION_BACKFILL).map_err(|e|e.to_string())?;
+                db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}")).map_err(|e|e.to_string())?;
+            }
             db.execute_batch(SEARCH_INDEX).map_err(|e|e.to_string())?;
             Ok(Self(Arc::new(Mutex::new(db))))
         }).await.map_err(|e|e.to_string())?
@@ -411,6 +421,68 @@ mod tests {
         let options = db.options().await.unwrap();
         assert!(options.pex);
         assert_eq!(options.metadata_storage_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn version_backfill_runs_once_and_never_rescans_the_catalogue() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".rbittorrent");
+        std::fs::create_dir_all(&path).unwrap();
+        let legacy = Connection::open(path.join("discovery.sqlite")).unwrap();
+        legacy.execute_batch("CREATE TABLE torrents (id TEXT PRIMARY KEY,name TEXT,total_bytes INTEGER,file_count INTEGER NOT NULL DEFAULT 0,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,observations INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_retry_at INTEGER NOT NULL DEFAULT 0,error TEXT,raw_info BLOB,files TEXT NOT NULL DEFAULT '[]');").unwrap();
+        legacy
+            .execute(
+                "INSERT INTO torrents(id,name,total_bytes,first_seen,last_seen,source,status) VALUES('aa','legacy',1,1,1,'get_peers','ready')",
+                [],
+            )
+            .unwrap();
+        drop(legacy);
+        let db = DiscoveryStore::open(root.path()).await.unwrap();
+        let migrated = db
+            .call(|connection| {
+                connection
+                    .query_row(
+                        "SELECT version,v1_hash FROM torrents WHERE id='aa'",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(migrated, ("v1".to_owned(), Some("aa".to_owned())));
+        let schema_version: i64 = db
+            .call(|connection| {
+                connection
+                    .query_row("PRAGMA user_version", [], |row| row.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(schema_version, SCHEMA_VERSION);
+        db.call(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO torrents(id,status,first_seen,last_seen,source) VALUES('bb','ready',1,1,'get_peers')",
+                    [],
+                )
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let reopened = DiscoveryStore::open(root.path()).await.unwrap();
+        let untouched: String = reopened
+            .call(|connection| {
+                connection
+                    .query_row("SELECT version FROM torrents WHERE id='bb'", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(untouched, "unknown");
     }
 
     #[tokio::test]
