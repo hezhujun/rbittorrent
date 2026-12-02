@@ -46,10 +46,10 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
     () => setError('Could not load collector settings'),
   ), [reload]);
   useEffect(() => () => { generation.current++; }, []);
-  async function mutate(action: () => Promise<void>, stoppingCollector = false) {
+  async function mutate(action: () => Promise<void>, stoppingCollector = false, reloadAfter = true) {
     if (mutationsBlocked && !stoppingCollector || pending) return;
     setPending(true); setError(''); setMessage('');
-    try { await action(); setReload(value => value + 1); }
+    try { await action(); if (reloadAfter) setReload(value => value + 1); }
     catch (error) { setError(error instanceof Error ? error.message : 'Discovery request failed'); }
     finally { setPending(false); }
   }
@@ -107,7 +107,7 @@ export function DiscoveryPanel({ onAdded }: { onAdded?: () => void }) {
           () => setCopyStatus({ id: item.id, result: 'failed' }),
         )}>{t("Copy magnet")}</button>
         {copyStatus?.id === item.id && <span role="status">{copyStatus.result === 'copied' ? t("Magnet copied") : t("Copy failed")}</span>}
-        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage({ key: 'Added {name} to downloads', values: { name: item.name ?? item.id } }); })}>{t("Add download")}</button></div>
+        <button disabled={disabled || item.status !== 'ready'} onClick={() => void mutate(async () => { await downloadDiscovery(item.id); onAdded?.(); setMessage({ key: 'Added {name} to downloads', values: { name: item.name ?? item.id } }); }, false, false)}>{t("Add download")}</button></div>
       </div>
     {detailPending && detailId === item.id && <p role="status">{t("Loading files…")}</p>}
     {detail && detailId === item.id && detail.torrent.id === item.id && <div className="discovery-detail" id={`discovery-detail-${item.id}`}><div className="discovery-heading"><h3>{detail.torrent.name ?? detail.torrent.id}</h3><button onClick={() => { generation.current++; setDetail(undefined); setDetailId(undefined); setDetailPending(false); }}>{t("Close details")}</button></div>
