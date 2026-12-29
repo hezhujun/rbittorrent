@@ -1,4 +1,4 @@
-import { Server } from 'bittorrent-tracker'
+import Server from 'bittorrent-tracker/server'
 
 const port = Number.parseInt(process.env.TRACKER_PORT ?? '8000', 10)
 

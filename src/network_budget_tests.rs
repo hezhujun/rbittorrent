@@ -152,3 +152,19 @@ async fn default_control_budget_sends_loopback_stopped_while_discovery_is_satura
         assert!(state.requests.is_empty() && state.queues.is_empty() && state.ready.is_empty());
     }
 }
+
+#[test]
+fn low_memory_network_limits_keep_stopped_control_independent() {
+    for (low, connect, tracker) in [(true, 32, 16), (false, 128, 64)] {
+        let b = super::network_limits(low);
+        assert_eq!(
+            (
+                b.connect.0.limit,
+                b.handshake.0.limit,
+                b.tracker.0.limit,
+                b.tracker_control.0.limit
+            ),
+            (connect, connect, tracker, 16)
+        );
+    }
+}

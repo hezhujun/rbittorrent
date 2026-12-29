@@ -45,7 +45,17 @@ pub(super) struct PartialPieceCache {
 
 impl PartialPieceCache {
     pub(super) fn insert(&mut self, plan: PieceDownloadPlan) {
-        const MAX_BYTES: u64 = 32 * 1024 * 1024;
+        self.insert_with_pool(
+            plan,
+            crate::memory_budget::enabled().then(|| &*crate::memory_budget::PARTIALS),
+        );
+    }
+    fn insert_with_pool(
+        &mut self,
+        mut plan: PieceDownloadPlan,
+        pool: Option<&crate::memory_budget::Pool>,
+    ) {
+        let max_bytes: u64 = if pool.is_some() { 8 } else { 32 } * 1024 * 1024;
         let draining = self.store.is_some()
             && self
                 .shutdown
@@ -53,7 +63,7 @@ impl PartialPieceCache {
                 .is_some_and(|shutdown| *shutdown.borrow());
         if plan.received_bytes() == 0
             || plan.received_bytes() >= u64::from(plan.piece_length)
-            || (!draining && u64::from(plan.piece_length) > MAX_BYTES)
+            || (!draining && u64::from(plan.piece_length) > max_bytes)
         {
             return;
         }
@@ -73,18 +83,26 @@ impl PartialPieceCache {
                     .map(|p| u64::from(p.piece_length))
                     .sum::<u64>()
                     + u64::from(plan.piece_length)
-                    > MAX_BYTES)
+                    > max_bytes)
         {
             self.pieces.pop_first();
+        }
+        // Draining plans already own piece capacity and must reach the partial store.
+        if !draining && let Some(pool) = pool {
+            let Some(slot) = pool.take(plan.piece_length) else {
+                return;
+            };
+            plan.cache_slot = Some(slot);
         }
         self.pieces.insert(plan.piece_index, plan);
     }
     pub(super) fn resume(&mut self, fresh: PieceDownloadPlan) -> PieceDownloadPlan {
         match self.pieces.remove(&fresh.piece_index) {
-            Some(old)
+            Some(mut old)
                 if old.piece_length == fresh.piece_length
                     && old.expected_hash == fresh.expected_hash =>
             {
+                old.cache_slot = None;
                 old
             }
             _ => fresh,

@@ -257,6 +257,64 @@ pub async fn run_with_options(
     run_with_shared_lsd(store, runtime, connector, control, shutdown, options, lsd).await;
 }
 
+type Observations = Vec<(crate::dht::observation::DhtObservation, bool)>;
+type PeerCache = HashMap<String, (u64, Vec<SocketAddr>)>;
+
+async fn flush_observations(
+    store: &DiscoveryStore,
+    control: &DiscoveryControl,
+    peers: &mut PeerCache,
+    pending: &mut Observations,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    {
+        let private = control.private_hashes.read().await;
+        pending.retain(|(event, _)| !private.contains(&hex::encode(event.key)));
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let count = pending.len() as u64;
+    let candidates: Vec<_> = pending
+        .iter()
+        .filter_map(|(e, _)| e.peer.map(|p| (hex::encode(e.key), e.seen_at, p)))
+        .collect();
+    let ids: HashSet<_> = pending.iter().map(|(e, _)| hex::encode(e.key)).collect();
+    match store.observe_batch(std::mem::take(pending)).await {
+        Ok(rows) => {
+            crate::memory_budget::OBSERVED.fetch_add(count, Ordering::Relaxed);
+            crate::memory_budget::BATCHES.fetch_add(1, Ordering::Relaxed);
+            crate::memory_budget::ROWS.fetch_add(rows as u64, Ordering::Relaxed);
+            let private = control.private_hashes.read().await;
+            let excluded: Vec<_> = ids.into_iter().filter(|id| private.contains(id)).collect();
+            for (id, seen, peer) in candidates {
+                if !private.contains(&id)
+                    && (peers.contains_key(&id) || peers.len() < MAX_CACHED_PEER_HASHES)
+                {
+                    let entry = peers.entry(id).or_insert_with(|| (seen, Vec::new()));
+                    entry.0 = entry.0.max(seen);
+                    if entry.1.len() < 8 && !entry.1.contains(&peer) {
+                        entry.1.push(peer);
+                    }
+                }
+            }
+            drop(private);
+            for id in excluded {
+                peers.remove(&id);
+                if let Err(error) = store.exclude(id).await {
+                    *control.error.write().await = Some(error);
+                }
+            }
+        }
+        Err(error) => {
+            control.dropped.fetch_add(count, Ordering::Relaxed);
+            *control.error.write().await = Some(error);
+        }
+    }
+}
+
 pub async fn run_with_shared_lsd(
     store: DiscoveryStore,
     runtime: DhtRuntimeHandle,
@@ -277,6 +335,8 @@ pub async fn run_with_shared_lsd(
     let mut peers: HashMap<String, (u64, Vec<SocketAddr>)> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending = Observations::new();
+    let mut deadline = tokio::time::Instant::now();
     let mut enabled = store.enabled().await.unwrap_or(false);
     let mut storage_failed = false;
     let mut next_prune = 0;
@@ -288,6 +348,9 @@ pub async fn run_with_shared_lsd(
         tokio::select! {
             biased;
             changed=shutdown.changed()=>{if changed.is_err()||*shutdown.borrow(){break;}},
+            _=tokio::time::sleep_until(deadline),if !pending.is_empty()=>{
+                flush_observations(&store,&control,&mut peers,&mut pending).await;
+            }
             Some(result)=jobs.join_next(),if !jobs.is_empty()=>{
                 control.active.store(jobs.len() as u64,Ordering::Relaxed);
                 match result {
@@ -305,6 +368,7 @@ pub async fn run_with_shared_lsd(
                 if runtime.is_closed() {*control.error.write().await=Some("DHT runtime closed unexpectedly".into());break;}
                 match store.enabled().await {Ok(value)=>enabled=value,Err(error)=>{enabled=false;*control.error.write().await=Some(error);}}
                 if !enabled {
+                    flush_observations(&store,&control,&mut peers,&mut pending).await;
                     jobs.abort_all();while jobs.join_next().await.is_some(){} job_abort.clear(); control.active.store(0,Ordering::Relaxed);
                     if let Err(error)=store.reset_fetching().await{*control.error.write().await=Some(error);} peers.clear(); continue;
                 }
@@ -319,7 +383,7 @@ pub async fn run_with_shared_lsd(
                         Err(error)=>{next_prune=now()+5;*control.error.write().await=Some(error);}
                     }
                 }
-                while options.metadata_fetch && !storage_failed && jobs.len()<4 {
+                while options.metadata_fetch && !storage_failed && jobs.len()<crate::memory_budget::metadata_jobs() {
                     let id=match store.claim(now()).await {Ok(Some(id))=>id,Ok(None)=>break,Err(error)=>{*control.error.write().await=Some(error);break;}};
                     if control.private_hashes.read().await.contains(&id) {if let Err(error)=store.exclude(id).await{*control.error.write().await=Some(error);}continue;}
                     let Ok(key)=hex::decode(&id).ok().and_then(|b|b.try_into().ok()).ok_or(()) else {let _=store.exclude(id).await;continue;};
@@ -355,16 +419,12 @@ pub async fn run_with_shared_lsd(
                 Ok((event, local)) if enabled=>{
                     let id=hex::encode(event.key);
                     if control.private_hashes.read().await.contains(&id) {continue;}
-                    match store.observe_source(event.clone(), local).await {
-                        Ok(true)=>{
-                            if control.private_hashes.read().await.contains(&id) {let _=store.exclude(id).await;continue;}
-                            if let Some(peer)=event.peer && (peers.contains_key(&id) || peers.len()<MAX_CACHED_PEER_HASHES) {
-                                let entry=peers.entry(id).or_insert_with(||(event.seen_at,Vec::new()));entry.0=event.seen_at;
-                                if entry.1.len()<8&&!entry.1.contains(&peer){entry.1.push(peer);}
-                            }
-                        }
-                        Ok(false)=>{control.dropped.fetch_add(1,Ordering::Relaxed);}
-                        Err(error)=>{*control.error.write().await=Some(error);}
+                    if pending.is_empty() {
+                        deadline=tokio::time::Instant::now()+Duration::from_millis(500);
+                    }
+                    pending.push((event,local));
+                    if pending.len()>=super::store::OBSERVATION_BATCH {
+                        flush_observations(&store,&control,&mut peers,&mut pending).await;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(count))=>{control.dropped.fetch_add(count,Ordering::Relaxed);}
@@ -375,6 +435,7 @@ pub async fn run_with_shared_lsd(
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
+    flush_observations(&store, &control, &mut peers, &mut pending).await;
     listeners.abort_all();
     while listeners.join_next().await.is_some() {}
     control.active.store(0, Ordering::Relaxed);
@@ -712,5 +773,62 @@ mod tests {
         .await;
         assert!(result.unwrap_err().to_string().contains("size limit"));
         peer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+    use crate::dht::observation::DhtObservation;
+    #[tokio::test]
+    async fn private_hashes_at_flush_are_filtered_and_peer_cache_is_post_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DiscoveryStore::open(root.path()).await.unwrap();
+        let control = DiscoveryControl::default();
+        let mut peers = PeerCache::new();
+        let event = |i| {
+            (
+                DhtObservation {
+                    key: [i; 20],
+                    seen_at: 1,
+                    peer: Some("127.0.0.1:8081".parse().unwrap()),
+                },
+                false,
+            )
+        };
+        let mut pending = vec![event(1), event(2), event(2)];
+        control
+            .private_hashes
+            .write()
+            .await
+            .insert(hex::encode([1; 20]));
+        flush_observations(&store, &control, &mut peers, &mut pending).await;
+        assert!(pending.is_empty());
+        assert!(
+            store
+                .detail(hex::encode([1; 20]), 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[&hex::encode([2; 20])].1.len(), 1);
+        assert_eq!(
+            store
+                .detail(hex::encode([2; 20]), 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .torrent
+                .observations,
+            2
+        );
+        let mut bad = event(3);
+        bad.0.seen_at = u64::MAX;
+        pending.extend([event(4), bad]);
+        flush_observations(&store, &control, &mut peers, &mut pending).await;
+        assert_eq!(control.dropped.load(Ordering::Relaxed), 2);
+        assert!(control.error.read().await.is_some());
+        assert_eq!(peers.len(), 1);
     }
 }

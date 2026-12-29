@@ -142,6 +142,9 @@ impl PieceSelection<'_> {
             Ok(plan) => plan,
             Err(error) => {
                 claims.release(piece_index)?;
+                if error.is::<crate::memory_budget::Busy>() {
+                    return Ok(None);
+                }
                 return Err(error);
             }
         };
@@ -174,6 +177,9 @@ impl PieceSelection<'_> {
             Ok(plan) => plan,
             Err(error) => {
                 claims.release(piece_index)?;
+                if error.is::<crate::memory_budget::Busy>() {
+                    return Ok(None);
+                }
                 return Err(error);
             }
         };
@@ -213,6 +219,9 @@ impl PieceSelection<'_> {
             Ok(plan) => plan,
             Err(error) => {
                 claims.release(piece_index)?;
+                if error.is::<crate::memory_budget::Busy>() {
+                    return Ok(None);
+                }
                 return Err(error);
             }
         };

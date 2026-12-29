@@ -7,6 +7,7 @@ use std::{
 };
 
 pub const UNRESOLVED_RETENTION_SECONDS: u64 = 2 * 86400;
+pub(super) const OBSERVATION_BATCH: usize = 100;
 pub const PRUNE_BATCH_SIZE: usize = 5000;
 const PRUNE_QUERY: &str = "SELECT id FROM torrents INDEXED BY discovery_expiry WHERE raw_info IS NULL AND status IN ('pending','fetching','retry_wait') AND first_seen<=?1 ORDER BY first_seen,id LIMIT ?2";
 
@@ -199,15 +200,50 @@ impl DiscoveryStore {
         self.observe_source(event, false).await
     }
     pub async fn observe_source(&self, event: DhtObservation, local: bool) -> StoreResult<bool> {
+        self.observe_batch(vec![(event, local)]).await.map(|_| true)
+    }
+    /// Preserve arrival-order first_seen and source, even for out-of-order timestamps.
+    /// Alias resolution and upserts share one transaction with metadata promotion.
+    pub(super) async fn observe_batch(
+        &self,
+        events: Vec<(DhtObservation, bool)>,
+    ) -> StoreResult<usize> {
+        if events.len() > OBSERVATION_BATCH {
+            return Err("too many discovery observations".into());
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
         self.call(move |db| {
-            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
-            let id=resolve_id(&tx, &hex::encode(event.key))?;
-            let source=if local {"lsd"} else if event.peer.is_some(){"announce_peer"}else{"get_peers"};
-            let updated=tx.execute("UPDATE torrents SET last_seen=max(last_seen,?2),observations=min(observations+1,9007199254740991),source=CASE WHEN ?3='announce_peer' THEN ?3 ELSE source END WHERE id=?1", params![id,sql_int(event.seen_at)?,source]).map_err(|e|e.to_string())?;
-            if updated==0 {
-                tx.execute("INSERT INTO torrents(id,first_seen,last_seen,source) VALUES(?1,?2,?2,?3)",params![id,sql_int(event.seen_at)?,source]).map_err(|e|e.to_string())?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let mut rows = std::collections::BTreeMap::new();
+            for (event, local) in events {
+                let id = resolve_id(&tx, &hex::encode(event.key))?;
+                let source = if local { "lsd" } else if event.peer.is_some() { "announce_peer" } else { "get_peers" };
+                let seen = sql_int(event.seen_at)?;
+                let row = rows.entry(id).or_insert((seen, seen, 0i64, source));
+                row.1 = row.1.max(seen);
+                row.2 += 1;
+                if source == "announce_peer" {
+                    row.3 = source;
+                }
             }
-            tx.commit().map_err(|e|e.to_string())?; Ok(true)
+            let count = rows.len();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO torrents(id,first_seen,last_seen,observations,source)
+                     VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET
+                     last_seen=max(torrents.last_seen,excluded.last_seen),
+                     observations=min(torrents.observations+excluded.observations,9007199254740991),
+                     source=CASE WHEN excluded.source='announce_peer' THEN excluded.source ELSE torrents.source END"
+                ).map_err(|e| e.to_string())?;
+                for (id, (first, last, n, source)) in rows {
+                    stmt.execute(params![id, first, last, n, source]).map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(count)
         }).await
     }
     pub async fn list(
@@ -352,23 +388,38 @@ impl DiscoveryStore {
     /// Delete one bounded batch; recent observations do not extend unresolved lifetime.
     pub async fn prune_failed(&self, now: u64) -> StoreResult<Vec<String>> {
         self.call(move |db| {
-            let Some(cutoff) = now.checked_sub(UNRESOLVED_RETENTION_SECONDS) else { return Ok(vec![]); };
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+            let Some(cutoff) = now.checked_sub(UNRESOLVED_RETENTION_SECONDS) else {
+                return Ok(vec![]);
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
             let ids = {
-                let mut select = tx.prepare(PRUNE_QUERY).map_err(|e|e.to_string())?;
-                select.query_map(params![sql_int(cutoff)?, PRUNE_BATCH_SIZE as i64], |r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+                let mut select = tx.prepare(PRUNE_QUERY).map_err(|e| e.to_string())?;
+                select
+                    .query_map(params![sql_int(cutoff)?, PRUNE_BATCH_SIZE as i64], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
             };
             {
-                let mut aliases=tx.prepare("DELETE FROM discovery_aliases WHERE canonical=?1 OR alias=?1").map_err(|e|e.to_string())?;
-                let mut records=tx.prepare("DELETE FROM torrents WHERE id=?1").map_err(|e|e.to_string())?;
+                let mut aliases = tx
+                    .prepare("DELETE FROM discovery_aliases WHERE canonical=?1 OR alias=?1")
+                    .map_err(|e| e.to_string())?;
+                let mut records = tx
+                    .prepare("DELETE FROM torrents WHERE id=?1")
+                    .map_err(|e| e.to_string())?;
                 for id in &ids {
-                    aliases.execute([id]).map_err(|e|e.to_string())?;
-                    records.execute([id]).map_err(|e|e.to_string())?;
+                    aliases.execute([id]).map_err(|e| e.to_string())?;
+                    records.execute([id]).map_err(|e| e.to_string())?;
                 }
             }
-            tx.commit().map_err(|e|e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(ids)
-        }).await
+        })
+        .await
     }
 }
 
@@ -557,12 +608,21 @@ mod tests {
         let page = store.list("  LINUX  ".into(), 1, 1).await.unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].id, "aa");
-        assert_eq!(store.list("bb".into(),0,50).await.unwrap().items[0].id,"bb");
-        assert_eq!(store.list("absent".into(),0,50).await.unwrap().total,0);
-        store.call(|db| { db.execute_batch("DROP INDEX discovery_ready_search").map_err(|e|e.to_string()) }).await.unwrap();
+        assert_eq!(
+            store.list("bb".into(), 0, 50).await.unwrap().items[0].id,
+            "bb"
+        );
+        assert_eq!(store.list("absent".into(), 0, 50).await.unwrap().total, 0);
+        store
+            .call(|db| {
+                db.execute_batch("DROP INDEX discovery_ready_search")
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
         drop(store);
         let reopened = DiscoveryStore::open(root.path()).await.unwrap();
-        assert_eq!(reopened.list("".into(),0,50).await.unwrap().total,2);
+        assert_eq!(reopened.list("".into(), 0, 50).await.unwrap().total, 2);
     }
 
     #[tokio::test]
@@ -780,5 +840,79 @@ mod tests {
         symlink(&victim, &path).unwrap();
         assert!(DiscoveryStore::open(root.path()).await.is_err());
         assert_eq!(std::fs::read(victim).unwrap(), b"keep");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    fn event(k: u8, t: u64, announce: bool) -> (DhtObservation, bool) {
+        (
+            DhtObservation {
+                key: [k; 20],
+                seen_at: t,
+                peer: announce.then(|| "127.0.0.1:3322".parse().unwrap()),
+            },
+            false,
+        )
+    }
+    #[tokio::test]
+    async fn observations_merge_aliases_counts_times_and_announce_priority() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DiscoveryStore::open(root.path()).await.unwrap();
+        let id = hex::encode([1; 20]);
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO discovery_aliases VALUES(?1,?2)",
+                params![hex::encode([2; 20]), id],
+            )
+            .unwrap();
+        let mut events = vec![event(1, 10, false), event(2, 8, true), event(1, 15, false)];
+        events.extend((0..97).map(|_| event(1, 12, false)));
+        assert_eq!(store.observe_batch(events).await.unwrap(), 1);
+        let first = store.detail(id.clone(), 0).await.unwrap().unwrap().torrent;
+        assert_eq!(
+            (first.first_seen, first.last_seen, first.observations),
+            (10, 15, 100)
+        );
+        assert_eq!(first.source, "announce_peer");
+        store
+            .observe_batch(vec![event(2, 20, false)])
+            .await
+            .unwrap();
+        let next = store.detail(id, 0).await.unwrap().unwrap().torrent;
+        assert_eq!(
+            (next.last_seen, next.observations, next.source.as_str()),
+            (20, 101, "announce_peer")
+        );
+    }
+    #[tokio::test]
+    async fn batch_limit_and_transaction_failure_leave_no_partial_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DiscoveryStore::open(root.path()).await.unwrap();
+        assert_eq!(store.observe_batch(vec![]).await.unwrap(), 0);
+        assert!(
+            store
+                .observe_batch(vec![event(1, 2, false); 101])
+                .await
+                .is_err()
+        );
+        store.0.lock().unwrap().execute_batch("CREATE TRIGGER reject_two BEFORE INSERT ON torrents WHEN NEW.first_seen=2 BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(
+            store
+                .observe_batch(vec![event(1, 1, false), event(2, 2, false)])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .detail(hex::encode([1; 20]), 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

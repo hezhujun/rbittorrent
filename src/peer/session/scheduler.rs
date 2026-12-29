@@ -97,6 +97,16 @@ where
                     break;
                 };
                 let shared = std::sync::Arc::clone(&shared);
+                // Never wait here: shutdown and completed tasks must still drain.
+                let session_slot = if crate::memory_budget::enabled() {
+                    let Some(slot) = crate::memory_budget::SESSIONS.take(1) else {
+                        if let Err(error) = session.finish_peer_attempt(true).await {
+                            tracing::warn!(%error, "failed to release deferred peer attempt");
+                        }
+                        continue;
+                    };
+                    Some(slot)
+                } else { None };
                 let availability_id = shared
                     .lock()
                     .await
@@ -122,6 +132,7 @@ where
                     session_id = availability_id, peer = %remote_address, transport = %transport);
                 let result_span = span.clone();
                 tasks.spawn(async move {
+                    let _session_slot = session_slot;
                     let pex_address = session.pex_address(remote_address);
                     let pex_context = tracker_generation
                         .is_none()
@@ -303,6 +314,16 @@ where
                     break;
                 };
                 let shared = std::sync::Arc::clone(&shared);
+                // Never wait here: shutdown and completed tasks must still drain.
+                let session_slot = if crate::memory_budget::enabled() {
+                    let Some(slot) = crate::memory_budget::SESSIONS.take(1) else {
+                        if let Err(error) = session.finish_peer_attempt(true).await {
+                            tracing::warn!(%error, "failed to release deferred peer attempt");
+                        }
+                        continue;
+                    };
+                    Some(slot)
+                } else { None };
                 let availability_id = shared
                     .lock()
                     .await
@@ -319,6 +340,7 @@ where
                     session_id = availability_id, peer = %remote_address, transport = %transport);
                 let result_span = span.clone();
                 tasks.spawn(async move {
+                    let _session_slot = session_slot;
                     let session_started = tokio::time::Instant::now();
                     let result = session
                         .run_with_shared_v2_state(&shared, session_shutdown.clone(), availability_id)

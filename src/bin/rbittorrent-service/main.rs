@@ -44,7 +44,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         signals.wait().await;
         signal_stop.send_replace(true);
     });
+    let monitor = tokio::spawn(rbittorrent::memory_budget::monitor(stopped.clone()));
     let result = run_service(config, stop, stopped).await;
+    monitor.abort();
+    let _ = monitor.await;
     signal_owner.abort();
     let _ = signal_owner.await;
     result

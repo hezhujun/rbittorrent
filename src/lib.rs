@@ -12,6 +12,7 @@ pub mod logging;
 pub mod lsd;
 pub mod magnet;
 pub mod magnet_bootstrap;
+pub mod memory_budget;
 pub mod metainfo;
 pub mod nat;
 mod network_budget;

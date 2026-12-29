@@ -352,3 +352,29 @@ async fn failed_runtime_publication_keeps_claims_partials_and_observers_unchange
     assert!(state.partial_downloads.pieces.is_empty());
     assert_eq!(state.file_manager.downloaded, 32768);
 }
+
+#[test]
+fn partial_limit_is_shared_and_released_on_resume_and_drop() {
+    let pool = crate::memory_budget::Pool::new(32768);
+    let plan = || {
+        let mut p = PieceDownloadPlan::from_metainfo(&metadata(1), 0).unwrap();
+        p.apply_piece_message(&PeerMessage::Piece {
+            piece_index: 0,
+            begin: 0,
+            block: vec![7; 16384],
+        })
+        .unwrap();
+        p
+    };
+    let mut a = PartialPieceCache::default();
+    let mut b = PartialPieceCache::default();
+    a.insert_with_pool(plan(), Some(&pool));
+    b.insert_with_pool(plan(), Some(&pool));
+    assert_eq!((a.pieces.len(), b.pieces.len()), (1, 0));
+    let resumed = a.resume(PieceDownloadPlan::from_metainfo(&metadata(1), 0).unwrap());
+    assert_eq!(resumed.received_bytes(), 16384);
+    b.insert_with_pool(plan(), Some(&pool));
+    assert_eq!(b.pieces.len(), 1);
+    drop(b);
+    assert!(pool.take(32768).is_some());
+}

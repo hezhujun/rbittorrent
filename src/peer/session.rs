@@ -2854,6 +2854,9 @@ where
                     .await?;
             }
             if downloaded {
+                // A peer may close immediately after its final Piece. The durable
+                // progress must reach the tracker even if Have cannot be sent.
+                shared.lock().await.publish_transfer_stats();
                 self.record_verified_supply().await;
             }
             if *shutdown.borrow() {
@@ -2872,23 +2875,8 @@ where
             }
             self.schedule_after_external_completion(shared).await?;
             let uploaded = self.send_shared_upload(shared).await?;
-            let transfer_stats = if downloaded || uploaded {
-                let state = shared.lock().await;
-                state.transfer_stats.as_ref().map(|sender| {
-                    (
-                        sender.clone(),
-                        TrackerTransferStats {
-                            downloaded: state.file_manager.downloaded,
-                            uploaded: state.file_manager.uploaded,
-                            left: state.file_manager.left,
-                        },
-                    )
-                })
-            } else {
-                None
-            };
-            if let Some((sender, stats)) = transfer_stats {
-                let _ = sender.send(stats);
+            if uploaded {
+                shared.lock().await.publish_transfer_stats();
             }
             stats.received_messages = stats
                 .received_messages

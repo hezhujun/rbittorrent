@@ -3147,6 +3147,7 @@ mod tests {
     async fn websocket_tracker_relays_a_webtorrent_data_channel() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let (established, both_ready) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (first_stream, _) = listener.accept().await.unwrap();
             let (second_stream, _) = listener.accept().await.unwrap();
@@ -3197,7 +3198,9 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Closing signaling cancels outstanding answers. Keep the fixture
+            // alive until both transports have actually been delivered.
+            let _ = both_ready.await;
         });
 
         let first = TrackerManager::new();
@@ -3231,6 +3234,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        established.send(()).unwrap();
         assert_eq!(first_peer.peer_id, [2; 20]);
         assert_eq!(second_peer.peer_id, [1; 20]);
         let establish = |transport, expected_peer_id, local_peer_id| {

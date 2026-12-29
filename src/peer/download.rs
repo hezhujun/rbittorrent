@@ -16,6 +16,8 @@ pub struct PieceDownloadPlan {
     pub requests: Vec<PeerMessage>,
     pub assembler: PieceAssembler,
     received_bytes: u64,
+    _piece_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) cache_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -82,6 +84,7 @@ impl PieceDownloadPlan {
                 .get(usize::try_from(piece_index)?)
                 .ok_or("piece index out of range")?,
         );
+        let slot = crate::memory_budget::reserve_piece(piece_length)?;
         let requests = create_piece_requests(piece_index, piece_length)?;
         let mut assembler = PieceAssembler::new(piece_index, piece_length)?;
         if let MetainfoFile::Directory(directory) = &info.file_info {
@@ -118,6 +121,8 @@ impl PieceDownloadPlan {
             requests,
             assembler,
             received_bytes: 0,
+            _piece_slot: slot,
+            cache_slot: None,
         })
     }
 
@@ -147,6 +152,7 @@ impl PieceDownloadPlan {
             }
         };
         let piece_length = u32::try_from(location.length)?;
+        let slot = crate::memory_budget::reserve_piece(piece_length)?;
         Ok(Self {
             piece_index,
             piece_length,
@@ -154,6 +160,8 @@ impl PieceDownloadPlan {
             requests: create_piece_requests(piece_index, piece_length)?,
             assembler: PieceAssembler::new(piece_index, piece_length)?,
             received_bytes: 0,
+            _piece_slot: slot,
+            cache_slot: None,
         })
     }
 

@@ -150,12 +150,21 @@ pub(crate) struct NetworkBudgets {
 }
 pub(crate) fn process() -> &'static NetworkBudgets {
     static BUDGETS: OnceLock<NetworkBudgets> = OnceLock::new();
-    BUDGETS.get_or_init(|| NetworkBudgets {
-        connect: FairBudget::new(128, 40),
-        handshake: FairBudget::new(128, 40),
-        tracker: FairBudget::new(64, 16),
+    BUDGETS.get_or_init(|| network_limits(crate::memory_budget::enabled()))
+}
+
+fn network_limits(low: bool) -> NetworkBudgets {
+    let (global, per_hash, trackers, per_tracker_hash) = if low {
+        (32, 8, 16, 4)
+    } else {
+        (128, 40, 64, 16)
+    };
+    NetworkBudgets {
+        connect: FairBudget::new(global, per_hash),
+        handshake: FairBudget::new(global, per_hash),
+        tracker: FairBudget::new(trackers, per_tracker_hash),
         tracker_control: FairBudget::new(16, 16),
-    })
+    }
 }
 
 // Explicit fixture scope only: ordinary constructors and unscoped tests still
