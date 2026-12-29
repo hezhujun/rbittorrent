@@ -12,11 +12,12 @@ use crate::peer::membership::{PeerMembership, PeerMembershipOwner};
 use crate::peer::partial_store::PartialPieceStore;
 use crate::peer::piece_availability::{PeerPieceAvailability, PieceClaims};
 use crate::peer::piece_commit::PieceCommitLocks;
-use crate::peer::tex::TexMessage;
+use crate::peer::tex::{TexMessage, TexProbe};
 use crate::peer::transfer_rate::TransferRateSampler;
 use crate::peer::upload_slots::{UploadSlotMode, UploadSlotRegistry};
 use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::PeerInfo;
+use crate::tracker::tracker_manager::TrackerAttemptFailure;
 
 pub(super) const REGULAR_UPLOAD_SLOT_COUNT: usize = 4;
 
@@ -300,6 +301,14 @@ impl SharedDownloadState {
         self.membership.tex_candidates()
     }
 
+    pub(crate) fn next_tex_probe(&self) -> Option<TexProbe> {
+        self.membership.next_tex_probe()
+    }
+
+    pub(crate) fn defer_tex_probe(&mut self, probe: &TexProbe, failure: TrackerAttemptFailure) {
+        self.membership.defer_tex_probe(probe, failure);
+    }
+
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
         let promoted = self.membership.promote_tex_tracker(tracker)?;
         if promoted {
@@ -501,12 +510,25 @@ impl SharedV2DownloadState {
         self.membership.tex_candidates()
     }
 
+    pub(crate) fn next_tex_probe(&self) -> Option<TexProbe> {
+        self.membership.next_tex_probe()
+    }
+
+    pub(crate) fn defer_tex_probe(&mut self, probe: &TexProbe, failure: TrackerAttemptFailure) {
+        self.membership.defer_tex_probe(probe, failure);
+    }
+
     pub fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {
         let promoted = self.membership.promote_tex_tracker(tracker)?;
         if promoted {
             self.discovery_telemetry.record_verified_tex();
         }
         Ok(promoted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_tex_for_test(&mut self, message: TexMessage) {
+        self.receive_tex(1, message);
     }
 
     pub(super) fn receive_tex(&mut self, session_id: u64, message: TexMessage) {

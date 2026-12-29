@@ -86,6 +86,12 @@ pub enum TrackerProtocol {
     WebSocket,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackerAttemptFailure {
+    Deferred,
+    Failed,
+}
+
 enum TrackerCandidateFailure {
     Rejected(String),
     Request(String),
@@ -1720,6 +1726,64 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
         started_trackers: &mut HashSet<String>,
         source_ips: Option<&[IpAddr]>,
     ) -> Result<(String, TrackerResponse), Box<dyn std::error::Error>> {
+        // Keep the tier transport futures out of the enclosing task startup layout.
+        let last_error =
+            match Box::pin(self.try_tiers(tiers, request, started_trackers, source_ips)).await {
+                Ok((tracker, success)) => return Ok((tracker, TrackerResponse::Success(success))),
+                Err((_, error)) => error,
+            };
+
+        let mut local = self
+            .announce_local_trackers(request, source_ips)
+            .await
+            .into_iter();
+        if let Some((tracker, mut success)) = local.next() {
+            for (_, additional) in local {
+                success.interval = success.interval.min(additional.interval);
+                let mut known = success
+                    .peers
+                    .iter()
+                    .map(|peer| (peer.ip.clone(), peer.port))
+                    .collect::<HashSet<_>>();
+                success.peers.extend(
+                    additional
+                        .peers
+                        .into_iter()
+                        .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
+                );
+            }
+            return Ok((tracker, TrackerResponse::Success(success)));
+        }
+
+        Err(last_error.into())
+    }
+
+    /// A successful local fallback cannot verify a peer-supplied URL.
+    pub(crate) async fn request_tex_candidate(
+        &self,
+        tracker: &str,
+        request: &TrackerRequestParam,
+    ) -> Result<TrackerResponseSuccessInfo, TrackerAttemptFailure> {
+        self.telemetry
+            .set_source(tracker, TrackerTelemetrySource::Tex);
+        Box::pin(self.try_tiers(
+            &mut [vec![tracker.to_owned()]],
+            request,
+            &mut HashSet::new(),
+            None,
+        ))
+        .await
+        .map(|(_, success)| success)
+        .map_err(|(kind, _)| kind)
+    }
+
+    async fn try_tiers(
+        &self,
+        tiers: &mut [Vec<String>],
+        request: &TrackerRequestParam,
+        started_trackers: &mut HashSet<String>,
+        source_ips: Option<&[IpAddr]>,
+    ) -> Result<(String, TrackerResponseSuccessInfo), (TrackerAttemptFailure, String)> {
         let mut last_error = None;
         for tier in tiers.iter_mut() {
             for tracker_index in 0..tier.len() {
@@ -1727,8 +1791,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 let tracker_label = redact_tracker_url(&tracker);
                 if !self.tracker_is_retryable(&tracker).await {
                     self.telemetry.cooling_down(&tracker);
-                    last_error = Some(format!(
-                        "tracker {tracker_label} is waiting for health retry"
+                    last_error = Some((
+                        TrackerAttemptFailure::Deferred,
+                        format!("tracker {tracker_label} is waiting for health retry"),
                     ));
                     continue;
                 }
@@ -1799,8 +1864,9 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                             %reason,
                             "tracker candidate rejected announce"
                         );
-                        last_error = Some(format!(
-                            "tracker {tracker_label} rejected announce: {reason}"
+                        last_error = Some((
+                            TrackerAttemptFailure::Failed,
+                            format!("tracker {tracker_label} rejected announce: {reason}"),
                         ));
                         continue;
                     }
@@ -1816,10 +1882,17 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                             %error,
                             "tracker candidate request failed"
                         );
-                        last_error =
-                            Some(format!("tracker {tracker_label} request failed: {error}"));
+                        let kind = if admission.local_wait_interrupted() {
+                            TrackerAttemptFailure::Deferred
+                        } else {
+                            TrackerAttemptFailure::Failed
+                        };
+                        last_error = Some((
+                            kind,
+                            format!("tracker {tracker_label} request failed: {error}"),
+                        ));
                         if candidate_request.event != Some(TrackerAnnouncementEvent::Stopped)
-                            && !admission.local_wait_interrupted()
+                            && kind == TrackerAttemptFailure::Failed
                         {
                             self.record_failed_tracker(&tracker).await;
                         }
@@ -1858,35 +1931,16 @@ impl<C: TrackerHttpClient> TrackerManager<C> {
                 self.record_successful_tracker(&tracker).await;
                 tier.remove(tracker_index);
                 tier.insert(0, tracker.clone());
-                return Ok((tracker, TrackerResponse::Success(success)));
+                return Ok((tracker, success));
             }
         }
 
-        let mut local = self
-            .announce_local_trackers(request, source_ips)
-            .await
-            .into_iter();
-        if let Some((tracker, mut success)) = local.next() {
-            for (_, additional) in local {
-                success.interval = success.interval.min(additional.interval);
-                let mut known = success
-                    .peers
-                    .iter()
-                    .map(|peer| (peer.ip.clone(), peer.port))
-                    .collect::<HashSet<_>>();
-                success.peers.extend(
-                    additional
-                        .peers
-                        .into_iter()
-                        .filter(|peer| known.insert((peer.ip.clone(), peer.port))),
-                );
-            }
-            return Ok((tracker, TrackerResponse::Success(success)));
-        }
-
-        Err(last_error
-            .unwrap_or_else(|| "torrent has no tracker URL".to_string())
-            .into())
+        Err(last_error.unwrap_or_else(|| {
+            (
+                TrackerAttemptFailure::Deferred,
+                "torrent has no tracker URL".to_owned(),
+            )
+        }))
     }
 
     /// Races magnet trackers in tier order with a bounded sliding window.
@@ -4853,6 +4907,60 @@ mod tests {
                 .any(|(key, value)| { key == "event" && value == "started" })
         );
         assert!(manager.successful_tracker_registry.get().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tex_probe_distinguishes_local_fallback_cooldown_and_rejection() {
+        crate::network_budget::with_isolated_tracker_budget(async {
+            let urls = Arc::new(Mutex::new(Vec::new()));
+            let manager = TrackerManager::with_client(TieredTrackerHttpClient {
+                responses: Mutex::new(VecDeque::from([
+                    Err("unavailable"),
+                    Ok(b"d14:failure reason4:busye".to_vec()),
+                    Ok(b"d8:intervali900e5:peers0:e".to_vec()),
+                ])),
+                urls: Arc::clone(&urls),
+            });
+            manager.enable_local_tracker_discovery();
+            manager
+                .local_trackers
+                .lock()
+                .await
+                .push("http://local.example:6969/announce".to_owned());
+            let request = TrackerRequestParam {
+                info_hash: [1; 20],
+                peer_id: [2; 20],
+                ip: None,
+                port: 6881,
+                uploaded: 0,
+                downloaded: 0,
+                left: 1,
+                event: None,
+            };
+            let url = "https://tex.example/announce";
+            assert!(matches!(
+                manager.request_tex_candidate(url, &request).await,
+                Err(TrackerAttemptFailure::Failed)
+            ));
+            assert!(matches!(
+                manager.request_tex_candidate(url, &request).await,
+                Err(TrackerAttemptFailure::Deferred)
+            ));
+            assert_eq!(urls.lock().unwrap().len(), 1);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(matches!(
+                manager.request_tex_candidate(url, &request).await,
+                Err(TrackerAttemptFailure::Failed)
+            ));
+            assert_eq!(urls.lock().unwrap().len(), 2);
+            assert!(
+                urls.lock()
+                    .unwrap()
+                    .iter()
+                    .all(|u| u.host_str() == Some("tex.example"))
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

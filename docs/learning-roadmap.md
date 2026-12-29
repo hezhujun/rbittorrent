@@ -1,5 +1,7 @@
 # rbittorrent 学习路线与当前状态
 
+- [x] 2026-12-30 公开 v1、混合种子和纯 v2 共用 TEX 候选重试规则。请求失败或被拒绝后，依次等待 1、5、15、60 分钟，此后保持 60 分钟。按原有轮询节奏每轮选最早到期的一项。端点健康冷却和本地配额等待不增加失败次数。本地 Tracker 回退成功不能验证远端候选。最后一个来源离开即清除该候选，迟到的失败不影响重新加入的同一地址。Peer 仍用持久化候选队列，私有种子继续禁用 TEX。
+
 - [x] 2026-12-28 可选低内存模式、进程资源日志、发现批量事务和压力下元数据准入，见[运行说明](low-memory.md)。
 
 ## v0.3.1 双机部署（2026-10-15，已完成）
@@ -1745,7 +1747,7 @@ BEP 28 通过 BEP 10 的 `lt_tex` 扩展在同一 swarm 的 peer 间交换已验
 - [x] 实现 URL 规范化、tracker 列表摘要与 TEX wire codec：协议和主机名转小写，RFC 2396 unreserved 百分号编码解码，其余编码统一小写十六进制；排序、去重后直接输入 SHA-1。单 URL 限 2 KiB、单消息限 256 项，拒绝空列表、重复、错误扩展 ID、非 UTF-8、含凭据/fragment 及不支持的 scheme。
 - [x] 实现 torrent 级 verified/candidate 状态：元数据与 magnet 自带 tracker 作为初始 verified；外部公共列表和历史注册表仅作为本地 fallback，必须在当前 torrent announce 成功后才晋升。TEX 接收项按 session 保存来源集合，session 退出只撤销自己的来源；只有 announce 成功才进入 `tr` 和后续增量传播。
 - [x] 接入 BEP 10 session 生命周期：公开 v1、hybrid、纯 v2 在收到远端扩展握手后广告本地 `lt_tex=3` 与 binary `tr`；发送使用远端声明的 ID。摘要相同省略冗余完整列表，摘要不同时发送 verified 全量，之后只发新增项且至少间隔 120 秒，每包最多 256 项。
-- [x] 接入低信任候选探测：v1/hybrid 使用独立 worker，纯 v2 在 refill 路径探测；每个仍有来源的候选只进行一次无事件 announce，失败不重试，成功响应的 peers 进入既有连接调度，同时由 TrackerManager 写入全局注册表并清除健康退避。private torrent 不创建 TEX 状态、不广告、不收集、不探测或传播。
+- [x] 接入低信任候选探测：v1/hybrid 使用独立 worker，纯 v2 在 refill 路径探测；候选自身 announce 成功后，响应中的 peers 进入既有连接调度，同时由 TrackerManager 写入全局注册表并清除健康退避。private torrent 不创建 TEX 状态、不广告、不收集、不探测或传播。
 - [x] 完成 BEP 28 收尾：URL/codec、摘要、候选来源、session 增量与公开/private 生产边界测试通过；完整串行回归为 1093 个 lib、20 个 CLI 与 48 个默认集成测试，共 1161 个通过、8 个外部/公网实战 ignored。首轮命中既有 BEP 53 magnet 二次启动超时，精确复跑及第二轮完整回归通过；严格全目标 Clippy、格式与 diff 检查通过。
 - [x] 完成 trackerless 启动审计：仅靠 DHT、LSD 或显式 peer 进入静态生命周期的公开 v1/hybrid 任务，也保留元数据中的 verified tracker 集合并启动 TEX 候选探测；成功响应通过独立 batch 通道回流既有连接调度。该路径不再出现“能够接收候选但没有 TrackerManager 消费者”的半接入状态。
 - [x] 修正 verified 来源审计：外部公共列表和全局历史注册表虽然仍可作为本地 fallback tier，但不再因合并进 tier 就进入 TEX `tr`；初始传播集合仅包含 torrent/magnet 自带 Tracker，以及本 torrent 本次已经成功 started 的地址。这样静态候选只有对当前 swarm announce 成功后才可能传播，符合 BEP 28 的 verified 定义。

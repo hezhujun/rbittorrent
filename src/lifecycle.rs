@@ -25,7 +25,7 @@ use crate::tracker::request_param::TrackerTransferStats;
 use crate::tracker::response::{PeerInfo, TrackerResponse};
 use crate::tracker::tracker_manager::{
     PublicTrackerPeerDelivery, TrackerHttpClient, TrackerManager, TrackerSleeper,
-    redact_tracker_error_text, redact_tracker_url,
+    redact_tracker_url,
 };
 
 const PEER_REPLENISHMENT_INTERVAL: Duration = Duration::from_secs(30);
@@ -199,7 +199,6 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
     peer_batches: tokio::sync::mpsc::Sender<Vec<PeerInfo>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut attempted = std::collections::HashSet::new();
     let mut interval = tokio::time::interval(TEX_CANDIDATE_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -214,17 +213,7 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                 }
             }
             _ = interval.tick() => {
-                let candidates = shared.lock().await.take_tex_candidates();
-                attempted.retain(|tracker| candidates.contains(tracker));
-                let Some(candidate) = candidates.into_iter().find(|tracker| attempted.insert(tracker.clone())) else {
-                    continue;
-                };
-                let mut tiers = [vec![candidate.clone()]];
-                tracker_manager.telemetry().set_source(
-                    &candidate,
-                    crate::tracker::tracker_manager::TrackerTelemetrySource::Tex,
-                );
-                let mut started = std::collections::HashSet::new();
+                let Some(probe) = shared.lock().await.next_tex_probe() else { continue; };
                 let mut request = tracker_request.clone();
                 request.event = None;
                 let announce = tokio::select! {
@@ -235,14 +224,11 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                         }
                         continue;
                     }
-                    announce = tracker_manager.request_tiers(&mut tiers, &request, &mut started) => {
-                        announce.map_err(|error| error.to_string())
-                    }
+                    announce = tracker_manager.request_tex_candidate(&probe.url, &request) => announce,
                 };
-                let tracker_label = redact_tracker_url(&candidate);
                 match announce {
-                    Ok((_tracker, TrackerResponse::Success(success))) => {
-                        shared.lock().await.promote_tex_tracker(&candidate)
+                    Ok(success) => {
+                        shared.lock().await.promote_tex_tracker(&probe.url)
                             .map_err(|error| error.to_string())?;
                         if !success.peers.is_empty()
                             && send_peer_batch_until_shutdown(
@@ -257,11 +243,7 @@ pub(crate) async fn watch_tex_tracker_candidates<C: TrackerHttpClient>(
                             return Ok(());
                         }
                     }
-                    Ok((_tracker, TrackerResponse::Failed(failure))) => {
-                        let reason = redact_tracker_error_text(&failure.fail_reason, &candidate);
-                        tracing::debug!(tracker = %tracker_label, %reason, "TEX candidate rejected announce");
-                    }
-                    Err(error) => tracing::debug!(tracker = %tracker_label, %error, "TEX candidate announce failed; candidate remains unverified"),
+                    Err(failure) => shared.lock().await.defer_tex_probe(&probe, failure),
                 }
             }
         }
@@ -4574,8 +4556,12 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn tex_candidate_failure_degrades_without_terminating_watcher() {
+    #[tokio::test(start_paused = true)]
+    async fn tex_candidate_failure_retries_after_cooldown_then_promotes_once() {
+        crate::network_budget::with_isolated_tracker_budget(exercise_tex_retry()).await;
+    }
+
+    async fn exercise_tex_retry() {
         let temp_dir = tempfile::tempdir().unwrap();
         let candidate = "http://tracker.example/private/announce?passkey=secret".to_string();
         let file = FileItem {
@@ -4611,7 +4597,7 @@ mod tests {
         state.receive_tex(
             1,
             TexMessage {
-                added: vec![candidate],
+                added: vec![candidate.clone()],
             },
         );
         let shared = Arc::new(tokio::sync::Mutex::new(state));
@@ -4633,7 +4619,7 @@ mod tests {
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
         let watcher = watch_tex_tracker_candidates(
             &manager,
-            shared,
+            Arc::clone(&shared),
             request,
             batch_sender,
             shutdown_receiver,
@@ -4646,6 +4632,28 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert!(shared.lock().await.tex_verified_trackers().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(59), &mut watcher)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut watcher)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(shared.lock().await.tex_verified_trackers(), vec![candidate]);
+        assert!(shared.lock().await.take_tex_candidates().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), &mut watcher)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         shutdown_sender.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), &mut watcher)

@@ -28,7 +28,7 @@ use crate::tracker::request_param::{
 };
 use crate::tracker::response::{PeerInfo, TrackerResponse, TrackerResponseSuccessInfo};
 use crate::tracker::tracker_manager::{
-    TrackerHttpClient, TrackerManager, redact_tracker_error_text, redact_tracker_url,
+    TrackerHttpClient, TrackerManager, redact_tracker_error_text,
 };
 
 async fn announce_v2_stopped_bounded<C: TrackerHttpClient>(
@@ -196,6 +196,31 @@ struct V2DiscoveryBatch {
     peers: Vec<PeerInfo>,
 }
 
+/// Both streaming and serial refills use the same candidate lifetime and cooldown.
+async fn probe_v2_tex<C: TrackerHttpClient>(
+    tracker: &TrackerManager<C>,
+    shared: &tokio::sync::Mutex<SharedV2DownloadState>,
+    request: &TrackerRequestParam,
+) -> Result<Vec<PeerInfo>, String> {
+    let Some(probe) = shared.lock().await.next_tex_probe() else {
+        return Ok(Vec::new());
+    };
+    match tracker.request_tex_candidate(&probe.url, request).await {
+        Ok(success) => {
+            shared
+                .lock()
+                .await
+                .promote_tex_tracker(&probe.url)
+                .map_err(|error| error.to_string())?;
+            Ok(success.peers)
+        }
+        Err(failure) => {
+            shared.lock().await.defer_tex_probe(&probe, failure);
+            Ok(Vec::new())
+        }
+    }
+}
+
 struct V2PublicDiscoveryInput {
     tiers: Vec<Vec<String>>,
     started: HashSet<String>,
@@ -203,7 +228,6 @@ struct V2PublicDiscoveryInput {
     request: TrackerRequestParam,
     initial: bool,
     magnet: bool,
-    tex: Option<String>,
 }
 
 struct V2PublicDiscoveryResult {
@@ -367,54 +391,14 @@ async fn stream_v2_public_discovery_round<C: TrackerHttpClient>(
         Ok(peers.len())
     };
     let tex_source = async {
-        let Some(candidate) = &input.tex else {
+        if input.initial {
             return Ok::<usize, String>(0);
-        };
-        tracker.telemetry().set_source(
-            candidate,
-            crate::tracker::tracker_manager::TrackerTelemetrySource::Tex,
-        );
-        let mut tiers = [vec![candidate.clone()]];
-        let mut started = HashSet::new();
-        let result = tracker
-            .request_tiers(&mut tiers, &input.request, &mut started)
-            .await
-            .map_err(|error| error.to_string());
-        match result {
-            Ok((_, TrackerResponse::Success(success))) => {
-                let promoted = shared
-                    .lock()
-                    .await
-                    .promote_tex_tracker(candidate)
-                    .map_err(|error| error.to_string());
-                if let Err(error) = promoted {
-                    tracing::warn!(target: "rbittorrent::torrent_runner", %error, "v2 TEX candidate promotion failed");
-                    return Err(error);
-                }
-                let count = success.peers.len();
-                if !success.peers.is_empty()
-                    && send_v2_discovery_batch(
-                        &sender,
-                        identity.wire_info_hash(),
-                        None,
-                        &success.peers,
-                    )
-                    .await
-                    .is_err()
-                {
-                    return Err("v2 discovery receiver is closed".to_owned());
-                }
-                Ok(count)
-            }
-            Ok((_, TrackerResponse::Failed(failure))) => {
-                tracing::warn!(target: "rbittorrent::torrent_runner", tracker = %redact_tracker_url(candidate), error = %redact_tracker_error_text(&failure.fail_reason, candidate), "v2 TEX candidate rejected announce");
-                Ok(0)
-            }
-            Err(error) => {
-                tracing::warn!(target: "rbittorrent::torrent_runner", tracker = %redact_tracker_url(candidate), %error, "v2 TEX candidate announce failed");
-                Ok(0)
-            }
         }
+        let peers = probe_v2_tex(tracker, &shared, &input.request).await?;
+        if !peers.is_empty() {
+            send_v2_discovery_batch(&sender, identity.wire_info_hash(), None, &peers).await?;
+        }
+        Ok(peers.len())
     };
     let (tracker_result, dht_result, tex_result) =
         tokio::join!(tracker_source, dht_source, tex_source);
@@ -1195,7 +1179,6 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             )
             .await?;
         drop(immediate_lease);
-        let mut attempted_tex_trackers = HashSet::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(20));
         let mut wake = tokio::time::interval(Duration::from_secs(1));
         wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1215,7 +1198,6 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                     request: request.clone(),
                     initial: true,
                     magnet: magnet_tracker_bootstrap,
-                    tex: None,
                 },
                 discovery_sender.clone(),
             ))
@@ -1394,11 +1376,6 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
             refill_request.mark_partial_seed(partial_seed);
             let previous_tracker = selected_tracker.clone();
             if public_candidate_stream {
-                let tex_candidates = shared.lock().await.tex_candidates();
-                attempted_tex_trackers.retain(|candidate| tex_candidates.contains(candidate));
-                let tex = tex_candidates
-                    .into_iter()
-                    .find(|candidate| attempted_tex_trackers.insert(candidate.clone()));
                 public_round = Some(Box::pin(stream_v2_public_discovery_round(
                     tracker,
                     dht_runtime,
@@ -1413,48 +1390,12 @@ pub(crate) async fn run_prepared_v2_torrent_with_shared_state<C: TrackerHttpClie
                         request: refill_request,
                         initial: false,
                         magnet: magnet_tracker_bootstrap,
-                        tex,
                     },
                     discovery_sender.clone(),
                 )));
                 continue;
             }
-            let mut refill = Vec::new();
-            let tex_candidates = shared.lock().await.tex_candidates();
-            attempted_tex_trackers.retain(|candidate| tex_candidates.contains(candidate));
-            if let Some(candidate) = tex_candidates
-                .into_iter()
-                .find(|candidate| attempted_tex_trackers.insert(candidate.clone()))
-            {
-                let mut tiers = [vec![candidate.clone()]];
-                tracker.telemetry().set_source(
-                    &candidate,
-                    crate::tracker::tracker_manager::TrackerTelemetrySource::Tex,
-                );
-                let mut tex_started = HashSet::new();
-                match tracker
-                    .request_tiers(&mut tiers, &refill_request, &mut tex_started)
-                    .await
-                    .map_err(|error| error.to_string())
-                {
-                    Ok((_tracker, TrackerResponse::Success(success))) => {
-                        shared.lock().await.promote_tex_tracker(&candidate)?;
-                        refill.extend(success.peers);
-                    }
-                    Ok((_tracker, TrackerResponse::Failed(failure))) => {
-                        tracing::debug!(target: "rbittorrent::torrent_runner",
-                            tracker = %redact_tracker_url(&candidate),
-                            reason = failure.fail_reason,
-                            "v2 TEX candidate rejected announce"
-                        )
-                    }
-                    Err(error) => tracing::debug!(target: "rbittorrent::torrent_runner",
-                        tracker = %redact_tracker_url(&candidate),
-                        %error,
-                        "v2 TEX candidate announce failed"
-                    ),
-                }
-            }
+            let mut refill = probe_v2_tex(tracker, &shared, &refill_request).await?;
             let mut dht_refill_raced = false;
             if magnet_tracker_bootstrap
                 && !private

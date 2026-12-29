@@ -343,31 +343,116 @@ impl TrackerHttpClient for FixedTrackerResponse {
     }
 }
 
+fn v2_discovery_fixture(root: &std::path::Path) -> Arc<tokio::sync::Mutex<SharedV2DownloadState>> {
+    let metainfo = MetainfoV2 {
+        announce: "http://fixture.example/announce".to_owned(),
+        announce_list: None,
+        nodes: None,
+        private: false,
+        info: MetainfoV2Content {
+            name: "empty".to_owned(),
+            piece_length: 16 * 1024,
+            files: vec![MetainfoV2File {
+                path: vec!["x".to_owned()],
+                length: 1,
+                pieces_root: calculate_v2_file_root(b"x"),
+            }],
+        },
+        piece_layers: Default::default(),
+    };
+    Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
+        V2FileManager::new(V2FileItem::new(metainfo, [0x18; 32], root.to_path_buf()).unwrap()),
+    )))
+}
+
+struct TexSequence(Arc<std::sync::atomic::AtomicUsize>);
+
+impl TrackerHttpClient for TexSequence {
+    async fn get(&self, url: url::Url) -> Result<Vec<u8>, Box<dyn Error>> {
+        assert_eq!(url.host_str(), Some("tex.example"));
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match n {
+            0 => Ok(b"d14:failure reason4:busye".to_vec()),
+            1 => Ok(b"d8:intervali60e5:peers6:\x7f\x00\x00\x01\x1a\xe1e".to_vec()),
+            _ => panic!("promoted candidate probed again"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v2_tex_stream_retries_rejected_candidate_and_delivers_once() {
+    crate::network_budget::with_isolated_tracker_budget(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let shared = v2_discovery_fixture(root.path());
+        let candidate = "https://tex.example/announce";
+        let message = crate::peer::tex::TexMessage {
+            added: vec![candidate.to_owned()],
+        };
+        {
+            let mut state = shared.lock().await;
+            state.configure_tex_trackers(true, []);
+            state.inject_tex_for_test(message.clone());
+            assert!(state.next_tex_probe().is_none());
+            state.configure_tex_trackers(false, []);
+            state.inject_tex_for_test(message);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tracker = TrackerManager::with_client(TexSequence(Arc::clone(&calls)));
+        let request = TrackerRequestParam {
+            info_hash: [0x18; 20],
+            peer_id: [0x19; 20],
+            ip: None,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            event: None,
+        };
+        for (wait, expected_calls, delivered) in [(0, 1, 0), (30, 1, 0), (30, 2, 1), (60, 2, 0)] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            let (sender, mut received) = tokio::sync::mpsc::channel(1);
+            let result = stream_v2_public_discovery_round(
+                &tracker,
+                None,
+                TorrentIdentity::V2([0x18; 32]),
+                6881,
+                &[],
+                Arc::clone(&shared),
+                V2PublicDiscoveryInput {
+                    tiers: Vec::new(),
+                    started: HashSet::new(),
+                    bootstrap: None,
+                    request: request.clone(),
+                    initial: false,
+                    magnet: false,
+                },
+                sender,
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert!(result.tex_error.is_none());
+            assert_eq!(result.delivered, delivered);
+            if delivered == 1 {
+                let peers = received.recv().await.unwrap().peers;
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].port, 6881);
+            }
+            assert!(received.try_recv().is_err());
+            assert_eq!(
+                shared.lock().await.tex_verified_trackers().len(),
+                usize::from(expected_calls == 2)
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn v2_stream_empty_success_and_failure_do_not_claim_usable_peers() {
     for fail in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let metainfo = MetainfoV2 {
-            announce: "http://fixture.example/announce".to_owned(),
-            announce_list: None,
-            nodes: None,
-            private: false,
-            info: MetainfoV2Content {
-                name: "empty".to_owned(),
-                piece_length: 16 * 1024,
-                files: vec![MetainfoV2File {
-                    path: vec!["x".to_owned()],
-                    length: 1,
-                    pieces_root: calculate_v2_file_root(b"x"),
-                }],
-            },
-            piece_layers: Default::default(),
-        };
-        let shared = Arc::new(tokio::sync::Mutex::new(SharedV2DownloadState::new(
-            V2FileManager::new(
-                V2FileItem::new(metainfo, [0x18; 32], root.path().to_path_buf()).unwrap(),
-            ),
-        )));
+        let shared = v2_discovery_fixture(root.path());
         let tracker = TrackerManager::with_client(FixedTrackerResponse { fail });
         let (sender, mut received) = tokio::sync::mpsc::channel(1);
         let result = stream_v2_public_discovery_round(
@@ -393,7 +478,6 @@ async fn v2_stream_empty_success_and_failure_do_not_claim_usable_peers() {
                 },
                 initial: true,
                 magnet: false,
-                tex: None,
             },
             sender,
         )

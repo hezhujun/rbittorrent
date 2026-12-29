@@ -10,8 +10,9 @@ use std::net::SocketAddr;
 use super::piece_availability::{PeerPieceAvailability, PieceAvailabilityCounts};
 use super::super_seed::SuperSeedRegistry;
 use super::telemetry::{ActivePeer, PeerConnectionSnapshot};
-use super::tex::{TexMessage, TexTrackerState};
+use super::tex::{TexMessage, TexProbe, TexTrackerState};
 use super::upload_slots::UploadSlotRegistry;
+use crate::tracker::tracker_manager::TrackerAttemptFailure;
 
 pub(super) struct PeerMembership {
     piece_availability: PieceAvailabilityCounts,
@@ -167,6 +168,16 @@ impl PeerMembership {
         self.tex_trackers
             .as_ref()
             .map_or_else(Vec::new, TexTrackerState::candidate_trackers)
+    }
+
+    pub(super) fn next_tex_probe(&self) -> Option<TexProbe> {
+        self.tex_trackers.as_ref()?.next_probe()
+    }
+
+    pub(super) fn defer_tex_probe(&mut self, probe: &TexProbe, failure: TrackerAttemptFailure) {
+        if let Some(state) = &mut self.tex_trackers {
+            state.defer(probe, failure);
+        }
     }
 
     pub(super) fn promote_tex_tracker(&mut self, tracker: &str) -> Result<bool, Box<dyn Error>> {

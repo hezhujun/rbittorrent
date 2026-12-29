@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use sha1::{Digest, Sha1};
 use url::Url;
 
 use crate::bencode::BencodeValue;
 use crate::peer::message::PeerMessage;
+use crate::tracker::tracker_manager::TrackerAttemptFailure;
 
 pub const LT_TEX_EXTENSION_ID: u8 = 3;
 pub const MAX_TEX_TRACKERS: usize = 256;
@@ -20,7 +23,22 @@ pub struct TexMessage {
 #[derive(Debug, Default)]
 pub struct TexTrackerState {
     verified: BTreeSet<String>,
-    candidates: BTreeMap<String, BTreeSet<u64>>,
+    candidates: BTreeMap<String, Candidate>,
+    next_generation: u64,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    sources: BTreeSet<u64>,
+    generation: u64,
+    failures: u32,
+    due: Instant,
+}
+
+/// A failed request must not delay a newly introduced copy of the same URL.
+pub(crate) struct TexProbe {
+    pub(crate) url: String,
+    generation: u64,
 }
 
 impl TexTrackerState {
@@ -31,7 +49,7 @@ impl TexTrackerState {
             .collect();
         Self {
             verified,
-            candidates: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -43,16 +61,56 @@ impl TexTrackerState {
         self.candidates.keys().cloned().collect()
     }
 
+    // Each torrent has a single serial TEX probe owner. Select the oldest due
+    // candidate so an early URL cannot starve later ones on repeated failures.
+    pub(super) fn next_probe(&self) -> Option<TexProbe> {
+        let now = Instant::now();
+        self.candidates
+            .iter()
+            .filter(|(_, candidate)| candidate.due <= now)
+            .min_by_key(|(_, candidate)| candidate.due)
+            .map(|(url, candidate)| TexProbe {
+                url: url.clone(),
+                generation: candidate.generation,
+            })
+    }
+
+    pub(super) fn defer(&mut self, probe: &TexProbe, failure: TrackerAttemptFailure) {
+        let Some(candidate) = self.candidates.get_mut(&probe.url) else {
+            return;
+        };
+        if candidate.generation != probe.generation {
+            return;
+        }
+        let delay = match failure {
+            TrackerAttemptFailure::Failed => {
+                candidate.failures = candidate.failures.saturating_add(1);
+                crate::tracker::registry::retry_delay(candidate.failures)
+            }
+            // Health cooldown and local admission waits are not remote failures.
+            TrackerAttemptFailure::Deferred => 1,
+        };
+        candidate.due = Instant::now() + Duration::from_secs(delay);
+    }
+
     pub fn receive(&mut self, session_id: u64, message: TexMessage) {
         for tracker in message.added {
             if self.verified.contains(&tracker) {
                 continue;
             }
-            if let Some(sources) = self.candidates.get_mut(&tracker) {
-                sources.insert(session_id);
+            if let Some(candidate) = self.candidates.get_mut(&tracker) {
+                candidate.sources.insert(session_id);
             } else if self.candidates.len() < MAX_TEX_CANDIDATES {
-                self.candidates
-                    .insert(tracker, BTreeSet::from([session_id]));
+                self.next_generation += 1;
+                self.candidates.insert(
+                    tracker,
+                    Candidate {
+                        sources: BTreeSet::from([session_id]),
+                        generation: self.next_generation,
+                        failures: 0,
+                        due: Instant::now(),
+                    },
+                );
             }
         }
     }
@@ -64,9 +122,9 @@ impl TexTrackerState {
     }
 
     pub fn remove_session(&mut self, session_id: u64) {
-        self.candidates.retain(|_, sources| {
-            sources.remove(&session_id);
-            !sources.is_empty()
+        self.candidates.retain(|_, candidate| {
+            candidate.sources.remove(&session_id);
+            !candidate.sources.is_empty()
         });
     }
 
@@ -226,6 +284,66 @@ fn is_rfc2396_unreserved(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn add_candidate(state: &mut TexTrackerState, id: u64, tracker: &str) {
+        state.receive(
+            id,
+            TexMessage {
+                added: vec![tracker.to_owned()],
+            },
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tex_backoff_is_capped_and_skips_cooling_candidates() {
+        let mut state = TexTrackerState::default();
+        let url = "https://a.example/announce";
+        add_candidate(&mut state, 1, url);
+        for seconds in [60, 300, 900, 3600, 3600] {
+            let probe = state.next_probe().unwrap();
+            assert_eq!(probe.url, url);
+            state.defer(&probe, TrackerAttemptFailure::Failed);
+            add_candidate(&mut state, 2, url);
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            assert!(state.next_probe().is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let probe = state.next_probe().unwrap();
+        state.defer(&probe, TrackerAttemptFailure::Failed);
+        add_candidate(&mut state, 3, "https://b.example/announce");
+        assert_eq!(
+            state.next_probe().unwrap().url,
+            "https://b.example/announce"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tex_retry_follows_source_lifetime_and_ignores_stale_failures() {
+        let mut state = TexTrackerState::default();
+        let url = "https://tex.example/announce";
+        add_candidate(&mut state, 1, url);
+        add_candidate(&mut state, 2, url);
+        let old = state.next_probe().unwrap();
+        state.defer(&old, TrackerAttemptFailure::Failed);
+        state.remove_session(1);
+        assert!(state.next_probe().is_none());
+        state.remove_session(2);
+        assert!(state.candidate_trackers().is_empty());
+        add_candidate(&mut state, 3, url);
+        state.defer(&old, TrackerAttemptFailure::Failed);
+        let probe = state.next_probe().unwrap();
+        state.defer(&probe, TrackerAttemptFailure::Deferred);
+        assert!(state.next_probe().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let probe = state.next_probe().unwrap();
+        state.defer(&probe, TrackerAttemptFailure::Failed);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(state.next_probe().is_some());
+        assert!(state.record_announce_success(url).unwrap());
+        state.defer(&probe, TrackerAttemptFailure::Failed);
+        assert!(state.next_probe().is_none());
+        assert!(state.candidate_trackers().is_empty());
+    }
 
     #[test]
     fn tracker_hash_normalizes_sorts_and_concatenates_urls() {
